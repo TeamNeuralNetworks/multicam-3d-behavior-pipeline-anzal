@@ -4,11 +4,14 @@ postprocess.py
 Postprocessing and visualization utilities for the multicam tracking pipeline.
 
 Provides:
-  - ``plot_eks_smoothing`` : Compare raw model coordinates vs. EKS-smoothed
+  - ``plot_eks_smoothing``      : Compare raw model coordinates vs. EKS-smoothed
     coordinates in a matplotlib figure saved to disk.
-  - ``overlay_labels``     : Render body-part dot overlays onto a video,
+  - ``overlay_labels``          : Render body-part dot overlays onto a video,
     respecting a likelihood threshold.  Uses a strict frame-by-frame
     OpenCV loop — no full-clip memory loading — to stay safe at 200+ FPS.
+  - ``process_trial_overlays``  : Trial-based batch helper that processes all
+    ``.mp4`` / ``.csv`` pairs in a Trial directory and writes annotated
+    videos into a ``videos-labeled/`` subdirectory.
 
 Dependencies
 ------------
@@ -138,7 +141,6 @@ def plot_eks_smoothing(
         if len(parts) == 2 and parts[1].lower() in VALID_COORDS:
             parsed.append((col, parts[0], parts[1].lower()))
         else:
-            # Include but label coord as 'value'
             parsed.append((col, col, "value"))
 
     # Apply filters.
@@ -335,7 +337,6 @@ def overlay_labels(
 
     # ------------------------------------------------------------------
     # Frame-by-frame processing loop.
-    # One frame is read, annotated, written, and immediately discarded.
     # cap and writer are ALWAYS released in the finally block to prevent
     # memory leaks and corrupted .mp4 files even on exceptions.
     # ------------------------------------------------------------------
@@ -351,9 +352,8 @@ def overlay_labels(
                 for bp in body_parts:
                     x_val = row.get(f"{bp}_x", np.nan)
                     y_val = row.get(f"{bp}_y", np.nan)
-                    lk_val = row.get(f"{bp}_likelihood", 1.0)  # Default to certain if missing.
+                    lk_val = row.get(f"{bp}_likelihood", 1.0)
 
-                    # Skip this body part (not the whole frame) on bad coordinates.
                     if np.isnan(x_val) or np.isnan(y_val):
                         continue
 
@@ -361,11 +361,9 @@ def overlay_labels(
                     colour = bp_colours[bp]
 
                     if float(lk_val) >= likelihood_threshold:
-                        # High-confidence: solid filled dot.
                         cv2.circle(frame, (cx, cy), dot_radius, colour, thickness=-1)
                         cv2.circle(frame, (cx, cy), dot_radius + 1, (255, 255, 255), thickness=1)
                     else:
-                        # Low-confidence: hollow grey dot.
                         cv2.circle(frame, (cx, cy), dot_radius, (180, 180, 180), thickness=1)
 
                     if show_labels:
@@ -386,10 +384,123 @@ def overlay_labels(
                 logger.info("  … processed %d / %d frames", frame_idx, total_frames)
 
     finally:
-        # Always release handles — prevents memory leaks and MP4 corruption.
         cap.release()
         writer.release()
         logger.debug("VideoCapture and VideoWriter released (finally block).")
 
     logger.info("Annotated video written to %s  (%d frames)", output_path, frame_idx)
     return output_path
+
+
+# ---------------------------------------------------------------------------
+# Trial-based batch helper
+# ---------------------------------------------------------------------------
+
+def process_trial_overlays(
+    trial_dir: Path,
+    threshold: float = 0.6,
+    dot_radius: int = 5,
+    show_labels: bool = True,
+) -> List[Path]:
+    """Render label overlays for all video/CSV pairs in a Trial directory.
+
+    This function implements the trial-based workflow for the overlay
+    visualization step:
+
+    1. Discovers all ``.mp4`` files directly inside *trial_dir*.
+    2. For each video, searches for a matching ``.csv`` coordinate file
+       (same stem) in the same directory.
+    3. Creates a ``videos-labeled/`` subdirectory inside *trial_dir*.
+    4. Calls :func:`overlay_labels` on each matched video+CSV pair, writing
+       the annotated output to ``videos-labeled/<stem>_labeled.mp4``.
+
+    Parameters
+    ----------
+    trial_dir:
+        Absolute path to a single Trial directory (the leaf of the
+        ``YYYY-MM-DD / Experiment_Name / Trial_Name`` hierarchy).
+        Must already exist.
+    threshold:
+        Minimum likelihood value for a point to be drawn as a solid dot.
+        Passed directly to :func:`overlay_labels`.  Defaults to ``0.6``.
+    dot_radius:
+        Radius in pixels of the rendered circles.  Defaults to ``5``.
+    show_labels:
+        If ``True``, draw body-part name text next to each dot.
+
+    Returns
+    -------
+    List[Path]
+        Absolute paths to the written annotated video files.
+
+    Raises
+    ------
+    FileNotFoundError
+        If *trial_dir* does not exist.
+
+    Notes
+    -----
+    Videos without a matching ``.csv`` file are logged as warnings and
+    skipped rather than raising an exception, so a partially complete
+    trial directory still produces as many outputs as possible.
+    """
+    trial_dir = trial_dir.resolve()
+
+    if not trial_dir.exists():
+        raise FileNotFoundError(f"Trial directory not found: {trial_dir}")
+
+    mp4_files: List[Path] = sorted(trial_dir.glob("*.mp4"))
+
+    if not mp4_files:
+        logger.warning("No .mp4 files found in trial directory: %s", trial_dir)
+        return []
+
+    logger.info(
+        "[TRIAL overlay] %s  (%d .mp4 file(s))",
+        trial_dir, len(mp4_files),
+    )
+
+    # Create labeled output subdirectory
+    labeled_dir = trial_dir / "videos-labeled"
+    labeled_dir.mkdir(parents=True, exist_ok=True)
+    logger.info("Output directory: %s", labeled_dir)
+
+    output_paths: List[Path] = []
+
+    for mp4_path in mp4_files:
+        # Look for a CSV with the same stem in the trial directory
+        csv_path = trial_dir / mp4_path.with_suffix(".csv").name
+
+        if not csv_path.exists():
+            logger.warning(
+                "No matching CSV for '%s' — expected '%s'. Skipping.",
+                mp4_path.name, csv_path.name,
+            )
+            continue
+
+        out_path = labeled_dir / f"{mp4_path.stem}_labeled.mp4"
+
+        try:
+            result = overlay_labels(
+                video_path=mp4_path,
+                csv_path=csv_path,
+                output_path=out_path,
+                likelihood_threshold=threshold,
+                dot_radius=dot_radius,
+                show_labels=show_labels,
+            )
+            output_paths.append(result)
+            logger.info(
+                "  Overlaid: %s + %s  →  %s",
+                mp4_path.name, csv_path.name, result.name,
+            )
+        except Exception as exc:
+            logger.error(
+                "  Failed to overlay '%s': %s", mp4_path.name, exc
+            )
+
+    logger.info(
+        "[TRIAL overlay] Complete.  %d / %d video(s) annotated.",
+        len(output_paths), len(mp4_files),
+    )
+    return output_paths

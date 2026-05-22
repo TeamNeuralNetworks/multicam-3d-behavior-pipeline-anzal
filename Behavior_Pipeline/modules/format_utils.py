@@ -8,6 +8,12 @@ Bridges the gap between tool-specific output/input formats:
   DLC CSV  →  Lightning Pose CSV  (``dlc_to_lp_csv``)
   EKS CSV  →  Anipose HDF5        (``eks_to_anipose_h5``)
 
+Trial-based batch helpers
+-------------------------
+  ``process_trial_eks2anipose`` : process an entire Trial directory,
+      aligning all EKS CSVs to the same row count and converting each
+      to a ``.h5`` file inside a ``pose-2d/`` subdirectory.
+
 Error-safety additions
 ----------------------
   ``DataIntegrityError`` : raised when a DLC CSV's 3-row MultiIndex header
@@ -159,7 +165,6 @@ def dlc_to_lp_csv(
     ]
 
     # Build the image_id column from the frame index.
-    # DLC CSVs use integer indices (0-based) for the frame number.
     n_frames = len(df)
     image_ids: List[str] = [
         f"{frame_dir_id}/img{i:05d}.png"
@@ -238,20 +243,17 @@ def eks_to_anipose_h5(
         ) from exc
 
     # Parse flat column names (<bodypart>_<coord>) into a MultiIndex.
-    # Acceptable coord suffixes: x, y, z, zscore, likelihood, error.
     VALID_COORDS = {"x", "y", "z", "zscore", "likelihood", "error", "nll"}
 
     tuples: List[tuple] = []
     unparsed: List[str] = []
 
     for col in data.columns:
-        # Try to split on last underscore.
         parts = col.rsplit("_", 1)
         if len(parts) == 2 and parts[1].lower() in VALID_COORDS:
             bodypart, coord = parts
             tuples.append((scorer, bodypart, coord.lower()))
         else:
-            # Fall back: treat the whole name as a bodypart with coord 'x'.
             logger.warning(
                 "Column '%s' could not be parsed as <bodypart>_<coord>; "
                 "assigning coord='unknown'.",
@@ -324,10 +326,9 @@ def align_csv_dimensions(csv_file_paths: List[str | Path]) -> int:
             raise FileNotFoundError(f"EKS CSV not found: {rp}")
         resolved.append(rp)
 
-    # --- Pass 1: read row counts (use chunksize=1 to avoid loading all data). ---
+    # --- Pass 1: read row counts ---
     row_counts: List[int] = []
     for rp in resolved:
-        # count_rows without loading the full DataFrame into memory.
         n_rows = sum(1 for _ in open(rp, encoding="utf-8")) - 1  # subtract header
         row_counts.append(max(0, n_rows))
         logger.debug("  %s: %d data rows", rp.name, n_rows)
@@ -347,7 +348,7 @@ def align_csv_dimensions(csv_file_paths: List[str | Path]) -> int:
     # --- Pass 2: trim files that are longer than the minimum. ---
     for rp, n_rows in zip(resolved, row_counts):
         if n_rows <= min_rows:
-            continue  # already at or below the minimum
+            continue
 
         n_extra = n_rows - min_rows
         logger.warning(
@@ -355,10 +356,9 @@ def align_csv_dimensions(csv_file_paths: List[str | Path]) -> int:
             rp.name, n_extra, n_rows, min_rows,
         )
 
-        # Read, slice, and overwrite — preserving the original header.
         df = pd.read_csv(rp, index_col=0)
         df_trimmed = df.iloc[:min_rows]
-        df_trimmed.to_csv(str(rp))  # overwrite in-place
+        df_trimmed.to_csv(str(rp))
         logger.info("  Trimmed and saved: %s", rp.name)
 
     logger.info(
@@ -366,3 +366,97 @@ def align_csv_dimensions(csv_file_paths: List[str | Path]) -> int:
         len(resolved), min_rows,
     )
     return min_rows
+
+
+# ---------------------------------------------------------------------------
+# Trial-based batch helper
+# ---------------------------------------------------------------------------
+
+def process_trial_eks2anipose(trial_dir: Path, scorer: str = "EKS") -> List[Path]:
+    """Process all EKS output CSVs in a Trial directory into Anipose HDF5 files.
+
+    This function implements the trial-based workflow for the EKS → Anipose
+    conversion step:
+
+    1. Discovers all ``.csv`` files directly inside *trial_dir* (EKS outputs).
+    2. Creates a ``pose-2d/`` subdirectory inside *trial_dir*.
+    3. Runs :func:`align_csv_dimensions` on the discovered CSVs to ensure all
+       cameras have the same row count (required by the EKS solver).
+    4. Converts each aligned CSV to a ``.h5`` file via
+       :func:`eks_to_anipose_h5` and places the outputs in ``pose-2d/``.
+
+    Parameters
+    ----------
+    trial_dir:
+        Absolute path to a single Trial directory (the leaf of the
+        ``YYYY-MM-DD / Experiment_Name / Trial_Name`` hierarchy).
+        Must already exist.
+    scorer:
+        Scorer label written into the MultiIndex top level of every ``.h5``.
+        Defaults to ``"EKS"``.
+
+    Returns
+    -------
+    List[Path]
+        Absolute paths to the written ``.h5`` files, one per input CSV.
+
+    Raises
+    ------
+    FileNotFoundError
+        If *trial_dir* does not exist.
+    ValueError
+        If fewer than 2 CSV files are found (``align_csv_dimensions`` requires
+        at least 2 inputs).  If only 1 CSV is present the alignment step is
+        skipped and conversion proceeds for that single file.
+    """
+    trial_dir = trial_dir.resolve()
+
+    if not trial_dir.exists():
+        raise FileNotFoundError(f"Trial directory not found: {trial_dir}")
+
+    csv_files: List[Path] = sorted(trial_dir.glob("*.csv"))
+
+    if not csv_files:
+        logger.warning("No .csv files found in trial directory: %s", trial_dir)
+        return []
+
+    logger.info(
+        "[TRIAL eks2anipose] %s  (%d CSV file(s))",
+        trial_dir, len(csv_files),
+    )
+
+    # Create pose-2d output subdirectory
+    pose2d_dir = trial_dir / "pose-2d"
+    pose2d_dir.mkdir(parents=True, exist_ok=True)
+    logger.info("Output directory: %s", pose2d_dir)
+
+    # Align dimensions (requires ≥ 2 files)
+    if len(csv_files) >= 2:
+        align_csv_dimensions(csv_files)
+    else:
+        logger.info(
+            "Only 1 CSV found — skipping alignment step (requires ≥ 2 files)."
+        )
+
+    # Convert each CSV → HDF5
+    output_paths: List[Path] = []
+    for csv_path in csv_files:
+        h5_path = pose2d_dir / csv_path.with_suffix(".h5").name
+        try:
+            result = eks_to_anipose_h5(
+                input_csv=csv_path,
+                output_h5=h5_path,
+                scorer=scorer,
+            )
+            output_paths.append(result)
+            logger.info("  Converted: %s  →  %s", csv_path.name, result.name)
+        except Exception as exc:
+            logger.error(
+                "  Failed to convert %s: %s", csv_path.name, exc
+            )
+
+    logger.info(
+        "[TRIAL eks2anipose] Complete.  %d / %d files converted.",
+        len(output_paths), len(csv_files),
+    )
+    return output_paths

@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-# NOTE: The shebang above is ignored on Windows; run with:  python convert_avi_to_mp4.py
 """
-convert_avi_to_mp4.py  –  Two-Stage Parallel Video Conversion Pipeline
-=======================================================================
+batch_convert.py  –  Two-Stage Parallel Video Conversion Pipeline
+=================================================================
 
 PURPOSE
 -------
@@ -13,11 +12,12 @@ pose-estimation workflows (DeepLabCut, Lightning Pose, Anipose):
   Stage 1 │ AVI (MJPEG)  →  MKV (FFV1 lossless)   ← archival master
   Stage 2 │ MKV (FFV1)   →  MP4 (H.264 CRF 15)    ← working derivative
 
-DIRECTORY LAYOUT ASSUMED
-------------------------
-  SOURCE_ROOT / Date / Experiment / Trial / *.avi  (+  *.txt  /  *.mat)
+DIRECTORY LAYOUT REQUIRED
+--------------------------
+  source_root / YYYY-MM-DD / Experiment_Name / Trial_Name / *.avi
 
-The exact hierarchy is mirrored under DEST_ROOT.
+  The date folder MUST match the regex ``^\\d{4}-\\d{2}-\\d{2}$``.
+  Folders that violate this convention are logged and skipped.
 
 OUTPUTS (per Trial folder)
 --------------------------
@@ -27,40 +27,22 @@ OUTPUTS (per Trial folder)
 
 CSV LEDGER
 ----------
-  DEST_ROOT/conversion_ledger.csv  – one row per .avi, written immediately
+  dest_root/conversion_ledger.csv  – one row per .avi, written immediately
   after each file finishes (crash-safe).
 
-PARALLELISM
------------
-  ThreadPoolExecutor is used (not ProcessPool) because the hot path is
-  blocking I/O (subprocess FFmpeg calls).  Each worker handles one source
-  .avi end-to-end through both stages.  MAX_CONCURRENT_CONVERSIONS caps
-  simultaneous FFmpeg processes so Windows does not thrash.
+PUBLIC API
+----------
+  run_batch_ingestion(source_root, dest_root, max_workers, crf, gop)
+      Main entry point: walk the directory tree and convert in parallel.
 
-  The CSV writer runs on a dedicated daemon thread fed by a queue, making
-  ledger writes fully thread-safe without any file locking.
-
-RESUME / CRASH RECOVERY
------------------------
-  If <stem>.mkv AND <stem>.mp4 both exist with size > 0 in the destination,
-  that file is skipped entirely (FFmpeg stages and CSV row).
-
-USAGE
------
-  1. Set SOURCE_ROOT and DEST_ROOT below.
-  2. Adjust MAX_CONCURRENT_CONVERSIONS to taste (start with 2-3).
-  3. Run:   python convert_avi_to_mp4.py
-
-WINDOWS NOTES
--------------
-  - subprocess calls use CREATE_NO_WINDOW to suppress console pop-ups.
-  - All paths are handled via pathlib.Path (forward-slash safe on Win32).
-  - FFmpeg is located via PATH, then via the imageio-ffmpeg conda bundle.
+All other symbols are internal helpers prefixed with ``_`` or named in
+UPPER_CASE (module-level constants).
 """
 
 # ── Standard Library ──────────────────────────────────────────────────────────
 import csv
 import json
+import logging
 import os
 import queue
 import re
@@ -73,36 +55,16 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Optional
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  USER CONFIGURATION  ← edit these variables before running
-# ══════════════════════════════════════════════════════════════════════════════
-
-# Root directory that contains your raw .avi recordings.
-# Windows example:  Path(r"D:\data\raw")
-SOURCE_ROOT: Path = Path("/path/to/source_root")
-
-# Root directory where all outputs will be written.
-# Windows example:  Path(r"D:\data\converted")
-DEST_ROOT: Path = Path("/path/to/dest_root")
-
-# How many .avi files to convert in parallel.
-# Each slot runs two sequential FFmpeg processes (Stage 1 then Stage 2).
-# FFmpeg itself is already multithreaded; keep this at 2–4 on most systems.
-# Increase only if you have many CPU cores AND fast storage.
-MAX_CONCURRENT_CONVERSIONS: int = 3
-
-# CRF for the H.264 working derivative (Stage 2).
-# 15 = visually lossless for pose estimation.  Range: 0 (lossless) – 51 (worst).
-H264_CRF: int = 15
-
-# Keyframe interval (frames) for H.264 output.  30 = exact frame seeking in DLC.
-H264_GOP: int = 30
+logger = logging.getLogger(__name__)
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  CONSTANTS  (do not edit unless you know what you are doing)
+#  CONSTANTS  (module-level; not user-editable globals)
 # ══════════════════════════════════════════════════════════════════════════════
 
 LEDGER_FILENAME: str = "conversion_ledger.csv"
+
+# Regex that date-level directory names MUST match: YYYY-MM-DD
+_DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 # Exact column order in the CSV ledger
 LEDGER_COLUMNS: list[str] = [
@@ -142,10 +104,10 @@ if sys.platform == "win32":
 
 def _find_tool(name: str) -> str:
     """
-    Locate *name* ("ffmpeg" or "ffprobe") using a two-step search:
+    Locate *name* (``"ffmpeg"`` or ``"ffprobe"``) using a two-step search:
 
     1. System PATH  – works on any OS when FFmpeg is globally installed or the
-       conda environment has been activated (``conda install -c conda-forge ffmpeg``).
+       conda environment has been activated.
     2. imageio-ffmpeg bundle  – many DLC / Anipose conda environments ship a
        self-contained FFmpeg binary via ``pip install imageio-ffmpeg``.
 
@@ -159,7 +121,7 @@ def _find_tool(name: str) -> str:
     # Step 2 – imageio-ffmpeg bundle
     try:
         import imageio_ffmpeg  # type: ignore
-        ffmpeg_path = imageio_ffmpeg.get_ffmpeg_exe()  # always returns ffmpeg path
+        ffmpeg_path = imageio_ffmpeg.get_ffmpeg_exe()
         if name == "ffprobe":
             suffix = ".exe" if sys.platform == "win32" else ""
             probe = Path(ffmpeg_path).with_name(f"ffprobe{suffix}")
@@ -227,7 +189,7 @@ def count_frames(video_path: Path) -> int:
         data = json.loads(result.stdout)
         return int(data["streams"][0]["nb_read_packets"])
     except Exception as exc:
-        print(f"    [WARN] ffprobe failed for {video_path.name}: {exc}")
+        logger.warning("ffprobe failed for %s: %s", video_path.name, exc)
         return -1
 
 
@@ -236,21 +198,7 @@ def count_frames(video_path: Path) -> int:
 # ══════════════════════════════════════════════════════════════════════════════
 
 def convert_avi_to_ffv1(src_avi: Path, dst_mkv: Path) -> None:
-    """
-    Stage 1: Convert MJPEG .avi to lossless FFV1 .mkv.
-
-    FFmpeg arguments explained:
-      -c:v ffv1        – FFV1 lossless video codec (ISO/IEC 9338 compatible)
-      -level 3         – FFV1 version 3: enables multithreading and CRC checks
-      -g 1             – every frame is a keyframe (required for lossless,
-                         enables random access without seeking overhead)
-      -pix_fmt gray    – 8-bit grayscale pixel format; matches source content
-                         and avoids any chroma up/downsampling
-      -fps_mode passthrough – strict 1:1 frame mapping; no frame is ever
-                         duplicated or dropped regardless of timestamp jitter
-      -an              – drop any phantom audio stream that MJPEG AVIs may carry
-      -y               – overwrite output (guarded externally by resume check)
-    """
+    """Stage 1: Convert MJPEG .avi to lossless FFV1 .mkv."""
     cmd = [
         FFMPEG,
         "-y",
@@ -263,7 +211,7 @@ def convert_avi_to_ffv1(src_avi: Path, dst_mkv: Path) -> None:
         "-an",
         str(dst_mkv),
     ]
-    _run(cmd)  # raises CalledProcessError on failure; caller handles it
+    _run(cmd)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -271,28 +219,7 @@ def convert_avi_to_ffv1(src_avi: Path, dst_mkv: Path) -> None:
 # ══════════════════════════════════════════════════════════════════════════════
 
 def convert_ffv1_to_h264(src_mkv: Path, dst_mp4: Path, crf: int, gop: int) -> None:
-    """
-    Stage 2: Convert FFV1 .mkv to H.264 .mp4.
-
-    FFmpeg arguments explained:
-      -c:v libx264     – CPU-based H.264 encoder; universally supported by
-                         DLC, Lightning Pose, and Anipose decoders
-      -crf <n>         – Constant Rate Factor; 15 is visually lossless for
-                         8-bit grayscale content while keeping file sizes
-                         manageable (~60–80 % smaller than FFV1)
-      -g <n>           – keyframe every *n* frames; DLC's frame-seeking
-                         requires deterministic GOP boundaries
-      -pix_fmt yuv420p – broadest decoder compatibility.  NOTE: yuv400p
-                         (true 4:0:0 grayscale H.264) is specified by the
-                         user; we honour it here.  If downstream tools reject
-                         the file, switch to yuv420p – the chroma planes will
-                         be flat/zeroed anyway since the source is grayscale.
-      -fps_mode passthrough – strict 1:1 frame mapping (same as Stage 1)
-      -an              – no audio track
-      -movflags +faststart – re-order MP4 atoms so the file is streamable
-                         and frame-seeking initialises faster in Python/OpenCV
-      -y               – overwrite output
-    """
+    """Stage 2: Convert FFV1 .mkv to H.264 .mp4."""
     cmd = [
         FFMPEG,
         "-y",
@@ -306,7 +233,7 @@ def convert_ffv1_to_h264(src_mkv: Path, dst_mp4: Path, crf: int, gop: int) -> No
         "-movflags", "+faststart",
         str(dst_mp4),
     ]
-    _run(cmd)  # raises CalledProcessError on failure; caller handles it
+    _run(cmd)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -315,17 +242,7 @@ def convert_ffv1_to_h264(src_mkv: Path, dst_mp4: Path, crf: int, gop: int) -> No
 
 def compute_ssim(reference: Path, distorted: Path) -> float:
     """
-    Compute the structural similarity index (SSIM) between *reference* and
-    *distorted* using FFmpeg's built-in ``ssim`` lavfi filter.
-
-    FFmpeg prints SSIM to stderr in the form:
-        SSIM Mean Y:0.999123 (50.41) U:1.000000 (inf) V:1.000000 (inf) All:0.999123 (50.41)
-
-    We extract the 'All:' value which is the luminance SSIM for grayscale.
-
-    Uses os.devnull as the null muxer sink – more portable than "-" (stdout)
-    on Windows when stderr is simultaneously captured.
-
+    Compute SSIM between *reference* and *distorted* using FFmpeg's ssim filter.
     Returns the SSIM value in [0, 1], or -1.0 on any failure.
     """
     cmd = [
@@ -337,8 +254,6 @@ def compute_ssim(reference: Path, distorted: Path) -> float:
         os.devnull,
     ]
     try:
-        # NOTE: We do NOT use check=True here because FFmpeg exits with code 0
-        # even when the ssim filter runs successfully, but we still want stderr.
         result = subprocess.run(
             cmd,
             capture_output=True,
@@ -349,13 +264,13 @@ def compute_ssim(reference: Path, distorted: Path) -> float:
         match = re.search(r"All:([\d.]+)", result.stderr)
         if match:
             return float(match.group(1))
-        print(f"    [WARN] Could not parse SSIM from FFmpeg output for {distorted.name}")
+        logger.warning("Could not parse SSIM from FFmpeg output for %s", distorted.name)
         return -1.0
     except subprocess.TimeoutExpired:
-        print(f"    [WARN] SSIM computation timed out for {distorted.name}")
+        logger.warning("SSIM computation timed out for %s", distorted.name)
         return -1.0
     except Exception as exc:
-        print(f"    [WARN] SSIM computation failed for {distorted.name}: {exc}")
+        logger.warning("SSIM computation failed for %s: %s", distorted.name, exc)
         return -1.0
 
 
@@ -374,9 +289,7 @@ def size_mb(path: Path) -> float:
 def mirror_aux_files(trial_src: Path, trial_dst: Path) -> None:
     """
     Copy all .txt and .mat files from *trial_src* into *trial_dst* using
-    shutil.copy2 so that original access / modification timestamps are
-    preserved (important for experiment provenance tracking).
-
+    shutil.copy2 so that original access / modification timestamps are preserved.
     Files that already exist in the destination are silently skipped.
     """
     for pattern in ("*.txt", "*.mat"):
@@ -384,18 +297,18 @@ def mirror_aux_files(trial_src: Path, trial_dst: Path) -> None:
             dst_path = trial_dst / aux_file.name
             if not dst_path.exists():
                 shutil.copy2(aux_file, dst_path)
-                print(f"    [AUX]  Copied {aux_file.name}")
+                logger.info("    [AUX]  Copied %s", aux_file.name)
 
 
 def derive_camera_name(stem: str) -> str:
     """
     Extract a normalised camera identifier from a filename stem.
 
-    Examples:
+    Examples::
         "cam-0_2024-01-15"   → "cam-0"
         "camview_1"          → "camview_1"
         "camera2_trial3"     → "camera2"
-        "session_20240115"   → "session_20240115"  (no cam token found → whole stem)
+        "session_20240115"   → "session_20240115"  (no cam token → whole stem)
     """
     match = re.search(r"(cam[-_]?\d+)", stem, re.IGNORECASE)
     return match.group(1).lower() if match else stem
@@ -409,22 +322,16 @@ class LedgerWriter:
     """
     Crash-safe, thread-safe CSV ledger.
 
-    Architecture
-    ------------
     A single background daemon thread owns the file handle and performs all
-    write operations.  Worker threads submit completed rows to a Queue; the
-    writer thread drains the queue sequentially.  This eliminates the need for
-    file locks (which behave differently on Windows vs POSIX) and guarantees
-    that rows are never interleaved or corrupted by concurrent writes.
+    write operations.  Worker threads submit completed rows to a Queue.
+    This eliminates file-lock issues on Windows and guarantees rows are never
+    interleaved by concurrent writes.
 
-    Usage
-    -----
+    Usage::
         writer = LedgerWriter(ledger_path)
         writer.start()
-        ...
-        writer.submit(row_dict)       # call from any thread
-        ...
-        writer.stop()                 # blocks until queue is drained
+        writer.submit(row_dict)  # call from any thread
+        writer.stop()            # blocks until queue is drained
     """
 
     def __init__(self, ledger_path: Path) -> None:
@@ -432,17 +339,14 @@ class LedgerWriter:
         self._queue: queue.Queue = queue.Queue()
         self._thread: Optional[threading.Thread] = None
 
-    # ── Public API ────────────────────────────────────────────────────────────
-
     def start(self) -> None:
         """Initialise the ledger file and launch the writer thread."""
-        # Write header only if the file does not already exist
         if not self._path.exists():
             with self._path.open("w", newline="", encoding="utf-8") as fh:
                 csv.DictWriter(fh, fieldnames=LEDGER_COLUMNS).writeheader()
-            print(f"[INFO] Ledger created: {self._path}")
+            logger.info("Ledger created: %s", self._path)
         else:
-            print(f"[INFO] Appending to existing ledger: {self._path}")
+            logger.info("Appending to existing ledger: %s", self._path)
 
         self._thread = threading.Thread(
             target=self._writer_loop,
@@ -452,27 +356,17 @@ class LedgerWriter:
         self._thread.start()
 
     def submit(self, row: dict) -> None:
-        """
-        Enqueue *row* for writing.  Non-blocking; safe to call from any thread.
-        """
+        """Enqueue *row* for writing.  Non-blocking; safe to call from any thread."""
         self._queue.put(row)
 
     def stop(self) -> None:
-        """
-        Drain the queue and shut down the writer thread gracefully.
-        Blocks until all pending rows have been flushed to disk.
-        """
+        """Drain the queue and shut down the writer thread gracefully."""
         self._queue.put(_LEDGER_POISON)
         if self._thread is not None:
             self._thread.join()
 
-    # ── Internal writer loop (runs on the dedicated thread) ──────────────────
-
     def _writer_loop(self) -> None:
-        """
-        Consume rows from the queue and append them to the CSV file.
-        Exits when the poison sentinel is received.
-        """
+        """Consume rows from the queue and append them to the CSV file."""
         with self._path.open("a", newline="", encoding="utf-8") as fh:
             writer = csv.DictWriter(fh, fieldnames=LEDGER_COLUMNS)
             while True:
@@ -480,7 +374,7 @@ class LedgerWriter:
                 if item is _LEDGER_POISON:
                     break
                 writer.writerow(item)
-                fh.flush()  # ensure OS buffers are written after every row
+                fh.flush()
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -517,15 +411,13 @@ def process_one_avi(
     label    = f"{src_avi.parent.name}/{src_avi.name}"
 
     # ── Resume / skip check ───────────────────────────────────────────────────
-    # Both the archival MKV and the working MP4 must already exist with
-    # non-zero size for a file to be considered fully processed.
     mkv_done = dst_mkv.exists() and dst_mkv.stat().st_size > 0
     mp4_done = dst_mp4.exists() and dst_mp4.stat().st_size > 0
     if mkv_done and mp4_done:
         return f"[SKIP] {label}  →  already complete"
 
     # ── Pre-conversion: count source frames and measure file size ─────────────
-    print(f"  [PROBE] Counting frames: {src_avi.name} …")
+    logger.info("  [PROBE] Counting frames: %s …", src_avi.name)
     avi_frames = count_frames(src_avi)
     avi_size   = size_mb(src_avi)
     trial_cam_mismatch = (avi_frames - baseline_frames) if baseline_frames >= 0 else -1
@@ -539,60 +431,57 @@ def process_one_avi(
     #  STAGE 1: MJPEG AVI  →  FFV1 MKV
     # ═════════════════════════════════════════════════════════════════════════
     if not mkv_done:
-        print(f"  [S1]   {src_avi.name}  →  {dst_mkv.name}  (FFV1 lossless) …")
+        logger.info("  [S1]   %s  →  %s  (FFV1 lossless) …", src_avi.name, dst_mkv.name)
         try:
             convert_avi_to_ffv1(src_avi, dst_mkv)
             mkv_ok = True
-            print(f"  [S1✓]  {dst_mkv.name}  done")
+            logger.info("  [S1✓]  %s  done", dst_mkv.name)
         except subprocess.CalledProcessError as exc:
             error_msg = f"Stage-1 FFmpeg error:\n{exc.stderr[-2000:]}"
-            print(f"  [S1✗]  {label}: {error_msg}")
+            logger.error("  [S1✗]  %s: %s", label, error_msg)
         except subprocess.TimeoutExpired:
             error_msg = "Stage-1 FFmpeg timed out"
-            print(f"  [S1✗]  {label}: {error_msg}")
+            logger.error("  [S1✗]  %s: %s", label, error_msg)
         except Exception as exc:
             error_msg = f"Stage-1 unexpected error: {exc}"
-            print(f"  [S1✗]  {label}: {error_msg}")
+            logger.error("  [S1✗]  %s: %s", label, error_msg)
     else:
-        # MKV already present from a previous interrupted run
         mkv_ok = True
-        print(f"  [S1-]  {dst_mkv.name}  already exists, skipping Stage 1")
+        logger.info("  [S1-]  %s  already exists, skipping Stage 1", dst_mkv.name)
 
     # ═════════════════════════════════════════════════════════════════════════
-    #  STAGE 2: FFV1 MKV  →  H.264 MP4   (only if Stage 1 succeeded)
+    #  STAGE 2: FFV1 MKV  →  H.264 MP4
     # ═════════════════════════════════════════════════════════════════════════
     if mkv_ok and not mp4_done:
-        print(f"  [S2]   {dst_mkv.name}  →  {dst_mp4.name}  (H.264 CRF {crf}) …")
+        logger.info("  [S2]   %s  →  %s  (H.264 CRF %d) …", dst_mkv.name, dst_mp4.name, crf)
         try:
             convert_ffv1_to_h264(dst_mkv, dst_mp4, crf, gop)
             mp4_ok = True
-            print(f"  [S2✓]  {dst_mp4.name}  done")
+            logger.info("  [S2✓]  %s  done", dst_mp4.name)
         except subprocess.CalledProcessError as exc:
             error_msg = f"Stage-2 FFmpeg error:\n{exc.stderr[-2000:]}"
-            print(f"  [S2✗]  {label}: {error_msg}")
+            logger.error("  [S2✗]  %s: %s", label, error_msg)
         except subprocess.TimeoutExpired:
             error_msg = "Stage-2 FFmpeg timed out"
-            print(f"  [S2✗]  {label}: {error_msg}")
+            logger.error("  [S2✗]  %s: %s", label, error_msg)
         except Exception as exc:
             error_msg = f"Stage-2 unexpected error: {exc}"
-            print(f"  [S2✗]  {label}: {error_msg}")
+            logger.error("  [S2✗]  %s: %s", label, error_msg)
     elif mkv_ok and mp4_done:
         mp4_ok = True
-        print(f"  [S2-]  {dst_mp4.name}  already exists, skipping Stage 2")
+        logger.info("  [S2-]  %s  already exists, skipping Stage 2", dst_mp4.name)
 
     elapsed = time.perf_counter() - t_start
 
     # ── Post-conversion auditing ──────────────────────────────────────────────
-    mkv_frames         = count_frames(dst_mkv) if mkv_ok else -1
-    mp4_frames         = count_frames(dst_mp4) if mp4_ok else -1
-    post_mismatch      = (avi_frames - mp4_frames) if (mp4_ok and avi_frames >= 0 and mp4_frames >= 0) else -1
-    mkv_size           = size_mb(dst_mkv)       if mkv_ok else -1.0
-    mp4_size           = size_mb(dst_mp4)       if mp4_ok else -1.0
+    mkv_frames    = count_frames(dst_mkv) if mkv_ok else -1
+    mp4_frames    = count_frames(dst_mp4) if mp4_ok else -1
+    post_mismatch = (avi_frames - mp4_frames) if (mp4_ok and avi_frames >= 0 and mp4_frames >= 0) else -1
+    mkv_size      = size_mb(dst_mkv) if mkv_ok else -1.0
+    mp4_size      = size_mb(dst_mp4) if mp4_ok else -1.0
 
-    # SSIM: compare original AVI against the final working MP4
-    # This is the definitive quality proof: source ↔ end-product similarity.
     if mp4_ok:
-        print(f"  [SSIM] Computing AVI vs MP4 structural similarity …")
+        logger.info("  [SSIM] Computing AVI vs MP4 structural similarity …")
     ssim_score = compute_ssim(src_avi, dst_mp4) if mp4_ok else -1.0
 
     # ── Build and submit the ledger row ───────────────────────────────────────
@@ -651,44 +540,34 @@ def discover_trial_tasks(
     if not avi_files:
         return []
 
-    print(f"\n[TRIAL] {trial_src}  ({len(avi_files)} .avi file(s))")
+    logger.info("\n[TRIAL] %s  (%d .avi file(s))", trial_src, len(avi_files))
 
-    # ── Identify the cam-0 baseline camera ───────────────────────────────────
-    # Prefer a file whose stem contains "cam" and "0".
-    # Fall back to the first file in sorted order.
+    # Identify the cam-0 baseline camera
     baseline_file: Path = next(
-        (
-            f for f in avi_files
-            if re.search(r"cam[-_]?0", f.stem, re.IGNORECASE)
-        ),
+        (f for f in avi_files if re.search(r"cam[-_]?0", f.stem, re.IGNORECASE)),
         avi_files[0],
     )
-    print(f"  Baseline camera: {baseline_file.name}")
+    logger.info("  Baseline camera: %s", baseline_file.name)
 
-    # ── Probe all source files for inter-camera mismatch detection ───────────
-    # This is done sequentially to avoid hammering the disk before conversion.
+    # Probe all source files for inter-camera mismatch detection (sequential)
     cam_frame_counts: dict[Path, int] = {}
     for avi in avi_files:
-        print(f"  Counting frames (pre-flight): {avi.name} …", end="", flush=True)
         n = count_frames(avi)
         cam_frame_counts[avi] = n
-        print(f" {n}")
+        logger.info("  Pre-flight frames: %s → %d", avi.name, n)
 
     baseline_frames = cam_frame_counts[baseline_file]
 
-    # Log inter-camera mismatches immediately for visibility
     for avi, n_frames in cam_frame_counts.items():
         if avi == baseline_file:
-            print(f"    {avi.name}: {n_frames} frames  [BASELINE]")
+            logger.info("    %s: %d frames  [BASELINE]", avi.name, n_frames)
         else:
             mismatch = n_frames - baseline_frames
             flag = "  ← MISMATCH" if mismatch != 0 else ""
-            print(f"    {avi.name}: {n_frames} frames  (Δ{mismatch:+d}){flag}")
+            logger.info("    %s: %d frames  (Δ%+d)%s", avi.name, n_frames, mismatch, flag)
 
-    # ── Build task list ───────────────────────────────────────────────────────
+    # Build task list
     trial_dst.mkdir(parents=True, exist_ok=True)
-
-    # Copy auxiliary files now (fast, sequential, no need to parallelise)
     mirror_aux_files(trial_src, trial_dst)
 
     tasks: list[dict] = []
@@ -720,63 +599,109 @@ def _check_fftools() -> None:
                 **_POPEN_FLAGS,
             )
         except (FileNotFoundError, subprocess.CalledProcessError):
-            print(
-                f"[FATAL] '{tool_name}' not found or not executable.\n"
-                f"        Resolution options:\n"
-                f"          conda install -c conda-forge ffmpeg\n"
-                f"          pip install imageio-ffmpeg",
-                file=sys.stderr,
+            logger.critical(
+                "'%s' not found or not executable.\n"
+                "  Resolution options:\n"
+                "    conda install -c conda-forge ffmpeg\n"
+                "    pip install imageio-ffmpeg",
+                tool_name,
             )
             sys.exit(1)
-    print(f"[INFO]  ffmpeg  → {FFMPEG}")
-    print(f"[INFO]  ffprobe → {FFPROBE}")
+    logger.info("ffmpeg  → %s", FFMPEG)
+    logger.info("ffprobe → %s", FFPROBE)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  MAIN ENTRY POINT
+#  PUBLIC API  –  callable by run_pipeline.py
 # ══════════════════════════════════════════════════════════════════════════════
 
-def main() -> None:
-    # ─────────────────────────────────────────────────────────────────────────
-    # Configuration summary
-    # ─────────────────────────────────────────────────────────────────────────
-    print("=" * 72)
-    print("  Two-Stage Parallel Video Conversion Pipeline")
-    print("  AVI (MJPEG)  →  MKV (FFV1 lossless)  →  MP4 (H.264)")
-    print("=" * 72)
-    print(f"  SOURCE_ROOT              : {SOURCE_ROOT}")
-    print(f"  DEST_ROOT                : {DEST_ROOT}")
-    print(f"  MAX_CONCURRENT_CONVERSIONS: {MAX_CONCURRENT_CONVERSIONS}")
-    print(f"  H264_CRF                 : {H264_CRF}")
-    print(f"  H264_GOP                 : {H264_GOP}")
-    print("=" * 72)
+def run_batch_ingestion(
+    source_root: Path,
+    dest_root: Path,
+    max_workers: int,
+    crf: int,
+    gop: int,
+) -> None:
+    """
+    Walk *source_root* and convert every .avi found under the expected
+    ``YYYY-MM-DD / Experiment_Name / Trial_Name`` hierarchy.
 
-    # ─────────────────────────────────────────────────────────────────────────
-    # Pre-flight checks
-    # ─────────────────────────────────────────────────────────────────────────
-    if not SOURCE_ROOT.exists():
-        print(f"[FATAL] SOURCE_ROOT does not exist: {SOURCE_ROOT}", file=sys.stderr)
+    Parameters
+    ----------
+    source_root:
+        Root directory containing the raw .avi recordings.
+        Must follow the structure:
+        ``source_root / YYYY-MM-DD / Experiment_Name / Trial_Name / *.avi``
+    dest_root:
+        Root directory where all converted outputs will be written.
+        The source hierarchy is mirrored exactly under this root.
+    max_workers:
+        Maximum number of .avi files to convert concurrently.
+        Each worker slot runs two sequential FFmpeg processes (Stage 1 → 2).
+    crf:
+        H.264 Constant Rate Factor for Stage 2.  15 = visually lossless for
+        8-bit grayscale.  Range: 0 (lossless) – 51 (worst quality).
+    gop:
+        H.264 keyframe interval (frames) for Stage 2.  30 enables exact
+        frame-seeking in DeepLabCut and similar tools.
+
+    Raises
+    ------
+    SystemExit
+        If ``source_root`` does not exist, or if ffmpeg / ffprobe are missing.
+
+    Notes
+    -----
+    **Naming convention enforcement**: date-level directory names that do not
+    match ``^\\d{4}-\\d{2}-\\d{2}$`` produce a ``WARNING`` log entry and are
+    skipped entirely.  This prevents silent processing of misorganised data.
+    """
+    source_root = source_root.resolve()
+    dest_root   = dest_root.resolve()
+
+    logger.info("=" * 72)
+    logger.info("  Two-Stage Parallel Video Conversion Pipeline")
+    logger.info("  AVI (MJPEG)  →  MKV (FFV1 lossless)  →  MP4 (H.264)")
+    logger.info("=" * 72)
+    logger.info("  source_root  : %s", source_root)
+    logger.info("  dest_root    : %s", dest_root)
+    logger.info("  max_workers  : %d", max_workers)
+    logger.info("  H264 CRF     : %d", crf)
+    logger.info("  H264 GOP     : %d", gop)
+    logger.info("=" * 72)
+
+    if not source_root.exists():
+        logger.critical("source_root does not exist: %s", source_root)
         sys.exit(1)
 
     _check_fftools()
 
-    DEST_ROOT.mkdir(parents=True, exist_ok=True)
-    ledger_path = DEST_ROOT / LEDGER_FILENAME
+    dest_root.mkdir(parents=True, exist_ok=True)
+    ledger_path = dest_root / LEDGER_FILENAME
 
-    # ─────────────────────────────────────────────────────────────────────────
-    # Start the thread-safe CSV ledger writer
-    # ─────────────────────────────────────────────────────────────────────────
     ledger = LedgerWriter(ledger_path)
     ledger.start()
 
     # ─────────────────────────────────────────────────────────────────────────
-    # Walk SOURCE_ROOT / Date / Experiment / Trial  and collect all tasks
+    # Walk source_root / YYYY-MM-DD / Experiment_Name / Trial_Name
+    # with date-folder naming-convention enforcement.
     # ─────────────────────────────────────────────────────────────────────────
     all_tasks: list[dict] = []
 
-    for date_dir in sorted(SOURCE_ROOT.iterdir()):
+    for date_dir in sorted(source_root.iterdir()):
         if not date_dir.is_dir():
             continue
+
+        # ── Naming convention: date folder must be YYYY-MM-DD ─────────────────
+        if not _DATE_DIR_RE.match(date_dir.name):
+            logger.warning(
+                "Skipping '%s': directory name does not match the required "
+                "date format YYYY-MM-DD (e.g. 2024-01-15).  "
+                "Rename the folder to proceed.",
+                date_dir,
+            )
+            continue
+
         for exp_dir in sorted(date_dir.iterdir()):
             if not exp_dir.is_dir():
                 continue
@@ -784,39 +709,29 @@ def main() -> None:
                 if not trial_dir.is_dir():
                     continue
                 # Mirror directory structure in destination
-                rel_path = trial_dir.relative_to(SOURCE_ROOT)
-                trial_dst = DEST_ROOT / rel_path
+                rel_path = trial_dir.relative_to(source_root)
+                trial_dst = dest_root / rel_path
                 try:
                     tasks = discover_trial_tasks(trial_dir, trial_dst)
                     all_tasks.extend(tasks)
                 except Exception as exc:
-                    print(f"[ERROR] Failed to scan trial {trial_dir}: {exc}")
+                    logger.error("Failed to scan trial %s: %s", trial_dir, exc)
 
     total = len(all_tasks)
-    print(f"\n[INFO] Total conversion tasks queued: {total}")
+    logger.info("Total conversion tasks queued: %d", total)
     if total == 0:
-        print("[INFO] Nothing to do. Exiting.")
+        logger.info("Nothing to do. Exiting.")
         ledger.stop()
         return
 
     # ─────────────────────────────────────────────────────────────────────────
     # Parallel execution via ThreadPoolExecutor
-    #
-    # Why ThreadPoolExecutor over ProcessPoolExecutor?
-    #   • Each task is dominated by blocking subprocess calls (FFmpeg), not
-    #     Python CPU work.  Threads release the GIL during subprocess.run(),
-    #     so true concurrency is achieved without the Windows process-spawn
-    #     overhead or the need to pickle arguments across process boundaries.
-    #   • ProcessPoolExecutor requires all arguments to be picklable; the
-    #     LedgerWriter (with its Queue and Thread) cannot be pickled.
     # ─────────────────────────────────────────────────────────────────────────
     completed = 0
     failed    = 0
+    wall_t0   = time.perf_counter()
 
-    wall_t0 = time.perf_counter()
-
-    with ThreadPoolExecutor(max_workers=MAX_CONCURRENT_CONVERSIONS) as pool:
-        # Submit all tasks to the pool
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
         future_to_label = {
             pool.submit(
                 process_one_avi,
@@ -825,47 +740,39 @@ def main() -> None:
                 task["dst_mp4"],
                 task["baseline_frames"],
                 ledger,
-                H264_CRF,
-                H264_GOP,
+                crf,
+                gop,
             ): task["src_avi"].name
             for task in all_tasks
         }
 
-        # Collect results as they complete
         for future in as_completed(future_to_label):
             label = future_to_label[future]
             try:
                 result_str = future.result()
-                print(f"\n{'─'*60}")
-                print(f"  FINISHED [{completed + failed + 1}/{total}]: {result_str}")
-                print(f"{'─'*60}")
+                logger.info(
+                    "FINISHED [%d/%d]: %s",
+                    completed + failed + 1, total, result_str,
+                )
                 if "[FAILED]" in result_str:
                     failed += 1
                 else:
                     completed += 1
             except Exception as exc:
-                # Unhandled exception escaped process_one_avi – log and continue
-                print(f"\n[ERROR] Unhandled exception for {label}: {exc}")
+                logger.error("Unhandled exception for %s: %s", label, exc)
                 failed += 1
 
-    # ─────────────────────────────────────────────────────────────────────────
-    # Shut down the ledger writer (waits until queue is fully drained)
-    # ─────────────────────────────────────────────────────────────────────────
     ledger.stop()
 
     wall_elapsed = time.perf_counter() - wall_t0
     hours, rem   = divmod(int(wall_elapsed), 3600)
     minutes, secs = divmod(rem, 60)
 
-    print("\n" + "=" * 72)
-    print("  BATCH COMPLETE")
-    print(f"  Total files processed : {total}")
-    print(f"  Successful            : {completed}")
-    print(f"  Failed / Skipped      : {failed}")
-    print(f"  Wall-clock time       : {hours:02d}h {minutes:02d}m {secs:02d}s")
-    print(f"  Ledger written to     : {ledger_path}")
-    print("=" * 72)
-
-
-if __name__ == "__main__":
-    main()
+    logger.info("=" * 72)
+    logger.info("  BATCH COMPLETE")
+    logger.info("  Total files processed : %d", total)
+    logger.info("  Successful            : %d", completed)
+    logger.info("  Failed / Skipped      : %d", failed)
+    logger.info("  Wall-clock time       : %02dh %02dm %02ds", hours, minutes, secs)
+    logger.info("  Ledger written to     : %s", ledger_path)
+    logger.info("=" * 72)

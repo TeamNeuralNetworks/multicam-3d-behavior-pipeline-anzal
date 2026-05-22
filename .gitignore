@@ -1,78 +1,44 @@
-# Byte-compiled / optimized / DLL files
+# ── Python ────────────────────────────────────────────────────────────────────
 __pycache__/
-*.pyc
+*.py[cod]
 *.pyo
 *.pyd
-
-# C extensions
 *.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
 
-# OS-specific files
-.DS_Store
-.DS_Store?
-._*
-.Spotlight-V100
-.Trashes
-ehthumbs.db
-Thumbs.db
-
-# Virtual environments
-.env
-.venv
-env/
+# ── Virtual environments ──────────────────────────────────────────────────────
+.venv/
 venv/
-ENV/
-env.bak/
-venv.bak/
+env/
+.env/
 
-# Global data, media, and document file exclusions (wont reach github)
-# Videos
-*.mp4
-*.avi
-*.mov
-*.mkv
-*.h264
-*.webm
-# Images
-*.png
-*.jpg
-*.jpeg
-*.gif
-*.svg
-*.tif
-*.tiff
-*.bmp
-# PDFs & Documents
-*.pdf
-*.docx
-*.xlsx
-*.xls
-*.pptx
-# Data files
-*.csv
-*.tsv
-*.h5
-*.hdf5
-*.npy
-*.npz
-*.mat
-*.parquet
+# ── macOS ─────────────────────────────────────────────────────────────────────
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon
 
-# Keep structure of pipeline data folders but ignore all generated data files inside them
-Behavior_Pipeline/01_Raw_Data/*
-!Behavior_Pipeline/01_Raw_Data/.gitkeep
+# ── IDE / Editor ──────────────────────────────────────────────────────────────
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
 
-Behavior_Pipeline/02_Preprocessed/*
-!Behavior_Pipeline/02_Preprocessed/.gitkeep
+# ── Jupyter ───────────────────────────────────────────────────────────────────
+.ipynb_checkpoints/
 
-Behavior_Pipeline/03_DLC/*
-!Behavior_Pipeline/03_DLC/.gitkeep
+# ── Large data directories (video files, model outputs) ──────────────────────
+Behavior_Pipeline/01_Raw_Data/
+Behavior_Pipeline/02_Preprocessed/
+Behavior_Pipeline/03_DLC/
+Behavior_Pipeline/04_LightningPose/
+Behavior_Pipeline/05_EKS/
+Behavior_Pipeline/06_Anipose/
 
-Behavior_Pipeline/04_LightningPose/*
-!Behavior_Pipeline/04_LightningPose/.gitkeep
-
-Behavior_Pipeline/05_EKS/*
-!Behavior_Pipeline/05_EKS/.gitkeep
-
-Behavior_Pipeline/06_Anipose/*
-!Behavior_Pipeline/06_Anipose/.gitkeep
+# ── Conversion ledger (auto-generated, not source) ───────────────────────────
+conversion_ledger.csv

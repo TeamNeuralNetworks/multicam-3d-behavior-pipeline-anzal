@@ -6,14 +6,17 @@ Master CLI orchestrator for the multicam 3D animal-behavior tracking pipeline.
 
 Subcommands
 -----------
-  preprocess   Standardize, concatenate, or split (crop-mirror) videos.
-  convert      Convert pose prediction CSVs between tool-specific formats.
-  visualize    Generate diagnostic plots and annotated overlay videos.
+  batch-ingest   Batch-convert raw .avi recordings to MKV + MP4 using the
+                 two-stage FFmpeg pipeline (AVI → FFV1 MKV → H.264 MP4).
+  preprocess     Standardize, concatenate, or split (crop-mirror) videos.
+  convert        Convert pose prediction CSVs / directories between formats.
+  visualize      Generate diagnostic plots and annotated overlay videos.
 
 Usage
 -----
   python run_pipeline.py <subcommand> [options]
   python run_pipeline.py --help
+  python run_pipeline.py batch-ingest --help
 
 Each subcommand delegates to the appropriate function in the ``modules/``
 package.  Functions that require external tools (DLC, Lightning Pose, EKS,
@@ -24,6 +27,13 @@ Environment isolation
 ---------------------
   Use ``run_in_env(env_name, command)`` to execute any shell command inside
   the named conda environment.  This wraps ``conda run -n <env_name>``.
+
+Cross-platform path safety
+--------------------------
+  All paths accepted via the CLI are immediately resolved with
+  ``pathlib.Path.resolve()`` before being passed to module functions.
+  This ensures consistent absolute paths regardless of the current working
+  directory or platform (Windows / macOS / Linux).
 """
 
 from __future__ import annotations
@@ -45,6 +55,7 @@ if str(PIPELINE_ROOT) not in sys.path:
 from modules import preprocess as _pre
 from modules import format_utils as _fmt
 from modules import postprocess as _post
+from modules import batch_convert as _bc
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -113,6 +124,17 @@ def run_in_env(
 # Subcommand handlers
 # ---------------------------------------------------------------------------
 
+def _handle_batch_ingest(args: argparse.Namespace) -> None:
+    """Dispatch batch-ingest subcommand to batch_convert.run_batch_ingestion."""
+    _bc.run_batch_ingestion(
+        source_root=Path(args.src_root).resolve(),
+        dest_root=Path(args.dst_root).resolve(),
+        max_workers=args.workers,
+        crf=args.crf,
+        gop=args.gop,
+    )
+
+
 def _handle_preprocess(args: argparse.Namespace) -> None:
     """Dispatch preprocessing subcommand to the appropriate module function."""
 
@@ -163,12 +185,22 @@ def _handle_convert(args: argparse.Namespace) -> None:
         logger.info("Done. Output: %s", out)
 
     elif args.mode == "eks2anipose":
-        out = _fmt.eks_to_anipose_h5(
-            input_csv=args.input,
-            output_h5=args.output,
-            scorer=args.scorer,
-        )
-        logger.info("Done. Output: %s", out)
+        if args.trial_dir:
+            # Trial-based: process all CSVs in the directory
+            trial_dir = Path(args.trial_dir).resolve()
+            outputs = _fmt.process_trial_eks2anipose(
+                trial_dir=trial_dir,
+                scorer=args.scorer,
+            )
+            logger.info("Done. %d .h5 file(s) written to %s/pose-2d/", len(outputs), trial_dir)
+        else:
+            # Legacy single-file mode (--input / --output)
+            out = _fmt.eks_to_anipose_h5(
+                input_csv=Path(args.input).resolve(),
+                output_h5=Path(args.output).resolve(),
+                scorer=args.scorer,
+            )
+            logger.info("Done. Output: %s", out)
 
     else:
         logger.error("Unknown convert mode: '%s'", args.mode)
@@ -190,15 +222,30 @@ def _handle_visualize(args: argparse.Namespace) -> None:
         logger.info("Done. Plot saved to: %s", out)
 
     elif args.mode == "overlay":
-        out = _post.overlay_labels(
-            video_path=args.video,
-            csv_path=args.csv,
-            output_path=args.output,
-            likelihood_threshold=args.likelihood_threshold,
-            dot_radius=args.dot_radius,
-            show_labels=not args.no_labels,
-        )
-        logger.info("Done. Annotated video saved to: %s", out)
+        if args.trial_dir:
+            # Trial-based: process all mp4/csv pairs in the directory
+            trial_dir = Path(args.trial_dir).resolve()
+            outputs = _post.process_trial_overlays(
+                trial_dir=trial_dir,
+                threshold=args.likelihood_threshold,
+                dot_radius=args.dot_radius,
+                show_labels=not args.no_labels,
+            )
+            logger.info(
+                "Done. %d video(s) written to %s/videos-labeled/",
+                len(outputs), trial_dir,
+            )
+        else:
+            # Legacy single-file mode (--video / --csv / --output)
+            out = _post.overlay_labels(
+                video_path=Path(args.video).resolve(),
+                csv_path=Path(args.csv).resolve(),
+                output_path=Path(args.output).resolve(),
+                likelihood_threshold=args.likelihood_threshold,
+                dot_radius=args.dot_radius,
+                show_labels=not args.no_labels,
+            )
+            logger.info("Done. Annotated video saved to: %s", out)
 
     else:
         logger.error("Unknown visualize mode: '%s'", args.mode)
@@ -230,6 +277,69 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers = parser.add_subparsers(dest="subcommand", title="Subcommands", metavar="<subcommand>")
     subparsers.required = True
+
+    # -----------------------------------------------------------------------
+    # 0. batch-ingest subcommand
+    # -----------------------------------------------------------------------
+    bi_parser = subparsers.add_parser(
+        "batch-ingest",
+        help="Batch-convert raw .avi recordings to archival MKV + working MP4.",
+        description=(
+            "Two-stage parallel video conversion pipeline.\n\n"
+            "Walks source_root / YYYY-MM-DD / Experiment_Name / Trial_Name\n"
+            "and converts every .avi through:\n"
+            "  Stage 1: AVI (MJPEG)  →  MKV (FFV1 lossless)   ← archival master\n"
+            "  Stage 2: MKV (FFV1)   →  MP4 (H.264)            ← working copy\n\n"
+            "Date folders must match YYYY-MM-DD; others are skipped with a warning.\n"
+            "A crash-safe CSV ledger is written to dest_root/conversion_ledger.csv."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    bi_parser.add_argument(
+        "--src-root",
+        required=True,
+        metavar="PATH",
+        help="Root directory containing raw .avi recordings (YYYY-MM-DD / Exp / Trial).",
+    )
+    bi_parser.add_argument(
+        "--dst-root",
+        required=True,
+        metavar="PATH",
+        help="Root directory where converted MKV + MP4 files will be written.",
+    )
+    bi_parser.add_argument(
+        "--workers",
+        type=int,
+        default=3,
+        metavar="N",
+        help=(
+            "Number of .avi files to convert concurrently via ThreadPoolExecutor.\n"
+            "Each slot runs two sequential FFmpeg processes.  Recommended: 2–4.\n"
+            "(default: 3)"
+        ),
+    )
+    bi_parser.add_argument(
+        "--crf",
+        type=int,
+        default=15,
+        metavar="N",
+        help=(
+            "H.264 Constant Rate Factor for the working MP4.\n"
+            "15 = visually lossless for 8-bit grayscale.  Range: 0–51.\n"
+            "(default: 15)"
+        ),
+    )
+    bi_parser.add_argument(
+        "--gop",
+        type=int,
+        default=30,
+        metavar="N",
+        help=(
+            "H.264 keyframe interval (GOP size) in frames.\n"
+            "30 enables exact frame-seeking in DeepLabCut.  (default: 30)"
+        ),
+    )
+    bi_parser.set_defaults(func=_handle_batch_ingest)
 
     # -----------------------------------------------------------------------
     # 1. preprocess subcommand
@@ -337,7 +447,11 @@ def build_parser() -> argparse.ArgumentParser:
             "Modes\n"
             "-----\n"
             "  dlc2lp        Convert DLC output CSV → Lightning Pose CSV.\n"
-            "  eks2anipose   Convert EKS output CSV → Anipose HDF5 (.h5).\n"
+            "                Requires --input and --output.\n"
+            "  eks2anipose   Convert EKS output CSV(s) → Anipose HDF5 (.h5).\n"
+            "                Trial mode: --trial-dir processes all CSVs in a\n"
+            "                            Trial directory, writes .h5 to pose-2d/.\n"
+            "                File mode:  --input / --output for a single CSV.\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -347,17 +461,27 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["dlc2lp", "eks2anipose"],
         help="Conversion mode.",
     )
+    # Trial-dir (new, preferred for eks2anipose)
+    conv_parser.add_argument(
+        "--trial-dir",
+        metavar="PATH",
+        default=None,
+        help=(
+            "[eks2anipose] Path to a Trial directory "
+            "(YYYY-MM-DD/Experiment/Trial_Name).  "
+            "All .csv files are aligned and converted; outputs go to pose-2d/."
+        ),
+    )
+    # Legacy single-file arguments
     conv_parser.add_argument(
         "--input", "-i",
-        required=True,
         metavar="PATH",
-        help="Path to the input CSV file.",
+        help="[dlc2lp / eks2anipose single-file] Path to the input CSV file.",
     )
     conv_parser.add_argument(
         "--output", "-o",
-        required=True,
         metavar="PATH",
-        help="Destination path for the converted file.",
+        help="[dlc2lp / eks2anipose single-file] Destination path for the converted file.",
     )
     conv_parser.add_argument(
         "--frame-dir-id",
@@ -394,6 +518,9 @@ def build_parser() -> argparse.ArgumentParser:
             "-----\n"
             "  eks-plot   Plot raw vs. EKS-smoothed trajectories per body part.\n"
             "  overlay    Render body-part dots onto a video with likelihood masking.\n"
+            "             Trial mode: --trial-dir processes all .mp4/.csv pairs;\n"
+            "                         writes labeled videos to videos-labeled/.\n"
+            "             File mode:  --video / --csv / --output for a single pair.\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -403,6 +530,19 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["eks-plot", "overlay"],
         help="Visualization mode.",
     )
+    # Trial-dir (new, preferred for overlay)
+    vis_parser.add_argument(
+        "--trial-dir",
+        metavar="PATH",
+        default=None,
+        help=(
+            "[overlay] Path to a Trial directory "
+            "(YYYY-MM-DD/Experiment/Trial_Name).  "
+            "All .mp4 + matching .csv pairs are processed; "
+            "outputs go to videos-labeled/."
+        ),
+    )
+    # EKS-plot arguments
     vis_parser.add_argument(
         "--eks-csv",
         metavar="PATH",
@@ -414,11 +554,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="[eks-plot] Optional path to the raw (unsmoothed) predictions CSV.",
     )
+    # Shared / legacy overlay arguments
     vis_parser.add_argument(
         "--output", "-o",
-        required=True,
         metavar="PATH",
-        help="Destination path for the figure (eks-plot) or annotated video (overlay).",
+        help="[eks-plot / overlay single-file] Destination path for the output.",
     )
     vis_parser.add_argument(
         "--bodyparts",
@@ -443,12 +583,12 @@ def build_parser() -> argparse.ArgumentParser:
     vis_parser.add_argument(
         "--video",
         metavar="PATH",
-        help="[overlay] Path to the source video.",
+        help="[overlay single-file] Path to the source video.",
     )
     vis_parser.add_argument(
         "--csv",
         metavar="PATH",
-        help="[overlay] Path to the flat-column coordinates CSV.",
+        help="[overlay single-file] Path to the flat-column coordinates CSV.",
     )
     vis_parser.add_argument(
         "--likelihood-threshold",
