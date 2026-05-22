@@ -1,0 +1,43 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# config.yml  –  Behavior Pipeline Configuration
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# This file is tracked in git.  It configures camera names, the reference
+# camera, and runtime tolerances for the entire pipeline.
+#
+# All DATA paths are passed as CLI arguments at runtime — nothing is
+# hardcoded here or anywhere in the source code.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── Camera setup ──────────────────────────────────────────────────────────────
+cameras:
+  - FaceCam
+  - FrontCam
+  - SideCam
+
+# The reference camera whose DLC project is labelled manually first.
+# All other cameras are treated as secondary (auto-built by build-dlc).
+reference_camera: SideCam
+
+# ── Preflight sync tolerances ─────────────────────────────────────────────────
+sync:
+  # Maximum allowed temporal drift between cameras (seconds).
+  # 0.002 = 2 ms.  Raise only if your acquisition system is known to
+  # have inherent jitter above this threshold.
+  tolerance_seconds: 0.002
+
+# ── Batch conversion defaults ─────────────────────────────────────────────────
+conversion:
+  # H.264 CRF for analysis MP4s.  15 = visually lossless for 8-bit grayscale.
+  crf: 15
+  # H.264 GOP size (keyframe interval in frames).  30 = exact seeking in DLC.
+  gop: 30
+  # Number of concurrent FFmpeg worker threads.
+  workers: 3
+
+# ── Lightning Pose scaffold defaults ─────────────────────────────────────────
+lightning_pose:
+  image_height: 256
+  image_width: 256
+  backbone: resnet50
+  max_epochs: 750
