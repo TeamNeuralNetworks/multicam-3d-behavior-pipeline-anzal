@@ -1,12 +1,9 @@
 # Multicam 3D Animal Behavior Tracking Pipeline
 
-A modular, **100% configuration-driven** CLI toolset that bridges raw
-multi-camera recordings through:
+A modular, **100% configuration-driven** CLI toolset bridging raw
+multi-camera recordings through a complete 3D pose-estimation workflow:
 
-> **Batch Ingestion → Preflight Sync Check → DeepLabCut → Lightning Pose → EKS → Anipose**
-
-All paths are injected at runtime via CLI arguments — no paths are hardcoded
-anywhere in the codebase.
+> **Batch Ingestion → Preflight Sync → DeepLabCut → Lightning Pose → EKS → Anipose**
 
 ---
 
@@ -14,51 +11,57 @@ anywhere in the codebase.
 
 ```
 Behavior_Pipeline_Multicam/
-├── .gitignore
-└── Behavior_Pipeline/
-    ├── run_pipeline.py          ← Master CLI entry point
-    ├── modules/
-    │   ├── __init__.py
-    │   ├── preprocess.py        ← Video standardisation, concatenation, crop-mirror
-    │   ├── format_utils.py      ← DLC→LP CSV,  EKS→Anipose H5 conversion
-    │   ├── postprocess.py       ← EKS smoothing plots, label-overlay videos
-    │   ├── batch_convert.py     ← Two-stage AVI→MKV/MP4 pipeline (split-root routing)
-    │   ├── preflight.py         ← Camera sync validator (system_time TSV drift check)
-    │   ├── dlc_builder.py       ← DLC project auto-builder for secondary cameras
-    │   └── lp_builder.py        ← Lightning Pose project scaffolder
-    └── docs/
-        ├── README.md            ← This file
-        ├── environments.md      ← Conda environment setup instructions
-        └── batch_conversion_guide.md
+├── config.yml            ← Pipeline config (cameras, tolerances) — git-tracked
+├── README.md             ← This file
+├── run_pipeline.py       ← Single CLI entry point
+├── pipeline/             ← Python package (all processing modules)
+│   ├── __init__.py
+│   ├── batch_convert.py  ← AVI → MKV (archive) + MP4 (analysis)
+│   ├── preflight.py      ← Camera sync validator (≤ 2 ms drift)
+│   ├── dlc_builder.py    ← DLC project auto-builder (secondary cams)
+│   ├── lp_builder.py     ← Lightning Pose project scaffolder
+│   ├── preprocess.py     ← Video standardise / concatenate / crop-mirror
+│   ├── format_utils.py   ← DLC→LP CSV,  EKS→Anipose H5
+│   └── postprocess.py    ← EKS plots, label-overlay videos
+└── docs/
+    ├── environments.md          ← Conda environment setup guide
+    └── batch_conversion_guide.md
+```
+
+**All data lives outside the repository.**
+Every path is passed as a CLI argument at runtime.
+
+---
+
+## `config.yml` — Pipeline Configuration
+
+The only file you may need to edit.  It lives at the repo root and is
+version-controlled.
+
+```yaml
+cameras:
+  - FaceCam
+  - FrontCam
+  - SideCam
+reference_camera: SideCam    # DLC project labelled manually for this camera first
+
+sync:
+  tolerance_seconds: 0.002   # 2 ms max temporal drift between cameras
+
+conversion:
+  crf: 15       # H.264 quality (0=lossless, 51=worst)
+  gop: 30       # Keyframe interval — enables exact frame seeking in DLC
+  workers: 3    # Parallel FFmpeg threads
 ```
 
 ---
 
-## Data Directory Conventions
+## Source Data Layout
 
-The pipeline operates on two separate destination trees written by `batch-ingest`:
-
-```
-Archive/                          ← --archive-root
-└── YYYY-MM-DD/
-    └── Experiment_Name/
-        └── Trial_Name/
-            ├── CamName.mkv       ← Lossless FFV1 archival master
-            ├── *.mat / *.txt     ← Auxiliary files (timestamps, metadata)
-            └── conversion_ledger.csv
-
-Analysis/                         ← --analysis-root
-└── YYYY-MM-DD/
-    └── Experiment_Name/
-        └── Trial_Name/
-            ├── CamName.mp4       ← H.264 working derivative
-            └── *.mat / *.txt     ← Auxiliary files (timestamps, metadata)
-```
-
-The raw source data follows:
+Raw recordings must follow this folder naming convention:
 
 ```
-RawData/                          ← --src-root
+<input_root>/
 └── YYYY-MM-DD/
     └── Experiment_Name/
         └── Trial_Name/
@@ -70,304 +73,199 @@ RawData/                          ← --src-root
             └── SideCam-relative times.txt
 ```
 
-> **Naming rule:** Date-level directories must match `YYYY-MM-DD`.
-> Folders that violate this format are skipped with a `WARNING` log entry.
+> Date folders **must** match `YYYY-MM-DD`.  Others are skipped with a warning.
 
----
+### Timestamp TSV format
 
-## `config.yml` — Pipeline Configuration
-
-Every automated stage reads a single `config.yml` file.  Create one for your
-experiment and pass it to each subcommand via `--config`.
-
-```yaml
-# config.yml  —  pipeline configuration
-
-cameras:
-  - FaceCam
-  - FrontCam
-  - SideCam
-
-reference_camera: SideCam    # DLC project must already exist for this camera
-```
-
----
-
-## Timestamp TSV Format
-
-Each camera produces a **headerless** whitespace-delimited text file:
-
-```
-{CameraName}-relative times.txt
-```
-
-with exactly three columns (no header row):
+Each `{CameraName}-relative times.txt` is a **headerless** whitespace-delimited
+file with three columns:
 
 | Column | Type | Description |
 |---|---|---|
 | `frame_index` | int | 0-based frame counter |
-| `relative_time` | float | Time relative to trial start (seconds) |
-| `system_time` | float | Absolute wall-clock timestamp (seconds, Unix epoch) |
+| `relative_time` | float | Seconds since trial start |
+| `system_time` | float | Absolute wall-clock timestamp (Unix epoch, seconds) |
 
-Example (`SideCam-relative times.txt`):
+---
+
+## Output Layout (created by `batch-ingest`)
+
+One `--output` root; subdirectories are created automatically:
 
 ```
-0   0.000000   1710000000.000
-1   0.004348   1710000000.004
-2   0.008696   1710000000.009
+<output_root>/
+├── archive/                  ← lossless FFV1 MKV masters + aux files
+│   ├── YYYY-MM-DD/Exp/Trial/
+│   │   ├── FaceCam.mkv
+│   │   ├── *.mat / *.txt
+│   └── conversion_ledger.csv ← per-file audit log
+└── analysis/                 ← H.264 MP4 working copies + aux files
+    └── YYYY-MM-DD/Exp/Trial/
+        ├── FaceCam.mp4
+        └── *.mat / *.txt
 ```
-
-The `preflight` subcommand uses `system_time` to assert cross-camera temporal
-drift ≤ 2 ms at every frame.
 
 ---
 
 ## Prerequisites
 
-1. **Install conda** (Miniconda or Anaconda).
-2. **Create the isolated conda environments** as described in
-   [`docs/environments.md`](environments.md).
-3. **Install core dependencies** in whichever environment you run the base pipeline:
-   ```bash
-   conda activate dlc   # or your base env
-   conda install -c conda-forge ffmpeg
-   pip install opencv-python ffmpeg-python pandas numpy tables matplotlib pyyaml
-   ```
-4. Make `run_pipeline.py` executable:
-   ```bash
-   chmod +x Behavior_Pipeline/run_pipeline.py
-   ```
+```bash
+conda activate dlc            # or whichever base env you use
+conda install -c conda-forge ffmpeg
+pip install opencv-python ffmpeg-python pandas numpy tables matplotlib pyyaml
+```
+
+See [`docs/environments.md`](docs/environments.md) for full environment setup.
 
 ---
 
-## Full Pipeline — Step-by-Step CLI Guide
+## Step-by-Step CLI Guide
 
-Run all commands from the `Behavior_Pipeline/` directory:
+All commands are run from the **repo root** (where `run_pipeline.py` lives).
 
 ```bash
-cd /path/to/Behavior_Pipeline_Multicam/Behavior_Pipeline
+cd /path/to/Behavior_Pipeline_Multicam
 ```
 
 ---
 
-### Step 1 — Batch Ingest  *(automated)*
-
-Convert raw `.avi` recordings to a lossless archive and a working analysis copy.
+### Step 1 — Batch Ingest
 
 ```bash
 python run_pipeline.py batch-ingest \
-    --src-root     /data/RawData \
-    --archive-root /data/Archive \
-    --analysis-root /data/Analysis \
-    --workers 3 \
-    --crf 15 \
-    --gop 30
+    --input  /data/RawRecordings \
+    --output /data/Processed
 ```
 
-**Outputs:**
-- `/data/Archive/YYYY-MM-DD/.../CamName.mkv` — lossless FFV1 archival master
-- `/data/Analysis/YYYY-MM-DD/.../CamName.mp4` — H.264 working derivative
-- `/data/Archive/conversion_ledger.csv` — per-file conversion audit log
+Creates `/data/Processed/archive/` (MKV) and `/data/Processed/analysis/` (MP4).
 
 ---
 
-### Step 2 — Preflight Sync Check  *(automated)*
-
-Mathematically verify camera synchronisation for each Trial before any pose
-estimation work begins.
+### Step 2 — Preflight Sync Check
 
 ```bash
 python run_pipeline.py preflight \
-    --trial-dir /data/Archive/2024-01-15/ExpName/Trial_01 \
-    --config    /path/to/config.yml
+    --input  /data/Processed/archive/2024-01-15/ExpName/Trial_01 \
+    --config config.yml
 ```
 
-**Validation checks:**
-1. All cameras have the same maximum `frame_index`
-2. `system_time` drift between reference (`SideCam`) and all other cameras
-   never exceeds **2 ms** at any frame
-
-Exits with code `0` on success, code `1` with a detailed `SyncError` message
-on failure.
-
-> Run preflight on every trial before proceeding.
+Validates frame counts and ≤ 2 ms temporal drift.  Run on every trial.
 
 ---
 
-### Step 3 — DeepLabCut Labelling  *(manual — reference camera only)*
-
-> Activate the `dlc` environment and follow the
-> [DLC documentation](https://deeplabcut.github.io/DeepLabCut/).
+### Step 3 — DLC Labelling (reference camera — manual)
 
 ```bash
 conda activate dlc
-
-# Create a project for the reference camera (SideCam) and label frames:
-python -c "
-import deeplabcut
-deeplabcut.create_new_project(
-    'SideCam_dlc', 'experimenter',
-    videos=['/data/Analysis/2024-01-15/ExpName/Trial_01/SideCam.mp4'],
-    copy_videos=False,
-)
-# Then label frames in the DLC GUI...
-"
+# Create project + label frames for SideCam in the DLC GUI
 ```
 
 ---
 
-### Step 4 — Build DLC Projects for Secondary Cameras  *(automated)*
-
-Once the reference camera's DLC project exists with labelled frames:
+### Step 4 — Build DLC Projects for Secondary Cameras
 
 ```bash
 conda activate dlc
-
 python run_pipeline.py build-dlc \
-    --analysis-root /data/Analysis \
-    --config        /path/to/config.yml \
-    --ref-camera    SideCam
+    --input      /data/Processed/analysis \
+    --config     config.yml \
+    --ref-camera SideCam
 ```
-
-This will:
-1. Locate the existing `SideCam` DLC project inside `analysis-root`
-2. Create new DLC projects for `FaceCam` and `FrontCam` (`copy_videos=False`)
-3. Synchronise frames: only frames present in **all** camera views are kept
 
 ---
 
-### Step 5 — DeepLabCut Inference  *(manual)*
+### Step 5 — DLC Inference (manual)
 
 ```bash
 conda activate dlc
-
 python -c "
 import deeplabcut
-# Run inference for each camera's project
-deeplabcut.analyze_videos(
-    '/data/Analysis/FaceCam_dlc-experimenter-YYYY-MM-DD/config.yaml',
-    ['/data/Analysis/2024-01-15/ExpName/Trial_01/FaceCam.mp4'],
-    save_as_csv=True,
-    destfolder='/data/Analysis/2024-01-15/ExpName/Trial_01/',
-)
+deeplabcut.analyze_videos('path/to/project/config.yaml',
+    ['/data/Processed/analysis/2024-01-15/ExpName/Trial_01/FaceCam.mp4'],
+    save_as_csv=True)
 "
 ```
 
-Repeat for each camera.
+Repeat per camera.
 
 ---
 
-### Step 6 — Convert DLC → Lightning Pose  *(automated)*
+### Step 6 — Convert DLC → Lightning Pose
 
 ```bash
-# Trial-based conversion (processes all CSVs, writes to pose-2d/):
 python run_pipeline.py convert \
-    --mode      dlc2lp \
-    --trial-dir /data/Analysis/2024-01-15/ExpName/Trial_01 \
-    --input     /data/Analysis/.../FaceCam_DLC_resnet50.csv \
-    --output    /data/Analysis/.../Trial_01/pose-2d/FaceCam_lp.csv \
-    --frame-dir-id "videos_frames/trial01_FaceCam"
+    --mode   dlc2lp \
+    --input  /data/Processed/analysis/2024-01-15/ExpName/Trial_01/FaceCam_DLC.csv \
+    --output /data/Processed/analysis/2024-01-15/ExpName/Trial_01/pose-2d/FaceCam_lp.csv
 ```
-
-Repeat per camera.  All output CSVs go into `Trial_Name/pose-2d/`.
 
 ---
 
-### Step 7 — Build Lightning Pose Project  *(automated)*
+### Step 7 — Build Lightning Pose Project
 
 ```bash
 python run_pipeline.py build-lp \
-    --exp-dir    /data/Analysis/2024-01-15/ExpName \
-    --config     /path/to/config.yml \
-    --output-dir /data/LP_Projects/ExpName_lp
+    --input  /data/Processed/analysis/2024-01-15/ExpName \
+    --output /data/LP_Projects/ExpName_lp \
+    --config config.yml
 ```
-
-**Outputs:**
-```
-/data/LP_Projects/ExpName_lp/
-├── video/                  ← all MP4s copied here
-├── labeled_data/           ← all pose-2d/ CSVs copied here
-└── config.yaml             ← auto-generated LP config
-```
-
-> Edit `config.yaml` to fill in `num_keypoints` and `keypoint_names` before training.
 
 ---
 
-### Step 8 — Lightning Pose Training & Inference  *(manual)*
+### Step 8 — LP Training & Inference (manual)
 
 ```bash
 conda activate lightning_pose_env
-
-litpose train --config /data/LP_Projects/ExpName_lp/config.yaml
-
-litpose predict \
-    --config     /data/LP_Projects/ExpName_lp/config.yaml \
-    --video-dir  /data/LP_Projects/ExpName_lp/video/ \
-    --output-dir /data/Analysis/LP_predictions/
+litpose train   --config /data/LP_Projects/ExpName_lp/config.yaml
+litpose predict --config /data/LP_Projects/ExpName_lp/config.yaml \
+                --video-dir /data/LP_Projects/ExpName_lp/video/
 ```
 
 ---
 
-### Step 9 — EKS Smoothing  *(manual)*
+### Step 9 — EKS Smoothing (manual)
 
 ```bash
 conda activate eks
-
-python multicam_example.py \
-    --config     eks_config.yaml \
-    --input-dir  /data/Analysis/LP_predictions/ \
-    --output-dir /data/Analysis/EKS_smoothed/
+python multicam_example.py --input-dir /data/LP_predictions/ --output-dir /data/EKS/
 ```
 
 ---
 
-### Step 10 — Convert EKS → Anipose  *(automated)*
+### Step 10 — Convert EKS → Anipose
 
 ```bash
-# Trial-based batch conversion (writes to pose-2d/):
+# Batch Trial-dir mode (--input is a Trial directory):
 python run_pipeline.py convert \
-    --mode      eks2anipose \
-    --trial-dir /data/Analysis/2024-01-15/ExpName/Trial_01 \
-    --scorer    EKS
+    --mode   eks2anipose \
+    --input  /data/Processed/analysis/2024-01-15/ExpName/Trial_01 \
+    --scorer EKS
 ```
 
 ---
 
-### Step 11 — Anipose 3D Triangulation  *(manual)*
+### Step 11 — Anipose Triangulation (manual)
 
 ```bash
 conda activate anipose
-
-anipose calibrate       # run once per rig setup change
-anipose triangulate
-anipose compute-angles  # optional
+anipose calibrate && anipose triangulate
 ```
 
 ---
 
-### Step 12 — Visualisation  *(automated)*
-
-#### EKS diagnostic plot
+### Step 12 — Visualise
 
 ```bash
+# EKS diagnostic plot:
 python run_pipeline.py visualize \
-    --mode    eks-plot \
-    --eks-csv /data/Analysis/EKS_smoothed/Trial_01_SideCam_smoothed.csv \
-    --raw-csv /data/Analysis/LP_predictions/Trial_01_SideCam.csv \
-    --output  /data/Analysis/EKS_smoothed/Trial_01_eks_diagnostic.png \
-    --bodyparts nose leftpaw rightpaw \
-    --coords x y
-```
+    --mode   eks-plot \
+    --input  /data/EKS/Trial_01_SideCam_smoothed.csv \
+    --output /data/EKS/Trial_01_diagnostic.png
 
-#### Annotated overlay video
-
-```bash
+# Overlay video (Trial-dir batch):
 python run_pipeline.py visualize \
-    --mode                overlay \
-    --trial-dir           /data/Analysis/2024-01-15/ExpName/Trial_01 \
-    --likelihood-threshold 0.6 \
-    --dot-radius           6
+    --mode  overlay \
+    --input /data/Processed/analysis/2024-01-15/ExpName/Trial_01
 ```
 
 ---
@@ -375,51 +273,28 @@ python run_pipeline.py visualize \
 ## CLI Quick Reference
 
 ```
-python run_pipeline.py batch-ingest  --src-root PATH --archive-root PATH --analysis-root PATH [--workers N] [--crf N] [--gop N]
-python run_pipeline.py preflight     --trial-dir PATH --config PATH
-python run_pipeline.py build-dlc     --analysis-root PATH --config PATH --ref-camera NAME
-python run_pipeline.py build-lp      --exp-dir PATH --config PATH --output-dir PATH
-python run_pipeline.py convert       --mode {dlc2lp|eks2anipose} [--trial-dir PATH | --input PATH --output PATH]
-python run_pipeline.py visualize     --mode {eks-plot|overlay}   [--trial-dir PATH | --video PATH --csv PATH]
+python run_pipeline.py batch-ingest  --input PATH --output PATH [--workers N] [--crf N] [--gop N]
+python run_pipeline.py preflight     --input PATH --config PATH
+python run_pipeline.py build-dlc     --input PATH --config PATH --ref-camera NAME
+python run_pipeline.py build-lp      --input PATH --output PATH --config PATH
+python run_pipeline.py convert       --mode {dlc2lp|eks2anipose} --input PATH [--output PATH]
+python run_pipeline.py visualize     --mode {eks-plot|overlay}   --input PATH [--output PATH]
 
-# Global flags (before subcommand):
-python run_pipeline.py --log-level DEBUG batch-ingest ...
+# Global:
+python run_pipeline.py --log-level DEBUG <subcommand> ...
+python run_pipeline.py <subcommand> --help
 ```
-
-Run `python run_pipeline.py <subcommand> --help` for full flag documentation.
-
----
-
-## Pipeline Stage Summary
-
-| Step | Stage | Subcommand / Tool | Environment | Mode |
-|---|---|---|---|---|
-| 1 | Batch Ingest | `batch-ingest` | any | automated |
-| 2 | Preflight Sync | `preflight` | any | automated |
-| 3 | DLC Labelling (ref cam) | DLC GUI | `dlc` | **manual** |
-| 4 | DLC Build (secondary cams) | `build-dlc` | `dlc` | automated |
-| 5 | DLC Inference | `deeplabcut.analyze_videos` | `dlc` | **manual** |
-| 6 | DLC → LP Conversion | `convert --mode dlc2lp` | any | automated |
-| 7 | Build LP Project | `build-lp` | any | automated |
-| 8 | LP Training & Inference | `litpose train/predict` | `lightning_pose_env` | **manual** |
-| 9 | EKS Smoothing | `multicam_example.py` | `eks` | **manual** |
-| 10 | EKS → Anipose Conversion | `convert --mode eks2anipose` | any | automated |
-| 11 | Anipose Triangulation | `anipose triangulate` | `anipose` | **manual** |
-| 12 | Visualisation | `visualize` | any | automated |
 
 ---
 
 ## Troubleshooting
 
-| Symptom | Likely cause | Fix |
-|---|---|---|
-| `ModuleNotFoundError: No module named 'cv2'` | Wrong conda env | `pip install opencv-python` |
-| `ffmpeg not found` | FFmpeg not on PATH | `conda install -c conda-forge ffmpeg` |
-| `SyncError: temporal drift exceeds 2 ms` | Camera HW sync issue | Check camera trigger cable; inspect TSV timestamps |
-| `SyncError: frame count mismatch` | Camera dropped frames | Verify camera acquisition software settings |
-| `FileNotFoundError: config.yml not found` | Wrong --config path | Pass absolute path: `--config /abs/path/to/config.yml` |
-| `FileNotFoundError: No DLC config.yaml for ref camera` | Ref project not created | Run DLC GUI to create + label the reference camera project first |
-| `ValueError: No LP CSVs found in pose-2d/` | Conversion step skipped | Run `convert --mode dlc2lp` or `convert --mode eks2anipose` first |
-| `ValueError: Expected 3-level MultiIndex` | Not a standard DLC CSV | Check the CSV has exactly 3 header rows |
-| `RuntimeError: crop region exceeds frame size` | Crop coords wrong | Edit `DIRECT_CROP_COORDS` / `MIRROR_CROP_COORDS` in `modules/preprocess.py` |
-| `tables` / PyTables read error | Missing HDF5 library | `pip install tables` |
+| Symptom | Fix |
+|---|---|
+| `ModuleNotFoundError: cv2` | `pip install opencv-python` in active env |
+| `ffmpeg not found` | `conda install -c conda-forge ffmpeg` |
+| `SyncError: drift > 2 ms` | Check camera trigger cables; inspect TSV timestamps |
+| `SyncError: frame count mismatch` | Check acquisition software for dropped frames |
+| `ImportError: deeplabcut` | `conda activate dlc` before running `build-dlc` |
+| `ValueError: No LP CSVs in pose-2d/` | Run `convert` step first |
+| `tables` read error | `pip install tables` |
