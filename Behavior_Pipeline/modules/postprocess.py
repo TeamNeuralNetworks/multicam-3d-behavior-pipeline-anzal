@@ -27,13 +27,9 @@ import logging
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-import cv2
-import matplotlib
-matplotlib.use("Agg")  # Non-interactive backend — safe for headless environments.
-import matplotlib.pyplot as plt
-import matplotlib.colors as mcolors
-import numpy as np
-import pandas as pd
+# Heavy dependencies (cv2, matplotlib, numpy, pandas) are imported lazily
+# inside the functions that need them so this module can be imported in any
+# conda environment without requiring those packages at import time.
 
 logger = logging.getLogger(__name__)
 
@@ -43,12 +39,23 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # A hand-picked qualitative palette that remains distinguishable even with
 # many body parts.  Extends automatically if more colours are needed.
-_BASE_PALETTE: List[str] = list(mcolors.TABLEAU_COLORS.values())
+_BASE_PALETTE: Optional[List[str]] = None
+
+
+def _get_palette() -> List[str]:
+    """Return the matplotlib TABLEAU_COLORS palette (lazy import)."""
+    global _BASE_PALETTE
+    if _BASE_PALETTE is None:
+        import matplotlib.colors as mcolors  # type: ignore
+        _BASE_PALETTE = list(mcolors.TABLEAU_COLORS.values())
+    return _BASE_PALETTE
 
 
 def _get_colour(idx: int) -> Tuple[int, int, int]:
     """Return a BGR colour tuple (for OpenCV) cycling through the palette."""
-    hex_col = _BASE_PALETTE[idx % len(_BASE_PALETTE)]
+    import matplotlib.colors as mcolors  # type: ignore
+    palette = _get_palette()
+    hex_col = palette[idx % len(palette)]
     r, g, b = mcolors.to_rgb(hex_col)
     return (int(b * 255), int(g * 255), int(r * 255))
 
@@ -115,6 +122,13 @@ def plot_eks_smoothing(
         If no plottable columns are found after applying the *bodyparts* /
         *coords* filters.
     """
+    import matplotlib  # type: ignore
+    matplotlib.use("Agg")  # Non-interactive backend — safe for headless envs
+    import matplotlib.pyplot as plt  # type: ignore
+    import matplotlib.colors as mcolors  # type: ignore
+    import numpy as np  # type: ignore
+    import pandas as pd  # type: ignore
+
     eks_csv_path = Path(eks_csv_path).resolve()
     output_plot_path = Path(output_plot_path).resolve()
 
@@ -167,8 +181,9 @@ def plot_eks_smoothing(
     fig.suptitle("EKS Smoothing Diagnostic", fontsize=14, fontweight="bold")
 
     unique_bp = list(dict.fromkeys(bp for _, bp, _ in parsed))
+    palette = _get_palette()
     colour_map: Dict[str, Tuple[float, float, float]] = {
-        bp: mcolors.to_rgb(_BASE_PALETTE[i % len(_BASE_PALETTE)])
+        bp: mcolors.to_rgb(palette[i % len(palette)])
         for i, bp in enumerate(unique_bp)
     }
 
@@ -272,6 +287,15 @@ def overlay_labels(
         If no ``<bodypart>_x`` / ``<bodypart>_y`` column pairs are found in
         the CSV.
     """
+    try:
+        import cv2  # type: ignore
+    except ImportError as exc:
+        raise ImportError(
+            "opencv-python is not installed.  Run: pip install opencv-python"
+        ) from exc
+    import numpy as np  # type: ignore
+    import pandas as pd  # type: ignore
+
     video_path = Path(video_path).resolve()
     csv_path = Path(csv_path).resolve()
     output_path = Path(output_path).resolve().with_suffix(".mp4")

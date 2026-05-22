@@ -19,20 +19,25 @@ DIRECTORY LAYOUT REQUIRED
   The date folder MUST match the regex ``^\\d{4}-\\d{2}-\\d{2}$``.
   Folders that violate this convention are logged and skipped.
 
-OUTPUTS (per Trial folder)
---------------------------
-  <stem>.mkv          – lossless FFV1 archive
-  <stem>.mp4          – H.264 working copy (CRF 15, yuv420p, GOP=30)
-  *.txt / *.mat       – copied verbatim with shutil.copy2
+OUTPUTS
+-------
+  archive_root / YYYY-MM-DD / Experiment / Trial /
+      <stem>.mkv          – lossless FFV1 archive
+      *.txt / *.mat       – copied verbatim
+
+  analysis_root / YYYY-MM-DD / Experiment / Trial /
+      <stem>.mp4          – H.264 working copy (CRF N, yuv420p, GOP N)
+      *.txt / *.mat       – copied verbatim
 
 CSV LEDGER
 ----------
-  dest_root/conversion_ledger.csv  – one row per .avi, written immediately
+  archive_root/conversion_ledger.csv  – one row per .avi, written immediately
   after each file finishes (crash-safe).
 
 PUBLIC API
 ----------
-  run_batch_ingestion(source_root, dest_root, max_workers, crf, gop)
+  run_batch_ingestion(source_root, archive_root, analysis_root,
+                      max_workers, crf, gop)
       Main entry point: walk the directory tree and convert in parallel.
 
 All other symbols are internal helpers prefixed with ``_`` or named in
@@ -70,13 +75,13 @@ _DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 LEDGER_COLUMNS: list[str] = [
     "Source_AVI",
     "Archive_MKV",
-    "Working_MP4",
+    "Analysis_MP4",
     "Camera_Name",
     "AVI_Frames",
     "MKV_Frames",
     "MP4_Frames",
-    "Post_Conversion_Mismatch",   # AVI_Frames − MP4_Frames  (0 = perfect)
-    "Trial_Cam_Mismatch",          # this cam's frames − cam-0 baseline frames
+    "Post_Conversion_Mismatch",    # AVI_Frames − MP4_Frames  (0 = perfect)
+    "Trial_Cam_Mismatch",           # this cam's frames − cam-0 baseline frames
     "SSIM_Score_AVI_vs_MP4",
     "AVI_Size_MB",
     "MKV_Size_MB",
@@ -227,7 +232,7 @@ def convert_ffv1_to_h264(src_mkv: Path, dst_mp4: Path, crf: int, gop: int) -> No
         "-c:v", "libx264",
         "-crf", str(crf),
         "-g", str(gop),
-        "-pix_fmt", "yuv420p",   # change to yuv400p if your pipeline supports it
+        "-pix_fmt", "yuv420p",
         "-fps_mode", "passthrough",
         "-an",
         "-movflags", "+faststart",
@@ -297,7 +302,7 @@ def mirror_aux_files(trial_src: Path, trial_dst: Path) -> None:
             dst_path = trial_dst / aux_file.name
             if not dst_path.exists():
                 shutil.copy2(aux_file, dst_path)
-                logger.info("    [AUX]  Copied %s", aux_file.name)
+                logger.info("    [AUX]  Copied %s → %s", aux_file.name, trial_dst)
 
 
 def derive_camera_name(stem: str) -> str:
@@ -393,19 +398,23 @@ def process_one_avi(
     """
     Convert one source .avi through the full two-stage pipeline.
 
+    Outputs are routed to two separate destination trees:
+      - Stage 1 (FFV1 MKV) → ``dst_mkv``  (inside archive_root)
+      - Stage 2 (H.264 MP4) → ``dst_mp4``  (inside analysis_root)
+
     Parameters
     ----------
     src_avi         : absolute path to the source MJPEG .avi
-    dst_mkv         : absolute path for the Stage-1 FFV1 .mkv output
-    dst_mp4         : absolute path for the Stage-2 H.264 .mp4 output
-    baseline_frames : frame count of the cam-0 (reference) camera in this trial
+    dst_mkv         : absolute path for the Stage-1 FFV1 .mkv output (archive)
+    dst_mp4         : absolute path for the Stage-2 H.264 .mp4 output (analysis)
+    baseline_frames : frame count of the reference camera in this trial
     ledger          : shared LedgerWriter instance (thread-safe)
     crf             : H.264 CRF value to use in Stage 2
     gop             : H.264 keyframe interval (GOP size) for Stage 2
 
     Returns
     -------
-    A human-readable status string (printed by the main thread).
+    A human-readable status string logged by the main thread.
     """
     cam_name = derive_camera_name(src_avi.stem)
     label    = f"{src_avi.parent.name}/{src_avi.name}"
@@ -428,9 +437,10 @@ def process_one_avi(
     error_msg: str = ""
 
     # ═════════════════════════════════════════════════════════════════════════
-    #  STAGE 1: MJPEG AVI  →  FFV1 MKV
+    #  STAGE 1: MJPEG AVI  →  FFV1 MKV  (archive_root)
     # ═════════════════════════════════════════════════════════════════════════
     if not mkv_done:
+        dst_mkv.parent.mkdir(parents=True, exist_ok=True)
         logger.info("  [S1]   %s  →  %s  (FFV1 lossless) …", src_avi.name, dst_mkv.name)
         try:
             convert_avi_to_ffv1(src_avi, dst_mkv)
@@ -450,9 +460,10 @@ def process_one_avi(
         logger.info("  [S1-]  %s  already exists, skipping Stage 1", dst_mkv.name)
 
     # ═════════════════════════════════════════════════════════════════════════
-    #  STAGE 2: FFV1 MKV  →  H.264 MP4
+    #  STAGE 2: FFV1 MKV  →  H.264 MP4  (analysis_root)
     # ═════════════════════════════════════════════════════════════════════════
     if mkv_ok and not mp4_done:
+        dst_mp4.parent.mkdir(parents=True, exist_ok=True)
         logger.info("  [S2]   %s  →  %s  (H.264 CRF %d) …", dst_mkv.name, dst_mp4.name, crf)
         try:
             convert_ffv1_to_h264(dst_mkv, dst_mp4, crf, gop)
@@ -494,7 +505,7 @@ def process_one_avi(
     row: dict = {
         "Source_AVI":                 str(src_avi),
         "Archive_MKV":                str(dst_mkv),
-        "Working_MP4":                str(dst_mp4),
+        "Analysis_MP4":               str(dst_mp4),
         "Camera_Name":                cam_name,
         "AVI_Frames":                 avi_frames if avi_frames >= 0 else "ERROR",
         "MKV_Frames":                 mkv_frames if mkv_frames >= 0 else "ERROR",
@@ -525,16 +536,23 @@ def process_one_avi(
 
 def discover_trial_tasks(
     trial_src: Path,
-    trial_dst: Path,
+    trial_archive: Path,
+    trial_analysis: Path,
 ) -> list[dict]:
     """
     Inspect one Trial folder and return a list of conversion task descriptors.
 
-    Each descriptor is a dict with all parameters needed by process_one_avi().
-    The inter-camera baseline frame count (cam-0) is computed here by probing
-    all source .avi files sequentially before submitting any parallel tasks.
+    Each descriptor contains all parameters needed by ``process_one_avi()``.
+    The inter-camera baseline frame count is computed by probing all source
+    .avi files sequentially before any parallel tasks are submitted.
 
-    Returns an empty list if no .avi files are found.
+    Outputs are routed to two separate destination trees:
+      - ``trial_archive``  → FFV1 MKV (archival master)
+      - ``trial_analysis`` → H.264 MP4 (working derivative)
+
+    Both trees also receive copies of auxiliary ``.txt`` / ``.mat`` files.
+
+    Returns an empty list if no .avi files are found in *trial_src*.
     """
     avi_files = sorted(trial_src.glob("*.avi"))
     if not avi_files:
@@ -542,14 +560,14 @@ def discover_trial_tasks(
 
     logger.info("\n[TRIAL] %s  (%d .avi file(s))", trial_src, len(avi_files))
 
-    # Identify the cam-0 baseline camera
+    # Identify the baseline (first cam, or cam-0 if present)
     baseline_file: Path = next(
         (f for f in avi_files if re.search(r"cam[-_]?0", f.stem, re.IGNORECASE)),
         avi_files[0],
     )
     logger.info("  Baseline camera: %s", baseline_file.name)
 
-    # Probe all source files for inter-camera mismatch detection (sequential)
+    # Sequential pre-flight probe for inter-camera mismatch detection
     cam_frame_counts: dict[Path, int] = {}
     for avi in avi_files:
         n = count_frames(avi)
@@ -566,14 +584,17 @@ def discover_trial_tasks(
             flag = "  ← MISMATCH" if mismatch != 0 else ""
             logger.info("    %s: %d frames  (Δ%+d)%s", avi.name, n_frames, mismatch, flag)
 
-    # Build task list
-    trial_dst.mkdir(parents=True, exist_ok=True)
-    mirror_aux_files(trial_src, trial_dst)
+    # Mirror auxiliary files into both destination trees
+    trial_archive.mkdir(parents=True, exist_ok=True)
+    trial_analysis.mkdir(parents=True, exist_ok=True)
+    mirror_aux_files(trial_src, trial_archive)
+    mirror_aux_files(trial_src, trial_analysis)
 
+    # Build task list — each .avi gets a dedicated MKV (archive) and MP4 (analysis)
     tasks: list[dict] = []
     for avi in avi_files:
-        dst_mkv = trial_dst / (avi.stem + ".mkv")
-        dst_mp4 = trial_dst / (avi.stem + ".mp4")
+        dst_mkv = trial_archive / (avi.stem + ".mkv")
+        dst_mp4 = trial_analysis / (avi.stem + ".mp4")
         tasks.append({
             "src_avi":         avi,
             "dst_mkv":         dst_mkv,
@@ -617,7 +638,8 @@ def _check_fftools() -> None:
 
 def run_batch_ingestion(
     source_root: Path,
-    dest_root: Path,
+    archive_root: Path,
+    analysis_root: Path,
     max_workers: int,
     crf: int,
     gop: int,
@@ -626,14 +648,24 @@ def run_batch_ingestion(
     Walk *source_root* and convert every .avi found under the expected
     ``YYYY-MM-DD / Experiment_Name / Trial_Name`` hierarchy.
 
+    Outputs are split into two separate destination trees:
+
+    - **archive_root** receives lossless FFV1 ``.mkv`` files and copies of
+      all ``.txt`` / ``.mat`` auxiliary files.  A crash-safe CSV ledger is
+      written here as ``conversion_ledger.csv``.
+    - **analysis_root** receives H.264 ``.mp4`` files and copies of all
+      ``.txt`` / ``.mat`` auxiliary files.
+
     Parameters
     ----------
     source_root:
         Root directory containing the raw .avi recordings.
-        Must follow the structure:
-        ``source_root / YYYY-MM-DD / Experiment_Name / Trial_Name / *.avi``
-    dest_root:
-        Root directory where all converted outputs will be written.
+        Must follow: ``source_root / YYYY-MM-DD / Experiment_Name / Trial_Name / *.avi``
+    archive_root:
+        Root directory for lossless FFV1 MKV archival masters.
+        The source hierarchy is mirrored exactly under this root.
+    analysis_root:
+        Root directory for H.264 MP4 working derivatives.
         The source hierarchy is mirrored exactly under this root.
     max_workers:
         Maximum number of .avi files to convert concurrently.
@@ -656,18 +688,20 @@ def run_batch_ingestion(
     match ``^\\d{4}-\\d{2}-\\d{2}$`` produce a ``WARNING`` log entry and are
     skipped entirely.  This prevents silent processing of misorganised data.
     """
-    source_root = source_root.resolve()
-    dest_root   = dest_root.resolve()
+    source_root   = Path(source_root).resolve()
+    archive_root  = Path(archive_root).resolve()
+    analysis_root = Path(analysis_root).resolve()
 
     logger.info("=" * 72)
     logger.info("  Two-Stage Parallel Video Conversion Pipeline")
     logger.info("  AVI (MJPEG)  →  MKV (FFV1 lossless)  →  MP4 (H.264)")
     logger.info("=" * 72)
-    logger.info("  source_root  : %s", source_root)
-    logger.info("  dest_root    : %s", dest_root)
-    logger.info("  max_workers  : %d", max_workers)
-    logger.info("  H264 CRF     : %d", crf)
-    logger.info("  H264 GOP     : %d", gop)
+    logger.info("  source_root   : %s", source_root)
+    logger.info("  archive_root  : %s", archive_root)
+    logger.info("  analysis_root : %s", analysis_root)
+    logger.info("  max_workers   : %d", max_workers)
+    logger.info("  H264 CRF      : %d", crf)
+    logger.info("  H264 GOP      : %d", gop)
     logger.info("=" * 72)
 
     if not source_root.exists():
@@ -676,8 +710,9 @@ def run_batch_ingestion(
 
     _check_fftools()
 
-    dest_root.mkdir(parents=True, exist_ok=True)
-    ledger_path = dest_root / LEDGER_FILENAME
+    archive_root.mkdir(parents=True, exist_ok=True)
+    analysis_root.mkdir(parents=True, exist_ok=True)
+    ledger_path = archive_root / LEDGER_FILENAME
 
     ledger = LedgerWriter(ledger_path)
     ledger.start()
@@ -708,11 +743,12 @@ def run_batch_ingestion(
             for trial_dir in sorted(exp_dir.iterdir()):
                 if not trial_dir.is_dir():
                     continue
-                # Mirror directory structure in destination
-                rel_path = trial_dir.relative_to(source_root)
-                trial_dst = dest_root / rel_path
+                # Mirror directory structure in both destination trees
+                rel_path      = trial_dir.relative_to(source_root)
+                trial_archive = archive_root  / rel_path
+                trial_analysis = analysis_root / rel_path
                 try:
-                    tasks = discover_trial_tasks(trial_dir, trial_dst)
+                    tasks = discover_trial_tasks(trial_dir, trial_archive, trial_analysis)
                     all_tasks.extend(tasks)
                 except Exception as exc:
                     logger.error("Failed to scan trial %s: %s", trial_dir, exc)
@@ -765,7 +801,7 @@ def run_batch_ingestion(
     ledger.stop()
 
     wall_elapsed = time.perf_counter() - wall_t0
-    hours, rem   = divmod(int(wall_elapsed), 3600)
+    hours, rem    = divmod(int(wall_elapsed), 3600)
     minutes, secs = divmod(rem, 60)
 
     logger.info("=" * 72)
@@ -774,5 +810,5 @@ def run_batch_ingestion(
     logger.info("  Successful            : %d", completed)
     logger.info("  Failed / Skipped      : %d", failed)
     logger.info("  Wall-clock time       : %02dh %02dm %02ds", hours, minutes, secs)
-    logger.info("  Ledger written to     : %s", ledger_path)
+    logger.info("  Archive ledger        : %s", ledger_path)
     logger.info("=" * 72)

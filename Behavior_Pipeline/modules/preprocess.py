@@ -27,8 +27,9 @@ import tempfile
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-import cv2
-import ffmpeg
+# cv2 and ffmpeg are imported lazily inside the functions that need them so
+# that this module (and therefore run_pipeline.py) can be imported in any
+# conda environment without requiring those heavy packages at import time.
 
 # ---------------------------------------------------------------------------
 # USER-CONFIGURABLE GLOBALS
@@ -91,6 +92,13 @@ def standardize_video(
     RuntimeError
         If ffmpeg exits with a non-zero return code.
     """
+    try:
+        import ffmpeg  # type: ignore
+    except ImportError as exc:
+        raise ImportError(
+            "ffmpeg-python is not installed.  Run: pip install ffmpeg-python"
+        ) from exc
+
     input_path = Path(input_path).resolve()
     output_path = Path(output_path).resolve().with_suffix(".mp4")
 
@@ -266,6 +274,13 @@ def crop_mirror(
     RuntimeError
         If the video cannot be opened or the crop region is out of frame bounds.
     """
+    try:
+        import cv2  # type: ignore
+    except ImportError as exc:
+        raise ImportError(
+            "opencv-python is not installed.  Run: pip install opencv-python"
+        ) from exc
+
     input_path = Path(input_path).resolve()
     if not input_path.exists():
         raise FileNotFoundError(f"Input video not found: {input_path}")

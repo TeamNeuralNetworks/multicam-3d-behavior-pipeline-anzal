@@ -4,13 +4,32 @@ run_pipeline.py
 ===============
 Master CLI orchestrator for the multicam 3D animal-behavior tracking pipeline.
 
+All six stages of the pipeline are accessible through this single entry point.
+Every path accepted via the CLI is immediately resolved with
+``pathlib.Path.resolve()`` before being passed to module functions, ensuring
+consistent absolute paths regardless of the current working directory or
+platform (Windows / macOS / Linux).
+
 Subcommands
 -----------
-  batch-ingest   Batch-convert raw .avi recordings to MKV + MP4 using the
-                 two-stage FFmpeg pipeline (AVI → FFV1 MKV → H.264 MP4).
-  preprocess     Standardize, concatenate, or split (crop-mirror) videos.
-  convert        Convert pose prediction CSVs / directories between formats.
+  batch-ingest   Batch-convert raw .avi recordings to archive MKV + analysis
+                 MP4 using the two-stage FFmpeg pipeline.
+                 Routes: source → archive_root (FFV1 MKV) + analysis_root (H.264 MP4)
+
+  preflight      Mathematically verify camera synchronisation for a Trial.
+                 Parses system_time TSVs and asserts drift ≤ 2 ms.
+
+  build-dlc      Auto-scaffold DLC projects for all secondary cameras.
+                 Walks analysis_root for the reference camera's existing project.
+
+  build-lp       Scaffold a Lightning Pose project directory.
+                 Harvests MP4s and pose-2d/ CSVs from an experiment directory.
+
+  convert        Convert pose prediction CSVs between tool-specific formats.
+                 Modes: dlc2lp, eks2anipose
+
   visualize      Generate diagnostic plots and annotated overlay videos.
+                 Modes: eks-plot, overlay
 
 Usage
 -----
@@ -18,22 +37,10 @@ Usage
   python run_pipeline.py --help
   python run_pipeline.py batch-ingest --help
 
-Each subcommand delegates to the appropriate function in the ``modules/``
-package.  Functions that require external tools (DLC, Lightning Pose, EKS,
-Anipose) must be run manually — see docs/README.md for the manual execution
-workflow.
-
 Environment isolation
 ---------------------
   Use ``run_in_env(env_name, command)`` to execute any shell command inside
   the named conda environment.  This wraps ``conda run -n <env_name>``.
-
-Cross-platform path safety
---------------------------
-  All paths accepted via the CLI are immediately resolved with
-  ``pathlib.Path.resolve()`` before being passed to module functions.
-  This ensures consistent absolute paths regardless of the current working
-  directory or platform (Windows / macOS / Linux).
 """
 
 from __future__ import annotations
@@ -56,6 +63,9 @@ from modules import preprocess as _pre
 from modules import format_utils as _fmt
 from modules import postprocess as _post
 from modules import batch_convert as _bc
+from modules import preflight as _pf
+from modules import dlc_builder as _dlc
+from modules import lp_builder as _lp
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -88,7 +98,8 @@ def run_in_env(
     env_name:
         Name of the conda environment (must already exist on the system).
     command:
-        Shell command string to execute, e.g. ``"python train.py --config cfg.yaml"``.
+        Shell command string to execute, e.g.
+        ``"python train.py --config cfg.yaml"``.
     capture_output:
         If ``True``, stdout and stderr are captured and available on the
         returned ``CompletedProcess`` object.  Defaults to ``False`` (output
@@ -125,13 +136,43 @@ def run_in_env(
 # ---------------------------------------------------------------------------
 
 def _handle_batch_ingest(args: argparse.Namespace) -> None:
-    """Dispatch batch-ingest subcommand to batch_convert.run_batch_ingestion."""
+    """Dispatch batch-ingest → batch_convert.run_batch_ingestion (split-root)."""
     _bc.run_batch_ingestion(
         source_root=Path(args.src_root).resolve(),
-        dest_root=Path(args.dst_root).resolve(),
+        archive_root=Path(args.archive_root).resolve(),
+        analysis_root=Path(args.analysis_root).resolve(),
         max_workers=args.workers,
         crf=args.crf,
         gop=args.gop,
+    )
+
+
+def _handle_preflight(args: argparse.Namespace) -> None:
+    """Dispatch preflight → preflight.verify_trial_sync."""
+    trial_dir   = Path(args.trial_dir).resolve()
+    config_path = Path(args.config).resolve()
+    try:
+        _pf.verify_trial_sync(trial_dir=trial_dir, config_path=config_path)
+    except _pf.SyncError as exc:
+        logger.error("%s", exc)
+        sys.exit(1)
+
+
+def _handle_build_dlc(args: argparse.Namespace) -> None:
+    """Dispatch build-dlc → dlc_builder.auto_build_dlc."""
+    _dlc.auto_build_dlc(
+        analysis_root=Path(args.analysis_root).resolve(),
+        config_path=Path(args.config).resolve(),
+        ref_camera=args.ref_camera,
+    )
+
+
+def _handle_build_lp(args: argparse.Namespace) -> None:
+    """Dispatch build-lp → lp_builder.auto_build_lp."""
+    _lp.auto_build_lp(
+        experiment_dir=Path(args.exp_dir).resolve(),
+        config_path=Path(args.config).resolve(),
+        output_lp_dir=Path(args.output_dir).resolve(),
     )
 
 
@@ -140,16 +181,16 @@ def _handle_preprocess(args: argparse.Namespace) -> None:
 
     if args.mode == "standardize":
         out = _pre.standardize_video(
-            input_path=args.input,
-            output_path=args.output,
+            input_path=Path(args.input).resolve(),
+            output_path=Path(args.output).resolve(),
             target_res=(args.width, args.height),
         )
         logger.info("Done. Output: %s", out)
 
     elif args.mode == "concatenate":
         out = _pre.concatenate_videos(
-            video_list=args.inputs,
-            output_path=args.output,
+            video_list=[Path(p).resolve() for p in args.inputs],
+            output_path=Path(args.output).resolve(),
         )
         logger.info("Done. Output: %s", out)
 
@@ -158,9 +199,9 @@ def _handle_preprocess(args: argparse.Namespace) -> None:
         mirror_coords = tuple(map(int, args.mirror_coords)) if args.mirror_coords else None
 
         out_d, out_m = _pre.crop_mirror(
-            input_path=args.input,
-            output_direct=args.output_direct,
-            output_mirror=args.output_mirror,
+            input_path=Path(args.input).resolve(),
+            output_direct=Path(args.output_direct).resolve(),
+            output_mirror=Path(args.output_mirror).resolve(),
             direct_coords=direct_coords,
             mirror_coords=mirror_coords,
             flip_mirror=args.flip_mirror,
@@ -177,8 +218,8 @@ def _handle_convert(args: argparse.Namespace) -> None:
 
     if args.mode == "dlc2lp":
         out = _fmt.dlc_to_lp_csv(
-            input_csv=args.input,
-            output_csv=args.output,
+            input_csv=Path(args.input).resolve(),
+            output_csv=Path(args.output).resolve(),
             frame_dir_id=args.frame_dir_id,
             scorer_override=args.scorer_override,
         )
@@ -186,15 +227,16 @@ def _handle_convert(args: argparse.Namespace) -> None:
 
     elif args.mode == "eks2anipose":
         if args.trial_dir:
-            # Trial-based: process all CSVs in the directory
             trial_dir = Path(args.trial_dir).resolve()
             outputs = _fmt.process_trial_eks2anipose(
                 trial_dir=trial_dir,
                 scorer=args.scorer,
             )
-            logger.info("Done. %d .h5 file(s) written to %s/pose-2d/", len(outputs), trial_dir)
+            logger.info(
+                "Done. %d .h5 file(s) written to %s/pose-2d/",
+                len(outputs), trial_dir,
+            )
         else:
-            # Legacy single-file mode (--input / --output)
             out = _fmt.eks_to_anipose_h5(
                 input_csv=Path(args.input).resolve(),
                 output_h5=Path(args.output).resolve(),
@@ -212,9 +254,9 @@ def _handle_visualize(args: argparse.Namespace) -> None:
 
     if args.mode == "eks-plot":
         out = _post.plot_eks_smoothing(
-            eks_csv_path=args.eks_csv,
-            output_plot_path=args.output,
-            raw_csv_path=args.raw_csv,
+            eks_csv_path=Path(args.eks_csv).resolve(),
+            output_plot_path=Path(args.output).resolve(),
+            raw_csv_path=Path(args.raw_csv).resolve() if args.raw_csv else None,
             bodyparts=args.bodyparts,
             coords=args.coords,
             max_cols=args.max_cols,
@@ -223,7 +265,6 @@ def _handle_visualize(args: argparse.Namespace) -> None:
 
     elif args.mode == "overlay":
         if args.trial_dir:
-            # Trial-based: process all mp4/csv pairs in the directory
             trial_dir = Path(args.trial_dir).resolve()
             outputs = _post.process_trial_overlays(
                 trial_dir=trial_dir,
@@ -236,7 +277,6 @@ def _handle_visualize(args: argparse.Namespace) -> None:
                 len(outputs), trial_dir,
             )
         else:
-            # Legacy single-file mode (--video / --csv / --output)
             out = _post.overlay_labels(
                 video_path=Path(args.video).resolve(),
                 csv_path=Path(args.csv).resolve(),
@@ -263,8 +303,15 @@ def build_parser() -> argparse.ArgumentParser:
         prog="run_pipeline",
         description=(
             "Master CLI for the multicam 3D animal-behavior tracking pipeline.\n"
-            "Bridges DeepLabCut → Lightning Pose → EKS → Anipose.\n\n"
-            "Use  run_pipeline.py <subcommand> --help  for subcommand-specific help."
+            "Bridges raw AVI → Archive/Analysis → DLC → Lightning Pose → EKS → Anipose.\n\n"
+            "Use  run_pipeline.py <subcommand> --help  for subcommand-specific help.\n\n"
+            "Recommended execution order:\n"
+            "  1. batch-ingest   Convert raw AVIs to archive MKV + analysis MP4\n"
+            "  2. preflight      Verify camera synchronisation (TSV drift check)\n"
+            "  3. build-dlc      Scaffold DLC projects for secondary cameras\n"
+            "  4. convert        Convert DLC/EKS CSVs to LP/Anipose format\n"
+            "  5. build-lp       Scaffold Lightning Pose project directory\n"
+            "  6. visualize      Generate EKS plots and annotated overlay videos"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -275,23 +322,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="Set logging verbosity (default: INFO).",
     )
 
-    subparsers = parser.add_subparsers(dest="subcommand", title="Subcommands", metavar="<subcommand>")
+    subparsers = parser.add_subparsers(
+        dest="subcommand",
+        title="Subcommands",
+        metavar="<subcommand>",
+    )
     subparsers.required = True
 
     # -----------------------------------------------------------------------
-    # 0. batch-ingest subcommand
+    # 1. batch-ingest
     # -----------------------------------------------------------------------
     bi_parser = subparsers.add_parser(
         "batch-ingest",
-        help="Batch-convert raw .avi recordings to archival MKV + working MP4.",
+        help="Batch-convert raw .avi recordings to archive MKV + analysis MP4.",
         description=(
-            "Two-stage parallel video conversion pipeline.\n\n"
+            "Two-stage parallel video conversion pipeline with split-root routing.\n\n"
             "Walks source_root / YYYY-MM-DD / Experiment_Name / Trial_Name\n"
             "and converts every .avi through:\n"
-            "  Stage 1: AVI (MJPEG)  →  MKV (FFV1 lossless)   ← archival master\n"
-            "  Stage 2: MKV (FFV1)   →  MP4 (H.264)            ← working copy\n\n"
+            "  Stage 1: AVI (MJPEG)  →  MKV (FFV1 lossless)  → archive_root\n"
+            "  Stage 2: MKV (FFV1)   →  MP4 (H.264)           → analysis_root\n\n"
+            "Auxiliary .txt and .mat files are mirrored into both trees.\n"
             "Date folders must match YYYY-MM-DD; others are skipped with a warning.\n"
-            "A crash-safe CSV ledger is written to dest_root/conversion_ledger.csv."
+            "A crash-safe CSV ledger is written to archive_root/conversion_ledger.csv."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -302,10 +354,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Root directory containing raw .avi recordings (YYYY-MM-DD / Exp / Trial).",
     )
     bi_parser.add_argument(
-        "--dst-root",
+        "--archive-root",
         required=True,
         metavar="PATH",
-        help="Root directory where converted MKV + MP4 files will be written.",
+        help=(
+            "Root directory for lossless FFV1 MKV archival masters.\n"
+            "Mirrors the source hierarchy.  Also receives conversion_ledger.csv."
+        ),
+    )
+    bi_parser.add_argument(
+        "--analysis-root",
+        required=True,
+        metavar="PATH",
+        help=(
+            "Root directory for H.264 MP4 working derivatives.\n"
+            "Mirrors the source hierarchy."
+        ),
     )
     bi_parser.add_argument(
         "--workers",
@@ -313,7 +377,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=3,
         metavar="N",
         help=(
-            "Number of .avi files to convert concurrently via ThreadPoolExecutor.\n"
+            "Number of .avi files to convert concurrently (ThreadPoolExecutor).\n"
             "Each slot runs two sequential FFmpeg processes.  Recommended: 2–4.\n"
             "(default: 3)"
         ),
@@ -342,7 +406,138 @@ def build_parser() -> argparse.ArgumentParser:
     bi_parser.set_defaults(func=_handle_batch_ingest)
 
     # -----------------------------------------------------------------------
-    # 1. preprocess subcommand
+    # 2. preflight
+    # -----------------------------------------------------------------------
+    pf_parser = subparsers.add_parser(
+        "preflight",
+        help="Verify camera synchronisation for a Trial directory.",
+        description=(
+            "Pre-flight TSV synchronisation checker.\n\n"
+            "Reads {CameraName}-relative times.txt files from --trial-dir,\n"
+            "parses frame_index / relative_time / system_time columns, and\n"
+            "asserts:\n"
+            "  1. All cameras recorded the same number of frames.\n"
+            "  2. Temporal drift between reference and other cameras ≤ 2 ms\n"
+            "     at every frame.\n\n"
+            "Exits with code 1 and logs the mismatch details if validation fails.\n"
+            "Exits with code 0 and logs [PREFLIGHT OK] on success."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    pf_parser.add_argument(
+        "--trial-dir",
+        required=True,
+        metavar="PATH",
+        help=(
+            "Path to the Trial-level directory containing the camera TSV files.\n"
+            "Expected layout: YYYY-MM-DD / Experiment / Trial_Name / "
+            "{CameraName}-relative times.txt"
+        ),
+    )
+    pf_parser.add_argument(
+        "--config",
+        required=True,
+        metavar="PATH",
+        help=(
+            "Path to the pipeline config.yml.\n"
+            "Must contain 'cameras' list and 'reference_camera' key."
+        ),
+    )
+    pf_parser.set_defaults(func=_handle_preflight)
+
+    # -----------------------------------------------------------------------
+    # 3. build-dlc
+    # -----------------------------------------------------------------------
+    dlc_parser = subparsers.add_parser(
+        "build-dlc",
+        help="Auto-scaffold DLC projects for all non-reference cameras.",
+        description=(
+            "DeepLabCut project auto-builder for secondary cameras.\n\n"
+            "Assumes a DLC project already exists for the reference camera\n"
+            "with extracted frames.  For each secondary camera:\n"
+            "  1. Calls deeplabcut.create_new_project(copy_videos=False).\n"
+            "  2. Calls extract_synchronized_frames() to copy only frames\n"
+            "     that exist in every camera view simultaneously.\n\n"
+            "Must be run in the 'dlc' conda environment:\n"
+            "    conda activate dlc\n"
+            "    python run_pipeline.py build-dlc ..."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    dlc_parser.add_argument(
+        "--analysis-root",
+        required=True,
+        metavar="PATH",
+        help=(
+            "Root directory of the analysis tree (H.264 MP4 working derivatives).\n"
+            "The reference camera's DLC project must already exist here."
+        ),
+    )
+    dlc_parser.add_argument(
+        "--config",
+        required=True,
+        metavar="PATH",
+        help="Path to the pipeline config.yml (cameras list + reference_camera).",
+    )
+    dlc_parser.add_argument(
+        "--ref-camera",
+        required=True,
+        metavar="NAME",
+        help=(
+            "Name of the reference camera (e.g. 'SideCam').\n"
+            "Must match a name in the 'cameras' list in config.yml.\n"
+            "A DLC project for this camera must already exist inside --analysis-root."
+        ),
+    )
+    dlc_parser.set_defaults(func=_handle_build_dlc)
+
+    # -----------------------------------------------------------------------
+    # 4. build-lp
+    # -----------------------------------------------------------------------
+    lp_parser = subparsers.add_parser(
+        "build-lp",
+        help="Scaffold a Lightning Pose project directory from MP4s and CSVs.",
+        description=(
+            "Lightning Pose project auto-builder.\n\n"
+            "Collects MP4s and LP-format CSVs from --exp-dir, scaffolds\n"
+            "the output_lp_dir/video/ and output_lp_dir/labeled_data/\n"
+            "directories, copies all files, and generates a config.yaml\n"
+            "with camera-to-directory mappings.\n\n"
+            "LP CSVs are sourced from 'pose-2d/' subdirectories inside each\n"
+            "Trial directory, matching the output of the 'convert' subcommand.\n\n"
+            "Run AFTER: batch-ingest → preflight → build-dlc → convert"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    lp_parser.add_argument(
+        "--exp-dir",
+        required=True,
+        metavar="PATH",
+        help=(
+            "Path to the experiment directory to harvest MP4s and CSVs from.\n"
+            "Follows: YYYY-MM-DD / Experiment_Name.  CSVs must be in\n"
+            "Trial_Name/pose-2d/*.csv."
+        ),
+    )
+    lp_parser.add_argument(
+        "--config",
+        required=True,
+        metavar="PATH",
+        help="Path to the pipeline config.yml (cameras list + reference_camera).",
+    )
+    lp_parser.add_argument(
+        "--output-dir",
+        required=True,
+        metavar="PATH",
+        help=(
+            "Root directory for the scaffolded Lightning Pose project.\n"
+            "Will be created if it does not exist."
+        ),
+    )
+    lp_parser.set_defaults(func=_handle_build_lp)
+
+    # -----------------------------------------------------------------------
+    # 5. preprocess  (retained from previous version)
     # -----------------------------------------------------------------------
     pre_parser = subparsers.add_parser(
         "preprocess",
@@ -426,7 +621,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--flip-mirror",
         action="store_true",
         default=None,
-        help="[crop-mirror] Horizontally flip the mirror stream. Overrides MIRROR_FLIP_HORIZONTAL.",
+        help="[crop-mirror] Horizontally flip the mirror stream.",
     )
     pre_parser.add_argument(
         "--no-flip-mirror",
@@ -437,7 +632,7 @@ def build_parser() -> argparse.ArgumentParser:
     pre_parser.set_defaults(func=_handle_preprocess)
 
     # -----------------------------------------------------------------------
-    # 2. convert subcommand
+    # 6. convert
     # -----------------------------------------------------------------------
     conv_parser = subparsers.add_parser(
         "convert",
@@ -461,7 +656,6 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["dlc2lp", "eks2anipose"],
         help="Conversion mode.",
     )
-    # Trial-dir (new, preferred for eks2anipose)
     conv_parser.add_argument(
         "--trial-dir",
         metavar="PATH",
@@ -472,7 +666,6 @@ def build_parser() -> argparse.ArgumentParser:
             "All .csv files are aligned and converted; outputs go to pose-2d/."
         ),
     )
-    # Legacy single-file arguments
     conv_parser.add_argument(
         "--input", "-i",
         metavar="PATH",
@@ -507,7 +700,7 @@ def build_parser() -> argparse.ArgumentParser:
     conv_parser.set_defaults(func=_handle_convert)
 
     # -----------------------------------------------------------------------
-    # 3. visualize subcommand
+    # 7. visualize
     # -----------------------------------------------------------------------
     vis_parser = subparsers.add_parser(
         "visualize",
@@ -530,7 +723,6 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["eks-plot", "overlay"],
         help="Visualization mode.",
     )
-    # Trial-dir (new, preferred for overlay)
     vis_parser.add_argument(
         "--trial-dir",
         metavar="PATH",
@@ -542,7 +734,6 @@ def build_parser() -> argparse.ArgumentParser:
             "outputs go to videos-labeled/."
         ),
     )
-    # EKS-plot arguments
     vis_parser.add_argument(
         "--eks-csv",
         metavar="PATH",
@@ -554,7 +745,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="[eks-plot] Optional path to the raw (unsmoothed) predictions CSV.",
     )
-    # Shared / legacy overlay arguments
     vis_parser.add_argument(
         "--output", "-o",
         metavar="PATH",
@@ -621,7 +811,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    # Adjust global log level.
+    # Adjust global log level
     logging.getLogger().setLevel(getattr(logging, args.log_level))
 
     try:

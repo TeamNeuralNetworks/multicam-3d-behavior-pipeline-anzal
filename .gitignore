@@ -1,6 +1,6 @@
 # ── Python ────────────────────────────────────────────────────────────────────
 __pycache__/
-*.py[cod]
+*.pyc
 *.pyo
 *.pyd
 *.so
@@ -32,13 +32,15 @@ Icon
 # ── Jupyter ───────────────────────────────────────────────────────────────────
 .ipynb_checkpoints/
 
-# ── Large data directories (video files, model outputs) ──────────────────────
+# ── Large data directories (raw recordings, archive, analysis outputs) ────────
 Behavior_Pipeline/01_Raw_Data/
 Behavior_Pipeline/02_Preprocessed/
 Behavior_Pipeline/03_DLC/
 Behavior_Pipeline/04_LightningPose/
 Behavior_Pipeline/05_EKS/
 Behavior_Pipeline/06_Anipose/
+Archive/
+Analysis/
 
 # ── Conversion ledger (auto-generated, not source) ───────────────────────────
 conversion_ledger.csv
