@@ -1,0 +1,395 @@
+"""
+postprocess.py
+==============
+Postprocessing and visualization utilities for the multicam tracking pipeline.
+
+Provides:
+  - ``plot_eks_smoothing`` : Compare raw model coordinates vs. EKS-smoothed
+    coordinates in a matplotlib figure saved to disk.
+  - ``overlay_labels``     : Render body-part dot overlays onto a video,
+    respecting a likelihood threshold.  Uses a strict frame-by-frame
+    OpenCV loop — no full-clip memory loading — to stay safe at 200+ FPS.
+
+Dependencies
+------------
+  pip install matplotlib pandas opencv-python
+
+Note: moviepy is intentionally NOT used here because it loads the entire
+clip into memory, which is prohibitive for high-FPS experimental recordings.
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import cv2
+import matplotlib
+matplotlib.use("Agg")  # Non-interactive backend — safe for headless environments.
+import matplotlib.pyplot as plt
+import matplotlib.colors as mcolors
+import numpy as np
+import pandas as pd
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Colour palette for body-part plots / overlays
+# ---------------------------------------------------------------------------
+# A hand-picked qualitative palette that remains distinguishable even with
+# many body parts.  Extends automatically if more colours are needed.
+_BASE_PALETTE: List[str] = list(mcolors.TABLEAU_COLORS.values())
+
+
+def _get_colour(idx: int) -> Tuple[int, int, int]:
+    """Return a BGR colour tuple (for OpenCV) cycling through the palette."""
+    hex_col = _BASE_PALETTE[idx % len(_BASE_PALETTE)]
+    r, g, b = mcolors.to_rgb(hex_col)
+    return (int(b * 255), int(g * 255), int(r * 255))
+
+
+def _ensure_parent(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# EKS smoothing diagnostic plot
+# ---------------------------------------------------------------------------
+
+def plot_eks_smoothing(
+    eks_csv_path: str | Path,
+    output_plot_path: str | Path,
+    raw_csv_path: Optional[str | Path] = None,
+    bodyparts: Optional[List[str]] = None,
+    coords: Optional[List[str]] = None,
+    max_cols: int = 3,
+    fig_width: float = 5.0,
+    fig_height_per_row: float = 3.0,
+) -> Path:
+    """Generate a diagnostic figure comparing raw vs. EKS-smoothed coordinates.
+
+    Each body-part × coordinate combination gets its own subplot showing:
+      - A thin, semi-transparent line for the raw model output (if supplied).
+      - A solid line for the EKS-smoothed trajectory.
+
+    Parameters
+    ----------
+    eks_csv_path:
+        Path to the EKS output CSV.  Expected flat column names of the form
+        ``<bodypart>_<coord>`` (e.g. ``nose_x``, ``nose_y``).
+    output_plot_path:
+        Destination for the saved figure (PNG / PDF / SVG — inferred from
+        extension; defaults to ``.png`` if unrecognised).
+    raw_csv_path:
+        Optional path to the raw (unsmoothed) predictions CSV in the same
+        flat column format.  If supplied, raw traces are plotted underneath
+        the smoothed ones for visual comparison.
+    bodyparts:
+        Subset of body-part names to plot.  If *None*, all detected body
+        parts are included.
+    coords:
+        Subset of coordinate labels to include, e.g. ``["x", "y"]``.  If
+        *None*, all coordinates are included.
+    max_cols:
+        Maximum number of subplots per row.  Defaults to ``3``.
+    fig_width:
+        Width (in inches) of each subplot column.  Defaults to ``5.0``.
+    fig_height_per_row:
+        Height (in inches) per subplot row.  Defaults to ``3.0``.
+
+    Returns
+    -------
+    Path
+        Absolute path to the written figure file.
+
+    Raises
+    ------
+    FileNotFoundError
+        If *eks_csv_path* (or *raw_csv_path* when supplied) does not exist.
+    ValueError
+        If no plottable columns are found after applying the *bodyparts* /
+        *coords* filters.
+    """
+    eks_csv_path = Path(eks_csv_path).resolve()
+    output_plot_path = Path(output_plot_path).resolve()
+
+    if not eks_csv_path.exists():
+        raise FileNotFoundError(f"EKS CSV not found: {eks_csv_path}")
+    if output_plot_path.suffix.lower() not in {".png", ".pdf", ".svg", ".jpg", ".jpeg"}:
+        output_plot_path = output_plot_path.with_suffix(".png")
+    _ensure_parent(output_plot_path)
+
+    eks_df = pd.read_csv(eks_csv_path, index_col=0)
+
+    raw_df: Optional[pd.DataFrame] = None
+    if raw_csv_path is not None:
+        raw_csv_path = Path(raw_csv_path).resolve()
+        if not raw_csv_path.exists():
+            raise FileNotFoundError(f"Raw CSV not found: {raw_csv_path}")
+        raw_df = pd.read_csv(raw_csv_path, index_col=0)
+
+    # Parse column names into (bodypart, coord) pairs.
+    VALID_COORDS = {"x", "y", "z", "zscore", "likelihood", "error", "nll"}
+    parsed: List[Tuple[str, str, str]] = []  # (col_name, bodypart, coord)
+    for col in eks_df.columns:
+        parts = col.rsplit("_", 1)
+        if len(parts) == 2 and parts[1].lower() in VALID_COORDS:
+            parsed.append((col, parts[0], parts[1].lower()))
+        else:
+            # Include but label coord as 'value'
+            parsed.append((col, col, "value"))
+
+    # Apply filters.
+    if bodyparts:
+        parsed = [(c, bp, co) for c, bp, co in parsed if bp in bodyparts]
+    if coords:
+        parsed = [(c, bp, co) for c, bp, co in parsed if co in coords]
+
+    if not parsed:
+        raise ValueError(
+            "No columns to plot after applying bodypart/coord filters. "
+            f"Available columns: {list(eks_df.columns)}"
+        )
+
+    # Layout grid.
+    n_plots = len(parsed)
+    n_cols = min(n_plots, max_cols)
+    n_rows = (n_plots + n_cols - 1) // n_cols
+    fig, axes = plt.subplots(
+        n_rows, n_cols,
+        figsize=(fig_width * n_cols, fig_height_per_row * n_rows),
+        squeeze=False,
+    )
+    fig.suptitle("EKS Smoothing Diagnostic", fontsize=14, fontweight="bold")
+
+    unique_bp = list(dict.fromkeys(bp for _, bp, _ in parsed))
+    colour_map: Dict[str, Tuple[float, float, float]] = {
+        bp: mcolors.to_rgb(_BASE_PALETTE[i % len(_BASE_PALETTE)])
+        for i, bp in enumerate(unique_bp)
+    }
+
+    frames = np.arange(len(eks_df))
+    for plot_idx, (col, bp, coord) in enumerate(parsed):
+        row_idx = plot_idx // n_cols
+        col_idx = plot_idx % n_cols
+        ax = axes[row_idx][col_idx]
+
+        colour = colour_map[bp]
+
+        if raw_df is not None and col in raw_df.columns:
+            ax.plot(
+                frames, raw_df[col].values,
+                color=colour, alpha=0.3, linewidth=0.8,
+                label="raw",
+            )
+
+        ax.plot(
+            frames, eks_df[col].values,
+            color=colour, alpha=0.9, linewidth=1.4,
+            label="EKS",
+        )
+
+        ax.set_title(f"{bp}  ·  {coord}", fontsize=9)
+        ax.set_xlabel("Frame", fontsize=8)
+        ax.set_ylabel(coord, fontsize=8)
+        ax.tick_params(labelsize=7)
+        ax.legend(fontsize=7, loc="upper right")
+        ax.grid(True, linewidth=0.4, alpha=0.5)
+
+    # Hide any unused subplot panels.
+    for hidden_idx in range(n_plots, n_rows * n_cols):
+        axes[hidden_idx // n_cols][hidden_idx % n_cols].set_visible(False)
+
+    plt.tight_layout(rect=[0, 0, 1, 0.96])
+    fig.savefig(str(output_plot_path), dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+    logger.info("EKS smoothing plot saved to %s", output_plot_path)
+    return output_plot_path
+
+
+# ---------------------------------------------------------------------------
+# Video label overlay
+# ---------------------------------------------------------------------------
+
+def overlay_labels(
+    video_path: str | Path,
+    csv_path: str | Path,
+    output_path: str | Path,
+    likelihood_threshold: float = 0.6,
+    dot_radius: int = 5,
+    show_labels: bool = True,
+    fps_override: Optional[float] = None,
+) -> Path:
+    """Render body-part coordinate dots onto a video file.
+
+    Reads per-frame (x, y, likelihood) data from a flat-column CSV and
+    draws coloured dots on each frame.  Points whose likelihood falls below
+    *likelihood_threshold* are rendered as hollow grey circles to indicate
+    low confidence.
+
+    Processing uses OpenCV for I/O and drawing; the output is written as an
+    H.264 MP4.
+
+    Parameters
+    ----------
+    video_path:
+        Path to the source ``.mp4`` (or other format supported by OpenCV).
+    csv_path:
+        Path to the flat-column CSV containing ``<bodypart>_x``,
+        ``<bodypart>_y``, and optionally ``<bodypart>_likelihood`` columns.
+        Row index is the frame index.
+    output_path:
+        Destination path for the annotated video (``.mp4`` enforced).
+    likelihood_threshold:
+        Minimum likelihood value ``[0, 1]`` for a point to be rendered as a
+        solid dot.  Below this threshold the point is drawn hollow (grey).
+        Defaults to ``0.6``.
+    dot_radius:
+        Radius in pixels of the rendered circles.  Defaults to ``5``.
+    show_labels:
+        If ``True``, draw the body-part name text next to each dot.
+    fps_override:
+        Use a custom frame rate for the output video.  If *None*, the source
+        FPS is used.
+
+    Returns
+    -------
+    Path
+        Absolute path to the written annotated video.
+
+    Raises
+    ------
+    FileNotFoundError
+        If *video_path* or *csv_path* do not exist.
+    RuntimeError
+        If the video cannot be opened or written.
+    ValueError
+        If no ``<bodypart>_x`` / ``<bodypart>_y`` column pairs are found in
+        the CSV.
+    """
+    video_path = Path(video_path).resolve()
+    csv_path = Path(csv_path).resolve()
+    output_path = Path(output_path).resolve().with_suffix(".mp4")
+
+    if not video_path.exists():
+        raise FileNotFoundError(f"Video not found: {video_path}")
+    if not csv_path.exists():
+        raise FileNotFoundError(f"CSV not found: {csv_path}")
+
+    _ensure_parent(output_path)
+
+    # Load coordinate data.
+    df = pd.read_csv(csv_path, index_col=0)
+
+    # Discover body parts that have both _x and _y columns.
+    body_parts: List[str] = []
+    for col in df.columns:
+        if col.endswith("_x"):
+            bp = col[:-2]
+            if f"{bp}_y" in df.columns:
+                body_parts.append(bp)
+
+    if not body_parts:
+        raise ValueError(
+            f"No <bodypart>_x / <bodypart>_y column pairs found in '{csv_path}'. "
+            f"Available columns: {list(df.columns)}"
+        )
+
+    logger.info(
+        "Overlaying %d body parts onto '%s'  (threshold=%.2f)",
+        len(body_parts), video_path.name, likelihood_threshold,
+    )
+
+    # ------------------------------------------------------------------
+    # Open source video — strict cv2 only; no moviepy, no full RAM load.
+    # ------------------------------------------------------------------
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"OpenCV could not open video: {video_path}")
+
+    src_fps: float = fps_override or (cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    frame_w: int = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    frame_h: int = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total_frames: int = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+    logger.info(
+        "Video: %d×%d @ %.2f FPS  (%d frames total)",
+        frame_w, frame_h, src_fps, total_frames,
+    )
+
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(str(output_path), fourcc, src_fps, (frame_w, frame_h))
+    if not writer.isOpened():
+        cap.release()
+        raise RuntimeError(
+            "OpenCV VideoWriter could not be opened for output. "
+            "Check codec support (mp4v) and output path permissions."
+        )
+
+    bp_colours: Dict[str, Tuple[int, int, int]] = {
+        bp: _get_colour(i) for i, bp in enumerate(body_parts)
+    }
+
+    # ------------------------------------------------------------------
+    # Frame-by-frame processing loop.
+    # One frame is read, annotated, written, and immediately discarded.
+    # cap and writer are ALWAYS released in the finally block to prevent
+    # memory leaks and corrupted .mp4 files even on exceptions.
+    # ------------------------------------------------------------------
+    frame_idx = 0
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            if frame_idx < len(df):
+                row = df.iloc[frame_idx]
+                for bp in body_parts:
+                    x_val = row.get(f"{bp}_x", np.nan)
+                    y_val = row.get(f"{bp}_y", np.nan)
+                    lk_val = row.get(f"{bp}_likelihood", 1.0)  # Default to certain if missing.
+
+                    # Skip this body part (not the whole frame) on bad coordinates.
+                    if np.isnan(x_val) or np.isnan(y_val):
+                        continue
+
+                    cx, cy = int(round(x_val)), int(round(y_val))
+                    colour = bp_colours[bp]
+
+                    if float(lk_val) >= likelihood_threshold:
+                        # High-confidence: solid filled dot.
+                        cv2.circle(frame, (cx, cy), dot_radius, colour, thickness=-1)
+                        cv2.circle(frame, (cx, cy), dot_radius + 1, (255, 255, 255), thickness=1)
+                    else:
+                        # Low-confidence: hollow grey dot.
+                        cv2.circle(frame, (cx, cy), dot_radius, (180, 180, 180), thickness=1)
+
+                    if show_labels:
+                        cv2.putText(
+                            frame, bp,
+                            (cx + dot_radius + 2, cy - dot_radius),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            fontScale=0.4,
+                            color=colour,
+                            thickness=1,
+                            lineType=cv2.LINE_AA,
+                        )
+
+            writer.write(frame)
+            frame_idx += 1
+
+            if frame_idx % 500 == 0:
+                logger.info("  … processed %d / %d frames", frame_idx, total_frames)
+
+    finally:
+        # Always release handles — prevents memory leaks and MP4 corruption.
+        cap.release()
+        writer.release()
+        logger.debug("VideoCapture and VideoWriter released (finally block).")
+
+    logger.info("Annotated video written to %s  (%d frames)", output_path, frame_idx)
+    return output_path

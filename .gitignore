@@ -1,0 +1,78 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# C extensions
+*.so
+
+# OS-specific files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Virtual environments
+.env
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Global data, media, and document file exclusions (wont reach github)
+# Videos
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.h264
+*.webm
+# Images
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.svg
+*.tif
+*.tiff
+*.bmp
+# PDFs & Documents
+*.pdf
+*.docx
+*.xlsx
+*.xls
+*.pptx
+# Data files
+*.csv
+*.tsv
+*.h5
+*.hdf5
+*.npy
+*.npz
+*.mat
+*.parquet
+
+# Keep structure of pipeline data folders but ignore all generated data files inside them
+Behavior_Pipeline/01_Raw_Data/*
+!Behavior_Pipeline/01_Raw_Data/.gitkeep
+
+Behavior_Pipeline/02_Preprocessed/*
+!Behavior_Pipeline/02_Preprocessed/.gitkeep
+
+Behavior_Pipeline/03_DLC/*
+!Behavior_Pipeline/03_DLC/.gitkeep
+
+Behavior_Pipeline/04_LightningPose/*
+!Behavior_Pipeline/04_LightningPose/.gitkeep
+
+Behavior_Pipeline/05_EKS/*
+!Behavior_Pipeline/05_EKS/.gitkeep
+
+Behavior_Pipeline/06_Anipose/*
+!Behavior_Pipeline/06_Anipose/.gitkeep

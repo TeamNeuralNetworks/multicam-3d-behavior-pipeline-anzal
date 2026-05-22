@@ -1,0 +1,368 @@
+"""
+format_utils.py
+===============
+Data format conversion utilities for the multicam tracking pipeline.
+
+Bridges the gap between tool-specific output/input formats:
+
+  DLC CSV  →  Lightning Pose CSV  (``dlc_to_lp_csv``)
+  EKS CSV  →  Anipose HDF5        (``eks_to_anipose_h5``)
+
+Error-safety additions
+----------------------
+  ``DataIntegrityError`` : raised when a DLC CSV's 3-row MultiIndex header
+      has been corrupted (e.g. by Excel round-tripping).
+  ``align_csv_dimensions`` : trims EKS prediction CSVs to a common row count
+      so the Ensemble Kalman Smoother solver never crashes on frame-count
+      mismatches caused by dropped frames or encoding glitches.
+
+Dependencies
+------------
+  pip install pandas numpy tables  (tables is required for pandas HDF5 I/O)
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import List, Optional
+
+import numpy as np
+import pandas as pd
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Custom exceptions
+# ---------------------------------------------------------------------------
+
+class DataIntegrityError(Exception):
+    """Raised when a pipeline data file has been corrupted or reformatted.
+
+    The most common cause is opening a DeepLabCut CSV in Microsoft Excel and
+    saving it, which flattens the 3-row MultiIndex header into a single row
+    that can no longer be parsed by ``pd.read_csv(..., header=[0,1,2])``.
+    Re-export the raw labels directly from DeepLabCut to fix this.
+    """
+
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+def _ensure_parent(path: Path) -> None:
+    """Create parent directories for *path* if they do not already exist."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+
+def _read_dlc_csv(csv_path: Path) -> pd.DataFrame:
+    """Read a standard DeepLabCut output CSV (3 header rows).
+
+    Returns a DataFrame with a 3-level MultiIndex column:
+    ``(scorer, bodyparts, coords)``.
+
+    Raises
+    ------
+    DataIntegrityError
+        If the 3-row MultiIndex header cannot be parsed.  This usually means
+        the file was opened and re-saved in Excel, which flattens the header.
+    ValueError
+        If the file does not contain exactly 3 header rows after parsing.
+    """
+    try:
+        df = pd.read_csv(csv_path, header=[0, 1, 2], index_col=0)
+    except (KeyError, IndexError, ValueError) as exc:
+        raise DataIntegrityError(
+            "MultiIndex header corrupted. This usually happens if the CSV was "
+            "opened and saved in Excel. Please re-export the raw labels from "
+            f"DeepLabCut.  (Original error: {exc})"
+        ) from exc
+
+    if df.columns.nlevels != 3:
+        raise ValueError(
+            f"Expected 3-level MultiIndex columns in DLC CSV; "
+            f"got {df.columns.nlevels} levels in '{csv_path}'."
+        )
+    return df
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+def dlc_to_lp_csv(
+    input_csv: str | Path,
+    output_csv: str | Path,
+    frame_dir_id: str,
+    scorer_override: Optional[str] = None,
+) -> Path:
+    """Convert a DeepLabCut predictions CSV to Lightning Pose format.
+
+    Lightning Pose expects:
+      - A single-level header row with body-part/coordinate column names in
+        the form ``<bodypart>_x``, ``<bodypart>_y``, ``<bodypart>_likelihood``.
+      - An ``image_id`` column (first column) containing per-frame image paths
+        relative to a dataset root, e.g. ``videos_frames/<clip_name>/img00001.png``.
+
+    The function reads the standard 3-header DLC CSV, reshapes the columns,
+    constructs the image-path strings from *frame_dir_id* and the frame
+    index, and writes the LP-compatible CSV.
+
+    Parameters
+    ----------
+    input_csv:
+        Path to the DeepLabCut output ``.csv`` file (3-row header).
+    output_csv:
+        Destination path for the Lightning Pose CSV.
+    frame_dir_id:
+        The sub-directory identifier used to build image paths, e.g.
+        ``"videos_frames/session01_cam0"``.  Frame filenames are synthesised
+        as ``img{frame_index:05d}.png``.
+    scorer_override:
+        If provided, replace the scorer level with this string.  Useful when
+        the DLC scorer name contains spaces or special characters that break
+        downstream tools.
+
+    Returns
+    -------
+    Path
+        Absolute path to the written Lightning Pose CSV.
+
+    Raises
+    ------
+    FileNotFoundError
+        If *input_csv* does not exist.
+    ValueError
+        If the CSV does not match the expected DLC 3-level MultiIndex structure.
+    """
+    input_csv = Path(input_csv).resolve()
+    output_csv = Path(output_csv).resolve()
+
+    if not input_csv.exists():
+        raise FileNotFoundError(f"DLC CSV not found: {input_csv}")
+
+    _ensure_parent(output_csv)
+    logger.info("Converting DLC CSV → LP CSV:  %s → %s", input_csv.name, output_csv.name)
+
+    df = _read_dlc_csv(input_csv)
+
+    # Optionally override scorer name at MultiIndex level 0.
+    if scorer_override:
+        df.columns = df.columns.set_levels([scorer_override], level=0)
+
+    # Flatten the MultiIndex into LP-style column names: <bodypart>_<coord>
+    # e.g. ('scorer', 'nose', 'x') → 'nose_x'
+    flat_cols: List[str] = [
+        f"{bp}_{coord}"
+        for (_, bp, coord) in df.columns
+    ]
+
+    # Build the image_id column from the frame index.
+    # DLC CSVs use integer indices (0-based) for the frame number.
+    n_frames = len(df)
+    image_ids: List[str] = [
+        f"{frame_dir_id}/img{i:05d}.png"
+        for i in range(n_frames)
+    ]
+
+    # Assemble the output DataFrame.
+    out_df = pd.DataFrame(df.values, columns=flat_cols)
+    out_df.insert(0, "image_id", image_ids)
+
+    out_df.to_csv(output_csv, index=False)
+    logger.info("Written %d rows to %s", len(out_df), output_csv)
+    return output_csv
+
+
+def eks_to_anipose_h5(
+    input_csv: str | Path,
+    output_h5: str | Path,
+    scorer: str = "EKS",
+) -> Path:
+    """Convert an Ensemble Kalman Smoother output CSV to Anipose-compatible HDF5.
+
+    Anipose expects pose data stored in an HDF5 file with:
+      - A 3-level MultiIndex column header: ``(scorer, bodyparts, coords)``.
+      - Numeric data stored as float64.
+      - The HDF5 key ``"df_with_missing"`` (the same key DLC uses).
+
+    The EKS output CSV is expected to have:
+      - A single header row with columns of the form
+        ``<bodypart>_x``, ``<bodypart>_y``, ``<bodypart>_zscore`` (and
+        optionally ``<bodypart>_likelihood``).
+      - A leading column with frame identifiers (e.g. frame index or
+        timestamps) that will be used as the DataFrame index.
+
+    Parameters
+    ----------
+    input_csv:
+        Path to the EKS output ``.csv`` file.
+    output_h5:
+        Destination path for the HDF5 file (``.h5`` extension enforced).
+    scorer:
+        Scorer label to place in the top level of the MultiIndex.
+        Defaults to ``"EKS"``.
+
+    Returns
+    -------
+    Path
+        Absolute path to the written HDF5 file.
+
+    Raises
+    ------
+    FileNotFoundError
+        If *input_csv* does not exist.
+    ValueError
+        If the CSV cannot be parsed into the expected body-part/coord structure.
+    """
+    input_csv = Path(input_csv).resolve()
+    output_h5 = Path(output_h5).resolve().with_suffix(".h5")
+
+    if not input_csv.exists():
+        raise FileNotFoundError(f"EKS CSV not found: {input_csv}")
+
+    _ensure_parent(output_h5)
+    logger.info("Converting EKS CSV → Anipose H5:  %s → %s", input_csv.name, output_h5.name)
+
+    raw = pd.read_csv(input_csv, index_col=0)
+
+    # Convert all data columns to float64.
+    try:
+        data = raw.astype(np.float64)
+    except ValueError as exc:
+        raise ValueError(
+            f"Non-numeric data found in EKS CSV '{input_csv}'. "
+            "Ensure the first column is the index and all remaining columns "
+            "are numeric (x, y, zscore, likelihood)."
+        ) from exc
+
+    # Parse flat column names (<bodypart>_<coord>) into a MultiIndex.
+    # Acceptable coord suffixes: x, y, z, zscore, likelihood, error.
+    VALID_COORDS = {"x", "y", "z", "zscore", "likelihood", "error", "nll"}
+
+    tuples: List[tuple] = []
+    unparsed: List[str] = []
+
+    for col in data.columns:
+        # Try to split on last underscore.
+        parts = col.rsplit("_", 1)
+        if len(parts) == 2 and parts[1].lower() in VALID_COORDS:
+            bodypart, coord = parts
+            tuples.append((scorer, bodypart, coord.lower()))
+        else:
+            # Fall back: treat the whole name as a bodypart with coord 'x'.
+            logger.warning(
+                "Column '%s' could not be parsed as <bodypart>_<coord>; "
+                "assigning coord='unknown'.",
+                col,
+            )
+            tuples.append((scorer, col, "unknown"))
+            unparsed.append(col)
+
+    if unparsed:
+        logger.warning(
+            "%d column(s) had unrecognised coord suffixes: %s",
+            len(unparsed), unparsed,
+        )
+
+    multi_index = pd.MultiIndex.from_tuples(tuples, names=["scorer", "bodyparts", "coords"])
+    data.columns = multi_index
+
+    # Write HDF5 using the same key that DLC / Anipose expect.
+    data.to_hdf(str(output_h5), key="df_with_missing", mode="w", complevel=5, complib="blosc")
+    logger.info("Written %d rows × %d columns to %s", len(data), len(data.columns), output_h5)
+    return output_h5
+
+
+# ---------------------------------------------------------------------------
+# Step 3 — EKS matrix dimension safety
+# ---------------------------------------------------------------------------
+
+def align_csv_dimensions(csv_file_paths: List[str | Path]) -> int:
+    """Trim EKS prediction CSVs to a common row count before passing to the solver.
+
+    The Ensemble Kalman Smoother requires all input prediction CSVs to have
+    the **exact** same number of rows.  Frame drops or video-encoding glitches
+    can produce a 1-2 row mismatch that crashes the solver with a cryptic
+    matrix-dimension error.
+
+    This function:
+    1. Reads the row count (excluding the header) of every CSV in the list.
+    2. Finds the minimum length across all files.
+    3. Trims trailing rows from any file that is longer than the minimum.
+    4. Overwrites each file with the trimmed version.
+
+    Parameters
+    ----------
+    csv_file_paths:
+        List of paths to the EKS input/prediction CSV files.  All files are
+        modified **in-place** so they share the minimum row count.
+
+    Returns
+    -------
+    int
+        The common row count after alignment (i.e. the minimum that was found).
+
+    Raises
+    ------
+    ValueError
+        If *csv_file_paths* contains fewer than 2 entries (nothing to align).
+    FileNotFoundError
+        If any path in *csv_file_paths* does not exist.
+    """
+    if len(csv_file_paths) < 2:
+        raise ValueError(
+            "align_csv_dimensions requires at least 2 CSV paths; "
+            f"got {len(csv_file_paths)}."
+        )
+
+    resolved: List[Path] = []
+    for p in csv_file_paths:
+        rp = Path(p).resolve()
+        if not rp.exists():
+            raise FileNotFoundError(f"EKS CSV not found: {rp}")
+        resolved.append(rp)
+
+    # --- Pass 1: read row counts (use chunksize=1 to avoid loading all data). ---
+    row_counts: List[int] = []
+    for rp in resolved:
+        # count_rows without loading the full DataFrame into memory.
+        n_rows = sum(1 for _ in open(rp, encoding="utf-8")) - 1  # subtract header
+        row_counts.append(max(0, n_rows))
+        logger.debug("  %s: %d data rows", rp.name, n_rows)
+
+    min_rows = min(row_counts)
+    max_rows = max(row_counts)
+
+    logger.info(
+        "EKS CSV alignment: row counts = %s  →  trimming to minimum = %d",
+        row_counts, min_rows,
+    )
+
+    if min_rows == max_rows:
+        logger.info("All EKS CSVs already have %d rows — no trimming needed.", min_rows)
+        return min_rows
+
+    # --- Pass 2: trim files that are longer than the minimum. ---
+    for rp, n_rows in zip(resolved, row_counts):
+        if n_rows <= min_rows:
+            continue  # already at or below the minimum
+
+        n_extra = n_rows - min_rows
+        logger.warning(
+            "Trimming '%s': removing %d trailing row(s) (%d → %d rows).",
+            rp.name, n_extra, n_rows, min_rows,
+        )
+
+        # Read, slice, and overwrite — preserving the original header.
+        df = pd.read_csv(rp, index_col=0)
+        df_trimmed = df.iloc[:min_rows]
+        df_trimmed.to_csv(str(rp))  # overwrite in-place
+        logger.info("  Trimmed and saved: %s", rp.name)
+
+    logger.info(
+        "EKS CSV alignment complete.  All %d files now have %d rows.",
+        len(resolved), min_rows,
+    )
+    return min_rows
