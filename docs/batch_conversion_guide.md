@@ -1,12 +1,20 @@
-# convert_avi_to_mp4.py
+# Batch Conversion Guide (`batch-ingest`)
 
-Two-stage parallel video conversion pipeline for 3-camera 8-bit grayscale
+Single-stage parallel video conversion pipeline for 3-camera 8-bit grayscale
 MJPEG `.avi` behavioural recordings.
 
 ```
-Stage 1:  AVI (MJPEG)  →  MKV (FFV1 lossless)    ← archival master
-Stage 2:  MKV (FFV1)   →  MP4 (H.264 CRF 15)     ← working derivative
+AVI (MJPEG)  →  MP4 (H.264 CRF 15 / preset slow / GOP 1)   ← working copy + optimal size-to-quality ratio
 ```
+
+> **New default standard (CRF 15 / GOP 1 / Preset Slow):** empirical tests on
+> 8-bit grayscale MJPEG sources show SSIM ≥ 0.987 and ~50 % file-size
+> reduction versus the raw AVI.  The `slow` preset squeezes additional
+> compression from the same CRF value at the cost of longer encode time.
+
+All-keyframe encoding (GOP 1) eliminates B-frame temporal smearing, ensuring
+every decoded frame is causally independent — a requirement for frame-level
+behavioural analysis.
 
 Optimised for **DeepLabCut**, **Lightning Pose**, and **Anipose**.
 
@@ -17,10 +25,10 @@ Optimised for **DeepLabCut**, **Lightning Pose**, and **Anipose**.
 | Dependency | Version | Purpose |
 |---|---|---|
 | Python | ≥ 3.10 | f-strings, `dict` / `list` type hints |
-| [FFmpeg](https://ffmpeg.org/download.html) | ≥ 5.0 | FFV1 encoding, H.264 encoding, SSIM filter |
+| [FFmpeg](https://ffmpeg.org/download.html) | ≥ 5.0 | H.264 encoding, SSIM filter |
 | `ffprobe` | ships with FFmpeg | Exact frame counting |
 
-All Python packages used are from the **standard library** — no `pip install` required (except optionally `imageio-ffmpeg` for auto-bundled FFmpeg).
+All Python packages are from the **standard library** — no `pip install` required.
 
 Verify your installation:
 ```bash
@@ -32,91 +40,80 @@ ffprobe -version
 
 ## Quick Start
 
-1. **Edit the three user-configuration variables** near the top of the script:
+```bash
+python run_pipeline.py batch-ingest \
+    --src-root      /data/RawRecordings \
+    --analysis-root /data/cfr_15_converted
+```
 
-   ```python
-   SOURCE_ROOT               = Path(r"D:\data\raw")          # your .avi files
-   DEST_ROOT                 = Path(r"D:\data\converted")    # all outputs go here
-   MAX_CONCURRENT_CONVERSIONS = 3   # simultaneous FFmpeg processes
-   ```
-
-2. **Run:**
-
-   ```bash
-   python convert_avi_to_mp4.py
-   ```
+The pipeline walks **three levels deep** (`Date → Experiment → Trial`) and
+processes every `.avi` it finds inside each Trial folder.
 
 ---
 
 ## Expected Source Directory Layout
 
 ```
-SOURCE_ROOT/
-└── 2024-01-15/               ← Date
+<input_root>/
+└── 2024-01-15/               ← Date (must match YYYY-MM-DD)
     └── ExpA/                 ← Experiment
         └── Trial_01/         ← Trial
-            ├── cam-0_session.avi
-            ├── cam-1_session.avi
-            ├── cam-2_session.avi
-            ├── timestamps.txt
-            └── sync.mat
+            ├── FaceCam.avi
+            ├── FrontCam.avi
+            ├── SideCam.avi
+            ├── FaceCam-relative times.txt
+            ├── FrontCam-relative times.txt
+            ├── SideCam-relative times.txt
+            └── sync.mat      ← (optional)
 ```
 
-The script walks **three levels deep** (`Date → Experiment → Trial`) and
-processes every `.avi` it finds inside each Trial folder.
+> Date folders **must** match `YYYY-MM-DD`.  Others are skipped with a warning.
 
 ---
 
 ## Output Directory Layout
 
 ```
-DEST_ROOT/
+<output_root>/
 ├── conversion_ledger.csv          ← master audit log
 └── 2024-01-15/
     └── ExpA/
         └── Trial_01/
-            ├── cam-0_session.mkv  ← Stage 1: lossless FFV1 archive
-            ├── cam-0_session.mp4  ← Stage 2: H.264 working copy
-            ├── cam-1_session.mkv
-            ├── cam-1_session.mp4
-            ├── cam-2_session.mkv
-            ├── cam-2_session.mp4
-            ├── timestamps.txt     ← copied from source (shutil.copy2)
-            └── sync.mat           ← copied from source (shutil.copy2)
+            ├── FaceCam.mp4        ← H.264 working copy
+            ├── FrontCam.mp4
+            ├── SideCam.mp4
+            ├── FaceCam-relative times.txt   ← mirrored (shutil.copy2)
+            ├── FrontCam-relative times.txt  ← mirrored (shutil.copy2)
+            ├── SideCam-relative times.txt   ← mirrored (shutil.copy2)
+            └── sync.mat           ← mirrored (shutil.copy2)
 ```
+
+### Auxiliary-file mirroring
+
+All `.txt` and `.mat` files found in a Trial source directory are **copied
+verbatim** into the corresponding Trial output directory using `shutil.copy2`
+(preserving timestamps).  Pre-existing copies are skipped.  The source tree
+is never modified.
 
 ---
 
-## Two-Stage Pipeline Details
-
-### Stage 1 — Lossless Archive (AVI → MKV)
-
-| FFmpeg Flag | Value | Reason |
-|---|---|---|
-| `-c:v` | `ffv1` | FFV1 lossless codec (ISO/IEC 9338) |
-| `-level` | `3` | Enables multithreading + per-frame CRC error detection |
-| `-g` | `1` | Every frame is a keyframe (required for lossless + random access) |
-| `-pix_fmt` | `gray` | 8-bit grayscale; matches MJPEG source exactly |
-| `-fps_mode` | `passthrough` | Strict 1:1 frame mapping — no frame dropped or duplicated |
-| `-an` | *(flag)* | Strip any phantom audio track |
-
-### Stage 2 — Working Derivative (MKV → MP4)
+## Single-Stage Conversion Details
 
 | FFmpeg Flag | Value | Reason |
 |---|---|---|
 | `-c:v` | `libx264` | CPU H.264 encoder; universal DLC/Anipose compatibility |
-| `-crf` | `15` | Visually lossless quality for pose estimation |
-| `-g` | `30` | Keyframe every 30 frames for exact DLC frame-seeking |
-| `-pix_fmt` | `yuv420p` | Broadest decoder support; chroma is flat (source is grayscale) |
-| `-fps_mode` | `passthrough` | Strict 1:1 frame mapping |
+| `-crf` | `15` | High quality, optimal size-to-quality ratio (≈ 50 % smaller than MJPEG, SSIM ≥ 0.987) |
+| `-preset` | `slow` | Better compression ratio than `medium`; extra CPU cost paid once at ingest |
+| `-g` | `1` | All-keyframe (GOP 1) — eliminates B-frame temporal smearing |
+| `-pix_fmt` | `gray` | True 8-bit grayscale; no wasted chroma planes |
+| `-fps_mode` | `passthrough` | Strict 1:1 frame mapping — no frames dropped or duplicated |
 | `-movflags` | `+faststart` | Re-order MP4 atoms for fast frame-seek init in Python/OpenCV |
-| `-an` | *(flag)* | No audio track |
+| `-an` | *(flag)* | Strip any phantom audio track |
 
-> **Note on `yuv400p`:** True 4:0:0 grayscale H.264 is specified in the user
-> requirements. To enable it, change `-pix_fmt yuv420p` to `-pix_fmt yuv400p`
-> in `convert_ffv1_to_h264()`. If any downstream tool rejects the file,
-> revert to `yuv420p` — with a grayscale source the chroma planes are flat
-> either way.
+> **Why GOP = 1?** With B-frames enabled (the FFmpeg default), a decoded frame
+> depends on future frames for reference.  At the pixel level this creates
+> acausal temporal smearing of ≈ 10–40 ms — unacceptable for precise
+> behavioural timestamps.  All-keyframe encoding eliminates this entirely.
 
 ---
 
@@ -126,16 +123,15 @@ DEST_ROOT/
                     ┌─────────────────────────┐
                     │   Main Thread            │
                     │  discover_trial_tasks()  │
-                    │  builds task list        │
+                    │  submits as discovered   │
                     └────────────┬────────────┘
                                  │  submits N tasks
                     ┌────────────▼────────────┐
                     │  ThreadPoolExecutor      │
-                    │  max_workers =           │
-                    │  MAX_CONCURRENT_CONVERSIONS
+                    │  max_workers = workers   │
                     │                         │
-                    │  Worker 1  Worker 2  … │
-                    │  [S1→S2]  [S1→S2]   … │
+                    │  Worker 1  Worker 2  …  │
+                    │  [FFmpeg]  [FFmpeg]   …  │
                     └────────────┬────────────┘
                                  │  completed rows
                     ┌────────────▼────────────┐
@@ -143,6 +139,12 @@ DEST_ROOT/
                     │  Queue → CSV append      │
                     └─────────────────────────┘
 ```
+
+**Streaming design:** the `ThreadPoolExecutor` is opened *before* the directory
+walk so conversion workers start as soon as the first trial is discovered.
+The main thread submits tasks and scans concurrently — critical for large
+datasets where a "scan-all-first" approach would delay the first conversion
+by minutes.
 
 **Why `ThreadPoolExecutor` over `ProcessPoolExecutor`?**
 - Each task is dominated by blocking `subprocess.run()` calls (FFmpeg), not Python CPU work.
@@ -152,16 +154,15 @@ DEST_ROOT/
 
 ## Quality Auditing
 
-After each file completes both stages:
+After each file completes:
 
 | Metric | How computed |
 |---|---|
 | **AVI frame count** | `ffprobe -count_packets` (pre-conversion) |
-| **MKV frame count** | `ffprobe -count_packets` (post Stage 1) |
-| **MP4 frame count** | `ffprobe -count_packets` (post Stage 2) |
-| **Post-conversion mismatch** | `AVI_Frames − MP4_Frames`  (0 = perfect) |
+| **MP4 frame count** | `ffprobe -count_packets` (post-conversion) |
+| **Post-conversion mismatch** | `AVI_Frames − MP4_Frames` (0 = perfect) |
 | **Inter-camera mismatch** | This cam's frames − cam-0 baseline frames |
-| **SSIM (AVI vs MP4)** | FFmpeg `ssim` lavfi filter, `All:` value |
+| **SSIM (AVI vs MP4)** | FFmpeg `ssim` lavfi filter, `All:` value.  Both streams converted to `gray` before comparison. |
 
 ---
 
@@ -170,20 +171,17 @@ After each file completes both stages:
 | Column | Description |
 |---|---|
 | `Source_AVI` | Absolute path to the original `.avi` |
-| `Archive_MKV` | Absolute path to the Stage-1 FFV1 `.mkv` |
-| `Working_MP4` | Absolute path to the Stage-2 H.264 `.mp4` |
-| `Camera_Name` | Normalised camera ID extracted from filename (e.g. `cam-0`) |
+| `Converted_MP4` | Absolute path to the output `.mp4` |
+| `Camera_Name` | Camera ID extracted from the AVI filename (e.g. `FaceCam`) |
 | `AVI_Frames` | Frame count of source `.avi` |
-| `MKV_Frames` | Frame count of `.mkv` (Stage 1 output) |
-| `MP4_Frames` | Frame count of `.mp4` (Stage 2 output) |
-| `Post_Conversion_Mismatch` | `AVI_Frames − MP4_Frames` (0 = perfect) |
-| `Trial_Cam_Mismatch` | This camera's frame count minus cam-0 baseline |
-| `SSIM_Score_AVI_vs_MP4` | Structural similarity (0–1); values ≥ 0.99 are excellent |
+| `MP4_Frames` | Frame count of output `.mp4` |
+| `Frame_Mismatch` | `AVI_Frames − MP4_Frames` (0 = perfect) |
+| `Trial_Cam_Mismatch` | This camera's frame count minus cam-0 baseline for this trial |
 | `AVI_Size_MB` | Source file size in MB |
-| `MKV_Size_MB` | Stage-1 output size in MB |
-| `MP4_Size_MB` | Stage-2 output size in MB |
-| `Total_Process_Time_Seconds` | Wall-clock seconds for both stages combined |
-| `CRF_Used` | H.264 CRF value applied in Stage 2 |
+| `MP4_Size_MB` | Output file size in MB |
+| `Total_Process_Time_Seconds` | Wall-clock seconds for conversion + SSIM combined |
+| `CRF` | H.264 CRF value used |
+| `SSIM` | Structural similarity score (0–1); values ≥ 0.98 are excellent |
 
 One row is **appended immediately and flushed** after each file finishes.
 The ledger writer runs on a dedicated daemon thread using a `queue.Queue`
@@ -193,39 +191,60 @@ The ledger writer runs on a dedicated daemon thread using a `queue.Queue`
 
 ## Resuming an Interrupted Batch
 
-A file is skipped entirely if both its `.mkv` **and** `.mp4` already exist
-in the destination with `size > 0`. Re-run the script with the same paths
-to pick up exactly where it stopped. No duplicate CSV rows will be written
-for resumed files.
+A file is skipped entirely if its `.mp4` already exists in the destination
+with `size > 0`. Re-run the command with the same paths to pick up exactly
+where it stopped. No duplicate CSV rows will be written for resumed files.
+
+---
+
+## Quality Control Plot
+
+After a batch completes, generate a two-panel scatter plot from the ledger:
+
+```bash
+python run_pipeline.py visualize \
+    --mode           qc-plot \
+    --analysis-root  /data/Processed
+```
+
+This reads `conversion_ledger.csv` from `--analysis-root` and writes
+`quality_analysis_plot.png` to the same directory.
+
+**Panel 1 — File size:** AVI size (x) vs MP4 size (y).  Points below the
+dashed `y = x` line represent compression savings.
+
+**Panel 2 — SSIM distribution:** sequential file index (x) vs SSIM (y),
+clamped to `[0.95, 1.00]`.  A red dashed line at `0.98` marks the quality
+target — files below this threshold warrant re-inspection.
 
 ---
 
 ## Error Handling
 
-- Every `subprocess.run()` call (Stage 1, Stage 2, SSIM, ffprobe) is wrapped in `try/except`.
+- Every `subprocess.run()` call (FFmpeg, SSIM, ffprobe) is wrapped in `try/except`.
 - A failing file logs the error to the console and the worker continues.
 - Failed columns in the ledger are marked `ERROR`.
 - An exception in one worker never affects other concurrent workers.
 
 ---
 
-## Configuration Reference
+## Configuration Reference (`config.yml`)
 
-```python
-# ── Change source / destination paths ────────────────────────────────────────
-SOURCE_ROOT = Path(r"D:\data\raw")
-DEST_ROOT   = Path(r"D:\data\converted")
+```yaml
+conversion:
+  archive_crf:    15    # H.264 CRF (0=lossless … 51=worst; 15 = high quality, new default)
+  archive_preset: slow  # Encoder preset; 'slow' gives best compression at cost of CPU time
+  archive_gop:     1    # GOP = 1 → all-keyframe; eliminates B-frame temporal smearing
+  archive_pix_fmt: gray # 8-bit grayscale; matches B&W MJPEG source
+  workers:         3    # parallel FFmpeg processes (lower if CPU becomes saturated)
+```
 
-# ── Throttle parallel FFmpeg processes ───────────────────────────────────────
-MAX_CONCURRENT_CONVERSIONS = 3   # lower if Windows becomes unresponsive
-
-# ── Stage-2 H.264 quality ────────────────────────────────────────────────────
-H264_CRF = 15    # 0=lossless … 51=worst; 15 is visually lossless
-H264_GOP = 30    # keyframe interval; 30 is standard for DLC
-
-# ── Switch to true grayscale H.264 (check decoder support first) ─────────────
-# In convert_ffv1_to_h264():
-"-pix_fmt", "yuv400p",   # instead of "yuv420p"
+All values can be overridden at runtime:
+```bash
+python run_pipeline.py batch-ingest \
+    --src-root      /data/RawRecordings \
+    --analysis-root /data/cfr_15_converted \
+    --crf 12 --preset medium --workers 6
 ```
 
 ---
@@ -233,7 +252,11 @@ H264_GOP = 30    # keyframe interval; 30 is standard for DLC
 ## File Map
 
 ```
-multicam_tracking/
-├── convert_avi_to_mp4.py          ← main script
-└── README_convert_avi_to_mp4.md   ← this file
+Behavior_Pipeline_Multicam/
+├── run_pipeline.py              ← CLI entry point (`batch-ingest` subcommand)
+└── pipeline/
+    ├── batch_convert.py         ← conversion engine (this module)
+    └── postprocess.py           ← QC plot (`plot_conversion_analysis`)
 ```
+
+

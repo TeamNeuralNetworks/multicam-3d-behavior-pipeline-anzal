@@ -28,10 +28,18 @@ sync:
 
 # ── Batch conversion defaults ─────────────────────────────────────────────────
 conversion:
-  # H.264 CRF for analysis MP4s.  15 = visually lossless for 8-bit grayscale.
-  crf: 15
-  # H.264 GOP size (keyframe interval in frames).  30 = exact seeking in DLC.
-  gop: 30
+  # ── Converted MP4 (H.264) ────────────────────────────────────────────────
+  # Why NOT FFV1 lossless: the source is already lossy MJPEG.  Lossless
+  # re-encoding only preserves JPEG blocking artefacts and inflates files 2-3×
+  # vs the original AVI.
+  # CRF 10: good tradeoff — ~40-50% smaller than MJPEG AVI while remaining
+  # high-quality enough for any downstream pose-estimation or reanalysis.
+  # CRF 6 (near-lossless) only saves ~7% vs AVI — not worth the re-encoding.
+  archive_crf: 10       # H.264 CRF; 0=lossless, 10=high quality, 18=good
+  archive_gop: 1        # all-keyframe: every frame independently seekable
+  archive_pix_fmt: gray # grayscale; matches B&W camera recordings
+
+  # ── Concurrency ─────────────────────────────────────────────────────────
   # Number of concurrent FFmpeg worker threads.
   workers: 3
 

@@ -528,3 +528,147 @@ def process_trial_overlays(
         len(output_paths), len(mp4_files),
     )
     return output_paths
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  CONVERSION QUALITY CONTROL PLOT
+# ─────────────────────────────────────────────────────────────────────────────
+
+def plot_conversion_analysis(ledger_path: Path, output_png: Path) -> Path:
+    """Generate a two-panel Before & After slope chart from the batch-ingest ledger CSV.
+
+    Reads *ledger_path* (the ``conversion_ledger.csv`` written by
+    :func:`~pipeline.batch_convert.run_batch_ingestion`) and produces a
+    ``1 × 2`` categorical slope-chart figure:
+
+    * **Panel 1 — File Size Reduction:**
+      One slope line per file, running from the AVI size (left anchor) to the
+      MP4 size (right anchor).  Downward slopes indicate compression savings.
+
+    * **Panel 2 — SSIM Degradation:**
+      One slope line per file, running from ``1.0`` (left anchor — the AVI is
+      the ground-truth reference) to the measured SSIM value (right anchor).
+      A red dashed line at ``0.98`` marks the quality target.
+
+    Both panels colour-code lines by ``Camera_Name``.  The legend shows exactly
+    one entry per camera.
+
+    Parameters
+    ----------
+    ledger_path:
+        Absolute path to the ``conversion_ledger.csv`` produced by the
+        batch-ingest step.  Must exist.
+    output_png:
+        Destination path for the saved PNG figure.  The parent directory is
+        created automatically if it does not exist.  The ``.png`` extension is
+        enforced regardless of the supplied suffix.
+
+    Returns
+    -------
+    Path
+        Resolved absolute path to the written PNG file.
+
+    Raises
+    ------
+    FileNotFoundError
+        If *ledger_path* does not exist.
+    ValueError
+        If the ledger contains no rows with valid numeric data after filtering
+        out ``ERROR`` entries.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import pandas as pd
+
+    ledger_path = Path(ledger_path).resolve()
+    output_png  = Path(output_png).resolve()
+
+    if not ledger_path.exists():
+        raise FileNotFoundError(f"Ledger not found: {ledger_path}")
+
+    output_png.parent.mkdir(parents=True, exist_ok=True)
+    if output_png.suffix.lower() != ".png":
+        output_png = output_png.with_suffix(".png")
+
+    df = pd.read_csv(ledger_path)
+
+    # Drop rows that contain ERROR strings in the columns we need
+    for col in ("AVI_Size_MB", "MP4_Size_MB", "SSIM"):
+        if col in df.columns:
+            df = df[df[col].astype(str) != "ERROR"]
+
+    for col in ("AVI_Size_MB", "MP4_Size_MB", "SSIM"):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df = df.dropna(subset=["AVI_Size_MB", "MP4_Size_MB", "SSIM"])
+
+    if df.empty:
+        raise ValueError(
+            f"No valid rows remain in '{ledger_path.name}' after filtering ERROR entries."
+        )
+
+    df = df.reset_index(drop=True)
+
+    # ── Camera-name palette ───────────────────────────────────────────────────
+    _PALETTE = ["#4878CF", "#D65F5F", "#6ACC65", "#B47CC7", "#C4AD66", "#77BEDB"]
+    cameras   = df["Camera_Name"].unique().tolist() if "Camera_Name" in df.columns else ["all"]
+    cam_color = {cam: _PALETTE[i % len(_PALETTE)] for i, cam in enumerate(cameras)}
+
+    # ── Figure layout ─────────────────────────────────────────────────────────
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5))
+
+    # ── Panel 1: File Size Reduction slope chart ──────────────────────────────
+    _legend_done_1: set = set()
+    for _, row in df.iterrows():
+        cam   = row["Camera_Name"] if "Camera_Name" in df.columns else "all"
+        color = cam_color[cam]
+        label = cam if cam not in _legend_done_1 else "_nolegend_"
+        _legend_done_1.add(cam)
+        ax1.plot(
+            ["AVI", "MP4"],
+            [row["AVI_Size_MB"], row["MP4_Size_MB"]],
+            marker="o", color=color, alpha=0.6, linewidth=1.5,
+            markersize=5, label=label,
+        )
+
+    ax1.set_ylabel("Size (MB)", fontsize=11)
+    ax1.set_title("File Size Reduction", fontsize=12, fontweight="bold")
+    ax1.legend(fontsize=8, framealpha=0.7)
+    ax1.grid(True, axis="y", linewidth=0.4, alpha=0.4)
+
+    # ── Panel 2: SSIM Degradation slope chart ────────────────────────────────
+    _legend_done_2: set = set()
+    for _, row in df.iterrows():
+        cam   = row["Camera_Name"] if "Camera_Name" in df.columns else "all"
+        color = cam_color[cam]
+        label = cam if cam not in _legend_done_2 else "_nolegend_"
+        _legend_done_2.add(cam)
+        ax2.plot(
+            ["AVI", "MP4"],
+            [1.0, row["SSIM"]],
+            marker="o", color=color, alpha=0.6, linewidth=1.5,
+            markersize=5, label=label,
+        )
+
+    ax2.axhline(y=0.98, color="red", linestyle="--", linewidth=1.2, label="Target ≥ 0.98")
+    ax2.set_ylim(0.95, 1.005)
+    ax2.set_ylabel("SSIM Score", fontsize=11)
+    ax2.set_title("SSIM Degradation", fontsize=12, fontweight="bold")
+    ax2.legend(fontsize=8, framealpha=0.7)
+    ax2.grid(True, axis="y", linewidth=0.4, alpha=0.4)
+
+    # ── Shared title + export ─────────────────────────────────────────────────
+    n_below = int((df["SSIM"] < 0.98).sum())
+    fig.suptitle(
+        f"Conversion Quality Control  |  {len(df)} files  |  "
+        f"{len(cameras)} camera(s)  |  {n_below} file(s) below SSIM target",
+        fontsize=12, fontweight="bold",
+    )
+    plt.tight_layout(rect=[0, 0, 1, 0.94])
+    fig.savefig(str(output_png), dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+    logger.info("QC plot saved: %s  (%d files)", output_png, len(df))
+    return output_png

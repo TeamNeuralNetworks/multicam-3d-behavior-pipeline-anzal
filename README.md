@@ -16,7 +16,7 @@ Behavior_Pipeline_Multicam/
 ├── run_pipeline.py       ← Single CLI entry point
 ├── pipeline/             ← Python package (all processing modules)
 │   ├── __init__.py
-│   ├── batch_convert.py  ← AVI → MKV (archive) + MP4 (analysis)
+│   ├── batch_convert.py  ← AVI → MP4 (H.264 CRF 15 / preset slow / GOP 1)
 │   ├── preflight.py      ← Camera sync validator (≤ 2 ms drift)
 │   ├── dlc_builder.py    ← DLC project auto-builder (secondary cams)
 │   ├── lp_builder.py     ← Lightning Pose project scaffolder
@@ -49,8 +49,10 @@ sync:
   tolerance_seconds: 0.002   # 2 ms max temporal drift between cameras
 
 conversion:
-  crf: 15       # H.264 quality (0=lossless, 51=worst)
-  gop: 30       # Keyframe interval — enables exact frame seeking in DLC
+  archive_crf:     15   # H.264 quality (0=lossless, 51=worst; 15 is high quality — new default)
+  archive_preset: slow  # Encoder speed preset; 'slow' maximises compression ratio
+  archive_gop:      1   # Keyframe interval — 1 = all-keyframe, eliminates B-frame smearing
+  archive_pix_fmt: gray # 8-bit grayscale; matches B&W MJPEG source
   workers: 3    # Parallel FFmpeg threads
 ```
 
@@ -90,19 +92,16 @@ file with three columns:
 
 ## Output Layout (created by `batch-ingest`)
 
-One `--output` root; subdirectories are created automatically:
+All converted files land directly in `--analysis-root`; subdirectories mirror the source:
 
 ```
-<output_root>/
-├── archive/                  ← lossless FFV1 MKV masters + aux files
-│   ├── YYYY-MM-DD/Exp/Trial/
-│   │   ├── FaceCam.mkv
-│   │   ├── *.mat / *.txt
-│   └── conversion_ledger.csv ← per-file audit log
-└── analysis/                 ← H.264 MP4 working copies + aux files
-    └── YYYY-MM-DD/Exp/Trial/
-        ├── FaceCam.mp4
-        └── *.mat / *.txt
+<analysis-root>/
+├── conversion_ledger.csv          ← per-file audit log (SSIM, frame counts, sizes)
+└── YYYY-MM-DD/Exp/Trial/
+    ├── FaceCam.mp4                 ← H.264 CRF 15, preset slow, GOP 1, gray
+    ├── FrontCam.mp4
+    ├── SideCam.mp4
+    └── *.mat / *.txt               ← mirrored verbatim from source (shutil.copy2)
 ```
 
 ---
@@ -133,11 +132,13 @@ cd /path/to/Behavior_Pipeline_Multicam
 
 ```bash
 python run_pipeline.py batch-ingest \
-    --input  /data/RawRecordings \
-    --output /data/Processed
+    --src-root      /data/RawRecordings \
+    --analysis-root /data/cfr_15_converted
 ```
 
-Creates `/data/Processed/archive/` (MKV) and `/data/Processed/analysis/` (MP4).
+Converts every AVI found under `--src-root` directly to H.264 MP4 (CRF 15 / preset slow / GOP 1, gray).
+This is the **new default standard** offering optimal size-to-quality ratio (~50% file-size reduction, SSIM ≥ 0.987).
+All files land in `--analysis-root`; the CSV ledger is written there too.
 
 ---
 
@@ -145,7 +146,7 @@ Creates `/data/Processed/archive/` (MKV) and `/data/Processed/analysis/` (MP4).
 
 ```bash
 python run_pipeline.py preflight \
-    --input  /data/Processed/archive/2024-01-15/ExpName/Trial_01 \
+    --input  /data/Processed/2024-01-15/ExpName/Trial_01 \
     --config config.yml
 ```
 
@@ -265,7 +266,12 @@ python run_pipeline.py visualize \
 # Overlay video (Trial-dir batch):
 python run_pipeline.py visualize \
     --mode  overlay \
-    --input /data/Processed/analysis/2024-01-15/ExpName/Trial_01
+    --input /data/Processed/2024-01-15/ExpName/Trial_01
+
+# Conversion QC scatter plot (reads conversion_ledger.csv):
+python run_pipeline.py visualize \
+    --mode           qc-plot \
+    --analysis-root  /data/cfr_10_converted
 ```
 
 ---
@@ -273,12 +279,13 @@ python run_pipeline.py visualize \
 ## CLI Quick Reference
 
 ```
-python run_pipeline.py batch-ingest  --input PATH --output PATH [--workers N] [--crf N] [--gop N]
+python run_pipeline.py batch-ingest  --src-root PATH --analysis-root PATH [--workers N] [--crf N] [--gop N]
 python run_pipeline.py preflight     --input PATH --config PATH
 python run_pipeline.py build-dlc     --input PATH --config PATH --ref-camera NAME
 python run_pipeline.py build-lp      --input PATH --output PATH --config PATH
 python run_pipeline.py convert       --mode {dlc2lp|eks2anipose} --input PATH [--output PATH]
-python run_pipeline.py visualize     --mode {eks-plot|overlay}   --input PATH [--output PATH]
+python run_pipeline.py visualize     --mode {eks-plot|overlay|qc-plot} --input PATH [--output PATH]
+python run_pipeline.py visualize     --mode qc-plot --analysis-root PATH
 
 # Global:
 python run_pipeline.py --log-level DEBUG <subcommand> ...

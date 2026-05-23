@@ -7,7 +7,7 @@ Master CLI for the multicam 3D animal-behavior tracking pipeline.
 Usage
 -----
   python run_pipeline.py <subcommand> --help
-  python run_pipeline.py batch-ingest  --input /raw/data  --output /processed
+  python run_pipeline.py batch-ingest  --src-root /raw/data  --analysis-root /processed
   python run_pipeline.py preflight     --input /processed/2024-01-15/Exp/Trial --config config.yml
   python run_pipeline.py build-dlc     --input /processed/analysis --config config.yml --ref-camera SideCam
   python run_pipeline.py build-lp      --input /processed/analysis/2024-01-15/Exp --output /lp_project --config config.yml
@@ -22,7 +22,7 @@ Path safety
 
 Subcommands
 -----------
-  batch-ingest   Convert raw AVIs → archive/  (FFV1 MKV) + analysis/ (H.264 MP4)
+  batch-ingest   Convert raw AVIs -> converted/ (H.264 MP4)
   preflight      Verify camera synchronisation (system_time TSV drift ≤ 2 ms)
   build-dlc      Auto-scaffold DLC projects for secondary cameras
   build-lp       Scaffold a Lightning Pose project directory
@@ -39,6 +39,11 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import List, Optional
+
+try:
+    import yaml as _yaml
+except ImportError:
+    _yaml = None  # type: ignore[assignment]
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Ensure the repo root is on sys.path so `pipeline` is importable regardless
@@ -65,6 +70,27 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 logger = logging.getLogger("run_pipeline")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Config loader
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _load_config(config_path: Optional[str] = None) -> dict:
+    """
+    Load and return the YAML config.  Falls back to config.yml next to this
+    script when *config_path* is not given.  Returns an empty dict on any
+    error so callers can always use .get() safely.
+    """
+    if _yaml is None:
+        logger.warning("PyYAML not installed; using built-in defaults for all conversion params.")
+        return {}
+    path = Path(config_path).resolve() if config_path else _REPO_ROOT / "config.yml"
+    if not path.exists():
+        logger.warning("Config not found at %s; using built-in defaults.", path)
+        return {}
+    with path.open(encoding="utf-8") as fh:
+        return _yaml.safe_load(fh) or {}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -95,20 +121,27 @@ def run_in_env(
 
 def _handle_batch_ingest(args: argparse.Namespace) -> None:
     """
-    batch-ingest: raw AVIs → <output>/archive/ (MKV) + <output>/analysis/ (MP4)
+    batch-ingest: raw AVIs -> <analysis-root>/ (H.264 MP4)
 
-    The user supplies ONE input root and ONE output root.  The pipeline
-    automatically creates the archive/ and analysis/ subtrees inside --output.
+    All encoding parameters are read from config.yml first; individual CLI
+    flags override the config value when explicitly supplied.
     """
-    src   = Path(args.input).resolve()
-    out   = Path(args.output).resolve()
+    src           = Path(args.src_root).resolve()
+    analysis_root = Path(args.analysis_root).resolve()
+
+    conv = _load_config(args.config).get("conversion", {})
+
+    def _pick(cli_val, key: str, default):
+        """CLI value wins if given (not None), else config, else hard default."""
+        return cli_val if cli_val is not None else conv.get(key, default)
+
     _bc.run_batch_ingestion(
         source_root   = src,
-        archive_root  = out / "archive",
-        analysis_root = out / "analysis",
-        max_workers   = args.workers,
-        crf           = args.crf,
-        gop           = args.gop,
+        analysis_root = analysis_root,
+        max_workers   = _pick(args.workers, "workers", 3),
+        crf           = _pick(args.crf,     "archive_crf", 15),
+        gop           = _pick(args.gop,     "archive_gop", 1),
+        preset        = _pick(getattr(args, "preset", None), "preset", "slow"),
     )
 
 
@@ -252,6 +285,19 @@ def _handle_visualize(args: argparse.Namespace) -> None:
             )
             logger.info("Done. Annotated video saved to: %s", out)
 
+    elif args.mode == "qc-plot":
+        analysis_root = Path(args.analysis_root).resolve() if args.analysis_root else None
+        if analysis_root is None:
+            logger.error("--analysis-root is required for 'qc-plot' mode.")
+            sys.exit(1)
+        ledger  = analysis_root / "conversion_ledger.csv"
+        out_png = analysis_root / "quality_analysis_plot.png"
+        out = _post.plot_conversion_analysis(
+            ledger_path = ledger,
+            output_png  = out_png,
+        )
+        logger.info("Done. QC plot saved to: %s", out)
+
     else:
         logger.error("Unknown visualize mode: '%s'", args.mode)
         sys.exit(1)
@@ -286,28 +332,33 @@ def build_parser() -> argparse.ArgumentParser:
     # ── 1. batch-ingest ───────────────────────────────────────────────────────
     p = sub.add_parser(
         "batch-ingest",
-        help="Convert raw AVIs → archive/ (FFV1 MKV) + analysis/ (H.264 MP4).",
+        help="Convert raw AVIs -> analysis-root/ (H.264 MP4).",
         description=(
-            "Walks  --input / YYYY-MM-DD / Experiment / Trial / *.avi\n"
-            "and converts every .avi through two FFmpeg stages:\n"
-            "  Stage 1: AVI  →  MKV (FFV1 lossless)  →  <output>/archive/\n"
-            "  Stage 2: MKV  →  MP4 (H.264)           →  <output>/analysis/\n\n"
-            "Auxiliary .txt / .mat files are mirrored into both trees.\n"
-            "A crash-safe ledger is written to <output>/archive/conversion_ledger.csv.\n"
+            "Walks  --src-root / YYYY-MM-DD / Experiment / Trial / *.avi\n"
+            "and converts every .avi directly to H.264 MP4 (CRF 10, GOP 1).\n\n"
+            "All encoding defaults are read from config.yml.  CLI flags override\n"
+            "the config value when explicitly supplied.\n\n"
+            "Auxiliary .txt / .mat files are mirrored into the converted tree.\n"
+            "A crash-safe ledger is written to <analysis-root>/conversion_ledger.csv.\n"
             "Date folders not matching YYYY-MM-DD are skipped with a warning."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("--input",  required=True, metavar="PATH",
+    p.add_argument("--src-root",      required=True,  dest="src_root",      metavar="PATH",
                    help="Root directory of raw .avi recordings (YYYY-MM-DD/Exp/Trial).")
-    p.add_argument("--output", required=True, metavar="PATH",
-                   help="Output root.  archive/ and analysis/ are created here automatically.")
-    p.add_argument("--workers", type=int, default=3, metavar="N",
-                   help="Concurrent FFmpeg workers (default: 3).")
-    p.add_argument("--crf", type=int, default=15, metavar="N",
-                   help="H.264 CRF for analysis MP4 (default: 15, visually lossless).")
-    p.add_argument("--gop", type=int, default=30, metavar="N",
-                   help="H.264 GOP / keyframe interval in frames (default: 30).")
+    p.add_argument("--analysis-root", required=True,  dest="analysis_root", metavar="PATH",
+                   help="Output root for all converted MP4s and the conversion ledger.")
+    p.add_argument("--config", default=None, metavar="PATH",
+                   help="Path to config.yml (default: config.yml next to this script).")
+    p.add_argument("--workers", type=int,  default=None, metavar="N",
+                   help="Concurrent FFmpeg workers (default: config.yml -> 3).")
+    p.add_argument("--crf",     type=int,  default=15,   metavar="N",
+                   help="H.264 CRF (default: 15).")
+    p.add_argument("--gop",     type=int,  default=None, metavar="N",
+                   help="H.264 GOP (default: config.yml -> 1, all-keyframe).")
+    p.add_argument("--preset",  type=str,  default="slow",
+                   choices=["ultrafast", "fast", "medium", "slow", "veryslow"],
+                   help="H.264 encoder preset (default: slow).")
     p.set_defaults(func=_handle_batch_ingest)
 
     # ── 2. preflight ──────────────────────────────────────────────────────────
@@ -451,7 +502,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("--mode", required=True, choices=["eks-plot", "overlay"],
+    p.add_argument("--mode", required=True, choices=["eks-plot", "overlay", "qc-plot"],
                    help="Visualization mode.")
     p.add_argument("--input", "-i", metavar="PATH",
                    help="EKS CSV (eks-plot) or video / Trial directory (overlay).")
@@ -473,6 +524,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="[overlay] Dot radius in pixels (default: 5).")
     p.add_argument("--no-labels", action="store_true",
                    help="[overlay] Suppress body-part name labels.")
+    p.add_argument("--analysis-root", metavar="PATH", default=None,
+                   help="[qc-plot] Root directory containing conversion_ledger.csv. "
+                        "The plot is saved as quality_analysis_plot.png in the same directory.")
     p.set_defaults(func=_handle_visualize)
 
     return parser
