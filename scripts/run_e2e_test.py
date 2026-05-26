@@ -404,8 +404,12 @@ def step_train() -> None:
         sys.exit(1)
 
     for cfg in lp_projects:
-        logger.info("Training LP model from %s …", cfg)
-        code = _run(["litpose", "train", str(cfg)])
+        # Derive cam name from project dir (LP_SideCam → SideCam)
+        cam = cfg.parent.name.replace("LP_", "")
+        output_dir = cfg.parent / "outputs"
+        output_dir.mkdir(exist_ok=True)
+        logger.info("Training LP model for %s → %s …", cam, output_dir)
+        code = _run(["litpose", "train", str(cfg), "--output_dir", str(output_dir)])
         if code != 0:
             logger.error("Training failed for %s (exit %d).", cfg, code)
             sys.exit(code)
@@ -440,23 +444,23 @@ def step_predict() -> None:
 
     any_model = False
     for lp_dir in lp_projects:
-        # litpose saves checkpoints under lp_dir/test/ (model_name sub-dir)
-        ckpt_dirs = sorted(lp_dir.glob("test/"))
-        if not ckpt_dirs:
-            logger.warning("No trained model found in %s — skipping.", lp_dir)
+        cam = lp_dir.name.replace("LP_", "")
+        # litpose saves the model directly to outputs/ (set by --output_dir in step_train)
+        model_dir = lp_dir / "outputs"
+        if not model_dir.exists() or not any(model_dir.rglob("*.ckpt")):
+            logger.warning("No trained checkpoint found in %s — skipping.", model_dir)
             continue
 
         video_dir = lp_dir / "videos"
-        if not any(video_dir.glob("*.mp4")):
+        videos = sorted(video_dir.glob("*.mp4"))
+        if not videos:
             logger.warning("No videos in %s — skipping inference.", video_dir)
             continue
 
         any_model = True
-        model_dir = ckpt_dirs[0]
-        logger.info("Running inference: model=%s  videos=%s", model_dir, video_dir)
-        code = _run(
-            ["litpose", "predict", str(model_dir), "--videos", str(video_dir)]
-        )
+        logger.info("Running inference: model=%s  video=%s", model_dir, videos[0])
+        # litpose predict <model_dir> <video_path> [<video_path> ...]
+        code = _run(["litpose", "predict", str(model_dir)] + [str(v) for v in videos])
         if code != 0:
             logger.error("Inference failed for %s (exit %d).", model_dir, code)
 

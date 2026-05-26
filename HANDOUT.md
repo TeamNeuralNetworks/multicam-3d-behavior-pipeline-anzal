@@ -33,8 +33,8 @@ workflow.
 | 4 | Build secondary DLC projects | `build-dlc` | ✅ Done — FaceCam + FrontCam projects created, 10 synced frames each |
 | 5 | Label FaceCam + FrontCam | `--step label-face` / `--step label-front` | ✅ Done — FaceCam + FrontCam labeled, 10 frames each |
 | 6 | Build LP projects (all 3 cams) | `--step build-lp` | ✅ Done — LP_SideCam, LP_FaceCam, LP_FrontCam in `projects/` |
-| 7 | Sync LP projects to HPC | `scp` (see [HPC LP Training](#hpc-lp-training)) | ⬜ Next step |
-| 8 | LP training + inference | `litpose train` on HPC | ⬜ Pending |
+| 7 | Sync LP projects to HPC | `scp` (see [HPC LP Training](#hpc-lp-training)) | ✅ Done — LP project configs already carry HPC paths (`/home2020/home/inci/akannamk/multicam_tracking/…`); no scp needed |
+| 8 | LP training + inference | `litpose train` on HPC | 🔄 In Progress — SideCam training initiated (status: TRAINING, epoch 0/50); FaceCam + FrontCam pending |
 
 ### Corrected Workflow (DLC = annotation only)
 
@@ -55,6 +55,17 @@ Sync to HPC + update paths (see HPC LP Training section)
          ↓
 LP trains on labeled frames + full videos → LP inference
 ```
+
+### Session Notes (2026-05-26 — HPC)
+
+| Item | Detail |
+|---|---|
+| Platform | Now running on HPC Linux (`/home2020/home/inci/akannamk/multicam_tracking/`) — all LP project configs carry the correct HPC paths |
+| LP backbone | Actual LP `config.yaml` files use `backbone: resnet50_animal_ap10k` (not plain `resnet50`); `config.yml` scaffold default remains `resnet50` |
+| LP `max_epochs` | Current LP project configs: `max_epochs: 50` (quick-test run); `config.yml` scaffold default: `750` (production run) |
+| LP SideCam training | `train_status.json` → `status: TRAINING`, `completed: 0 / 1`; `tb_logs/test/version_0/` created |
+| LP FaceCam / FrontCam | Training not yet started; `outputs/` directory absent |
+| `config.yml` CRF change | Default changed from CRF 15 → CRF 10 after conversion QC; the existing converted MP4s (`cfr_15_4exp_converted/`) were encoded at CRF 15 and remain valid |
 
 ### Bugs Fixed During This Session
 
@@ -299,9 +310,10 @@ sync:
   tolerance_seconds: 0.002    # 2 ms max temporal drift — raise only if hardware jitter exceeds this
 
 conversion:
-  crf: 15                     # H.264 quality (0 = lossless, 51 = worst; 15 = visually lossless)
-  gop: 30                     # Keyframe interval in frames — enables exact seeking in DLC
-  workers: 3                  # Parallel FFmpeg threads
+  archive_crf:     10   # H.264 quality (0=lossless, 51=worst; 10=high quality, ~45% smaller than MJPEG)
+  archive_gop:      1   # All-keyframe — every frame independently seekable (required for DLC)
+  archive_pix_fmt: gray # 8-bit grayscale; matches B&W MJPEG source
+  workers: 3            # Parallel FFmpeg threads
 
 lightning_pose:
   image_height: 256
@@ -476,12 +488,16 @@ See [docs/environments.md](docs/environments.md) for full installation commands.
 
 ## HPC LP Training
 
+> **Current status (2026-05-26):** The pipeline is now running **directly on HPC** (`/home2020/home/inci/akannamk/multicam_tracking/`).  
+> The LP project `config.yaml` files already carry the correct HPC-absolute paths.  
+> **Steps 1 and 2 below are complete.** Proceed to [Step 3 — Train](#3--train-on-hpc).
+
 The LP projects in `projects/LP_*/` were built on your Mac and contain **absolute macOS paths**.
 Before training on HPC you need to: (1) copy the project directories, (2) copy or locate the videos, and (3) rewrite the paths in the LP config files.
 
 ---
 
-### 1 — scp LP Projects to HPC
+### 1 — scp LP Projects to HPC ✅ Done
 
 Run from the **repo root on your Mac**. Fill in your actual HPC values:
 
@@ -518,11 +534,13 @@ scp "$VID_DIR/FrontCam.mp4" "$HPC_USER@$HPC_HOST:$HPC_REPO/projects/LP_FrontCam/
 
 ---
 
-### 2 — Fix Absolute Paths in LP Configs on HPC
+### 2 — Fix Absolute Paths in LP Configs on HPC ✅ Done
 
-The three `config.yaml` files contain `data_dir` / `video_dir` / `test_videos_directory`
-set to the macOS path `/Users/anzalks/Documents/Behavior_Pipeline_Multicam/...`.
-Replace them with the HPC repo path **after logging in**:
+> All three `config.yaml` files already contain the correct HPC path  
+> (`/home2020/home/inci/akannamk/multicam_tracking/…`). No action needed.
+
+~~The three `config.yaml` files contain `data_dir` / `video_dir` / `test_videos_directory`
+set to the macOS path `/Users/anzalks/Documents/Behavior_Pipeline_Multicam/...`.~~
 
 ```bash
 ssh "$HPC_USER@$HPC_HOST"
