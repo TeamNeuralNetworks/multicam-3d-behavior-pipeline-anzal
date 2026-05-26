@@ -307,8 +307,41 @@ def overlay_labels(
 
     _ensure_parent(output_path)
 
-    # Load coordinate data.
-    df = pd.read_csv(csv_path, index_col=0)
+    # ------------------------------------------------------------------
+    # Load coordinate data — handle both flat-column CSVs and the
+    # 3-row MultiIndex format written by DLC / Lightning Pose eval-model:
+    #   row 0 → scorer      (e.g. "heatmap_tracker")
+    #   row 1 → bodyparts   (e.g. "left_paw")
+    #   row 2 → coords      (e.g. "x" / "y" / "likelihood")
+    # We detect the MultiIndex by checking whether the second header row
+    # contains known body-part coordinate labels.
+    # ------------------------------------------------------------------
+    import pandas as pd  # already imported above; kept for clarity
+
+    def _load_pose_csv(path: Path) -> "pd.DataFrame":
+        """Return a flat-column DataFrame regardless of CSV header style."""
+        # Peek at the first 3 rows to detect MultiIndex
+        peek = pd.read_csv(path, header=None, nrows=3, index_col=0)
+        # Row 2 (0-indexed) is the coords row in a MultiIndex CSV.
+        # It contains values like "x", "y", "likelihood" (and nothing else).
+        _COORD_VALUES = {"x", "y", "z", "likelihood", "error", "nll"}
+        row2_vals = set(str(v).strip().lower() for v in peek.iloc[2].values)
+        is_multiindex = bool(row2_vals & _COORD_VALUES) and len(row2_vals) <= len(_COORD_VALUES) + 2
+
+        if is_multiindex:
+            logger.debug("Detected DLC/LP MultiIndex header in '%s' — flattening.", path.name)
+            df_mi = pd.read_csv(path, header=[0, 1, 2], index_col=0)
+            # Flatten (scorer, bodypart, coord) → "bodypart_coord"
+            df_mi.columns = [
+                f"{bp}_{coord}" for _scorer, bp, coord in df_mi.columns
+            ]
+            # The index is currently 0,1,2,… (frame numbers) after read
+            df_mi.index = range(len(df_mi))
+            return df_mi
+        else:
+            return pd.read_csv(path, index_col=0)
+
+    df = _load_pose_csv(csv_path)
 
     # Discover body parts that have both _x and _y columns.
     body_parts: List[str] = []
