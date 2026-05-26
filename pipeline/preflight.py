@@ -51,6 +51,7 @@ from typing import Dict, List
 
 import pandas as pd
 import yaml
+from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
@@ -139,11 +140,24 @@ def _find_tsv(trial_dir: Path, camera_name: str) -> Path:
     return expected
 
 
+_DT_FMT = "%d-%m-%Y;%H:%M:%S.%f"
+_EPOCH  = datetime(1970, 1, 1)
+
+
+def _dt_to_epoch(s: str) -> float:
+    """Convert 'DD-MM-YYYY;HH:MM:SS.SSSS' string to Unix epoch seconds."""
+    dt = datetime.strptime(s.strip(), _DT_FMT)
+    return (dt - _EPOCH).total_seconds()
+
+
 def _parse_tsv(tsv_path: Path) -> pd.DataFrame:
     """
     Parse a headerless 3-column TSV timestamp file into a DataFrame.
 
     Columns assigned: ``frame_index``, ``relative_time``, ``system_time``.
+    ``system_time`` is normalised to a float (Unix epoch seconds), whether
+    the source column contains a numeric epoch or a
+    'DD-MM-YYYY;HH:MM:SS.SSSS' datetime string.
 
     Raises
     ------
@@ -159,7 +173,6 @@ def _parse_tsv(tsv_path: Path) -> pd.DataFrame:
             dtype={
                 "frame_index":   int,
                 "relative_time": float,
-                "system_time":   float,
             },
             engine="python",
         )
@@ -170,6 +183,19 @@ def _parse_tsv(tsv_path: Path) -> pd.DataFrame:
 
     if df.empty:
         raise ValueError(f"Timestamp file is empty: {tsv_path}")
+
+    # Normalise system_time: try numeric first, fall back to datetime string
+    try:
+        df["system_time"] = df["system_time"].astype(float)
+    except (ValueError, TypeError):
+        try:
+            df["system_time"] = df["system_time"].apply(_dt_to_epoch)
+        except Exception as exc:
+            raise ValueError(
+                f"Failed to parse timestamp file '{tsv_path.name}': "
+                f"system_time column is neither a float nor a "
+                f"'DD-MM-YYYY;HH:MM:SS.SSSS' string. Error: {exc}"
+            ) from exc
 
     return df
 
