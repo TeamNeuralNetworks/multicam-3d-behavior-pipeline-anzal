@@ -216,7 +216,7 @@ def _handle_convert(args: argparse.Namespace) -> None:
         out = _fmt.dlc_to_lp_csv(
             input_csv       = Path(args.input).resolve(),
             output_csv      = Path(args.output).resolve(),
-            frame_dir_id    = args.frame_dir_id,
+            frame_dir_id    = getattr(args, "frame_dir_id", None),
             scorer_override = args.scorer_override,
         )
         logger.info("Done. Output: %s", out)
@@ -244,6 +244,20 @@ def _handle_convert(args: argparse.Namespace) -> None:
     else:
         logger.error("Unknown convert mode: '%s'", args.mode)
         sys.exit(1)
+
+
+def _handle_build_lp_from_dlc(args: argparse.Namespace) -> None:
+    """build-lp-from-dlc: scaffold one LP project directly from a DLC project."""
+    _lp.build_lp_from_dlc(
+        dlc_config    = Path(args.dlc_config).resolve(),
+        output_lp_dir = Path(args.output).resolve(),
+        video_dir     = Path(args.video_dir).resolve() if args.video_dir else None,
+        image_resize  = (args.height, args.width),
+        max_epochs    = args.max_epochs,
+        train_prob    = args.train_prob,
+        backbone      = args.backbone,
+        model_name    = args.model_name,
+    )
 
 
 def _handle_visualize(args: argparse.Namespace) -> None:
@@ -480,8 +494,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--output", "-o", metavar="PATH",
                    help="Output file path (single-file modes).")
     p.add_argument("--frame-dir-id", metavar="STR",
-                   default="videos_frames/session",
-                   help="[dlc2lp] Sub-directory ID for LP image_id paths.")
+                   default=None,
+                   help="[dlc2lp] Deprecated — has no effect (image paths come from the DLC CSV index).")
     p.add_argument("--scorer-override", metavar="STR", default=None,
                    help="[dlc2lp] Override DLC scorer name in output header.")
     p.add_argument("--scorer", metavar="STR", default="EKS",
@@ -528,6 +542,42 @@ def build_parser() -> argparse.ArgumentParser:
                    help="[qc-plot] Root directory containing conversion_ledger.csv. "
                         "The plot is saved as quality_analysis_plot.png in the same directory.")
     p.set_defaults(func=_handle_visualize)
+
+    # ── 8. build-lp-from-dlc ─────────────────────────────────────────────────
+    p = sub.add_parser(
+        "build-lp-from-dlc",
+        help="Scaffold a Lightning Pose project directly from a labeled DLC project.",
+        description=(
+            "Reads a DLC config.yaml, copies labeled frames, converts the DLC\n"
+            "CollectedData CSV to LP format (x+y only, no likelihood), and\n"
+            "generates a ready-to-train LP Hydra config.yaml.\n\n"
+            "Example:\n"
+            "  python run_pipeline.py build-lp-from-dlc \\\n"
+            "    --dlc-config projects/SideCam_DLC-anzalks-DATE/config.yaml \\\n"
+            "    --output     projects/LP_SideCam \\\n"
+            "    --video-dir  \"conversion comparison/cfr_15_4exp_converted/2026-05-08/experiment_1/09-35-24\"\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("--dlc-config", required=True, metavar="PATH",
+                   help="Path to the DLC project config.yaml.")
+    p.add_argument("--output", "-o", required=True, metavar="PATH",
+                   help="LP project root directory to create.")
+    p.add_argument("--video-dir", metavar="PATH", default=None,
+                   help="Directory containing MP4 videos for unlabeled-frame training.")
+    p.add_argument("--height", type=int, default=256,
+                   help="Resize height for LP training (default: 256).")
+    p.add_argument("--width",  type=int, default=256,
+                   help="Resize width for LP training (default: 256).")
+    p.add_argument("--max-epochs", type=int, default=300,
+                   help="LP training max epochs (default: 300; use 50 for smoke test).")
+    p.add_argument("--train-prob", type=float, default=0.8,
+                   help="Fraction of labeled frames for training (default: 0.8).")
+    p.add_argument("--backbone", default="resnet50_animal_ap10k",
+                   help="LP backbone (default: resnet50_animal_ap10k).")
+    p.add_argument("--model-name", default="test",
+                   help="LP model name used as output sub-dir (default: test).")
+    p.set_defaults(func=_handle_build_lp_from_dlc)
 
     return parser
 

@@ -50,7 +50,7 @@ from __future__ import annotations
 import logging
 import shutil
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import yaml
 
@@ -348,3 +348,314 @@ def auto_build_lp(
         "  before running: litpose train --config %s",
         lp_config.name, lp_config,
     )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  DLC-NATIVE LP BUILDER  (build_lp_from_dlc)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def build_lp_from_dlc(
+    dlc_config: Path,
+    output_lp_dir: Path,
+    video_dir: Optional[Path] = None,
+    image_resize: tuple[int, int] = (256, 256),
+    max_epochs: int = 300,
+    train_prob: float = 0.8,
+    backbone: str = "resnet50_animal_ap10k",
+    model_name: str = "test",
+) -> Path:
+    """Scaffold a ready-to-train Lightning Pose project from a single DLC project.
+
+    LP's ``BaseTrackingDataset`` reads labeled data with
+    ``pd.read_csv(..., header=[0,1,2], index_col=0)`` and calls
+    ``reshape(-1, 2)``, requiring **exactly x and y per keypoint** (no
+    likelihood column).  This function:
+
+    1. Reads the DLC ``config.yaml`` to extract bodyparts, scorer, and the
+       path to the labeled video.
+    2. Finds ``labeled-data/<cam>/CollectedData_<scorer>.csv`` and all
+       ``img*.png`` frames.
+    3. Creates *output_lp_dir* with::
+
+           output_lp_dir/
+           ├── config.yaml             ← LP Hydra config (matches config_default.yaml)
+           ├── CollectedData_<cam>.csv ← LP-format CSV (x+y only, no likelihood)
+           ├── labeled-data/<cam>/     ← frame PNGs copied from DLC project
+           └── videos/                 ← symlinks to MP4 videos
+
+    4. Converts the DLC CSV to LP format via :func:`format_utils.dlc_to_lp_csv`.
+    5. Generates a fully-valid LP Hydra ``config.yaml``.
+
+    Parameters
+    ----------
+    dlc_config:
+        Path to the DLC project ``config.yaml`` (e.g.
+        ``projects/SideCam_DLC-anzalks-DATE/config.yaml``).
+    output_lp_dir:
+        Root of the LP project to create.
+    video_dir:
+        Directory containing the MP4 for unlabeled-frame training.
+        If ``None``, LP's ``eval.predict_vids_after_training`` is set to
+        ``false`` and an empty ``videos/`` directory is created.
+    image_resize:
+        ``(height, width)`` to resize images during training.  Default
+        ``(256, 256)`` matches LP's built-in default.
+    max_epochs:
+        Maximum training epochs (default 300; use 50 for a quick smoke test).
+    train_prob:
+        Fraction of labeled frames used for training (rest → validation).
+    backbone:
+        LP backbone name.  Default ``resnet50_animal_ap10k`` (pretrained on
+        animal pose; works well for rodent experiments with few labeled frames).
+    model_name:
+        ``model.model_name`` field in the LP config (used as a subdirectory
+        inside the output dir during training).
+
+    Returns
+    -------
+    Path
+        Absolute path to the written LP ``config.yaml``.
+
+    Raises
+    ------
+    FileNotFoundError
+        If *dlc_config* does not exist, or no labeled frames are found.
+    ValueError
+        If the DLC project has no bodyparts defined.
+    """
+    from . import format_utils as _fmt
+
+    dlc_config    = Path(dlc_config).resolve()
+    output_lp_dir = Path(output_lp_dir).resolve()
+
+    if not dlc_config.exists():
+        raise FileNotFoundError(f"DLC config not found: {dlc_config}")
+
+    logger.info("=" * 72)
+    logger.info("  LP Builder (from DLC project)")
+    logger.info("  DLC config    : %s", dlc_config)
+    logger.info("  LP output dir : %s", output_lp_dir)
+    logger.info("=" * 72)
+
+    # ── Read DLC config ───────────────────────────────────────────────────────
+    with dlc_config.open("r", encoding="utf-8") as fh:
+        dlc_cfg = yaml.safe_load(fh)
+
+    bodyparts: List[str] = dlc_cfg.get("bodyparts", [])
+    if not bodyparts:
+        raise ValueError(
+            f"DLC config has no bodyparts defined: {dlc_config}\n"
+            "Edit the DLC config.yaml to set bodyparts before building LP."
+        )
+    scorer: str = dlc_cfg.get("scorer", "scorer")
+
+    # Camera name = project directory name stem up to the first hyphen-dash group
+    # DLC names projects: {name}-{scorer}-{date}
+    # We derive the cam name from the project name field in config.
+    project_name: str = dlc_cfg.get("project_path", dlc_config.parent.name)
+    # Use the DLC Task field (which we set to "{Cam}_DLC" or "{Cam}_dlc")
+    task: str = dlc_cfg.get("Task", "")
+    cam_name = task.replace("_DLC", "").replace("_dlc", "").replace("_DLC_dlc", "") or "cam"
+    logger.info("  Camera name   : %s", cam_name)
+    logger.info("  Bodyparts     : %s", bodyparts)
+    logger.info("  Scorer        : %s", scorer)
+
+    dlc_project_dir = dlc_config.parent
+
+    # ── Find labeled-data frames ──────────────────────────────────────────────
+    labeled_data_root = dlc_project_dir / "labeled-data"
+    frame_dirs = [
+        d for d in labeled_data_root.iterdir()
+        if d.is_dir() and any(d.glob("img*.png"))
+    ] if labeled_data_root.exists() else []
+
+    if not frame_dirs:
+        raise FileNotFoundError(
+            f"No extracted frames (img*.png) found under {labeled_data_root}.\n"
+            "Run deeplabcut.extract_frames() and label the project first."
+        )
+
+    frame_dir = frame_dirs[0]
+    frame_files = sorted(frame_dir.glob("img*.png"))
+    logger.info("  Frames found  : %d in '%s'", len(frame_files), frame_dir.name)
+
+    # ── Find DLC CollectedData CSV ────────────────────────────────────────────
+    csv_candidates = list(frame_dir.glob("CollectedData_*.csv")) + \
+                     list(labeled_data_root.glob("CollectedData_*.csv"))
+    if not csv_candidates:
+        raise FileNotFoundError(
+            f"No CollectedData_*.csv found under {labeled_data_root}.\n"
+            "Complete labeling in the DLC GUI and save before building LP."
+        )
+    dlc_csv = csv_candidates[0]
+    logger.info("  DLC CSV       : %s", dlc_csv)
+
+    # ── Scaffold LP output directory ──────────────────────────────────────────
+    lp_labeled_dir = output_lp_dir / "labeled-data" / cam_name
+    lp_video_dir   = output_lp_dir / "videos"
+    lp_labeled_dir.mkdir(parents=True, exist_ok=True)
+    lp_video_dir.mkdir(parents=True, exist_ok=True)
+
+    # ── Copy labeled frames into LP project ───────────────────────────────────
+    already = {f.name for f in lp_labeled_dir.glob("img*.png")}
+    copied = 0
+    for src in frame_files:
+        dst = lp_labeled_dir / src.name
+        if src.name not in already:
+            shutil.copy2(src, dst)
+            copied += 1
+    logger.info("  Frames copied : %d (already present: %d)", copied, len(already))
+
+    # ── Convert DLC CSV → LP CSV (x+y only, no likelihood) ───────────────────
+    lp_csv_name = f"CollectedData_{cam_name}.csv"
+    lp_csv_path = output_lp_dir / lp_csv_name
+    _fmt.dlc_to_lp_csv(
+        input_csv  = dlc_csv,
+        output_csv = lp_csv_path,
+    )
+    logger.info("  LP CSV        : %s", lp_csv_path)
+
+    # ── Symlink video(s) into LP project ──────────────────────────────────────
+    if video_dir is not None:
+        video_dir = Path(video_dir).resolve()
+        found_vids = sorted(video_dir.rglob(f"{cam_name}.mp4"))
+        if not found_vids:
+            # Fallback: any mp4 whose name contains cam_name
+            found_vids = [
+                p for p in video_dir.rglob("*.mp4")
+                if cam_name.lower() in p.stem.lower()
+            ]
+        for src_vid in found_vids:
+            link = lp_video_dir / src_vid.name
+            if not link.exists():
+                link.symlink_to(src_vid)
+                logger.info("  Video symlink : %s → %s", link.name, src_vid)
+
+    # ── Generate LP Hydra config.yaml ─────────────────────────────────────────
+    h, w = image_resize
+    val_prob  = round(1.0 - train_prob, 2)
+
+    # milestones scaled to max_epochs
+    m1 = max(1, int(max_epochs * 0.50))
+    m2 = max(1, int(max_epochs * 0.67))
+    m3 = max(1, int(max_epochs * 0.83))
+
+    lp_hydra_cfg: Dict[str, object] = {
+        "data": {
+            "image_resize_dims": {"height": h, "width": w},
+            "data_dir": str(output_lp_dir),
+            "video_dir": str(lp_video_dir),
+            "csv_file": lp_csv_name,
+            "num_keypoints": len(bodyparts),
+            "keypoint_names": bodyparts,
+            "mirrored_column_matches": None,
+            "columns_for_singleview_pca": None,
+        },
+        "training": {
+            "imgaug": "dlc",
+            "train_batch_size": 4,
+            "val_batch_size": 8,
+            "test_batch_size": 8,
+            "train_prob": train_prob,
+            "val_prob": val_prob,
+            "train_frames": 1,
+            "num_gpus": 1,
+            "unfreezing_epoch": 10,
+            "min_epochs": max(20, max_epochs // 6),
+            "max_epochs": max_epochs,
+            "log_every_n_steps": 5,
+            "check_val_every_n_epoch": 5,
+            "ckpt_every_n_epochs": None,
+            "early_stopping": False,
+            "early_stop_patience": 3,
+            "rng_seed_data_pt": 0,
+            "rng_seed_model_pt": 0,
+            "optimizer": "Adam",
+            "optimizer_params": {"learning_rate": 1e-3},
+            "lr_scheduler": "multisteplr",
+            "lr_scheduler_params": {
+                "multisteplr": {
+                    "milestones": [m1, m2, m3],
+                    "gamma": 0.5,
+                }
+            },
+            "uniform_heatmaps_for_nan_keypoints": True,
+        },
+        "model": {
+            "losses_to_use": [],
+            "backbone": backbone,
+            "model_type": "heatmap",
+            "heatmap_loss_type": "mse",
+            "model_name": model_name,
+            "checkpoint": None,
+        },
+        "dali": {
+            "base": {
+                "train": {"sequence_length": 32},
+                "predict": {"sequence_length": 96},
+            },
+            "context": {
+                "train": {"batch_size": 16},
+                "predict": {"sequence_length": 96},
+            },
+        },
+        "losses": {
+            "pca_multiview": {
+                "log_weight": 5.0,
+                "components_to_keep": 3,
+                "epsilon": None,
+            },
+            "pca_singleview": {
+                "log_weight": 5.0,
+                "components_to_keep": 0.99,
+                "epsilon": None,
+            },
+            "temporal": {
+                "log_weight": 5.0,
+                "epsilon": 20.0,
+                "prob_threshold": 0.05,
+            },
+        },
+        "eval": {
+            "predict_vids_after_training": video_dir is not None,
+            "test_videos_directory": str(lp_video_dir) if video_dir else str(lp_video_dir),
+            "save_vids_after_training": False,
+            "colormap": "cool",
+            "confidence_thresh_for_vid": 0.90,
+            "hydra_paths": [" "],
+        },
+        "callbacks": {
+            "anneal_weight": {
+                "attr_name": "total_unsupervised_importance",
+                "init_val": 0.0,
+                "increase_factor": 0.01,
+                "final_val": 1.0,
+                "freeze_until_epoch": 0,
+            }
+        },
+    }
+
+    lp_config_path = output_lp_dir / "config.yaml"
+    with lp_config_path.open("w", encoding="utf-8") as fh:
+        yaml.dump(lp_hydra_cfg, fh, default_flow_style=False, sort_keys=False, allow_unicode=True)
+
+    logger.info("=" * 72)
+    logger.info("  [BUILD-LP-FROM-DLC] Complete.")
+    logger.info("  LP project    : %s", output_lp_dir)
+    logger.info("  Frames        : %d  (%s)", len(frame_files), lp_labeled_dir)
+    logger.info("  CSV           : %s", lp_csv_path)
+    logger.info("  Config        : %s", lp_config_path)
+    logger.info("  Keypoints     : %d  %s", len(bodyparts), bodyparts)
+    logger.info("=" * 72)
+    logger.info(
+        "\n  Train with:\n"
+        "    conda activate lp\n"
+        "    litpose train %s\n"
+        "\n  Predict with:\n"
+        "    litpose predict <model_dir> --videos %s",
+        lp_config_path, lp_video_dir,
+    )
+
+    return lp_config_path
+
+

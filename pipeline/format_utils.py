@@ -100,83 +100,108 @@ def _read_dlc_csv(csv_path: Path) -> pd.DataFrame:
 def dlc_to_lp_csv(
     input_csv: str | Path,
     output_csv: str | Path,
-    frame_dir_id: str,
     scorer_override: Optional[str] = None,
+    frame_dir_id: Optional[str] = None,
 ) -> Path:
-    """Convert a DeepLabCut predictions CSV to Lightning Pose format.
+    """Convert a DeepLabCut ``CollectedData`` CSV to Lightning Pose format.
 
-    Lightning Pose expects:
-      - A single-level header row with body-part/coordinate column names in
-        the form ``<bodypart>_x``, ``<bodypart>_y``, ``<bodypart>_likelihood``.
-      - An ``image_id`` column (first column) containing per-frame image paths
-        relative to a dataset root, e.g. ``videos_frames/<clip_name>/img00001.png``.
+    Lightning Pose's ``BaseTrackingDataset`` reads labeled data with
+    ``pd.read_csv(..., header=[0,1,2], index_col=0)`` — the same 3-row
+    MultiIndex format DLC uses — then calls ``reshape(..., -1, 2)``, which
+    requires **exactly two values per keypoint (x and y)**.  Including the
+    likelihood column would produce an odd number of columns and crash LP.
 
-    The function reads the standard 3-header DLC CSV, reshapes the columns,
-    constructs the image-path strings from *frame_dir_id* and the frame
-    index, and writes the LP-compatible CSV.
+    This function:
+
+    1. Reads the DLC ``CollectedData_<scorer>.csv`` (3-row MultiIndex,
+       with x / y / likelihood columns).
+    2. Drops every column whose coord level is ``"likelihood"``.
+    3. Removes the NaN row that DLC inserts for the video filename.
+    4. Filters the index to rows whose path ends in ``.png`` / ``.jpg``,
+       keeping only actual labeled frames.
+    5. Optionally replaces the scorer name in MultiIndex level 0.
+    6. Writes the result as a valid LP CSV (3-row MultiIndex, x+y only).
+
+    The image paths in the index are kept verbatim (relative to the DLC
+    project root).  When LP's ``data_dir`` mirrors the same directory, the
+    paths resolve correctly without any remapping.
 
     Parameters
     ----------
     input_csv:
-        Path to the DeepLabCut output ``.csv`` file (3-row header).
+        Path to a DLC ``CollectedData_<scorer>.csv`` (3-row MultiIndex,
+        contains likelihood columns).
     output_csv:
-        Destination path for the Lightning Pose CSV.
-    frame_dir_id:
-        The sub-directory identifier used to build image paths, e.g.
-        ``"videos_frames/session01_cam0"``.  Frame filenames are synthesised
-        as ``img{frame_index:05d}.png``.
+        Destination path for the LP-compatible CSV.
     scorer_override:
-        If provided, replace the scorer level with this string.  Useful when
-        the DLC scorer name contains spaces or special characters that break
-        downstream tools.
+        If given, replace the scorer name in MultiIndex level 0.
+    frame_dir_id:
+        Deprecated — has no effect.  Kept for CLI backward-compatibility.
 
     Returns
     -------
     Path
-        Absolute path to the written Lightning Pose CSV.
+        Absolute path to the written LP CSV.
 
     Raises
     ------
     FileNotFoundError
         If *input_csv* does not exist.
+    DataIntegrityError
+        If the 3-row MultiIndex header cannot be parsed (e.g. Excel damage).
     ValueError
-        If the CSV does not match the expected DLC 3-level MultiIndex structure.
+        If no x/y columns remain after dropping likelihood.
     """
-    input_csv = Path(input_csv).resolve()
+    input_csv  = Path(input_csv).resolve()
     output_csv = Path(output_csv).resolve()
 
     if not input_csv.exists():
         raise FileNotFoundError(f"DLC CSV not found: {input_csv}")
+
+    if frame_dir_id is not None:
+        logger.warning(
+            "dlc_to_lp_csv: --frame-dir-id is deprecated and ignored; "
+            "image paths are read directly from the DLC CSV index."
+        )
 
     _ensure_parent(output_csv)
     logger.info("Converting DLC CSV → LP CSV:  %s → %s", input_csv.name, output_csv.name)
 
     df = _read_dlc_csv(input_csv)
 
-    # Optionally override scorer name at MultiIndex level 0.
+    # ── Optionally rename scorer ──────────────────────────────────────────────
     if scorer_override:
         df.columns = df.columns.set_levels([scorer_override], level=0)
 
-    # Flatten the MultiIndex into LP-style column names: <bodypart>_<coord>
-    # e.g. ('scorer', 'nose', 'x') → 'nose_x'
-    flat_cols: List[str] = [
-        f"{bp}_{coord}"
-        for (_, bp, coord) in df.columns
-    ]
+    # ── Drop likelihood columns ───────────────────────────────────────────────
+    # LP reshape(-1, 2) requires exactly 2 values (x, y) per keypoint.
+    keep = [coord.lower() != "likelihood" for (_, _, coord) in df.columns]
+    df   = df.loc[:, keep]
 
-    # Build the image_id column from the frame index.
-    n_frames = len(df)
-    image_ids: List[str] = [
-        f"{frame_dir_id}/img{i:05d}.png"
-        for i in range(n_frames)
-    ]
+    if df.empty or df.shape[1] == 0:
+        raise ValueError(
+            f"No x/y columns remain after dropping likelihood in {input_csv}. "
+            "Ensure the CSV is a standard DLC CollectedData file."
+        )
 
-    # Assemble the output DataFrame.
-    out_df = pd.DataFrame(df.values, columns=flat_cols)
-    out_df.insert(0, "image_id", image_ids)
+    # ── Drop the DLC video-name row (all-NaN) ─────────────────────────────────
+    df = df.dropna(how="all")
 
-    out_df.to_csv(output_csv, index=False)
-    logger.info("Written %d rows to %s", len(out_df), output_csv)
+    # ── Keep only actual image rows (.png / .jpg / .jpeg) ────────────────────
+    img_mask = df.index.astype(str).str.lower().str.endswith((".png", ".jpg", ".jpeg"))
+    df = df.loc[img_mask]
+
+    if len(df) == 0:
+        raise ValueError(
+            f"No labeled-frame rows found in {input_csv} after filtering. "
+            "Check that labeling was completed and the CSV was exported from DLC."
+        )
+
+    df.to_csv(output_csv)
+    logger.info(
+        "Written %d labeled frames, %d keypoints to %s",
+        len(df), df.shape[1] // 2, output_csv,
+    )
     return output_csv
 
 
