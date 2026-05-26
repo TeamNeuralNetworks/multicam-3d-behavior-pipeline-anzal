@@ -17,9 +17,13 @@ Each step is run separately (in the correct conda environment):
     conda activate DEEPLABCUT
     python scripts/run_e2e_test.py --step build-secondary
 
-  Step 4 — label FaceCam and FrontCam frames in the DLC GUI (interactive):
+  Step 4a — label FaceCam frames in the DLC GUI (interactive):
     conda activate DEEPLABCUT
-    python scripts/run_e2e_test.py --step label-secondary
+    python scripts/run_e2e_test.py --step label-face
+
+  Step 4b — label FrontCam frames in the DLC GUI (interactive):
+    conda activate DEEPLABCUT
+    python scripts/run_e2e_test.py --step label-front
 
   Step 5 — build LP projects from all three labeled DLC projects:
     conda activate DEEPLABCUT   # or any env with pyyaml + numpy
@@ -176,13 +180,12 @@ def step_setup() -> None:
     )
 
     logger.info(
-        "\n"
-        "═" * 72 + "\n"
+        "\n" + "═" * 72 + "\n"
         "  STEP 1 COMPLETE  —  Frames extracted for %s\n"
         "  Next: label these frames with the DLC GUI:\n\n"
         "    conda activate DEEPLABCUT\n"
         "    python scripts/run_e2e_test.py --step label-side\n"
-        "═" * 72,
+        + "═" * 72,
         REF_CAMERA,
     )
 
@@ -210,14 +213,18 @@ def step_label_side() -> None:
         REF_CAMERA, BODYPARTS,
     )
     deeplabcut.label_frames(str(config_path))
+    import napari; napari.run()
 
     logger.info(
-        "\n"
-        "═" * 72 + "\n"
+        "\n" + "═" * 72 + "\n"
         "  Labeling done.  Next step:\n\n"
         "    python scripts/run_e2e_test.py --step build-secondary\n"
-        "═" * 72
+        + "═" * 72
     )
+    # PySide6/Qt cleanup on macOS crashes with SIGABRT (QThread still running
+    # during Py_FinalizeEx).  The labeled data is already saved to disk before
+    # label_frames() returns, so bypassing atexit with os._exit is safe.
+    import os as _os; _os._exit(0)
 
 
 def step_build_secondary() -> None:
@@ -256,45 +263,69 @@ def step_build_secondary() -> None:
         sys.exit(code)
 
     logger.info(
-        "\n"
-        "═" * 72 + "\n"
+        "\n" + "═" * 72 + "\n"
         "  Secondary DLC projects created.\n"
-        "  Next: label FaceCam and FrontCam frames:\n\n"
-        "    python scripts/run_e2e_test.py --step label-secondary\n"
-        "═" * 72
+        "  Next: label FaceCam frames:\n\n"
+        "    python scripts/run_e2e_test.py --step label-face\n"
+        + "═" * 72
     )
 
 
-def step_label_secondary() -> None:
-    """Open the DLC labeling GUI for FaceCam and FrontCam (one at a time).
-
-    Must be run in the DEEPLABCUT conda environment on a machine with a display.
-    """
+def _label_one_cam(cam: str) -> None:
+    """Open the DLC labeling GUI for a single camera and block until closed."""
     try:
         import deeplabcut
     except ImportError:
         logger.error("Run in DEEPLABCUT env.")
         sys.exit(1)
 
-    for cam in ("FaceCam", "FrontCam"):
-        cfg = _find_dlc_config(cam)
-        if cfg is None:
-            logger.warning("DLC project for %s not found — skipping.", cam)
-            continue
-        logger.info(
-            "Opening labeling GUI for %s.\n"
-            "  Label: %s  →  Save and close when done.",
-            cam, BODYPARTS,
-        )
-        deeplabcut.label_frames(str(cfg))
+    cfg = _find_dlc_config(cam)
+    if cfg is None:
+        logger.error("DLC project for %s not found.  Run --step build-secondary first.", cam)
+        sys.exit(1)
 
     logger.info(
-        "\n"
-        "═" * 72 + "\n"
-        "  All cameras labeled.  Next step:\n\n"
-        "    python scripts/run_e2e_test.py --step build-lp\n"
-        "═" * 72
+        "Opening labeling GUI for %s.\n"
+        "  Label: %s  →  Save and close the GUI when done.",
+        cam, BODYPARTS,
     )
+    deeplabcut.label_frames(str(cfg))
+    # label_frames creates the napari viewer but does NOT start the event loop.
+    # Call napari.run() to block until the user closes the window.
+    import napari
+    napari.run()
+
+
+def step_label_face() -> None:
+    """Open the DLC labeling GUI for FaceCam only.
+
+    Run this step, label all frames, save and close the GUI.
+    Then run --step label-front in a fresh terminal.
+    """
+    _label_one_cam("FaceCam")
+    logger.info(
+        "\n" + "═" * 72 + "\n"
+        "  FaceCam labeled.  Next: label FrontCam in a NEW terminal:\n\n"
+        "    python scripts/run_e2e_test.py --step label-front\n"
+        + "═" * 72
+    )
+    # Bypass PySide6/Qt atexit cleanup crash on macOS (SIGABRT / QThread dtor).
+    import os as _os; _os._exit(0)
+
+
+def step_label_front() -> None:
+    """Open the DLC labeling GUI for FrontCam only.
+
+    Run after --step label-face is fully saved and closed.
+    """
+    _label_one_cam("FrontCam")
+    logger.info(
+        "\n" + "═" * 72 + "\n"
+        "  FrontCam labeled.  All cameras done.  Next step:\n\n"
+        "    python scripts/run_e2e_test.py --step build-lp\n"
+        + "═" * 72
+    )
+    import os as _os; _os._exit(0)
 
 
 def step_build_lp() -> None:
@@ -341,12 +372,11 @@ def step_build_lp() -> None:
             raise
 
     logger.info(
-        "\n"
-        "═" * 72 + "\n"
+        "\n" + "═" * 72 + "\n"
         "  LP projects built.  Next: train in the lp environment:\n\n"
         "    conda activate lp\n"
         "    python scripts/run_e2e_test.py --step train\n"
-        "═" * 72
+        + "═" * 72
     )
 
 
@@ -381,12 +411,11 @@ def step_train() -> None:
             sys.exit(code)
 
     logger.info(
-        "\n"
-        "═" * 72 + "\n"
+        "\n" + "═" * 72 + "\n"
         "  Training complete.  Next: run inference:\n\n"
         "    conda activate lp\n"
         "    python scripts/run_e2e_test.py --step predict\n"
-        "═" * 72
+        + "═" * 72
     )
 
 
@@ -436,11 +465,10 @@ def step_predict() -> None:
         sys.exit(1)
 
     logger.info(
-        "\n"
-        "═" * 72 + "\n"
+        "\n" + "═" * 72 + "\n"
         "  E2E test complete!\n"
         "  Predictions are saved alongside the model checkpoints.\n"
-        "═" * 72
+        + "═" * 72
     )
 
 
@@ -452,7 +480,8 @@ STEP_MAP = {
     "setup":            step_setup,
     "label-side":       step_label_side,
     "build-secondary":  step_build_secondary,
-    "label-secondary":  step_label_secondary,
+    "label-face":       step_label_face,
+    "label-front":      step_label_front,
     "build-lp":         step_build_lp,
     "train":            step_train,
     "predict":          step_predict,

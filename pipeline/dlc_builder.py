@@ -337,6 +337,16 @@ def auto_build_dlc(
             sec_cfg = yaml.safe_load(fh)
         sec_cfg["bodyparts"] = ref_dlc_cfg.get("bodyparts", sec_cfg["bodyparts"])
         sec_cfg["skeleton"]  = ref_dlc_cfg.get("skeleton",  sec_cfg.get("skeleton", []))
+        # Normalize video_sets values: DLC writes them with ?-key YAML syntax
+        # which makes the crop value a plain string instead of a dict, crashing
+        # label_frames.  Re-parse here so the written config is always correct.
+        for _vk, _vv in list(sec_cfg.get("video_sets", {}).items()):
+            if isinstance(_vv, str):
+                _parts = _vv.split(":", 1)
+                sec_cfg["video_sets"][_vk] = (
+                    {_parts[0].strip(): _parts[1].strip()}
+                    if len(_parts) == 2 else {"crop": _vv}
+                )
         with new_dlc_config.open("w", encoding="utf-8") as fh:
             yaml.dump(sec_cfg, fh, default_flow_style=False, allow_unicode=True)
         logger.info("  Patched bodyparts  : %s", sec_cfg["bodyparts"])

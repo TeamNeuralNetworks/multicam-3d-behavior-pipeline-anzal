@@ -77,7 +77,7 @@ def _read_dlc_csv(csv_path: Path) -> pd.DataFrame:
         If the file does not contain exactly 3 header rows after parsing.
     """
     try:
-        df = pd.read_csv(csv_path, header=[0, 1, 2], index_col=0)
+        df = pd.read_csv(csv_path, header=[0, 1, 2], index_col=[0, 1, 2])
     except (KeyError, IndexError, ValueError) as exc:
         raise DataIntegrityError(
             "MultiIndex header corrupted. This usually happens if the CSV was "
@@ -188,7 +188,8 @@ def dlc_to_lp_csv(
     df = df.dropna(how="all")
 
     # ── Keep only actual image rows (.png / .jpg / .jpeg) ────────────────────
-    img_mask = df.index.astype(str).str.lower().str.endswith((".png", ".jpg", ".jpeg"))
+    # DLC uses a 3-level row MultiIndex; the filename is in the last level.
+    img_mask = df.index.get_level_values(-1).astype(str).str.lower().str.endswith((".png", ".jpg", ".jpeg"))
     df = df.loc[img_mask]
 
     if len(df) == 0:
@@ -196,6 +197,10 @@ def dlc_to_lp_csv(
             f"No labeled-frame rows found in {input_csv} after filtering. "
             "Check that labeling was completed and the CSV was exported from DLC."
         )
+
+    # Flatten 3-level row MultiIndex → single path string for LP compatibility.
+    # E.g. ('labeled-data', 'SideCam', 'img00874.png') → 'labeled-data/SideCam/img00874.png'
+    df.index = ["/".join(str(v) for v in idx) for idx in df.index]
 
     df.to_csv(output_csv)
     logger.info(
