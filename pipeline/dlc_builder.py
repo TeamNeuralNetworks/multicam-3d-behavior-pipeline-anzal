@@ -198,6 +198,9 @@ def auto_build_dlc(
         If ``config_path`` does not exist, or if no DLC project is found for
         the reference camera.
     """
+    import re as _re
+    import shutil as _shutil
+
     # ── Late import: DLC is only available in the dlc conda environment ───────
     try:
         import deeplabcut  # type: ignore
@@ -222,7 +225,6 @@ def auto_build_dlc(
     # ── Load config ───────────────────────────────────────────────────────────
     cameras, cfg_ref_cam = _load_config(config_path)
 
-    # CLI --ref-camera overrides config; validate it is in the list
     if ref_camera not in cameras:
         raise ValueError(
             f"--ref-camera '{ref_camera}' is not listed in config cameras: {cameras}"
@@ -243,89 +245,138 @@ def auto_build_dlc(
         )
     logger.info("  Ref-cam DLC project: %s", ref_dlc_config)
 
-    # ── Collect reference frame directories ───────────────────────────────────
-    ref_frame_dirs = _collect_extracted_frame_dirs(analysis_root, ref_camera)
+    # ── Resolve trial directory from ref project's video ─────────────────────
+    # Read the ref DLC config to find which video was used, then resolve the
+    # symlink to get the actual trial directory on disk.
+    with ref_dlc_config.open("r", encoding="utf-8") as fh:
+        ref_dlc_cfg = yaml.safe_load(fh)
+
+    video_set_keys = list((ref_dlc_cfg or {}).get("video_sets", {}).keys())
+    if not video_set_keys:
+        raise FileNotFoundError(
+            f"Reference DLC project has no videos in video_sets: {ref_dlc_config}"
+        )
+
+    # Resolve symlink → real path → parent = trial directory
+    ref_video_real = Path(video_set_keys[0]).resolve()
+    trial_dir = ref_video_real.parent
+    logger.info("  Source trial dir   : %s", trial_dir)
+
+    # ── Locate extracted reference frames ─────────────────────────────────────
+    ref_project_dir  = ref_dlc_config.parent
+    ref_labeled_root = ref_project_dir / "labeled-data"
+
+    # DLC creates labeled-data/{video_stem}/ — find that subdir
+    ref_frame_dirs = [
+        d for d in ref_labeled_root.iterdir()
+        if d.is_dir() and any(d.glob("img*.png"))
+    ] if ref_labeled_root.exists() else []
+
     if not ref_frame_dirs:
         raise FileNotFoundError(
-            f"No extracted frame images (img*.png / img*.jpg) found under "
-            f"{analysis_root} for reference camera '{ref_camera}'.\n"
+            f"No extracted frame images (img*.png) found under {ref_labeled_root}.\n"
             "Run deeplabcut.extract_frames() on the reference camera project first."
         )
-    logger.info("  Found %d ref-cam frame directory(s).", len(ref_frame_dirs))
 
-    # ── Create DLC projects and sync frames for each secondary camera ─────────
+    ref_frame_dir = ref_frame_dirs[0]
+    frame_files   = sorted(ref_frame_dir.glob("img*.png"))
+    frame_names   = [f.name for f in frame_files]
+    frame_numbers = []
+    for fn in frame_names:
+        m = _re.search(r"img(\d+)\.png", fn, _re.IGNORECASE)
+        if m:
+            frame_numbers.append(int(m.group(1)))
+
+    logger.info(
+        "  Reference frames   : %d frames from '%s'",
+        len(frame_numbers), ref_frame_dir.name,
+    )
+
+    # Working directory for new projects = same parent as the ref project
+    working_dir = ref_project_dir.parent
+
+    # ── Create DLC projects and extract synced frames per secondary camera ────
     for sec_cam in secondary_cameras:
         logger.info("\n  [BUILD-DLC] Processing secondary camera: %s", sec_cam)
 
-        # Collect MP4s belonging to this secondary camera
-        sec_mp4s = _collect_mp4s_for_camera(analysis_root, sec_cam)
-        if not sec_mp4s:
+        # Find this camera's video in the SAME trial directory as the ref video
+        sec_video = trial_dir / f"{sec_cam}.mp4"
+        if not sec_video.exists():
             logger.warning(
-                "  No MP4 files found for camera '%s' under %s — skipping.",
-                sec_cam, analysis_root,
+                "  Video not found for '%s' in trial dir %s — skipping.",
+                sec_cam, trial_dir,
             )
             continue
 
-        logger.info("  Found %d MP4 file(s) for %s.", len(sec_mp4s), sec_cam)
+        logger.info("  Secondary video    : %s", sec_video)
 
-        # ── Create new DLC project for secondary camera ───────────────────────
-        project_name = f"{sec_cam}_dlc"
-        experimenter = "auto_builder"
+        # ── Create new DLC project (one video, no filename collision) ─────────
+        project_name  = f"{sec_cam}_dlc"
+        experimenter  = "auto_builder"
+        project_glob  = f"{project_name}-{experimenter}-*/config.yaml"
+        existing      = sorted(working_dir.glob(project_glob))
 
-        # deeplabcut.create_new_project returns the path to the new config.yaml
-        new_dlc_config = deeplabcut.create_new_project(
-            project=project_name,
-            experimenter=experimenter,
-            videos=[str(v) for v in sec_mp4s],
-            working_directory=str(analysis_root),
-            copy_videos=False,
-        )
-        logger.info("  Created DLC project: %s", new_dlc_config)
-
-        # ── Synchronise frames: copy only frames present in every view ────────
-        # Build per-camera output directories inside the new DLC project's
-        # labeled-data folder, mirroring the reference structure.
-        new_project_dir = Path(new_dlc_config).parent
-        labeled_data_dir = new_project_dir / "labeled-data"
-
-        for ref_dir in ref_frame_dirs:
-            # Create a matching subdir for the secondary camera
-            sec_out_dir = labeled_data_dir / ref_dir.name
-            ref_out_dir = labeled_data_dir / f"{ref_dir.name}_ref_sync"
-
-            # Per-trial secondary MP4 directory that matches the ref frame subdir
-            # (best-effort match by directory name similarity)
-            trial_name = ref_dir.name
-            sec_trial_mp4_dir = next(
-                (p.parent for p in sec_mp4s if trial_name in str(p)),
-                None,
+        if existing:
+            new_dlc_config = existing[0]
+            logger.info("  DLC project already exists: %s", new_dlc_config)
+        else:
+            new_dlc_config = Path(
+                deeplabcut.create_new_project(
+                    project=project_name,
+                    experimenter=experimenter,
+                    videos=[str(sec_video)],
+                    working_directory=str(working_dir),
+                    copy_videos=False,
+                )
             )
-            if sec_trial_mp4_dir is None:
-                logger.warning(
-                    "  Could not match ref frame dir '%s' to a secondary MP4 "
-                    "for camera '%s' — skipping this trial.", trial_name, sec_cam,
-                )
-                continue
+            logger.info("  Created DLC project: %s", new_dlc_config)
 
-            # extract_synchronized_frames:
-            #   reference_dir   = ref camera's extracted frame dir
-            #   target_dirs     = [secondary camera MP4 parent dir]
-            #   output_dirs     = [ref output, secondary output]
+        # ── Copy bodyparts config from ref project ────────────────────────────
+        # Patch the new project's config with the same bodyparts and skeleton
+        with new_dlc_config.open("r", encoding="utf-8") as fh:
+            sec_cfg = yaml.safe_load(fh)
+        sec_cfg["bodyparts"] = ref_dlc_cfg.get("bodyparts", sec_cfg["bodyparts"])
+        sec_cfg["skeleton"]  = ref_dlc_cfg.get("skeleton",  sec_cfg.get("skeleton", []))
+        with new_dlc_config.open("w", encoding="utf-8") as fh:
+            yaml.dump(sec_cfg, fh, default_flow_style=False, allow_unicode=True)
+        logger.info("  Patched bodyparts  : %s", sec_cfg["bodyparts"])
+
+        # ── Extract frames at the same frame numbers as the reference ─────────
+        sec_labeled_dir = new_dlc_config.parent / "labeled-data" / sec_cam
+        sec_labeled_dir.mkdir(parents=True, exist_ok=True)
+
+        already = {f.name for f in sec_labeled_dir.glob("img*.png")}
+        to_extract = [
+            (num, name)
+            for num, name in zip(frame_numbers, frame_names)
+            if name not in already
+        ]
+
+        if not to_extract:
+            logger.info("  All %d frames already extracted.", len(frame_names))
+        else:
             try:
-                n_kept, n_dropped = _pre.extract_synchronized_frames(
-                    reference_dir=ref_dir,
-                    target_dirs=[sec_trial_mp4_dir],
-                    output_dirs=[ref_out_dir, sec_out_dir],
-                )
-                logger.info(
-                    "  Frame sync for '%s' trial '%s': "
-                    "%d kept, %d dropped.",
-                    sec_cam, trial_name, n_kept, n_dropped,
-                )
-            except Exception as exc:
-                logger.error(
-                    "  Frame sync failed for camera '%s', trial '%s': %s",
-                    sec_cam, trial_name, exc,
-                )
+                import cv2  # type: ignore
+            except ImportError as exc:
+                raise ImportError(
+                    "opencv-python is required for frame extraction.\n"
+                    "Run: pip install opencv-python"
+                ) from exc
+
+            cap = cv2.VideoCapture(str(sec_video))
+            extracted = 0
+            for frame_num, frame_name in to_extract:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, float(frame_num))
+                ret, frame = cap.read()
+                if ret:
+                    cv2.imwrite(str(sec_labeled_dir / frame_name), frame)
+                    extracted += 1
+                else:
+                    logger.warning(
+                        "  Could not read frame %d from %s", frame_num, sec_video.name
+                    )
+            cap.release()
+            logger.info("  Extracted %d / %d frames → %s",
+                        extracted, len(to_extract), sec_labeled_dir)
 
     logger.info("\n[BUILD-DLC] Complete.")

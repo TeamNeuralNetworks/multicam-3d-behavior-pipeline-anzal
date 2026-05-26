@@ -7,6 +7,172 @@ workflow.
 
 ---
 
+## Current Run — Session State (2026-05-26, Linux machine)
+
+> **Previous session** was on macOS; DLC projects were at `/Users/anzalks/Documents/…`.  
+> **This session** starts fresh on Linux (`hpc-glogin`). All DLC/LP projects now live
+> inside the repo root at `projects/` (git-ignored via `.gitignore`).
+
+### Machine & Environment
+
+| Item | Value |
+|---|---|
+| Host | `hpc-glogin` (Linux) |
+| Repo root | `/home2020/home/inci/akannamk/multicam_tracking/` |
+| DLC env | `DEEPLABCUT` (DLC 3.0.0rc13) |
+| LP env | `lp` (Lightning Pose 2.1.1) |
+| GitHub remote | `https://github.com/anzalks/Behavior_Pipeline_Multicam` |
+
+### Actual Data Paths
+
+| Role | Path |
+|---|---|
+| Raw AVIs | `conversion comparison/Test_Raw_Data_4Exp/2026-05-08/` |
+| Converted MP4s (analysis root) | `conversion comparison/cfr_15_4exp_converted/2026-05-08/` |
+| Conversion ledger | `conversion comparison/cfr_15_4exp_converted/conversion_ledger.csv` |
+| SideCam DLC project | `projects/SideCam_DLC/` ← **to be created this session** |
+| FaceCam DLC project | `projects/FaceCam_DLC/` ← auto-built by `build-dlc` |
+| FrontCam DLC project | `projects/FrontCam_DLC/` ← auto-built by `build-dlc` |
+| LP project | `projects/LP_project/` ← scaffolded by `build-lp` |
+
+### Step Checklist
+
+| # | Step | Command / Action | Status |
+|---|---|---|---|
+| 1 | Batch ingest (AVI → MP4) | `batch-ingest` | ✅ Done — 12 files, SSIM 0.987–0.993, 0 frame mismatches |
+| 2 | Preflight sync check | `preflight` | ✅ Done — all 4 trials PASS (≤ 2 ms, 3 cameras each) |
+| 3 | Create SideCam DLC project | `deeplabcut.create_new_project` (see commands below) | ⬜ **Start here** |
+| 4 | Label SideCam frames | `deeplabcut.label_frames` | ⬜ Pending |
+| 5 | Build secondary DLC projects | `python run_pipeline.py build-dlc …` | ⬜ Pending |
+| 6 | Label FaceCam + FrontCam | `deeplabcut.label_frames` | ⬜ Pending |
+| 7 | Convert DLC labels → LP format | `python run_pipeline.py convert --mode dlc2lp …` | ⬜ Pending |
+| 8 | Build LP project | `python run_pipeline.py build-lp …` | ⬜ Pending |
+| 9 | LP training + inference | `lp` env — `litpose train` | ⬜ Pending |
+
+### Bodyparts (3-point quick test)
+
+```
+left_paw
+right_paw
+head_bar
+```
+
+### Corrected Workflow (DLC = annotation only)
+
+> **Important:** DLC is used **only for frame annotation** in this run.  
+> There is **no** DLC `train_network` or `analyze_videos` step.  
+> Lightning Pose trains directly from the 3-camera labeled frames.
+
+```
+Create SideCam DLC project  →  projects/SideCam_DLC/
+         ↓
+Label SideCam (10 frames, 3 bodyparts: left_paw, right_paw, head_bar)
+         ↓
+build-dlc → auto-scaffold projects/FaceCam_DLC/ + projects/FrontCam_DLC/
+             (same 10 time-point frames extracted via cv2)
+         ↓
+Label FaceCam + FrontCam using DLC GUI
+         ↓
+convert --mode dlc2lp  (one CSV per camera)
+         ↓
+build-lp  →  projects/LP_project/
+         ↓
+LP trains on labeled frames + full videos → LP inference
+```
+
+### Step 3 — Create SideCam DLC project (run in `DEEPLABCUT` env)
+
+```python
+# conda activate DEEPLABCUT
+# python  (or ipython)
+
+import deeplabcut, os
+
+REPO = "/home2020/home/inci/akannamk/multicam_tracking"
+VIDEO = f"{REPO}/conversion comparison/cfr_15_4exp_converted/2026-05-08/experiment_1/09-35-24/SideCam.mp4"
+PROJECT_DIR = f"{REPO}/projects"
+
+config_path = deeplabcut.create_new_project(
+    project   = "SideCam_DLC",
+    experimenter = "anzalks",
+    videos    = [VIDEO],
+    working_directory = PROJECT_DIR,
+    copy_videos = False,
+)
+print("Config:", config_path)
+```
+
+Then edit `projects/SideCam_DLC-anzalks-<DATE>/config.yaml`:
+- Set `bodyparts` to `[left_paw, right_paw, head_bar]`
+- Set `skeleton` as desired (or leave empty for quick test)
+- Set `numframes2pick: 10`
+
+```python
+# Extract frames
+deeplabcut.extract_frames(config_path, mode='automatic', algo='uniform', userfeedback=False)
+
+# Open labeling GUI (napari-based in DLC 3.x)
+deeplabcut.label_frames(config_path)
+```
+
+### Step 5 — Build secondary DLC projects
+
+```bash
+conda activate DEEPLABCUT
+python run_pipeline.py build-dlc \
+    --input   "conversion comparison/cfr_15_4exp_converted" \
+    --config  config.yml \
+    --ref-dlc projects/SideCam_DLC-anzalks-<DATE>/config.yaml
+```
+
+### Step 7 — Convert DLC labels → LP format
+
+```bash
+# Run once per camera after labeling is complete
+python run_pipeline.py convert --mode dlc2lp \
+    --input  "projects/SideCam_DLC-anzalks-<DATE>/labeled-data/CollectedData_anzalks.csv" \
+    --output "projects/LP_project/pose-2d/SideCam_lp.csv" \
+    --frame-dir-id "SideCam"
+
+python run_pipeline.py convert --mode dlc2lp \
+    --input  "projects/FaceCam_DLC-anzalks-<DATE>/labeled-data/CollectedData_anzalks.csv" \
+    --output "projects/LP_project/pose-2d/FaceCam_lp.csv" \
+    --frame-dir-id "FaceCam"
+
+python run_pipeline.py convert --mode dlc2lp \
+    --input  "projects/FrontCam_DLC-anzalks-<DATE>/labeled-data/CollectedData_anzalks.csv" \
+    --output "projects/LP_project/pose-2d/FrontCam_lp.csv" \
+    --frame-dir-id "FrontCam"
+```
+
+### Step 8 — Build LP project
+
+```bash
+python run_pipeline.py build-lp \
+    --input  "conversion comparison/cfr_15_4exp_converted/2026-05-08/experiment_1" \
+    --output "projects/LP_project" \
+    --config  config.yml
+```
+
+### Bugs Fixed (previous session, still applies)
+
+| File | Bug | Fix |
+|---|---|---|
+| `pipeline/preflight.py` | `system_time` column is `DD-MM-YYYY;HH:MM:SS.SSSS` string — pandas cast to float64 failed | Added `_dt_to_epoch()` converter; `_parse_tsv` auto-detects string vs float |
+| `pipeline/dlc_builder.py` | Collected all 4 `FaceCam.mp4` files (same filename); DLC aborted on 2nd symlink clash | Reads ref DLC config.yaml → resolves video symlink → uses only the secondary cam video in the same trial dir |
+| `pipeline/dlc_builder.py` | Frame-sync matched by trial name = `"SideCam"` → never matched secondary MP4 path | Replaced with cv2 direct frame extraction at exact frame numbers from ref `labeled-data/img*.png` filenames |
+| `pipeline/dlc_builder.py` | Secondary DLC projects had default `bodypart1/2/3/objectA` bodyparts | Auto-patches secondary `config.yaml` with bodyparts + skeleton from ref project |
+
+### Known Issues
+
+| Issue | Detail | Workaround |
+|---|---|---|
+| napari crash on macOS | DLC 3.0.0rc13 + napari 0.6.6 + PySide6 6.11.1 crash on macOS | **Not an issue on Linux** — test with `deeplabcut.label_frames` directly |
+| `DEEPLABCUT` env name | Actual env is named `DEEPLABCUT` (uppercase), not `dlc` | Use `conda activate DEEPLABCUT`; `run_in_env("DEEPLABCUT", …)` in scripts |
+| `lp` env name | Actual LP env is named `lp`, not `lightning_pose_env` | Use `conda activate lp` |
+
+---
+
 ## Table of Contents
 
 1. [Pipeline Overview](#pipeline-overview)
@@ -27,30 +193,37 @@ workflow.
 Raw AVIs
   │
   ▼  batch-ingest
-FFV1 MKV (archive) + H.264 MP4 (analysis)
+H.264 MP4 (analysis copy)  +  conversion_ledger.csv  +  quality_analysis_plot.png
   │
   ▼  preflight
-Camera sync validated (≤ 2 ms drift)
+Camera sync validated (≤ 2 ms drift, equal frame counts)
+  │
+  ▼  [DLC GUI — deeplabcut env]  ← annotation only, no DLC training
+Label reference camera (SideCam) — 3 bodyparts, ~10 frames
   │
   ▼  build-dlc
-DLC projects auto-scaffolded for secondary cameras
-  │  (reference camera labelled manually in DLC GUI)
-  ▼  [DLC inference — run manually in dlc env]
-Per-camera 3-row-header pose CSVs
+DLC projects auto-scaffolded for secondary cameras (FaceCam, FrontCam)
+Same frame numbers extracted from each secondary video via cv2
   │
-  ▼  convert (dlc2lp)
-Lightning Pose–format CSVs  →  pose-2d/
+  ▼  [DLC GUI — deeplabcut env]
+Label secondary cameras using same time-point frames
+  │
+  ▼  convert (dlc2lp)  ← converts DLC annotation CSVs, NOT inference output
+Lightning Pose–format CSVs (one per camera)  →  pose-2d/
   │
   ▼  build-lp
 Lightning Pose project directory scaffolded
-  │  (LP training & inference — run in lightning_pose_env)
-  ▼  [EKS smoothing — run manually in eks env]
-Smoothed per-camera CSVs
   │
-  ▼  convert (eks2anipose)
+  ▼  [LP training & inference — lightningpose env]
+Per-camera LP predictions
+  │
+  ▼  [EKS smoothing — eks env]  (optional)
+Temporally smoothed per-camera CSVs
+  │
+  ▼  convert (eks2anipose)  (optional)
 Anipose-compatible HDF5 files  →  pose-2d/
   │
-  ▼  [Anipose 3-D triangulation — run manually in anipose env]
+  ▼  [Anipose 3-D triangulation — anipose env]  (optional)
 3-D joint coordinates
   │
   ▼  visualize
@@ -120,13 +293,16 @@ Every path is supplied as a CLI argument at runtime — nothing is hardcoded.
 
 | Input | Output |
 |---|---|
-| `analysis_root/` containing MP4s and an existing ref-cam DLC project | New DLC project directories for every secondary camera |
+| Any root containing the ref-cam DLC project + secondary camera MP4s | New DLC project directories for every secondary camera |
 
 - Reads `config.yml` for camera list and reference camera.
 - Locates the existing reference-camera DLC `config.yaml` by scanning for `config.yaml` files whose parent directory name contains the reference camera name.
-- Calls `deeplabcut.create_new_project(copy_videos=False)` for each secondary camera.
-- Copies only **synchronized frames** (frames present in all views simultaneously) into each new project's `labeled-data/` tree.
-- DLC is imported lazily — the module can be imported without DLC installed; the error is raised only when the function is called.
+- Reads the ref DLC project's `config.yaml` → resolves the video symlink → finds the **exact trial directory** on disk.
+- Finds each secondary camera's `.mp4` in **that same trial directory** (no filename collisions).
+- Calls `deeplabcut.create_new_project(copy_videos=False)` with exactly one video per secondary camera.
+- Extracts frames from the secondary video at the **exact frame numbers** matching `labeled-data/img*.png` filenames in the reference project, using `cv2.VideoCapture` seeking.
+- Auto-patches the new project's `config.yaml` with the same `bodyparts` and `skeleton` as the reference project.
+- DLC is imported lazily — the module can be imported without DLC installed.
 
 ---
 
@@ -260,9 +436,15 @@ Headerless, whitespace-delimited, three columns:
 
 | Column | Type | Description |
 |---|---|---|
-| `frame_index` | int | 0-based frame counter |
-| `relative_time` | float | Seconds since trial start |
-| `system_time` | float | Absolute wall-clock timestamp (Unix epoch, seconds) |
+| `frame_index` | int | 1-based frame counter |
+| `relative_time` | float | Milliseconds since trial start |
+| `system_time` | string **or** float | Wall-clock timestamp — either `DD-MM-YYYY;HH:MM:SS.SSSS` string **or** Unix epoch float. `preflight.py` auto-detects both formats. |
+
+**Example (actual format observed in this dataset):**
+```
+1    0.000   08-05-2026;09:35:26.3120
+2    4.346   08-05-2026;09:35:26.3160
+```
 
 ### Output directory layout (after `batch-ingest`)
 

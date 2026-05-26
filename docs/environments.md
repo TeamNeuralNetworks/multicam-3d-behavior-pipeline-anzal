@@ -19,11 +19,21 @@ and cannot be installed into a single environment.  You must create and maintain
 
 ## Environment Specifications
 
-### 1. `dlc` — DeepLabCut
+> **Note (Linux / hpc-glogin):** The actual conda environment names differ from
+> the canonical names shown below. Use these on this machine:
+>
+> | Canonical name | Actual name on hpc-glogin | Version |
+> |---|---|---|
+> | `dlc` | `DEEPLABCUT` | DLC 3.0.0rc13 |
+> | `lightning_pose_env` | `lp` | Lightning Pose 2.1.1 |
+
+---
+
+### 1. `DEEPLABCUT` — DeepLabCut
 
 ```bash
-conda create -n dlc python=3.9 -y
-conda activate dlc
+conda create -n DEEPLABCUT python=3.9 -y
+conda activate DEEPLABCUT
 pip install deeplabcut[tf]       # GPU build; use [cpu] for CPU-only systems
 # Verify:
 python -c "import deeplabcut; print(deeplabcut.__version__)"
@@ -34,11 +44,11 @@ generate the 3-header-row output CSVs stored in `03_DLC/`.
 
 ---
 
-### 2. `lightning_pose_env` — Lightning Pose
+### 2. `lp` — Lightning Pose
 
 ```bash
-conda create -n lightning_pose_env python=3.10 -y
-conda activate lightning_pose_env
+conda create -n lp python=3.10 -y
+conda activate lp
 pip install lightning-pose
 # Or from source for the latest multicam support:
 #   git clone https://github.com/danbider/lightning-pose.git
@@ -93,8 +103,8 @@ stored in `06_Anipose/`.
 
 ```bash
 # Activate the environment you need:
-conda activate dlc              # for DLC work
-conda activate lightning_pose_env   # for LP training / inference
+conda activate DEEPLABCUT       # for DLC work
+conda activate lp               # for LP training / inference
 conda activate eks              # for EKS smoothing
 conda activate anipose          # for 3-D triangulation
 
