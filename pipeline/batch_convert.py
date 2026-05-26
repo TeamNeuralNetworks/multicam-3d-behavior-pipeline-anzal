@@ -129,6 +129,13 @@ def _find_tool(name: str) -> str:
     except Exception:
         pass
 
+    # Step 3 – HPC environment-modules install path
+    # Covers systems where `module load ffmpeg` places the binary under
+    # /usr/local/ffmpeg/<version>.*/bin/ (e.g. Lido3 HPC cluster).
+    for candidate in sorted(Path("/usr/local/ffmpeg").glob(f"*/bin/{name}"), reverse=True):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+
     # Last resort – return name and let subprocess raise FileNotFoundError
     return name
 
@@ -427,7 +434,7 @@ def process_one_avi(
     dst_mp4.parent.mkdir(parents=True, exist_ok=True)
     logger.info("  [CV]   %s  →  %s  (H.264 CRF %d) …", src_avi.name, dst_mp4.name, crf)
     try:
-        convert_avi_to_mp4(src_avi, dst_mp4, crf, gop, "gray", preset)
+        convert_avi_to_mp4(src_avi, dst_mp4, crf, gop, "yuv420p", preset)
         mp4_ok = True
         logger.info("  [CV✓]  %s  done", dst_mp4.name)
     except subprocess.CalledProcessError as exc:
@@ -638,7 +645,7 @@ def run_batch_ingestion(
     logger.info("  crf           : %d", crf)
     logger.info("  gop           : %d  (all-keyframe)", gop)
     logger.info("  preset        : %s", preset)
-    logger.info("  pix_fmt       : gray (fixed)")
+    logger.info("  pix_fmt       : yuv420p (fixed)")
     logger.info("=" * 72)
 
     if not source_root.exists():
