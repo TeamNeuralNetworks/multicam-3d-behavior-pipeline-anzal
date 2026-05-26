@@ -23,6 +23,15 @@ Behavior_Pipeline_Multicam/
 │   ├── preprocess.py     ← Video standardise / concatenate / crop-mirror
 │   ├── format_utils.py   ← DLC→LP CSV,  EKS→Anipose H5
 │   └── postprocess.py    ← EKS plots, label-overlay videos
+├── scripts/
+│   └── run_e2e_test.py   ← End-to-end annotation workflow (DLC labeling → LP scaffold)
+├── projects/             ← DLC + LP project directories (one per camera)
+│   ├── SideCam_DLC-*/    ← Reference-camera DLC project (manually labeled)
+│   ├── FaceCam_dlc-*/    ← Auto-built secondary DLC project
+│   ├── FrontCam_dlc-*/   ← Auto-built secondary DLC project
+│   ├── LP_SideCam/       ← Lightning Pose project — SideCam
+│   ├── LP_FaceCam/       ← Lightning Pose project — FaceCam
+│   └── LP_FrontCam/      ← Lightning Pose project — FrontCam
 └── docs/
     ├── environments.md          ← Conda environment setup guide
     └── batch_conversion_guide.md
@@ -154,72 +163,67 @@ Validates frame counts and ≤ 2 ms temporal drift.  Run on every trial.
 
 ---
 
-### Step 3 — DLC Labelling (reference camera — manual)
+### Step 3 — Label Reference Camera (SideCam)
 
 ```bash
-conda activate dlc
-# Create project + label frames for SideCam in the DLC GUI
+conda activate deeplabcut
+python scripts/run_e2e_test.py --step setup       # create DLC project under projects/
+python scripts/run_e2e_test.py --step label-side  # napari GUI — label frames, save, close
+```
+
+DLC is used **only for frame annotation** — no DLC training or inference.  
+Projects land in `projects/` at the repo root.
+
+> **macOS:** If the napari window does not appear in front, look in your Dock or press **Cmd+Tab**.
+
+---
+
+### Step 4 — Build Secondary Camera DLC Projects
+
+```bash
+conda activate deeplabcut
+python scripts/run_e2e_test.py --step build-secondary
+```
+
+Auto-creates DLC projects for FaceCam and FrontCam under `projects/`, extracting
+the same frame numbers from each secondary video using `cv2`.
+
+---
+
+### Step 5 — Label Secondary Cameras
+
+```bash
+# Run each in a SEPARATE terminal (one napari session per process):
+conda activate deeplabcut
+python scripts/run_e2e_test.py --step label-face    # label FaceCam → save → close
+python scripts/run_e2e_test.py --step label-front   # label FrontCam → save → close
 ```
 
 ---
 
-### Step 4 — Build DLC Projects for Secondary Cameras
+### Step 6 — Build Lightning Pose Projects
 
 ```bash
-conda activate dlc
-python run_pipeline.py build-dlc \
-    --input      /data/Processed/analysis \
-    --config     config.yml \
-    --ref-camera SideCam
+conda activate deeplabcut   # any env with pyyaml + pandas works
+python scripts/run_e2e_test.py --step build-lp
 ```
+
+Converts all three DLC label CSVs to LP format, copies labeled frames, and writes
+`config.yaml` files into `projects/LP_SideCam/`, `projects/LP_FaceCam/`, and
+`projects/LP_FrontCam/`.
 
 ---
 
-### Step 5 — DLC Inference (manual)
+### Step 7 — LP Training (HPC)
+
+The LP `config.yaml` files contain absolute local paths — update them for HPC before
+training.  See the [HPC LP Training section in HANDOUT.md](HANDOUT.md#hpc-lp-training).
 
 ```bash
-conda activate dlc
-python -c "
-import deeplabcut
-deeplabcut.analyze_videos('path/to/project/config.yaml',
-    ['/data/Processed/analysis/2024-01-15/ExpName/Trial_01/FaceCam.mp4'],
-    save_as_csv=True)
-"
-```
-
-Repeat per camera.
-
----
-
-### Step 6 — Convert DLC → Lightning Pose
-
-```bash
-python run_pipeline.py convert \
-    --mode   dlc2lp \
-    --input  /data/Processed/analysis/2024-01-15/ExpName/Trial_01/FaceCam_DLC.csv \
-    --output /data/Processed/analysis/2024-01-15/ExpName/Trial_01/pose-2d/FaceCam_lp.csv
-```
-
----
-
-### Step 7 — Build Lightning Pose Project
-
-```bash
-python run_pipeline.py build-lp \
-    --input  /data/Processed/analysis/2024-01-15/ExpName \
-    --output /data/LP_Projects/ExpName_lp \
-    --config config.yml
-```
-
----
-
-### Step 8 — LP Training & Inference (manual)
-
-```bash
-conda activate lightning_pose_env
-litpose train   --config /data/LP_Projects/ExpName_lp/config.yaml
-litpose predict --config /data/LP_Projects/ExpName_lp/config.yaml \
-                --video-dir /data/LP_Projects/ExpName_lp/video/
+conda activate lp
+litpose train projects/LP_SideCam/config.yaml
+litpose train projects/LP_FaceCam/config.yaml
+litpose train projects/LP_FrontCam/config.yaml
 ```
 
 ---
@@ -302,6 +306,8 @@ python run_pipeline.py <subcommand> --help
 | `ffmpeg not found` | `conda install -c conda-forge ffmpeg` |
 | `SyncError: drift > 2 ms` | Check camera trigger cables; inspect TSV timestamps |
 | `SyncError: frame count mismatch` | Check acquisition software for dropped frames |
-| `ImportError: deeplabcut` | `conda activate dlc` before running `build-dlc` |
-| `ValueError: No LP CSVs in pose-2d/` | Run `convert` step first |
+| `ImportError: deeplabcut` | `conda activate deeplabcut` before running `build-dlc` or any labeling step |
+| napari GUI exits immediately | `label_frames` does not start the Qt event loop; always use `scripts/run_e2e_test.py` (which calls `napari.run()`) rather than bare `deeplabcut.label_frames()` |
+| napari window not visible on macOS | Window may open behind other apps; check the Dock or press **Cmd+Tab** |
+| `ValueError: No LP CSVs in pose-2d/` | Run `--step build-lp` step first |
 | `tables` read error | `pip install tables` |

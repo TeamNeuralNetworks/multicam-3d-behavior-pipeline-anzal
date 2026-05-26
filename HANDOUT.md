@@ -16,9 +16,12 @@ workflow.
 | Raw AVIs | `conversion comparison/Test_Raw_Data_4Exp/2026-05-08/` |
 | Converted MP4s (analysis root) | `conversion comparison/cfr_15_4exp_converted/2026-05-08/` |
 | Conversion ledger + QC plot | `conversion comparison/cfr_15_4exp_converted/conversion_ledger.csv` |
-| SideCam DLC project | `/Users/anzalks/Documents/BehaviorMulticam_SideCam-anzalks-2026-05-26/` |
-| FaceCam DLC project | `/Users/anzalks/Documents/FaceCam_dlc-auto_builder-2026-05-26/` |
-| FrontCam DLC project | `/Users/anzalks/Documents/FrontCam_dlc-auto_builder-2026-05-26/` |
+| SideCam DLC project | `projects/SideCam_DLC-anzalks-2026-05-26/` |
+| FaceCam DLC project | `projects/FaceCam_dlc-auto_builder-2026-05-26/` |
+| FrontCam DLC project | `projects/FrontCam_dlc-auto_builder-2026-05-26/` |
+| LP SideCam project | `projects/LP_SideCam/` |
+| LP FaceCam project | `projects/LP_FaceCam/` |
+| LP FrontCam project | `projects/LP_FrontCam/` |
 
 ### Step Checklist
 
@@ -28,10 +31,10 @@ workflow.
 | 2 | Preflight sync check | `preflight` | ✅ Done — all 4 trials PASS (≤ 2 ms, 3 cameras each) |
 | 3 | Label SideCam in DLC GUI | `deeplabcut.label_frames` | ✅ Done — 10 frames, bodyparts: `left_paw`, `right_paw`, `head_bar` |
 | 4 | Build secondary DLC projects | `build-dlc` | ✅ Done — FaceCam + FrontCam projects created, 10 synced frames each |
-| 5 | Label FaceCam + FrontCam | `deeplabcut.label_frames` | ⏳ **In progress** — blocked by napari 0.6.6 crash on macOS (see Known Issues) |
-| 6 | Convert DLC labels → LP format | `convert --mode dlc2lp` | ⬜ Pending |
-| 7 | Build LP project | `build-lp` | ⬜ Pending |
-| 8 | LP training + inference | `lightningpose` env | ⬜ Pending |
+| 5 | Label FaceCam + FrontCam | `--step label-face` / `--step label-front` | ✅ Done — FaceCam + FrontCam labeled, 10 frames each |
+| 6 | Build LP projects (all 3 cams) | `--step build-lp` | ✅ Done — LP_SideCam, LP_FaceCam, LP_FrontCam in `projects/` |
+| 7 | Sync LP projects to HPC | `scp` (see [HPC LP Training](#hpc-lp-training)) | ⬜ Next step |
+| 8 | LP training + inference | `litpose train` on HPC | ⬜ Pending |
 
 ### Corrected Workflow (DLC = annotation only)
 
@@ -40,13 +43,15 @@ workflow.
 > Lightning Pose trains directly from the 3-camera labeled frames.
 
 ```
-SideCam labeled (10 frames, 3 bodyparts)  ← done
-FaceCam labeled (same 10 time-points)     ← in progress
-FrontCam labeled (same 10 time-points)    ← in progress
+SideCam labeled (10 frames, 3 bodyparts)  ✅ done
+FaceCam labeled (same 10 time-points)     ✅ done
+FrontCam labeled (same 10 time-points)    ✅ done
          ↓
-Convert DLC label CSVs → LP format   (convert --mode dlc2lp, one per camera)
+Convert DLC label CSVs → LP format        ✅ done (handled by --step build-lp)
          ↓
-Build LP project  (build-lp)
+Build LP projects  (--step build-lp)      ✅ done → projects/LP_{SideCam,FaceCam,FrontCam}/
+         ↓
+Sync to HPC + update paths (see HPC LP Training section)
          ↓
 LP trains on labeled frames + full videos → LP inference
 ```
@@ -60,11 +65,14 @@ LP trains on labeled frames + full videos → LP inference
 | `pipeline/dlc_builder.py` — `auto_build_dlc` | Frame-sync matched by trial name = `"SideCam"` → never matched any secondary camera MP4 path → no frames copied | Replaced sync logic: extract frames directly from secondary video using `cv2` at **exact frame numbers** matching the reference `labeled-data/img*.png` filenames |
 | `pipeline/dlc_builder.py` — `auto_build_dlc` | Secondary DLC projects had default `bodypart1/2/3/objectA` bodyparts | Auto-patched secondary project `config.yaml` with bodyparts + skeleton from the reference DLC project |
 
-### Known Issues
+### Known Issues & Fixes
 
-| Issue | Detail | Workaround |
+| Issue | Detail | Status |
 |---|---|---|
-| `napari.Viewer()` crashes on macOS | DLC 3.0.0rc13 + napari 0.6.6 + PySide6 6.11.1 — `app_model` rebuild crashes with `AttributeError: 'StreamWriter' object has no attribute 'isatty'` in IPython; `conda run` gives Abort trap 6 (Qt main thread) | Use a custom **matplotlib-based labeler** (`/Users/anzalks/Documents/label_cameras.py`) that bypasses napari entirely |
+| napari GUI exits immediately (macOS) | `deeplabcut.label_frames` creates `napari.Viewer` but does **not** call `napari.run()`, so the window vanishes before the event loop starts | **Fixed** — `scripts/run_e2e_test.py` calls `napari.run()` after `label_frames()`; always use the script |
+| PySide6 / Qt SIGABRT on exit (macOS) | After napari closes, Python’s atexit triggers Qt cleanup which crashes with `QThread::~QThread()` still running | **Fixed** — `os._exit(0)` called after `napari.run()` returns, bypassing atexit; labeled data is already saved before the window closes |
+| DLC `video_sets` `?`-key YAML format | DLC 3.0 writes `video_sets` using YAML explicit-key (`?`) syntax; PyYAML reads the crop value as a plain string, causing `label_frames` to crash | **Fixed** — `dlc_builder.py` normalises `video_sets` values from string to dict after loading config |
+| DLC CSV 3-level row index | `CollectedData_*.csv` has a 3-column row MultiIndex (`labeled-data`, `SideCam`, `img.png`); reading with `index_col=0` gives `labeled-data` for every row, so the `.endswith(”.png”)` filter matched nothing | **Fixed** — `format_utils._read_dlc_csv` now uses `index_col=[0,1,2]`; index flattened to path string for LP |
 
 ---
 
@@ -463,3 +471,119 @@ See [docs/environments.md](docs/environments.md) for full installation commands.
 | `DataIntegrityError` on corrupted DLC CSVs | Excel flattens the 3-row MultiIndex into one row; the explicit exception and message direct the user to re-export from DLC rather than silently producing wrong data. |
 | No moviepy in overlay generation | moviepy loads entire clips into memory; the OpenCV frame loop is safe for high-FPS (200+) recordings of arbitrary length. |
 | `imageio-ffmpeg` fallback in FFmpeg discovery | Many DLC / Anipose conda environments ship a bundled FFmpeg via `imageio-ffmpeg`; the fallback means the pipeline works even without a system-level FFmpeg install. |
+
+---
+
+## HPC LP Training
+
+The LP projects in `projects/LP_*/` were built on your Mac and contain **absolute macOS paths**.
+Before training on HPC you need to: (1) copy the project directories, (2) copy or locate the videos, and (3) rewrite the paths in the LP config files.
+
+---
+
+### 1 — scp LP Projects to HPC
+
+Run from the **repo root on your Mac**. Fill in your actual HPC values:
+
+```bash
+# ── Set once ──────────────────────────────────────────────────────────
+HPC_USER=anzalks
+HPC_HOST=your-hpc.domain.edu          # e.g. hpc.uni.edu
+HPC_REPO=/path/to/Behavior_Pipeline_Multicam   # repo root on HPC
+
+# ── Sync the three LP project trees (configs + labeled frames + CSVs) ──
+scp -r projects/LP_SideCam/  "$HPC_USER@$HPC_HOST:$HPC_REPO/projects/LP_SideCam/"
+scp -r projects/LP_FaceCam/  "$HPC_USER@$HPC_HOST:$HPC_REPO/projects/LP_FaceCam/"
+scp -r projects/LP_FrontCam/ "$HPC_USER@$HPC_HOST:$HPC_REPO/projects/LP_FrontCam/"
+```
+
+> **Videos**: the `projects/LP_*/videos/` folders contain **symlinks** to the MP4s.
+> The symlinks will not work on HPC.  Copy the actual videos:
+
+```bash
+VID_DIR="conversion comparison/cfr_15_4exp_converted/2026-05-08/experiment_1/09-35-24"
+
+scp "$VID_DIR/SideCam.mp4"  "$HPC_USER@$HPC_HOST:$HPC_REPO/projects/LP_SideCam/videos/SideCam.mp4"
+scp "$VID_DIR/FaceCam.mp4"  "$HPC_USER@$HPC_HOST:$HPC_REPO/projects/LP_FaceCam/videos/FaceCam.mp4"
+scp "$VID_DIR/FrontCam.mp4" "$HPC_USER@$HPC_HOST:$HPC_REPO/projects/LP_FrontCam/videos/FrontCam.mp4"
+```
+
+> **If the MP4s are already on HPC** (e.g. on a shared filesystem), skip the video scp.
+> Instead, after logging into HPC, create symlinks:
+> ```bash
+> ln -sf /hpc/path/to/SideCam.mp4  $HPC_REPO/projects/LP_SideCam/videos/SideCam.mp4
+> ln -sf /hpc/path/to/FaceCam.mp4  $HPC_REPO/projects/LP_FaceCam/videos/FaceCam.mp4
+> ln -sf /hpc/path/to/FrontCam.mp4 $HPC_REPO/projects/LP_FrontCam/videos/FrontCam.mp4
+> ```
+
+---
+
+### 2 — Fix Absolute Paths in LP Configs on HPC
+
+The three `config.yaml` files contain `data_dir` / `video_dir` / `test_videos_directory`
+set to the macOS path `/Users/anzalks/Documents/Behavior_Pipeline_Multicam/...`.
+Replace them with the HPC repo path **after logging in**:
+
+```bash
+ssh "$HPC_USER@$HPC_HOST"
+cd "$HPC_REPO"
+
+LOCAL="/Users/anzalks/Documents/Behavior_Pipeline_Multicam"
+HPC="$HPC_REPO"    # must be the absolute path on HPC, e.g. /home/anzalks/Behavior_Pipeline_Multicam
+
+for cfg in projects/LP_SideCam/config.yaml \
+           projects/LP_FaceCam/config.yaml \
+           projects/LP_FrontCam/config.yaml; do
+    sed -i "s|$LOCAL|$HPC|g" "$cfg"
+    echo "Updated $cfg"
+done
+```
+
+Verify one config looks correct:
+
+```bash
+grep -E 'data_dir|video_dir' projects/LP_SideCam/config.yaml
+```
+
+Expected output (all paths should start with your HPC root):
+```
+data_dir: /home/anzalks/Behavior_Pipeline_Multicam/projects/LP_SideCam
+video_dir: /home/anzalks/Behavior_Pipeline_Multicam/projects/LP_SideCam/videos
+```
+
+---
+
+### 3 — Train on HPC
+
+```bash
+conda activate lp
+
+litpose train projects/LP_SideCam/config.yaml
+litpose train projects/LP_FaceCam/config.yaml
+litpose train projects/LP_FrontCam/config.yaml
+```
+
+Checkpoints and training logs land in `projects/LP_*/outputs/` (Lightning Pose default).
+Training time per camera: ~20–40 min on a single GPU with 10 labeled frames and
+`max_epochs: 50` (current config). Increase `max_epochs` to 500–750 for a real run.
+
+---
+
+### 4 — Predict on Full Videos (after training)
+
+```bash
+# litpose predict reads the checkpoint path from the outputs/ directory automatically
+litpose eval-model \
+    --config    projects/LP_SideCam/config.yaml \
+    --video-dir projects/LP_SideCam/videos/
+
+litpose eval-model \
+    --config    projects/LP_FaceCam/config.yaml \
+    --video-dir projects/LP_FaceCam/videos/
+
+litpose eval-model \
+    --config    projects/LP_FrontCam/config.yaml \
+    --video-dir projects/LP_FrontCam/videos/
+```
+
+Prediction CSVs land in `projects/LP_*/videos/` alongside the input MP4s.
