@@ -12,6 +12,8 @@ preprocess     : Video standardization, concatenation, and mirror-crop splitting
                  software-level multi-camera frame alignment.
 format_utils   : CSV/H5 format conversion bridging DLC → LP → EKS → Anipose.
 postprocess    : Visualization helpers (EKS smoothing plots, label overlays).
+eks_smoother   : Native RTS Kalman smoother (NumPy only) — drop-in replacement
+                 for the external ``eks`` conda package.  Runs in the lp env.
 batch_convert  : Two-stage AVI → MKV (FFV1 archive) / MP4 (H.264 analysis)
                  batch conversion pipeline with split-root routing.
 preflight      : Pre-flight TSV synchronisation checker — validates temporal
@@ -24,6 +26,7 @@ lp_builder     : Lightning Pose project scaffolder (video/ + labeled_data/ +
 from . import preprocess
 from . import format_utils
 from . import postprocess
+from . import eks_smoother
 from . import batch_convert
 from . import preflight
 from . import dlc_builder
@@ -33,6 +36,7 @@ __all__ = [
     "preprocess",
     "format_utils",
     "postprocess",
+    "eks_smoother",
     "batch_convert",
     "preflight",
     "dlc_builder",

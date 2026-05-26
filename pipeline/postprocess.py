@@ -138,14 +138,33 @@ def plot_eks_smoothing(
         output_plot_path = output_plot_path.with_suffix(".png")
     _ensure_parent(output_plot_path)
 
-    eks_df = pd.read_csv(eks_csv_path, index_col=0)
+    # ------------------------------------------------------------------
+    # Shared loader: handles both 3-row MultiIndex (DLC/LP/EKS) CSVs and
+    # plain flat-column CSVs.  Flattens (scorer, bodypart, coord) tuples
+    # into "bodypart_coord" column names so the rest of the function works
+    # identically regardless of the source CSV format.
+    # ------------------------------------------------------------------
+    def _load_flat(path: Path) -> "pd.DataFrame":
+        peek = pd.read_csv(path, header=None, nrows=3, index_col=0)
+        _COORD_VALUES = {"x", "y", "z", "likelihood", "error", "nll"}
+        row2_vals = {str(v).strip().lower() for v in peek.iloc[2].values}
+        is_mi = bool(row2_vals & _COORD_VALUES) and len(row2_vals) <= len(_COORD_VALUES) + 2
+        if is_mi:
+            df_mi = pd.read_csv(path, header=[0, 1, 2], index_col=0)
+            df_mi.columns = [f"{bp}_{coord}" for _sc, bp, coord in df_mi.columns]
+            df_mi.index = range(len(df_mi))
+            return df_mi
+        return pd.read_csv(path, index_col=0)
+
+    eks_df = _load_flat(eks_csv_path)
 
     raw_df: Optional[pd.DataFrame] = None
     if raw_csv_path is not None:
         raw_csv_path = Path(raw_csv_path).resolve()
         if not raw_csv_path.exists():
             raise FileNotFoundError(f"Raw CSV not found: {raw_csv_path}")
-        raw_df = pd.read_csv(raw_csv_path, index_col=0)
+        raw_df = _load_flat(raw_csv_path)
+
 
     # Parse column names into (bodypart, coord) pairs.
     VALID_COORDS = {"x", "y", "z", "zscore", "likelihood", "error", "nll"}
