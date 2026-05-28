@@ -44,6 +44,7 @@ Phase definitions
 from __future__ import annotations
 
 import json
+import os
 import logging
 import shutil
 import subprocess
@@ -258,6 +259,39 @@ def _sentinel_exists(step: str, paths: dict, cfg: dict) -> bool:
 
 def _repo_root_from_here() -> Path:
     return Path(__file__).resolve().parents[1]
+
+
+def _select_free_gpu() -> str:
+    """Return the index (as str) of the GPU with the most free memory.
+
+    Falls back to "0" if nvidia-smi is unavailable.
+    Sets CUDA_VISIBLE_DEVICES so the litpose subprocess sees only that GPU.
+    """
+    import subprocess as _sp
+    try:
+        out = _sp.check_output(
+            ["nvidia-smi",
+             "--query-gpu=index,memory.free",
+             "--format=csv,noheader,nounits"],
+            text=True, timeout=10,
+        )
+        best_idx, best_free = "0", -1
+        for line in out.strip().splitlines():
+            parts = line.split(",")
+            if len(parts) != 2:
+                continue
+            idx = parts[0].strip()
+            try:
+                free = int(parts[1].strip())
+            except ValueError:
+                continue
+            if free > best_free:
+                best_free, best_idx = free, idx
+        logger.info("GPU selected: %s  (free VRAM: %s MiB)", best_idx, best_free)
+        return best_idx
+    except Exception as exc:
+        logger.warning("Could not query nvidia-smi (%s); using GPU 0.", exc)
+        return "0"
 
 
 def run_step(
@@ -485,16 +519,27 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             raise FileNotFoundError(
                 f"No LP project configs found for '{active_root}'. Run build-lp first."
             )
+        # Pick the GPU with the most free VRAM once and reuse for every camera.
+        gpu_idx = _select_free_gpu()
+        train_env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpu_idx}
+
         # Resolve the litpose binary cross-platform (Windows .exe / Linux / macOS)
         litpose_bin = shutil.which("litpose") or shutil.which("litpose.exe") or "litpose"
         for lp_cfg_path in lp_projects:
             cam = lp_cfg_path.parent.name.replace("LP_", "").replace(f"_{active_root}", "")
             output_dir = lp_cfg_path.parent / "outputs"
             output_dir.mkdir(exist_ok=True)
-            logger.info("Training LP for %s ...", cam)
+            logger.info("=" * 60)
+            logger.info("  Training LP  |  camera: %s  |  GPU: %s", cam, gpu_idx)
+            logger.info("  config : %s", lp_cfg_path)
+            logger.info("  output : %s", output_dir)
+            logger.info("=" * 60)
+            # stdout/stderr NOT captured — pass-through so training progress
+            # (Lightning epoch bars) is visible directly in the terminal.
             subprocess.run(
                 [litpose_bin, "train", str(lp_cfg_path), "--output_dir", str(output_dir)],
                 check=True,
+                env=train_env,
             )
         return True
 
