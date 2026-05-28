@@ -60,6 +60,10 @@
     "triangulate": {
       "status": "pending",
       "ts": null
+    },
+    "label-videos": {
+      "status": "pending",
+      "ts": null
     }
   }
 }
