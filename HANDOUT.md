@@ -155,6 +155,16 @@ python run_pipeline.py step calibrate
 python run_pipeline.py step triangulate
 ```
 
+### Evaluating Compression Accuracy
+
+If you want to quantify the impact of video compression on tracking accuracy, you can run the evaluation script *after* all quality sets have finished training and prediction:
+
+```bash
+# Outputs 8 box plots (4 cameras x 2 smoothing states) to outputs/evaluation/
+python scripts/evaluate_compression_error.py --config config.yml --baseline test_raw
+```
+This script computes the Euclidean pixel error between the baseline (`test_raw`) and the compressed models for every body part.
+
 ---
 
 ## Annotation Reference

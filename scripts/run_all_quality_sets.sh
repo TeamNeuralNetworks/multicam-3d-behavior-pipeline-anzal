@@ -10,6 +10,9 @@
 # =============================================================================
 set -euo pipefail
 
+# Increase file descriptor limit for PyTorch multiprocessing
+ulimit -n 65535 || true
+
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 

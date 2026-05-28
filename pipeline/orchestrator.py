@@ -563,6 +563,11 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             # Use the directory containing the most recently modified checkpoint
             model_dir = max(ckpt_files, key=lambda p: p.stat().st_mtime).parent
             logger.info("Using checkpoint dir: %s", model_dir)
+            
+            # Fix LP predict bug: litpose expects config.yaml in the model_dir
+            if not (model_dir / "config.yaml").exists() and (outputs_root / "config.yaml").exists():
+                shutil.copy(outputs_root / "config.yaml", model_dir / "config.yaml")
+
             # Pass the videos/ directory; litpose predict iterates all mp4s inside
             video_dir = lp_project / "videos"
             if not video_dir.exists() or not any(video_dir.glob("*.mp4")):

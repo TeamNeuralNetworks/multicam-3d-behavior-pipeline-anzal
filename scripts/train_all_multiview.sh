@@ -9,19 +9,22 @@
 # =============================================================================
 set -euo pipefail
 
+# Increase file descriptor limit for PyTorch multiprocessing
+ulimit -n 65535 || true
+
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 
 ROOTS=("cfr_15_GOP_30" "cfr_17_GOP_30" "cfr_15_4exp" "test_raw")
 
-# Force litpose to use GPU 0 to segregate from current training
-export CUDA_VISIBLE_DEVICES=0
+# Force litpose to use GPU 1 since GPU 0 is currently occupied by another user
+export CUDA_VISIBLE_DEVICES=1
 
 echo "=================================================="
 echo "  Multiview LP Training — All Quality Sets"
 echo "  Repo: $REPO"
 echo "  Sets: ${ROOTS[*]}"
-echo "  GPU:  0"
+echo "  GPU:  1"
 echo "  Start: $(date)"
 echo "=================================================="
 

@@ -356,6 +356,18 @@ python run_pipeline.py --log-level DEBUG step ingest
 
 ---
 
+## Evaluating Compression Accuracy
+
+If you have trained and generated predictions for multiple video quality sets (e.g., a raw uncompressed baseline alongside highly compressed videos), you can quantify the exact pixel error introduced by compression using this script:
+
+```bash
+# Outputs 8 box plot images (4 cameras x 2 smoothing states) to outputs/evaluation/
+python scripts/evaluate_compression_error.py --config config.yml --baseline test_raw
+```
+This tool dynamically reads `config.yml` to automatically structure the plots by cameras, body parts, and compression sets.
+
+---
+
 ## Troubleshooting
 
 | Symptom | Fix |
