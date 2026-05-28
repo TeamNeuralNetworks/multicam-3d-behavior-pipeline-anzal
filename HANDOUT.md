@@ -1,4 +1,4 @@
-﻿# Behavior Pipeline Multicam — Session Handout (v3)
+# Behavior Pipeline Multicam — Session Handout (v3)
 
 **Multicam 3-D animal-behavior tracking pipeline.**  
 A modular, configuration-driven CLI toolset that takes raw multi-camera AVI
@@ -57,6 +57,19 @@ active_analysis_root: cfr_17_GOP_30   # was cfr_15_GOP_30
 | `cfr_17_GOP_30` | ✅ | ✅ | ✅ | ✅ |
 | `cfr_15_4exp` | ✅ | ✅ | ✅ | ✅ |
 | `test_raw` | ✅ | ✅ | ✅ | ✅ |
+
+---
+
+### Multiview LP Projects (`projects/multiview/`)
+
+4 projects: 1 for each quality set. Incorporates `temporal` and `pca_multiview` losses. Each contains symlinked videos, labeled frames from all cameras, and unified `config.yaml`.
+
+| Set | Multiview Scaffolded | Training Status |
+|---|---|---|
+| `cfr_15_GOP_30` | ✅ | 🏃 Running (GPU 0) |
+| `cfr_17_GOP_30` | ✅ | ⏳ Queued |
+| `cfr_15_4exp` | ✅ | ⏳ Queued |
+| `test_raw` | ✅ | ⏳ Queued |
 
 ---
 
@@ -170,3 +183,12 @@ python run_pipeline.py step triangulate
 | `orchestrator.py` | `train`/`predict`/`eks`/`eks2anipose` not scoped to active root | All downstream steps glob `LP_*_{active_root}` |
 | `preflight.py` | `system_time` column `DD-MM-YYYY;HH:MM:SS.SSSS` — pandas cast failed | `_parse_tsv` tries `float()` first, then datetime |
 | `postprocess.py` | LP 3-row MultiIndex CSV — `_x/_y` columns not found | `_load_pose_csv()` auto-detects and flattens MultiIndex |
+| `lightning_pose (dataset.py)` | `ValueError: Folder does not match <session>_<view>` | Renamed `labeled-data/{cam}` folders to `labeled-data/default_{cam}` |
+| `lightning_pose (io.py)` | `RuntimeError: Mismatched video names across views` (substring bug: `Side` matched `MirrorSide`) | Changed view names to `Face, Front, Side, Mirror` and renamed videos |
+| `lightning_pose (scripts.py)` | `TypeError: 'NoneType' is not subscriptable` during `pca_multiview` | Explicitly added `mirrored_column_matches: [0, 1, 2]` to `config.yaml` |
+
+---
+
+## GPU Optimizations
+
+- **Batch Size:** Increased `train_batch_size`, `val_batch_size`, and `test_batch_size` from `2` to `16` in all multiview configurations to fully utilize the GPU.

@@ -1,4 +1,4 @@
-﻿# Multicam 3D Animal Behavior Tracking Pipeline
+# Multicam 3D Animal Behavior Tracking Pipeline
 
 A modular, **100% configuration-driven** CLI toolset that takes raw multi-camera
 recordings through a complete 3D pose-estimation workflow:
@@ -41,7 +41,9 @@ Behavior_Pipeline_Multicam/
 │   ├── LP_FaceCam_cfr_15_GOP_30/     ← LP project — FaceCam, quality set 1
 │   ├── LP_FrontCam_cfr_15_GOP_30/    ← LP project — FrontCam, quality set 1
 │   ├── LP_MirrorSideCam_cfr_15_GOP_30/
-│   └── LP_{cam}_{root}/  ...         ← one dir per camera × quality set
+│   ├── LP_{cam}_{root}/  ...         ← one dir per camera × quality set
+│   └── multiview/                    ← Multiview LP projects (PCA + temporal)
+│       └── LP_Multiview_{root}/      ← Unified config.yaml + symlinked assets
 ├── Calibration/
 │   └── calibration/        ← Raw calibration AVIs (4 sessions)
 └── docs/
@@ -192,6 +194,16 @@ projects/LP_{cam}_{root}/
         ├── {cam}_eks_plot.png      ← diagnostic plot (raw vs smoothed)
         ├── {cam}_eks_labeled.mp4   ← overlay video — smoothed markers
         └── {cam}_eks.h5            ← Anipose-compatible HDF5
+
+### Multiview LP Projects (Parallel Training)
+
+```
+projects/multiview/LP_Multiview_{root}/
+├── config.yaml                     ← Unified multiview config with PCA/temporal losses
+├── labeled-data/default_{cam}/     ← Symlinked frames for all 4 cameras (named default_*)
+├── videos/default_{view}.mp4       ← Symlinked videos (named Face/Front/Side/Mirror)
+└── outputs/                        ← Multiview training checkpoints
+```
 ```
 
 ---
@@ -363,3 +375,6 @@ python run_pipeline.py --log-level DEBUG step ingest
 | LP predictions noisy | 750 epochs default; reduce `max_epochs` for smoke tests |
 | Training wrong quality set | Check `active_analysis_root` in `config.yml` |
 | HPC `litpose`/`anipose` binary not found | Binary auto-discovered via `shutil.which()`; ensure correct env is activated |
+| `ValueError: Folder does not match <session>_<view>` | LP bug: Rename `labeled-data/{cam}` folders to `labeled-data/default_{cam}` |
+| `RuntimeError: Mismatched video names across views` | LP substring bug: Change `view_names` to unique non-overlapping suffixes (e.g. `Face`, `Front`, `Side`, `Mirror`) |
+| `TypeError: 'NoneType' object is not subscriptable` | LP pca_multiview bug: Explicitly set `mirrored_column_matches: [0, 1, 2]` in `config.yaml` |
