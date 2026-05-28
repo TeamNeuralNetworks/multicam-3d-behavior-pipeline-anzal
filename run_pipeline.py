@@ -4,31 +4,29 @@ run_pipeline.py
 ===============
 Master CLI for the multicam 3D animal-behavior tracking pipeline.
 
-Usage
------
-  python run_pipeline.py <subcommand> --help
-  python run_pipeline.py batch-ingest  --src-root /raw/data  --analysis-root /processed
-  python run_pipeline.py preflight     --input /processed/2024-01-15/Exp/Trial --config config.yml
-  python run_pipeline.py build-dlc     --input /processed/analysis --config config.yml --ref-camera SideCam
-  python run_pipeline.py build-lp      --input /processed/analysis/2024-01-15/Exp --output /lp_project --config config.yml
-  python run_pipeline.py convert       --mode dlc2lp --input file.csv --output out.csv
-  python run_pipeline.py visualize     --mode overlay --input /trial/dir --output /labeled
+Config-driven orchestration (recommended)
+-----------------------------------------
+  python run_pipeline.py --phase local          # run local pre-HPC steps
+  python run_pipeline.py step dlc-label         # run one interactive step
+  python run_pipeline.py --phase hpc            # run HPC training/inference steps
+  python run_pipeline.py --status               # show step state
+  python run_pipeline.py --phase local --force  # ignore done flags and re-run
+
+Comparison
+----------
+  python run_pipeline.py compare-trajectories   # plot EKS CSVs from multiple runs
+
+Low-level subcommands (still available)
+----------------------------------------
+  batch-ingest, preflight, build-dlc, build-lp, preprocess, convert,
+  visualize, build-lp-from-dlc, eks-plot
 
 Path safety
 -----------
-  Every --input and --output path is immediately resolved with
-  pathlib.Path.resolve() so the script works from any working directory
-  on any OS (Windows / macOS / Linux).
-
-Subcommands
------------
-  batch-ingest   Convert raw AVIs -> converted/ (H.264 MP4)
-  preflight      Verify camera synchronisation (system_time TSV drift ≤ 2 ms)
-  build-dlc      Auto-scaffold DLC projects for secondary cameras
-  build-lp       Scaffold a Lightning Pose project directory
-  preprocess     Standardize / concatenate / crop-mirror videos
-  convert        Convert pose CSVs between DLC / LP / EKS / Anipose formats
-  visualize      EKS diagnostic plots and annotated overlay videos
+  Every path is resolved with pathlib.Path.resolve() so the script works
+  from any working directory on any OS (Windows / macOS / Linux).
+  Absolute paths in config.yml are used as-is; relative CLI paths are
+  resolved relative to the current working directory.
 """
 
 from __future__ import annotations
@@ -53,13 +51,14 @@ _REPO_ROOT = Path(__file__).resolve().parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from pipeline import batch_convert as _bc
-from pipeline import preflight    as _pf
-from pipeline import dlc_builder  as _dlc
-from pipeline import lp_builder   as _lp
-from pipeline import preprocess   as _pre
-from pipeline import format_utils as _fmt
-from pipeline import postprocess  as _post
+from pipeline import batch_convert  as _bc
+from pipeline import preflight      as _pf
+from pipeline import dlc_builder    as _dlc
+from pipeline import lp_builder     as _lp
+from pipeline import preprocess     as _pre
+from pipeline import format_utils   as _fmt
+from pipeline import postprocess    as _post
+from pipeline import orchestrator   as _orch
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Logging — configured once here; individual modules use getLogger(__name__)
@@ -141,7 +140,7 @@ def _handle_batch_ingest(args: argparse.Namespace) -> None:
         max_workers   = _pick(args.workers, "workers", 3),
         crf           = _pick(args.crf,     "archive_crf", 15),
         gop           = _pick(args.gop,     "archive_gop", 1),
-        preset        = _pick(getattr(args, "preset", None), "preset", "slow"),
+        preset        = _pick(getattr(args, "preset", None), "archive_preset", "slow"),
     )
 
 
@@ -258,6 +257,175 @@ def _handle_build_lp_from_dlc(args: argparse.Namespace) -> None:
         backbone      = args.backbone,
         model_name    = args.model_name,
     )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Config-driven orchestration handlers
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _handle_phase(args: argparse.Namespace) -> None:
+    """--phase: run an entire pipeline phase driven by config.yml."""
+    cfg       = _orch.load_config(Path(args.config).resolve() if args.config else None)
+    paths     = _orch.resolve_paths(cfg)
+    repo_root = _REPO_ROOT
+    state     = _orch.load_state(repo_root)
+    _orch.run_phase(
+        phase        = args.phase,
+        cfg          = cfg,
+        paths        = paths,
+        state        = state,
+        repo_root    = repo_root,
+        force        = args.force,
+        stop_before  = getattr(args, "stop_before", None),
+    )
+
+
+def _handle_step(args: argparse.Namespace) -> None:
+    """--step: run a single pipeline step driven by config.yml."""
+    cfg       = _orch.load_config(Path(args.config).resolve() if args.config else None)
+    paths     = _orch.resolve_paths(cfg)
+    repo_root = _REPO_ROOT
+    state     = _orch.load_state(repo_root)
+    ok = _orch.run_step(
+        step      = args.step_name,
+        cfg       = cfg,
+        paths     = paths,
+        state     = state,
+        repo_root = repo_root,
+        force     = args.force,
+    )
+    if not ok:
+        sys.exit(1)
+
+
+def _handle_status(args: argparse.Namespace) -> None:  # noqa: ARG001
+    """--status: print the current step state."""
+    repo_root = _REPO_ROOT
+    state = _orch.load_state(repo_root)
+    _orch.print_state(state)
+
+
+def _handle_compare_trajectories(args: argparse.Namespace) -> None:
+    """
+    compare-trajectories: overlay EKS trajectory plots from two (or more) runs.
+
+    Produces one figure per camera, each panel showing raw vs smoothed curves
+    from each supplied CSV in a different colour.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import pandas as pd
+    import numpy as np
+
+    csv_paths = [Path(p).resolve() for p in args.csvs]
+    labels    = args.labels if args.labels else [p.stem for p in csv_paths]
+    out_dir   = Path(args.output).resolve() if args.output else csv_paths[0].parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    cfg = _orch.load_config(Path(args.config).resolve() if args.config else None)
+    bodyparts_filter = args.bodyparts or None
+    coords_filter    = args.coords or ["x", "y"]
+
+    def _load_flat(csv_path: Path) -> pd.DataFrame:
+        """Load a pose CSV with auto-detection of MultiIndex header."""
+        try:
+            df = pd.read_csv(csv_path, header=[0, 1, 2], index_col=0)
+            df.columns = ["_".join(filter(None, map(str, c))).strip() for c in df.columns]
+        except Exception:
+            df = pd.read_csv(csv_path, index_col=0)
+        return df
+
+    # Group CSVs by camera name inferred from filename stem
+    cameras: dict[str, list] = {}
+    for csv_p, label in zip(csv_paths, labels):
+        cam = csv_p.stem.replace("_eks", "")  # SideCam_eks -> SideCam
+        cameras.setdefault(cam, []).append((csv_p, label))
+
+    for cam, entries in cameras.items():
+        dfs = [(label, _load_flat(p)) for p, label in entries]
+
+        # Discover bodyparts
+        all_cols = dfs[0][1].columns.tolist()
+        if bodyparts_filter:
+            bps = bodyparts_filter
+        else:
+            bps = sorted({c.rsplit("_", 1)[0] for c in all_cols
+                          if any(c.endswith(f"_{coord}") for coord in coords_filter)})
+
+        n_bps = len(bps)
+        n_coords = len(coords_filter)
+        fig, axes = plt.subplots(
+            n_bps, n_coords,
+            figsize=(5 * n_coords, 3 * n_bps),
+            squeeze=False,
+        )
+        colours = plt.cm.tab10.colors  # type: ignore[attr-defined]
+
+        for bi, bp in enumerate(bps):
+            for ci, coord in enumerate(coords_filter):
+                ax = axes[bi][ci]
+                col = f"{bp}_{coord}"
+                for ei, (label, df) in enumerate(dfs):
+                    if col in df.columns:
+                        ax.plot(df[col].values,
+                                color=colours[ei % len(colours)],
+                                linewidth=0.8, alpha=0.85,
+                                label=label)
+                ax.set_title(f"{bp} – {coord}")
+                ax.set_xlabel("frame")
+                ax.set_ylabel(coord)
+                if bi == 0 and ci == 0:
+                    ax.legend(fontsize=7)
+
+        fig.suptitle(f"{cam} — trajectory comparison", fontsize=12, y=1.01)
+        fig.tight_layout()
+        out_png = out_dir / f"{cam}_compare.png"
+        fig.savefig(out_png, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+        logger.info("Saved: %s", out_png)
+
+
+def _handle_eks_plot(args: argparse.Namespace) -> None:
+    """eks-plot: produce EKS diagnostic plots for all cameras from config, or a single CSV."""
+    if args.eks_csv:
+        # single-CSV mode
+        out = _post.plot_eks_smoothing(
+            eks_csv_path     = Path(args.eks_csv).resolve(),
+            output_plot_path = Path(args.output).resolve() if args.output else
+                               Path(args.eks_csv).resolve().with_suffix(".png"),
+            raw_csv_path     = Path(args.raw_csv).resolve() if args.raw_csv else None,
+            bodyparts        = args.bodyparts,
+            coords           = args.coords,
+        )
+        logger.info("Plot saved: %s", out)
+        return
+
+    # config-driven mode: plot all cameras
+    cfg   = _orch.load_config(Path(args.config).resolve() if args.config else None)
+    paths = _orch.resolve_paths(cfg)
+    projects_root = paths["projects_root"]
+    cameras       = cfg.get("cameras", [])
+    ann_cfg       = cfg.get("annotation", {})
+    bodyparts     = args.bodyparts or ann_cfg.get("bodyparts")
+    out_dir       = Path(args.output).resolve() if args.output else None
+
+    for cam in cameras:
+        lp_dir  = projects_root / f"LP_{cam}" / "outputs" / "video_preds"
+        eks_csv = lp_dir / f"{cam}_eks.csv"
+        raw_csv = lp_dir / f"{cam}.csv"
+        if not eks_csv.exists():
+            logger.warning("EKS CSV not found for %s – skipping.", cam)
+            continue
+        dest = (out_dir / f"{cam}_eks_plot.png") if out_dir else lp_dir / f"{cam}_eks_plot.png"
+        _post.plot_eks_smoothing(
+            eks_csv_path     = eks_csv,
+            output_plot_path = dest,
+            raw_csv_path     = raw_csv if raw_csv.exists() else None,
+            bodyparts        = bodyparts,
+            coords           = args.coords or ["x", "y"],
+        )
+        logger.info("Plot saved: %s", dest)
 
 
 def _handle_visualize(args: argparse.Namespace) -> None:
@@ -578,6 +746,97 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--model-name", default="test",
                    help="LP model name used as output sub-dir (default: test).")
     p.set_defaults(func=_handle_build_lp_from_dlc)
+
+
+    # ── 9. phase (config-driven) ──────────────────────────────────────────────
+    p = sub.add_parser(
+        "phase",
+        help="Run an entire pipeline phase from config.yml (local / hpc / 3d).",
+        description=(
+            "Runs all steps in the chosen phase sequentially.  Interactive\n"
+            "(GUI) steps pause and print instructions; re-run --phase after\n"
+            "completing each GUI step."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("phase", choices=list(_orch.PHASE_STEPS),
+                   help="Phase to run: local | hpc | 3d")
+    p.add_argument("--config", default=None, metavar="PATH",
+                   help="Path to config.yml (default: auto-detect next to this script).")
+    p.add_argument("--force", action="store_true",
+                   help="Re-run steps even if already marked done.")
+    p.add_argument("--stop-before", metavar="STEP", default=None,
+                   help="Stop execution before this step name.")
+    p.set_defaults(func=_handle_phase)
+
+    # ── 10. step (config-driven, single step) ─────────────────────────────────
+    p = sub.add_parser(
+        "step",
+        help="Run a single pipeline step from config.yml.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("step_name", choices=_orch.ALL_STEPS, metavar="STEP",
+                   help="Step to run: " + " | ".join(_orch.ALL_STEPS))
+    p.add_argument("--config", default=None, metavar="PATH")
+    p.add_argument("--force", action="store_true",
+                   help="Re-run even if already done.")
+    p.set_defaults(func=_handle_step)
+
+    # ── 11. status ────────────────────────────────────────────────────────────
+    p = sub.add_parser(
+        "status",
+        help="Print current pipeline step states.",
+    )
+    p.set_defaults(func=_handle_status)
+
+    # ── 12. compare-trajectories ─────────────────────────────────────────────
+    p = sub.add_parser(
+        "compare-trajectories",
+        help="Overlay EKS trajectory plots from multiple runs.",
+        description=(
+            "Supply two or more EKS CSV files.  One comparison plot per camera\n"
+            "is saved in --output (default: same directory as first CSV).\n\n"
+            "Example:\n"
+            "  python run_pipeline.py compare-trajectories \\\n"
+            "    --csvs projects/LP_SideCam/outputs/video_preds/SideCam_eks.csv \\\n"
+            "           projects_raw/LP_SideCam/outputs/video_preds/SideCam_eks.csv \\\n"
+            "    --labels cfr15 raw_avi \\\n"
+            "    --output comparisons/"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("--csvs", nargs="+", required=True, metavar="PATH",
+                   help="Two or more EKS (or raw LP) prediction CSV files.")
+    p.add_argument("--labels", nargs="+", metavar="LABEL", default=None,
+                   help="Legend labels matching --csvs order (default: file stem).")
+    p.add_argument("--output", "-o", metavar="DIR", default=None,
+                   help="Output directory for PNG plots (default: directory of first CSV).")
+    p.add_argument("--config", default=None, metavar="PATH")
+    p.add_argument("--bodyparts", nargs="+", metavar="NAME", default=None)
+    p.add_argument("--coords", nargs="+", metavar="NAME", default=None)
+    p.set_defaults(func=_handle_compare_trajectories)
+
+    # ── 13. eks-plot ─────────────────────────────────────────────────────────
+    p = sub.add_parser(
+        "eks-plot",
+        help="Produce EKS diagnostic plots (raw vs smoothed) for all cameras or a single CSV.",
+        description=(
+            "Config-driven mode (no --eks-csv): reads cameras and LP project paths\n"
+            "from config.yml and plots all cameras.\n\n"
+            "Single-file mode (--eks-csv): plots one CSV directly."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("--eks-csv", metavar="PATH", default=None,
+                   help="[single-file] Path to EKS CSV to plot.")
+    p.add_argument("--raw-csv", metavar="PATH", default=None,
+                   help="[single-file] Optional raw (unsmoothed) CSV for overlay.")
+    p.add_argument("--output", "-o", metavar="PATH", default=None,
+                   help="Output PNG path (single-file) or directory (config mode).")
+    p.add_argument("--config", default=None, metavar="PATH")
+    p.add_argument("--bodyparts", nargs="+", metavar="NAME", default=None)
+    p.add_argument("--coords", nargs="+", metavar="NAME", default=None)
+    p.set_defaults(func=_handle_eks_plot)
 
     return parser
 

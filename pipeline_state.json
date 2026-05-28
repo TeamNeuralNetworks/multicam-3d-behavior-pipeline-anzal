@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "steps": {
+    "ingest": {
+      "status": "done",
+      "ts": "2026-05-26T16:03:06.674355+00:00"
+    },
+    "preflight": {
+      "status": "done",
+      "ts": "2026-05-26T15:06:24.630511+00:00"
+    },
+    "dlc-setup": {
+      "status": "done",
+      "ts": "2026-05-27T08:27:47.719539+00:00"
+    },
+    "dlc-label": {
+      "status": "done",
+      "ts": "2026-05-27T12:45:19.502729+00:00"
+    },
+    "build-secondary": {
+      "status": "done",
+      "ts": "2026-05-27T14:38:24.043809+00:00"
+    },
+    "label-face": {
+      "status": "done",
+      "ts": "2026-05-27T15:18:41.676448+00:00"
+    },
+    "label-front": {
+      "status": "done",
+      "ts": "2026-05-27T15:35:24.546382+00:00"
+    },
+    "label-mirrorside": {
+      "status": "done",
+      "ts": "2026-05-27T15:47:22.165752+00:00"
+    },
+    "build-lp": {
+      "status": "done",
+      "ts": "2026-05-27T15:51:52.654890+00:00"
+    },
+    "train": {
+      "status": "pending",
+      "ts": null
+    },
+    "predict": {
+      "status": "pending",
+      "ts": null
+    },
+    "eks": {
+      "status": "pending",
+      "ts": null
+    },
+    "eks2anipose": {
+      "status": "pending",
+      "ts": null
+    },
+    "calibrate": {
+      "status": "pending",
+      "ts": null
+    },
+    "triangulate": {
+      "status": "pending",
+      "ts": null
+    }
+  }
+}

@@ -23,14 +23,7 @@ lp_builder     : Lightning Pose project scaffolder (video/ + labeled_data/ +
                  config.yaml generation).
 """
 
-from . import preprocess
-from . import format_utils
-from . import postprocess
-from . import eks_smoother
-from . import batch_convert
-from . import preflight
-from . import dlc_builder
-from . import lp_builder
+import importlib
 
 __all__ = [
     "preprocess",
@@ -41,4 +34,14 @@ __all__ = [
     "preflight",
     "dlc_builder",
     "lp_builder",
+    "orchestrator",
 ]
+
+
+def __getattr__(name):
+    """Lazily import pipeline submodules on first attribute access."""
+    if name in __all__:
+        module = importlib.import_module(f"{__name__}.{name}")
+        globals()[name] = module
+        return module
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

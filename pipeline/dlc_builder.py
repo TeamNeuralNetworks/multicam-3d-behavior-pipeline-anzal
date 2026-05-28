@@ -104,7 +104,11 @@ def _find_ref_dlc_project(analysis_root: Path, ref_camera: str) -> Optional[Path
     for config_file in analysis_root.rglob("config.yaml"):
         # DLC project folders are typically named:
         #   {ProjectName}-{Experimenter}-{Date}/config.yaml
-        if ref_camera.lower() in config_file.parent.name.lower():
+        # Match only when the folder name STARTS WITH the camera name (case-
+        # insensitive) to avoid "MirrorSideCam" matching a "SideCam" search.
+        dir_name = config_file.parent.name.lower()
+        cam_lower = ref_camera.lower()
+        if dir_name.startswith(cam_lower):
             logger.debug("  Found ref-cam DLC project: %s", config_file)
             return config_file
 
@@ -260,7 +264,35 @@ def auto_build_dlc(
     # Resolve symlink → real path → parent = trial directory
     ref_video_real = Path(video_set_keys[0]).resolve()
     trial_dir = ref_video_real.parent
-    logger.info("  Source trial dir   : %s", trial_dir)
+
+    # If the video was COPIED into the DLC project (symlinks disabled on exFAT),
+    # ref_video_real.parent points to the DLC project's videos/ folder, not to
+    # the actual trial.  Fall back to reconstructing trial_dir from the pipeline
+    # config (active_analysis_root + labeling_date/experiment/trial).
+    with config_path.open("r", encoding="utf-8") as fh:
+        pipeline_cfg = yaml.safe_load(fh)
+
+    _paths   = pipeline_cfg.get("paths", {})
+    _roots   = _paths.get("analysis_roots", {})
+    _active  = _paths.get("active_analysis_root", "")
+    _ann     = pipeline_cfg.get("annotation", {})
+    _date    = _ann.get("labeling_date", "")
+    _exp     = _ann.get("labeling_experiment", "")
+    _trial   = _ann.get("labeling_trial", "")
+
+    _active_root = _roots.get(_active)
+    if _active_root and _date and _exp and _trial:
+        _candidate = Path(_active_root) / _date / _exp / _trial
+        if _candidate.is_dir():
+            trial_dir = _candidate
+            logger.info("  Trial dir (from config): %s", trial_dir)
+        else:
+            logger.warning(
+                "  Expected trial dir from config not found (%s); "
+                "falling back to video parent: %s", _candidate, trial_dir,
+            )
+    else:
+        logger.info("  Trial dir (from video path): %s", trial_dir)
 
     # ── Locate extracted reference frames ─────────────────────────────────────
     ref_project_dir  = ref_dlc_config.parent

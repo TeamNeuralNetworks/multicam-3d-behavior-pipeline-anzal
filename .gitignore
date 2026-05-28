@@ -13,6 +13,12 @@ projects/**
 # ── Raw & converted video data ───────────────────────────────────────────────
 conversion comparison/
 Calibration/
+Test_Raw_Data_4Exp/
+behaviour_pc_datra/
+cfr_15_GOP_30/
+cfr_17_GOP_30/
+cfr_15_4exp_converted/
+test_raw_converted/
 
 # ── Video / audio / binary data files anywhere in the tree ───────────────────
 *.avi

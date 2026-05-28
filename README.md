@@ -1,9 +1,12 @@
-# Multicam 3D Animal Behavior Tracking Pipeline
+﻿# Multicam 3D Animal Behavior Tracking Pipeline
 
-A modular, **100% configuration-driven** CLI toolset bridging raw
-multi-camera recordings through a complete 3D pose-estimation workflow:
+A modular, **100% configuration-driven** CLI toolset that takes raw multi-camera
+recordings through a complete 3D pose-estimation workflow:
 
 > **Batch Ingestion → Preflight Sync → DeepLabCut → Lightning Pose → EKS → Anipose**
+
+No hardcoded paths. Switching video quality, adding cameras, or moving to HPC
+requires editing **only `config.yml`**.
 
 ---
 
@@ -11,67 +14,101 @@ multi-camera recordings through a complete 3D pose-estimation workflow:
 
 ```
 Behavior_Pipeline_Multicam/
-├── config.yml              ← Pipeline config (cameras, tolerances) — git-tracked
+├── config.yml              ← Pipeline configuration (cameras, paths, LP settings)
 ├── README.md               ← This file
-├── HANDOUT.md              ← Session state, step checklist, known issues
-├── run_pipeline.py         ← Single CLI entry point (all subcommands)
-├── pipeline/               ← Python package (all processing modules)
+├── HANDOUT.md              ← Session state, step checklist, bugs fixed
+├── run_pipeline.py         ← Single CLI entry point
+├── pipeline_state.json     ← Step state manifest (auto-generated)
+├── pipeline/
 │   ├── __init__.py
-│   ├── batch_convert.py    ← AVI → MP4 (H.264 CRF 15 / preset slow / GOP 1)
-│   ├── preflight.py        ← Camera sync validator (≤ 2 ms drift)
-│   ├── dlc_builder.py      ← DLC project auto-builder (secondary cams)
-│   ├── lp_builder.py       ← Lightning Pose project scaffolder
+│   ├── orchestrator.py     ← Config-driven phase/step runner + state manifest
+│   ├── batch_convert.py    ← AVI → MP4 (H.264, configurable CRF/GOP/preset)
+│   ├── preflight.py        ← Camera sync validator (≤ 2 ms temporal drift)
+│   ├── dlc_builder.py      ← DLC project auto-builder for secondary cameras
+│   ├── lp_builder.py       ← Lightning Pose project scaffolder from DLC labels
 │   ├── preprocess.py       ← Video standardise / concatenate / crop-mirror
-│   ├── format_utils.py     ← DLC→LP CSV,  EKS→Anipose H5
+│   ├── format_utils.py     ← DLC→LP CSV conversion, EKS→Anipose HDF5
 │   ├── postprocess.py      ← EKS plots, label-overlay videos
-│   └── eks_smoother.py     ← Native RTS Kalman smoother (pure NumPy, lp env)
+│   └── eks_smoother.py     ← RTS Kalman smoother (pure NumPy, no extra env)
 ├── scripts/
-│   └── run_e2e_test.py     ← Full 14-step end-to-end pipeline script
-├── projects/               ← DLC + LP project directories (one per camera)
-│   ├── SideCam_DLC-*/      ← Reference-camera DLC project (manually labeled)
-│   ├── FaceCam_dlc-*/      ← Auto-built secondary DLC project
-│   ├── FrontCam_dlc-*/     ← Auto-built secondary DLC project
-│   ├── LP_SideCam/         ← Lightning Pose project — SideCam
-│   ├── LP_FaceCam/         ← Lightning Pose project — FaceCam
-│   └── LP_FrontCam/        ← Lightning Pose project — FrontCam
+│   └── run_e2e_test.py     ← Full 14-step end-to-end smoke test
+├── projects/               ← DLC + LP project directories
+│   ├── SideCam_DLC-*/           ← Reference-cam DLC project (manual labels)
+│   ├── FaceCam_dlc-*/           ← Auto-built secondary DLC project
+│   ├── FrontCam_dlc-*/          ← Auto-built secondary DLC project
+│   ├── MirrorSideCam_dlc-*/     ← Auto-built secondary DLC project
+│   ├── LP_SideCam_cfr_15_GOP_30/     ← LP project — SideCam, quality set 1
+│   ├── LP_FaceCam_cfr_15_GOP_30/     ← LP project — FaceCam, quality set 1
+│   ├── LP_FrontCam_cfr_15_GOP_30/    ← LP project — FrontCam, quality set 1
+│   ├── LP_MirrorSideCam_cfr_15_GOP_30/
+│   └── LP_{cam}_{root}/  ...         ← one dir per camera × quality set
 ├── Calibration/
 │   └── calibration/        ← Raw calibration AVIs (4 sessions)
 └── docs/
-    ├── environments.md          ← Conda environment setup guide
+    ├── environments.md
     └── batch_conversion_guide.md
 ```
-
-**All data lives outside the repository.**
-Every path is passed as a CLI argument at runtime.
 
 ---
 
 ## `config.yml` — Pipeline Configuration
 
-The only file you may need to edit. Lives at the repo root and is version-controlled.
+The only file you need to edit. Version-controlled at the repo root.
 
 ```yaml
 cameras:
   - FaceCam
   - FrontCam
   - SideCam
-reference_camera: SideCam    # DLC project labelled manually for this camera first
+  - MirrorSideCam
+reference_camera: SideCam        # DLC project labeled manually for this camera first
+
+paths:
+  raw_root: "C:/path/to/raw_avi_source"
+
+  # Multiple converted training sets — add as many as needed.
+  # Each entry is an independent H.264 re-encode of the same raw AVIs.
+  analysis_roots:
+    cfr_15_GOP_30: "C:/path/to/cfr_15_GOP_30"    # primary (CRF 15, GOP 30)
+    cfr_17_GOP_30: "C:/path/to/cfr_17_GOP_30"    # smaller files (CRF 17)
+    cfr_15_4exp:   "C:/path/to/cfr_15_4exp"      # all-keyframe archive
+    test_raw:      "C:/path/to/test_raw"          # lossless CRF 0
+
+  # Change this ONE key to switch which set train/predict/eks/eks2anipose use.
+  # No other edits required.
+  active_analysis_root: cfr_15_GOP_30
+
+  projects_root:    "C:/path/to/projects"
+  calibration_root: "C:/path/to/Calibration/calibration"
+
+annotation:
+  scorer:              anzalks
+  bodyparts:           [left_paw, right_paw, head_bar]
+  num_frames:          250
+  labeling_date:       "2026-05-08"
+  labeling_experiment: "experiment_1"
+  labeling_trial:      "09-35-24"
 
 sync:
-  tolerance_seconds: 0.002   # 2 ms max temporal drift between cameras
+  tolerance_seconds: 0.002
 
 conversion:
-  archive_crf:     15   # H.264 quality (0=lossless, 51=worst; 15=high quality)
-  archive_preset: slow  # Encoder speed preset; 'slow' maximises compression ratio
-  archive_gop:      1   # Keyframe interval — 1 = all-keyframe for DLC seeking
-  archive_pix_fmt: gray # 8-bit grayscale; matches B&W MJPEG source
-  workers: 3            # Parallel FFmpeg threads
+  archive_crf:     15
+  archive_preset:  slow
+  archive_gop:     30
+  archive_pix_fmt: gray
+  workers:         3
 
 lightning_pose:
   image_height: 256
   image_width:  256
   backbone:     resnet50_animal_ap10k
   max_epochs:   750
+
+envs:
+  dlc:     DEEPLABCUT
+  lp:      lightning-pose-env
+  anipose: anipose
 ```
 
 ---
@@ -80,35 +117,38 @@ lightning_pose:
 
 | Env | Tool | Steps |
 |---|---|---|
-| `DEEPLABCUT` | DeepLabCut | Steps 1–5 (annotation only — no DLC training) |
-| `lp` | Lightning Pose | Steps 6–13 (build, train, predict, overlay, EKS, plots, H5 convert) |
+| `DEEPLABCUT` | DeepLabCut | Steps 1–9 (annotation only — no DLC training) |
+| `lightning-pose-env` | Lightning Pose + EKS | Steps 10–13 (train, predict, EKS, HDF5 export) |
 | `anipose` | Anipose | Steps 14–15 (calibration + 3D triangulation) |
+| `video_conv` | ffmpeg + imageio | Batch conversion only (standalone, no numpy needed) |
 
-> **No separate `eks` env is needed.** EKS smoothing runs inside the `lp` env
-> via the built-in `pipeline/eks_smoother.py` (pure NumPy RTS Kalman smoother).
+> **No separate `eks` environment needed.** EKS smoothing runs in `lightning-pose-env`
+> via `pipeline/eks_smoother.py` (pure NumPy RTS Kalman smoother).
 
 ---
 
 ## Source Data Layout
 
 ```
-<input_root>/
+<raw_root>/
 └── YYYY-MM-DD/
     └── Experiment_Name/
         └── Trial_Name/
             ├── FaceCam.avi
             ├── FrontCam.avi
             ├── SideCam.avi
+            ├── MirrorSideCam.avi
             ├── FaceCam-relative times.txt
             ├── FrontCam-relative times.txt
-            └── SideCam-relative times.txt
+            ├── SideCam-relative times.txt
+            └── MirrorSideCam-relative times.txt
 ```
 
-> Date folders **must** match `YYYY-MM-DD`. Others are skipped with a warning.
+Date folders must match `YYYY-MM-DD`. Others are skipped with a warning.
 
 ### Timestamp TSV format
 
-Each `{CameraName}-relative times.txt` is a **headerless** whitespace-delimited
+Each `{CameraName}-relative times.txt` is a headerless whitespace-delimited
 file with three columns:
 
 | Column | Type | Description |
@@ -121,208 +161,185 @@ file with three columns:
 
 ## Output Layout
 
-### After `batch-ingest`
+### After `ingest`
 
 ```
-<analysis-root>/
-├── conversion_ledger.csv          ← per-file audit log (SSIM, frame counts, sizes)
+<analysis_root>/
+├── conversion_ledger.csv
 └── YYYY-MM-DD/Exp/Trial/
     ├── FaceCam.mp4
     ├── FrontCam.mp4
     ├── SideCam.mp4
-    └── *.mat / *.txt              ← mirrored verbatim from source
+    ├── MirrorSideCam.mp4
+    └── *.txt / *.mat       ← mirrored verbatim from source
 ```
 
 ### After LP training + inference + EKS
 
 ```
-projects/LP_<Cam>/
+projects/LP_{cam}_{root}/
 ├── config.yaml
-├── labeled-data/
-├── videos/<Cam>.mp4
+├── labeled-data/{cam}/     ← 250 labeled PNGs + CollectedData_{cam}.csv
+├── videos/{cam}.mp4
 └── outputs/
     ├── train_status.json
-    ├── predictions.csv            ← labeled-frame predictions
+    ├── predictions.csv
     └── video_preds/
-        ├── <Cam>.csv              ← raw LP predictions (full video)
-        ├── <Cam>_temporal_norm.csv
-        ├── <Cam>_labeled.mp4      ← overlay video — raw LP markers
-        ├── <Cam>_eks.csv          ← RTS Kalman-smoothed predictions
-        ├── <Cam>_eks_plot.png     ← diagnostic plot (raw vs smoothed)
-        ├── <Cam>_eks_labeled.mp4  ← overlay video — smoothed markers
-        └── <Cam>_eks.h5           ← Anipose-compatible HDF5 (after eks2anipose)
+        ├── {cam}.csv               ← raw LP predictions (full video)
+        ├── {cam}_temporal_norm.csv
+        ├── {cam}_labeled.mp4       ← overlay video — raw markers
+        ├── {cam}_eks.csv           ← RTS Kalman-smoothed predictions
+        ├── {cam}_eks_plot.png      ← diagnostic plot (raw vs smoothed)
+        ├── {cam}_eks_labeled.mp4   ← overlay video — smoothed markers
+        └── {cam}_eks.h5            ← Anipose-compatible HDF5
 ```
 
 ---
 
 ## Step-by-Step Guide
 
-All commands run from the **repo root** (`where run_pipeline.py` lives).
+All commands run from the repo root. Check status at any time:
 
-The `scripts/run_e2e_test.py` script handles steps 1–14. Steps 15–16 use
-Anipose directly.
+```bash
+python run_pipeline.py status
+```
 
-### Steps 1–5 — Annotation (DEEPLABCUT env)
+---
+
+### Phase 1 — Local: Annotation (`DEEPLABCUT` env)
 
 ```bash
 conda activate DEEPLABCUT
 
-# Step 1: Create SideCam DLC project + extract 10 frames
-python scripts/run_e2e_test.py --step setup
+# --- Non-interactive (run automatically) ---
+python run_pipeline.py step ingest          # AVI → MP4 for active_analysis_root
+python run_pipeline.py step preflight       # camera sync check
+python run_pipeline.py step dlc-setup       # create SideCam DLC project + extract frames
 
-# Step 2: Label SideCam frames in napari GUI (save + close when done)
-python scripts/run_e2e_test.py --step label-side
+# --- Interactive (opens napari GUI) ---
+python run_pipeline.py step dlc-label       # label SideCam frames; save + close when done
 
-# Step 3: Auto-build DLC projects for FaceCam + FrontCam
-python scripts/run_e2e_test.py --step build-secondary
+# --- Non-interactive ---
+python run_pipeline.py step build-secondary # auto-build FaceCam/FrontCam/MirrorSideCam DLC
 
-# Steps 4a/4b: Label secondary cameras (run in separate terminals)
-python scripts/run_e2e_test.py --step label-face
-python scripts/run_e2e_test.py --step label-front
+# --- Interactive ---
+python run_pipeline.py step label-face
+python run_pipeline.py step label-front
+python run_pipeline.py step label-mirrorside
+
+# --- Non-interactive ---
+python run_pipeline.py step build-lp        # scaffold LP projects (LP_{cam}_{root}/)
+```
+
+Or run all non-interactive steps automatically (pauses at GUI steps):
+```bash
+python run_pipeline.py phase local
 ```
 
 > **DLC is annotation-only.** There is no `train_network` or `analyze_videos` step.
-> Lightning Pose trains directly from the labeled frames.
+> Lightning Pose trains directly from the labeled frames exported by DLC.
 
 ---
 
-### Steps 6–7 — LP Projects + Training (lp env)
+### Phase 2 — HPC/Local: Training + Inference (`lightning-pose-env`)
 
+Each LP project is named `LP_{cam}_{active_root}`.  
+The `train`, `predict`, `eks`, and `eks2anipose` steps automatically scope to
+whichever `active_analysis_root` is set in `config.yml`.
+
+#### Single quality set
 ```bash
-conda activate lp
-
-# Step 6: Convert DLC labels to LP format + scaffold LP projects
-python scripts/run_e2e_test.py --step build-lp
-
-# Step 7: Train all 3 LP models (use max_epochs=50 for a smoke test)
-python scripts/run_e2e_test.py --step train
-
-# Or invoke litpose directly:
-litpose train projects/LP_SideCam/config.yaml
-litpose train projects/LP_FaceCam/config.yaml
-litpose train projects/LP_FrontCam/config.yaml
+conda activate lightning-pose-env
+# active_analysis_root: cfr_15_GOP_30 in config.yml
+python run_pipeline.py step train
+python run_pipeline.py step predict
+python run_pipeline.py step eks
+python run_pipeline.py step eks2anipose
 ```
 
----
+#### All quality sets in one pass (PowerShell loop)
 
-### Steps 8–9 — Inference + Overlay (lp env)
-
-```bash
-conda activate lp
-
-# Step 8: Run LP inference on the full videos
-python scripts/run_e2e_test.py --step predict
-
-# Step 9: Render LP prediction markers onto each video
-python scripts/run_e2e_test.py --step overlay
-# Output: projects/LP_<Cam>/outputs/video_preds/<Cam>_labeled.mp4
+```powershell
+conda activate lightning-pose-env
+$roots = @("cfr_15_GOP_30", "cfr_17_GOP_30", "cfr_15_4exp", "test_raw")
+foreach ($root in $roots) {
+    (Get-Content config.yml) -replace 'active_analysis_root:.*',
+        "active_analysis_root: `"$root`"" | Set-Content config.yml
+    Write-Host "=== Training for $root ===" -ForegroundColor Cyan
+    python run_pipeline.py step train        --force
+    python run_pipeline.py step predict      --force
+    python run_pipeline.py step eks          --force
+    python run_pipeline.py step eks2anipose  --force
+}
+# Restore default active root
+(Get-Content config.yml) -replace 'active_analysis_root:.*',
+    'active_analysis_root: "cfr_15_GOP_30"' | Set-Content config.yml
 ```
 
-The overlay code auto-detects the 3-row MultiIndex CSV header written by
-`litpose eval-model` — no manual format conversion needed.
+**Why `--force`?**  
+`pipeline_state.json` marks each step `done` after its first completion.
+`--force` overrides that check so the step re-runs with the new active root.
+Each run writes to a **separate** `LP_{cam}_{root}/` directory, so no data is
+overwritten between runs.
+
+**What each step does:**
+
+| Step | Input | Output |
+|---|---|---|
+| `train` | `LP_{cam}_{root}/config.yaml` | trained model weights in `LP_{cam}_{root}/` |
+| `predict` | trained model + `videos/{cam}.mp4` | `outputs/video_preds/{cam}.csv` |
+| `eks` | `{cam}.csv` (raw predictions) | `{cam}_eks.csv` + `{cam}_eks_plot.png` |
+| `eks2anipose` | `{cam}_eks.csv` | `{cam}_eks.h5` (Anipose HDF5 format) |
 
 ---
 
-### Steps 10–12 — EKS Smoothing + Visualization (lp env)
+### Phase 3 — 3D: Calibration + Triangulation (`anipose` env)
 
-> **No separate `eks` conda environment is required.**
-> Smoothing runs via `pipeline/eks_smoother.py` — pure NumPy, zero extra deps.
-
-```bash
-conda activate lp
-
-# Step 10: Apply RTS Kalman smoothing to all LP prediction CSVs
-python scripts/run_e2e_test.py --step eks
-# Output: projects/LP_<Cam>/outputs/video_preds/<Cam>_eks.csv
-
-# Step 11: Render EKS-smoothed markers onto each video
-python scripts/run_e2e_test.py --step eks-overlay
-# Output: projects/LP_<Cam>/outputs/video_preds/<Cam>_eks_labeled.mp4
-
-# Step 12: Generate diagnostic tracking plots (raw vs smoothed)
-python scripts/run_e2e_test.py --step eks-plot
-# Output: projects/LP_<Cam>/outputs/video_preds/<Cam>_eks_plot.png
-# → Open directly in VS Code to inspect tracking quality
-```
-
----
-
-### Step 13 — EKS → Anipose HDF5 (lp env)
+Calibration reads raw AVIs from `calibration_root`. Triangulation reads the
+`.h5` files from the `LP_{cam}_{active_root}` projects.
 
 ```bash
-conda activate lp
-python scripts/run_e2e_test.py --step eks2anipose
-# Output: projects/LP_<Cam>/outputs/video_preds/<Cam>_eks.h5
-```
+# Prerequisite: create config.toml in Calibration/calibration/
+# Set active_analysis_root in config.yml to the quality set you want to triangulate
 
----
-
-### Step 14 — Camera Calibration (anipose env)
-
-```bash
 conda activate anipose
-
-# Calibration AVIs are in Calibration/calibration/<session>/
-# An anipose config.toml must exist in that directory first.
-python scripts/run_e2e_test.py --step calibrate
-# Output: Calibration/calibration/calibration.toml
+python run_pipeline.py step calibrate
+python run_pipeline.py step triangulate
 ```
 
-> **Prerequisite:** Create an Anipose `config.toml` in `Calibration/calibration/`
-> specifying your board type (checkerboard dimensions, ArUco dictionary, etc.)
-> before running this step.
-
----
-
-### Step 15 — 3D Triangulation (anipose env)
-
+To triangulate a different quality set, just change `active_analysis_root` and re-run:
 ```bash
-conda activate anipose
-python scripts/run_e2e_test.py --step triangulate
-# Output: pose-3d/  (3D joint coordinates)
-
-# Visualize 3D poses:
-anipose label-3d-videos
-anipose combine-videos    # side-by-side 2D + 3D
+# Edit config.yml: active_analysis_root: cfr_17_GOP_30
+python run_pipeline.py step triangulate --force
 ```
 
 ---
 
 ## `run_pipeline.py` CLI Quick Reference
 
-All subcommands also accessible individually (not just via the e2e script):
-
 ```bash
-# Batch convert
-python run_pipeline.py batch-ingest  --src-root PATH --analysis-root PATH [--workers N] [--crf N]
+# Phase runner
+python run_pipeline.py phase local          # steps 1–9 (pauses at GUI steps)
+python run_pipeline.py phase hpc            # steps 10–13 (train/predict/eks)
+python run_pipeline.py phase 3d             # steps 14–15 (calibrate/triangulate)
 
-# Sync check
-python run_pipeline.py preflight     --input TRIAL_DIR --config config.yml
+# Single step runner
+python run_pipeline.py step ingest --force  # --force re-runs even if marked done
+python run_pipeline.py step preflight
+python run_pipeline.py step dlc-label       # interactive: opens napari GUI
+python run_pipeline.py step build-lp
+python run_pipeline.py step train
+python run_pipeline.py step predict
+python run_pipeline.py step eks
+python run_pipeline.py step eks2anipose
+python run_pipeline.py step calibrate
+python run_pipeline.py step triangulate
 
-# Build DLC secondary projects
-python run_pipeline.py build-dlc     --input projects/ --config config.yml --ref-camera SideCam
+# Status
+python run_pipeline.py status
 
-# Build LP project from experiment directory
-python run_pipeline.py build-lp      --input EXPERIMENT_DIR --output LP_PROJECT_DIR --config config.yml
-
-# Build LP project directly from a single DLC project
-python run_pipeline.py build-lp-from-dlc \
-    --dlc-config projects/SideCam_DLC-*/config.yaml \
-    --output     projects/LP_SideCam \
-    --video-dir  "conversion comparison/cfr_15_4exp_converted/2026-05-08/experiment_1/09-35-24"
-
-# Format conversion
-python run_pipeline.py convert --mode dlc2lp      --input file.csv --output out.csv
-python run_pipeline.py convert --mode eks2anipose --input TRIAL_DIR --scorer EKS
-
-# Visualization
-python run_pipeline.py visualize --mode overlay   --input VIDEO.mp4 --csv PREDS.csv --output LABELED.mp4
-python run_pipeline.py visualize --mode overlay   --input TRIAL_DIR          # batch mode
-python run_pipeline.py visualize --mode eks-plot  --input eks.csv --output plot.png --raw-csv raw.csv
-python run_pipeline.py visualize --mode qc-plot   --analysis-root /data/converted/
-
-# Global flag
-python run_pipeline.py --log-level DEBUG <subcommand> ...
+# Global debug flag
+python run_pipeline.py --log-level DEBUG step ingest
 ```
 
 ---
@@ -336,9 +353,13 @@ python run_pipeline.py --log-level DEBUG <subcommand> ...
 | `SyncError: drift > 2 ms` | Check camera trigger cables; inspect TSV timestamps |
 | `SyncError: frame count mismatch` | Check acquisition software for dropped frames |
 | `ImportError: deeplabcut` | `conda activate DEEPLABCUT` before any annotation step |
-| napari GUI exits immediately | Always use `scripts/run_e2e_test.py --step label-*`; never call `deeplabcut.label_frames()` directly |
-| `ValueError: No <bodypart>_x / _y columns` | CSV is MultiIndex format — update to latest `postprocess.py` which auto-detects both formats |
-| `EnvironmentLocationNotFound: eks` | No `eks` env needed — EKS runs natively in the `lp` env via `pipeline/eks_smoother.py` |
-| `tables` read error | `pip install tables` |
-| `ValueError: No LP CSVs in pose-2d/` | Run `--step build-lp` first |
-| LP predictions look noisy | 50 epochs is a smoke test; retrain with `max_epochs: 500` or more |
+| Step already done, need to re-run | Add `--force`: `python run_pipeline.py step ingest --force` |
+| Switched `active_analysis_root`, steps skip | Add `--force` or delete `pipeline_state.json` |
+| napari GUI shows black canvas / no images | Use `python run_pipeline.py step dlc-label` — do not call `deeplabcut.label_frames()` directly |
+| `ValueError: No {bodypart}_x/_y columns` | LP CSV is MultiIndex format — update to latest `postprocess.py` |
+| `EnvironmentLocationNotFound: eks` | No `eks` env needed — EKS runs in `lightning-pose-env` |
+| `tables` read error on HDF5 | `pip install tables` in active env |
+| `ValueError: No LP CSVs in pose-2d/` | Run `step build-lp` first |
+| LP predictions noisy | 750 epochs default; reduce `max_epochs` for smoke tests |
+| Training wrong quality set | Check `active_analysis_root` in `config.yml` |
+| HPC `litpose`/`anipose` binary not found | Binary auto-discovered via `shutil.which()`; ensure correct env is activated |

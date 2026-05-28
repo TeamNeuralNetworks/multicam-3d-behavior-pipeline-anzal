@@ -145,6 +145,11 @@ def _parse_tsv(tsv_path: Path) -> pd.DataFrame:
 
     Columns assigned: ``frame_index``, ``relative_time``, ``system_time``.
 
+    ``system_time`` may be either a plain float (seconds) or a date-time
+    string in the format ``DD-MM-YYYY;HH:MM:SS.ffff`` produced by
+    Bonsai / Spinnaker.  In the latter case the values are converted to
+    seconds since the epoch so that numeric drift comparisons still work.
+
     Raises
     ------
     ValueError
@@ -159,7 +164,7 @@ def _parse_tsv(tsv_path: Path) -> pd.DataFrame:
             dtype={
                 "frame_index":   int,
                 "relative_time": float,
-                "system_time":   float,
+                "system_time":   str,   # read as string; convert below
             },
             engine="python",
         )
@@ -170,6 +175,22 @@ def _parse_tsv(tsv_path: Path) -> pd.DataFrame:
 
     if df.empty:
         raise ValueError(f"Timestamp file is empty: {tsv_path}")
+
+    # Convert system_time to float seconds.
+    # If the column is already numeric-looking, cast directly; otherwise parse
+    # as DD-MM-YYYY;HH:MM:SS.ffff → POSIX timestamp.
+    try:
+        df["system_time"] = df["system_time"].astype(float)
+    except (ValueError, TypeError):
+        try:
+            dt_series = pd.to_datetime(
+                df["system_time"], format="%d-%m-%Y;%H:%M:%S.%f"
+            )
+            df["system_time"] = dt_series.astype("int64") / 1e9  # nanoseconds → seconds
+        except Exception as exc2:
+            raise ValueError(
+                f"Cannot interpret system_time column in '{tsv_path.name}': {exc2}"
+            ) from exc2
 
     return df
 

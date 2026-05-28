@@ -80,30 +80,54 @@ import subprocess
 import sys
 from pathlib import Path
 
-# ---------------------------------------------------------------------------
-# CONSTANTS  (edit these if your paths differ)
-# ---------------------------------------------------------------------------
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT))
 
-# One trial directory of converted videos
-TRIAL_DIR = (
-    REPO_ROOT
-    / "conversion comparison"
-    / "cfr_15_4exp_converted"
-    / "2026-05-08"
-    / "experiment_1"
-    / "09-35-24"
-)
+# ---------------------------------------------------------------------------
+# Load constants from config.yml  (falls back to safe defaults)
+# ---------------------------------------------------------------------------
 
-REF_CAMERA     = "SideCam"
-CAMERAS        = ["SideCam", "FaceCam", "FrontCam"]
-DLC_SCORER     = "anzalks"
-DLC_PROJECT_DIR = REPO_ROOT / "projects"
-BODYPARTS      = ["left_paw", "right_paw", "head_bar"]
-LP_MAX_EPOCHS  = 50
-LP_BACKBONE    = "resnet50_animal_ap10k"
-CALIBRATION_DIR = REPO_ROOT / "Calibration" / "calibration"
+def _load_e2e_config() -> dict:
+    try:
+        import yaml
+        cfg_path = REPO_ROOT / "config.yml"
+        with cfg_path.open(encoding="utf-8") as fh:
+            return yaml.safe_load(fh) or {}
+    except Exception:
+        return {}
+
+
+_CFG = _load_e2e_config()
+_PATHS = _CFG.get("paths", {})
+_ANN   = _CFG.get("annotation", {})
+_LP    = _CFG.get("lightning_pose", {})
+
+# Resolve analysis root → labeling trial dir
+_analysis_root = None
+if _PATHS.get("analysis_roots") and _PATHS.get("active_analysis_root"):
+    _roots = _PATHS.get("analysis_roots", {})
+    _active = _PATHS.get("active_analysis_root")
+    if _active in _roots:
+        _analysis_root = Path(_roots[_active]).resolve()
+
+if _analysis_root is None:
+    _analysis_root = Path(
+        _PATHS.get("analysis_root", str(REPO_ROOT / "cfr_15_4exp_converted"))
+    ).resolve()
+_date  = _ANN.get("labeling_date",       "2026-05-08")
+_exp   = _ANN.get("labeling_experiment", "experiment_1")
+_trial = _ANN.get("labeling_trial",      "09-35-24")
+
+TRIAL_DIR      = _analysis_root / _date / _exp / _trial
+REF_CAMERA     = _CFG.get("reference_camera", "SideCam")
+CAMERAS        = _CFG.get("cameras", ["SideCam", "FaceCam", "FrontCam"])
+DLC_SCORER     = _ANN.get("scorer", "scorer")
+DLC_PROJECT_DIR = Path(_PATHS.get("projects_root", str(REPO_ROOT / "projects"))).resolve()
+BODYPARTS      = _ANN.get("bodyparts", ["left_paw", "right_paw", "head_bar"])
+LP_MAX_EPOCHS  = _LP.get("max_epochs", 50)
+LP_BACKBONE    = _LP.get("backbone", "resnet50_animal_ap10k")
+CALIBRATION_DIR = Path(_PATHS.get("calibration_root",
+                        str(REPO_ROOT / "Calibration" / "calibration"))).resolve()
 OVERLAY_THRESHOLD = 0.6
 
 # ---------------------------------------------------------------------------
@@ -114,8 +138,6 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 logger = logging.getLogger("e2e_test")
-
-sys.path.insert(0, str(REPO_ROOT))
 
 
 # ---------------------------------------------------------------------------

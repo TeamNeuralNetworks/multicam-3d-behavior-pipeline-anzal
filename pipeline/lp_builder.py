@@ -526,10 +526,21 @@ def build_lp_from_dlc(
                 if cam_name.lower() in p.stem.lower()
             ]
         for src_vid in found_vids:
-            link = lp_video_dir / src_vid.name
-            if not link.exists():
-                link.symlink_to(src_vid)
-                logger.info("  Video symlink : %s → %s", link.name, src_vid)
+            dest_vid = lp_video_dir / src_vid.name
+            if not dest_vid.exists():
+                # Use symlink on POSIX (fast, space-saving) and copy on Windows
+                # (symlinks require elevated privileges or Developer Mode).
+                import sys as _sys
+                if _sys.platform != "win32":
+                    try:
+                        dest_vid.symlink_to(src_vid)
+                        logger.info("  Video symlink : %s → %s", dest_vid.name, src_vid)
+                    except OSError:
+                        shutil.copy2(src_vid, dest_vid)
+                        logger.info("  Video copy    : %s ← %s", dest_vid.name, src_vid)
+                else:
+                    shutil.copy2(src_vid, dest_vid)
+                    logger.info("  Video copy    : %s ← %s", dest_vid.name, src_vid)
 
     # ── Generate LP Hydra config.yaml ─────────────────────────────────────────
     h, w = image_resize
