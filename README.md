@@ -362,9 +362,9 @@ If you have trained and generated predictions for multiple video quality sets (e
 
 ```bash
 # Outputs 8 box plot images (4 cameras x 2 smoothing states) to outputs/evaluation/
-python scripts/evaluate_compression_error.py --config config.yml --baseline test_raw
+python scripts/evaluate_compression_error.py --mode singleview --baseline cfr_15_GOP_30
 ```
-This tool dynamically reads `config.yml` to automatically structure the plots by cameras, body parts, and compression sets.
+This tool dynamically reads `config.yml` to automatically structure the plots by cameras, body parts, and compression sets. It computes the Euclidean pixel error between the specified baseline and all other compressed models.
 
 ---
 

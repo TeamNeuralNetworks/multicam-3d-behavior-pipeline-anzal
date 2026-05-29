@@ -51,7 +51,15 @@ active_analysis_root: cfr_17_GOP_30   # was cfr_15_GOP_30
 16 projects: 4 cameras × 4 quality sets. Each contains 250 labeled PNGs,
 `CollectedData_{cam}.csv`, and `config.yaml`.
 
-**Current Training Status:**
+**Project Scaffolding Status (Static State):**
+| Set | FaceCam | FrontCam | SideCam | MirrorSideCam |
+|---|---|---|---|---|
+| `cfr_15_GOP_30` | ✅ Scaffolded | ✅ Scaffolded | ✅ Scaffolded | ✅ Scaffolded |
+| `cfr_17_GOP_30` | ✅ Scaffolded | ✅ Scaffolded | ✅ Scaffolded | ✅ Scaffolded |
+| `cfr_15_4exp` | ✅ Scaffolded | ✅ Scaffolded | ✅ Scaffolded | ✅ Scaffolded |
+| `test_raw` | ✅ Scaffolded | ✅ Scaffolded | ✅ Scaffolded | ✅ Scaffolded |
+
+**Current Training Activity:**
 - **`cfr_15_GOP_30`**: ✅ **Completed** (Training, Prediction, and Labelled Videos for all 4 cameras)
 - **`cfr_17_GOP_30`**: 🔄 **In Progress** (FaceCam, FrontCam, MirrorSideCam completed; SideCam actively training)
 - **`cfr_15_4exp`**: ⏳ **Pending**
