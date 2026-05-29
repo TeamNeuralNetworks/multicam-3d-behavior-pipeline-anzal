@@ -21,24 +21,26 @@ def get_bodypart_coords(df, bodypart):
     cols = [c for c in df.columns if c[1] == bodypart]
     x_col = [c for c in cols if c[2] == 'x']
     y_col = [c for c in cols if c[2] == 'y']
+    l_col = [c for c in cols if c[2] == 'likelihood']
     
-    if not x_col or not y_col:
-        raise ValueError(f"Could not find x/y columns for {bodypart}")
+    if not x_col or not y_col or not l_col:
+        raise ValueError(f"Could not find x/y/likelihood columns for {bodypart}")
         
-    return df[x_col[0]].values, df[y_col[0]].values
+    return df[x_col[0]].values, df[y_col[0]].values, df[l_col[0]].values
 
 def main():
     parser = argparse.ArgumentParser(description="Evaluate compression artifacts by comparing to baseline.")
     parser.add_argument("--config", type=str, default="config.yml", help="Path to config.yml")
     parser.add_argument("--baseline", type=str, default="test_raw", help="Name of the baseline quality set")
     parser.add_argument("--outdir", type=str, default="outputs/evaluation", help="Output directory for plots")
+    parser.add_argument("--mode", type=str, choices=["singleview", "multiview"], default="singleview", help="Evaluation mode")
     args = parser.parse_args()
 
     # Load config
     with open(args.config, "r") as f:
         cfg = yaml.safe_load(f)
 
-    cameras = cfg.get("cameras", [])
+    cameras = ["FaceCam", "FrontCam", "SideCam", "MirrorSideCam"]
     analysis_roots = list(cfg.get("paths", {}).get("analysis_roots", {}).keys())
     bodyparts = cfg.get("annotation", {}).get("bodyparts", [])
 
@@ -68,7 +70,12 @@ def main():
             all_errors = []
 
             # 1. Load baseline data
-            baseline_csv = Path(f"projects/multiview/LP_Multiview_{args.baseline}/outputs/video_preds/{cam}{suffix}.csv")
+            if args.mode == "multiview":
+                cam_map = {"FaceCam": "default_Face", "FrontCam": "default_Front", "SideCam": "default_Side", "MirrorSideCam": "default_Mirror"}
+                mv_cam = cam_map.get(cam, cam)
+                baseline_csv = Path(f"projects/multiview/LP_Multiview_{args.baseline}/outputs/video_preds/{mv_cam}{suffix}.csv")
+            else:
+                baseline_csv = Path(f"projects/LP_{cam}_{args.baseline}/outputs/video_preds/{cam}{suffix}.csv")
             df_base = parse_lp_csv(baseline_csv)
             if df_base is None:
                 print(f"Warning: Baseline data not found for {cam} ({smoothing['name']}). Please run the 'predict' (and 'eks') step first.")
@@ -86,7 +93,12 @@ def main():
 
             # 2. Iterate through qualities and compute Euclidean pixel error
             for q in qualities:
-                q_csv = Path(f"projects/multiview/LP_Multiview_{q}/outputs/video_preds/{cam}{suffix}.csv")
+                if args.mode == "multiview":
+                    cam_map = {"FaceCam": "default_Face", "FrontCam": "default_Front", "SideCam": "default_Side", "MirrorSideCam": "default_Mirror"}
+                    mv_cam = cam_map.get(cam, cam)
+                    q_csv = Path(f"projects/multiview/LP_Multiview_{q}/outputs/video_preds/{mv_cam}{suffix}.csv")
+                else:
+                    q_csv = Path(f"projects/LP_{cam}_{q}/outputs/video_preds/{cam}{suffix}.csv")
                 df_q = parse_lp_csv(q_csv)
                 if df_q is None:
                     print(f"Warning: Data not found for {cam} {q} ({smoothing['name']}).")
@@ -104,13 +116,14 @@ def main():
 
                 for bp in bodyparts:
                     try:
-                        x_base, y_base = get_bodypart_coords(df_base_aligned, bp)
-                        x_q, y_q = get_bodypart_coords(df_q, bp)
+                        x_base, y_base, l_base = get_bodypart_coords(df_base_aligned, bp)
+                        x_q, y_q, l_q = get_bodypart_coords(df_q, bp)
                     except ValueError as e:
                         print(f"Error parsing bodypart {bp} for {cam} {q}: {e}")
                         continue
                     
-                    error = np.sqrt((x_base - x_q)**2 + (y_base - y_q)**2)
+                    valid_mask = (l_base > 0.6) & (l_q > 0.6)
+                    error = np.sqrt((x_base[valid_mask] - x_q[valid_mask])**2 + (y_base[valid_mask] - y_q[valid_mask])**2)
                     
                     df_temp = pd.DataFrame({
                         "Quality": q,
@@ -133,14 +146,14 @@ def main():
             for i, bp in enumerate(bodyparts):
                 bp_df = error_df[error_df["BodyPart"] == bp]
                 
-                # Boxplot shows median, quartiles, and outliers clearly
-                sns.boxplot(
+                # Violinplot shows the probability density of the data
+                sns.violinplot(
                     data=bp_df, 
                     x="Quality", 
                     y="Error", 
                     ax=axes[i], 
                     order=plot_labels,
-                    showfliers=True, # Show outliers
+                    inner="quartile", # Show quartiles inside the violin
                     color="skyblue"
                 )
                 
@@ -151,7 +164,7 @@ def main():
             axes[-1].set_xlabel("Video Quality / Compression Setting")
             
             plt.tight_layout()
-            out_path = outdir / f"{cam}_{smoothing['name']}_error_plot.png"
+            out_path = outdir / f"{cam}_{smoothing['name']}_{args.mode}_error_plot.png"
             plt.savefig(out_path, dpi=150)
             plt.close()
             

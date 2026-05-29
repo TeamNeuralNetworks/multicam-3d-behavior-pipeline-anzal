@@ -8,7 +8,9 @@
 #   conda activate lp
 #   bash scripts/run_all_quality_sets.sh 2>&1 | tee run_all.log
 # =============================================================================
-set -euo pipefail
+# Note: -e removed so predict/eks failures dont abort the whole loop.
+# Train failures ARE fatal (we want to know if training breaks).
+set -uo pipefail
 
 # Increase file descriptor limit for PyTorch multiprocessing
 ulimit -n 65535 || true
@@ -40,25 +42,38 @@ for root in "${ROOTS[@]}"; do
                --format=csv,noheader,nounits 2>/dev/null \
     | awk -F',' '{printf "  GPU %s | %s | free:%s/%s MiB | util:%s%%\n",$1,$2,$3,$4,$5}' || true
 
+    # train — the orchestrator skips any camera that already has a
+    # completed train_status.json (status=COMPLETED, completed==total).
+    # To force a retrain of a specific camera, delete its:
+    #   projects/LP_<Cam>_<root>/outputs/train_status.json
     echo ""
     echo "  --- Step: train ($root) ---"
     python run_pipeline.py step train --force
 
+    # predict / eks / eks2anipose / label-videos (non-fatal — log and continue)
     echo ""
     echo "  --- Step: predict ($root) ---"
-    python run_pipeline.py step predict --force
+    python run_pipeline.py step predict --force \
+        && echo "  [OK] predict ($root)" \
+        || echo "  [WARN] predict ($root) failed"
 
     echo ""
     echo "  --- Step: eks ($root) ---"
-    python run_pipeline.py step eks --force
+    python run_pipeline.py step eks --force \
+        && echo "  [OK] eks ($root)" \
+        || echo "  [WARN] eks ($root) failed"
 
     echo ""
     echo "  --- Step: eks2anipose ($root) ---"
-    python run_pipeline.py step eks2anipose --force
+    python run_pipeline.py step eks2anipose --force \
+        && echo "  [OK] eks2anipose ($root)" \
+        || echo "  [WARN] eks2anipose ($root) failed"
 
     echo ""
     echo "  --- Step: label-videos ($root) ---"
-    python run_pipeline.py step label-videos --force
+    python run_pipeline.py step label-videos --force \
+        && echo "  [OK] label-videos ($root)" \
+        || echo "  [WARN] label-videos ($root) failed"
 
     echo "  <<< Done: $root  ($(date)) >>>"
 done

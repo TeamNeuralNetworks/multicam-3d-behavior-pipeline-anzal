@@ -294,6 +294,35 @@ def _select_free_gpu() -> str:
         return "0"
 
 
+def _is_training_complete(output_dir: Path) -> bool:
+    """Return True if litpose's train_status.json reports a fully completed run.
+
+    litpose writes ``outputs/train_status.json`` after each training job:
+      {"status": "COMPLETED", "progress": {"completed": 750, "total": 750, ...}}
+
+    We treat training as complete only when:
+      - the file exists, AND
+      - ``status == "COMPLETED"``, AND
+      - ``progress.completed == progress.total``  (all epochs finished)
+
+    To force a retrain, delete ``outputs/train_status.json``.
+    """
+    status_file = output_dir / "train_status.json"
+    if not status_file.exists():
+        return False
+    try:
+        with status_file.open(encoding="utf-8") as fh:
+            data = json.load(fh)
+        if data.get("status") != "COMPLETED":
+            return False
+        progress = data.get("progress", {})
+        completed = progress.get("completed", 0)
+        total     = progress.get("total", -1)
+        return total > 0 and completed >= total
+    except Exception:
+        return False
+
+
 def run_step(
     step: str,
     cfg: dict,
@@ -529,6 +558,19 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             cam = lp_cfg_path.parent.name.replace("LP_", "").replace(f"_{active_root}", "")
             output_dir = lp_cfg_path.parent / "outputs"
             output_dir.mkdir(exist_ok=True)
+
+            # ── Skip cameras whose training already completed ──────────────────
+            # litpose writes outputs/train_status.json with {"status": "COMPLETED",
+            # "progress": {"completed": N, "total": N}} when training finishes.
+            # We read this to avoid retraining models that already ran to completion.
+            if _is_training_complete(output_dir):
+                logger.info(
+                    "[SKIP] train | camera: %s | train_status.json shows COMPLETED "
+                    "(all epochs done). Delete outputs/train_status.json to force retrain.",
+                    cam,
+                )
+                continue
+
             logger.info("=" * 60)
             logger.info("  Training LP  |  camera: %s  |  GPU: %s", cam, gpu_idx)
             logger.info("  config : %s", lp_cfg_path)
@@ -640,7 +682,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
         subprocess.run([anipose_bin, "triangulate"], cwd=str(repo_root), check=True)
         return True
 
-    # ── Labeled video overlays (one per camera, EKS predictions) ─────────────
+    # ── Labeled video overlays (raw and EKS predictions) ─────────────
     if step == "label-videos":
         from pipeline import postprocess as _post
         active_root = cfg.get("paths", {}).get("active_analysis_root", "")
@@ -651,26 +693,50 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             if not video_src.exists():
                 logger.warning("Source video not found for %s – skipping overlay.", cam)
                 continue
-            # Find the EKS CSV (most recent)
+            
+            out_dir = lp_proj / "labeled_videos"
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1. Find and render RAW predictions
+            raw_csv = None
+            for candidate in sorted(outputs_root.rglob(f"video_preds/{cam}.csv")):
+                if raw_csv is None or candidate.stat().st_mtime > raw_csv.stat().st_mtime:
+                    raw_csv = candidate
+            
+            if raw_csv is not None:
+                out_path_raw = out_dir / f"{cam}_{active_root}_raw_labeled.mp4"
+                _post.overlay_labels(
+                    video_path=video_src,
+                    csv_path=raw_csv,
+                    output_path=out_path_raw,
+                    likelihood_threshold=0.6,
+                    dot_radius=6,
+                    show_labels=True,
+                )
+                logger.info("Raw Labeled video: %s", out_path_raw)
+            else:
+                logger.warning("RAW CSV not found for %s – run predict step first.", cam)
+
+            # 2. Find and render EKS predictions
             eks_csv = None
             for candidate in sorted(outputs_root.rglob(f"video_preds/{cam}_eks.csv")):
                 if eks_csv is None or candidate.stat().st_mtime > eks_csv.stat().st_mtime:
                     eks_csv = candidate
-            if eks_csv is None:
+            
+            if eks_csv is not None:
+                out_path_eks = out_dir / f"{cam}_{active_root}_eks_labeled.mp4"
+                _post.overlay_labels(
+                    video_path=video_src,
+                    csv_path=eks_csv,
+                    output_path=out_path_eks,
+                    likelihood_threshold=0.6,
+                    dot_radius=6,
+                    show_labels=True,
+                )
+                logger.info("EKS Labeled video: %s", out_path_eks)
+            else:
                 logger.warning("EKS CSV not found for %s – run eks step first.", cam)
-                continue
-            out_dir = lp_proj / "labeled_videos"
-            out_dir.mkdir(parents=True, exist_ok=True)
-            out_path = out_dir / f"{cam}_{active_root}_labeled.mp4"
-            _post.overlay_labels(
-                video_path=video_src,
-                csv_path=eks_csv,
-                output_path=out_path,
-                likelihood_threshold=0.6,
-                dot_radius=6,
-                show_labels=True,
-            )
-            logger.info("Labeled video: %s", out_path)
+
         return True
 
     raise ValueError(f"Unknown step: {step!r}")

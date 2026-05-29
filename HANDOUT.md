@@ -51,12 +51,18 @@ active_analysis_root: cfr_17_GOP_30   # was cfr_15_GOP_30
 16 projects: 4 cameras × 4 quality sets. Each contains 250 labeled PNGs,
 `CollectedData_{cam}.csv`, and `config.yaml`.
 
+**Current Training Status:**
+- **`cfr_15_GOP_30`**: ✅ **Completed** (Training, Prediction, and Labelled Videos for all 4 cameras)
+- **`cfr_17_GOP_30`**: 🔄 **In Progress** (FaceCam, FrontCam, MirrorSideCam completed; SideCam actively training)
+- **`cfr_15_4exp`**: ⏳ **Pending**
+- **`test_raw`**: ⏳ **Pending**
+
 | Set | FaceCam | FrontCam | SideCam | MirrorSideCam |
 |---|---|---|---|---|
-| `cfr_15_GOP_30` | ✅ | ✅ | ✅ | ✅ |
-| `cfr_17_GOP_30` | ✅ | ✅ | ✅ | ✅ |
-| `cfr_15_4exp` | ✅ | ✅ | ✅ | ✅ |
-| `test_raw` | ✅ | ✅ | ✅ | ✅ |
+| `cfr_15_GOP_30` | ✅ Done | ✅ Done | ✅ Done | ✅ Done |
+| `cfr_17_GOP_30` | ✅ Done | ✅ Done | 🔄 Running | ✅ Done |
+| `cfr_15_4exp` | ⏳ Pending | ⏳ Pending | ⏳ Pending | ⏳ Pending |
+| `test_raw` | ⏳ Pending | ⏳ Pending | ⏳ Pending | ⏳ Pending |
 
 ---
 
@@ -86,10 +92,11 @@ active_analysis_root: cfr_17_GOP_30   # was cfr_15_GOP_30
 | label-front | `step label-front` | ✅ Done |
 | label-mirrorside | `step label-mirrorside` | ✅ Done |
 | build-lp | `step build-lp` | ✅ Done (all 16 projects) |
-| **train** | `step train` | ⬜ **Next** |
-| predict | `step predict` | ⬜ Pending |
-| eks | `step eks` | ⬜ Pending |
-| eks2anipose | `step eks2anipose` | ⬜ Pending |
+| **train** | `step train` | 🔄 **In Progress** (cfr_15 done, cfr_17 running) |
+| predict | `step predict` | 🔄 **In Progress** |
+| eks | `step eks` | 🔄 **In Progress** |
+| eks2anipose | `step eks2anipose` | 🔄 **In Progress** |
+| label-videos | `step label-videos` | 🔄 **In Progress** (cfr_15 done) |
 | calibrate | `step calibrate` | ⬜ Pending |
 | triangulate | `step triangulate` | ⬜ Pending |
 
@@ -161,9 +168,9 @@ If you want to quantify the impact of video compression on tracking accuracy, yo
 
 ```bash
 # Outputs 8 box plots (4 cameras x 2 smoothing states) to outputs/evaluation/
-python scripts/evaluate_compression_error.py --config config.yml --baseline test_raw
+python scripts/evaluate_compression_error.py --mode singleview --baseline cfr_15_GOP_30
 ```
-This script computes the Euclidean pixel error between the baseline (`test_raw`) and the compressed models for every body part.
+This script computes the Euclidean pixel error between the baseline (`cfr_15_GOP_30` or `test_raw`) and the compressed models for every body part.
 
 ---
 

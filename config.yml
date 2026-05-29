@@ -1,100 +1,43 @@
-# ─────────────────────────────────────────────────────────────────────────────
-# config.yml  –  Behavior Pipeline Configuration
-# ─────────────────────────────────────────────────────────────────────────────
-#
-# PATHS: supply absolute paths for your machine.  All derived paths
-# (per-trial, per-camera, per-project) are resolved at runtime from these roots.
-# On HPC, copy this file and update the analysis_root to point to the HPC paths;
-# everything else is relative to those roots and stays the same.
-#
-# CROSS-PLATFORM: use forward slashes (/) or raw backslashes.  Python's
-# pathlib.Path normalises them on every OS (Windows, Linux, macOS).
-#
-# MULTIPLE ANALYSIS SETS: supply ONE analysis_root per conversion strategy:
-#   - raw               raw AVI frames (used for labeling only)
-#   - cfr_15_4exp       standard archive (CRF 10, all-keyframe)
-#   - cfr_15_GOP_30     training set 1 (CRF 15, GOP 30)
-#   - cfr_17_GOP_30     training set 2 (CRF 17, GOP 30)
-# Change 'active_analysis_root' to pick which one the pipeline uses.
-# ─────────────────────────────────────────────────────────────────────────────
-
-# ── Data roots  (EDIT THESE for your machine / HPC / OS) ────────────────────
 paths:
-  # Root of raw .avi recordings (used ONLY for labeling):
-  #   <raw_root>/YYYY-MM-DD/Exp/Trial/*.avi
-  raw_root:          "/home2020/home/inci/akannamk/multicam_tracking/Test_Raw_Data_4Exp"
-
-  # Multiple analysis roots for different conversion strategies.
-  # The active one is selected by 'active_analysis_root' below.
+  raw_root: /home2020/home/inci/akannamk/multicam_tracking/Test_Raw_Data_4Exp
   analysis_roots:
-    test_raw:        "/home2020/home/inci/akannamk/multicam_tracking/test_raw_converted"
-    cfr_15_4exp:     "/home2020/home/inci/akannamk/multicam_tracking/cfr_15_4exp_converted"
-    cfr_15_GOP_30:   "/home2020/home/inci/akannamk/multicam_tracking/cfr_15_GOP_30"
-    cfr_17_GOP_30:   "/home2020/home/inci/akannamk/multicam_tracking/cfr_17_GOP_30"
-
-  # Pick which analysis_root is currently active (local phase and inference).
-  # For comparison training, run the pipeline twice with different active_analysis_root.
-  active_analysis_root: "cfr_15_GOP_30"
-
-  # For backwards compatibility, 'analysis_root' is derived from active_analysis_root.
-  # Do not edit 'analysis_root' directly; it is computed at pipeline startup.
-  analysis_root:     null  # ← set by orchestrator.py from active_analysis_root + analysis_roots
-
-  # Where DLC and LP projects are created:
-  projects_root:     "/home2020/home/inci/akannamk/multicam_tracking/projects"
-
-  # Root of calibration session AVIs:
-  calibration_root:  "/home2020/home/inci/akannamk/multicam_tracking/Calibration/calibration"
-
-# ── Camera setup ──────────────────────────────────────────────────────────────
+    test_raw: /home2020/home/inci/akannamk/multicam_tracking/test_raw_converted
+    cfr_15_4exp: /home2020/home/inci/akannamk/multicam_tracking/cfr_15_4exp_converted
+    cfr_15_GOP_30: /home2020/home/inci/akannamk/multicam_tracking/cfr_15_GOP_30
+    cfr_17_GOP_30: /home2020/home/inci/akannamk/multicam_tracking/cfr_17_GOP_30
+  active_analysis_root: "test_raw"
+  analysis_root: null
+  projects_root: /home2020/home/inci/akannamk/multicam_tracking/projects
+  calibration_root: /home2020/home/inci/akannamk/multicam_tracking/Calibration/calibration
 cameras:
-  - FaceCam
-  - FrontCam
-  - SideCam
-  - MirrorSideCam
-
-# The reference camera whose DLC project is labelled manually first.
-# All other cameras are treated as secondary (auto-built by build-dlc).
+- FaceCam
 reference_camera: SideCam
-
-# ── Annotation settings ───────────────────────────────────────────────────────
 annotation:
   scorer: anzalks
   bodyparts:
-    - left_paw
-    - right_paw
-    - head_bar
-  num_frames: 250         # frames to extract per camera for labeling
-  # Which experiment / trial to use for DLC frame extraction.
-  # Uses the first match if left blank ("").
-  labeling_date: "2026-05-08"
-  labeling_experiment: "experiment_1"
-  labeling_trial: "09-35-24"
-
-# ── Preflight sync tolerances ─────────────────────────────────────────────────
+  - left_paw
+  - right_paw
+  - head_bar
+  num_frames: 250
+  labeling_date: '2026-05-08'
+  labeling_experiment: experiment_1
+  labeling_trial: 09-35-24
 sync:
-  # Maximum allowed temporal drift between cameras (seconds).
   tolerance_seconds: 0.002
-
-# ── Batch conversion defaults ─────────────────────────────────────────────────
 conversion:
-  archive_crf: 10        # H.264 CRF for standard archive; 0=lossless, 10=high quality, 18=good
-  archive_gop: 1         # all-keyframe: every frame independently seekable
-  archive_preset: slow   # encoder preset: slow=best compression, medium=faster, fast=quickest
-  archive_pix_fmt: gray  # grayscale; matches B&W camera recordings
+  archive_crf: 10
+  archive_gop: 1
+  archive_preset: slow
+  archive_pix_fmt: gray
   workers: 3
-
-# ── Lightning Pose scaffold defaults ──────────────────────────────────────────
 lightning_pose:
   image_height: 256
-  image_width:  256
-  backbone:     resnet50_animal_ap10k
-  max_epochs:   750
-  train_prob:   0.8
-  smooth_param: 0.01    # EKS process-noise; raise to smooth less
-
-# ── Conda environments ────────────────────────────────────────────────────────
+  image_width: 256
+  backbone: resnet50_animal_ap10k
+  max_epochs: 750
+  train_prob: 0.8
+  smooth_param: 0.01
 envs:
-  dlc:     DEEPLABCUT
-  lp:      lp
+  dlc: DEEPLABCUT
+  lp: lp
   anipose: anipose
