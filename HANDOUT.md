@@ -61,16 +61,16 @@ active_analysis_root: cfr_17_GOP_30   # was cfr_15_GOP_30
 
 **Current Training Activity:**
 - **`cfr_15_GOP_30`**: ✅ **Completed** (Training, Prediction, and Labelled Videos for all 4 cameras)
-- **`cfr_17_GOP_30`**: 🔄 **In Progress** (FaceCam, FrontCam, MirrorSideCam completed; SideCam actively training)
-- **`cfr_15_4exp`**: ⏳ **Pending**
-- **`test_raw`**: ⏳ **Pending**
+- **`cfr_17_GOP_30`**: ✅ **Completed** (All cameras finished successfully)
+- **`test_raw`**: ✅ **Completed** (All cameras finished via CPU fallback)
+- **`cfr_15_4exp`**: ❌ **Failed at Predict** (FaceCam/FrontCam Done; SideCam/MirrorSideCam failed due to NVDEC hardware decoder bug on `yuvj420p` + `High` profile)
 
 | Set | FaceCam | FrontCam | SideCam | MirrorSideCam |
 |---|---|---|---|---|
 | `cfr_15_GOP_30` | ✅ Done | ✅ Done | ✅ Done | ✅ Done |
-| `cfr_17_GOP_30` | ✅ Done | ✅ Done | 🔄 Running | ✅ Done |
-| `cfr_15_4exp` | ⏳ Pending | ⏳ Pending | ⏳ Pending | ⏳ Pending |
-| `test_raw` | ⏳ Pending | ⏳ Pending | ⏳ Pending | ⏳ Pending |
+| `cfr_17_GOP_30` | ✅ Done | ✅ Done | ✅ Done | ✅ Done |
+| `test_raw` | ✅ Done | ✅ Done | ✅ Done | ✅ Done |
+| `cfr_15_4exp` | ✅ Done | ✅ Done | ❌ Failed (NVDEC error) | ❌ Failed (NVDEC error) |
 
 ---
 
@@ -80,10 +80,10 @@ active_analysis_root: cfr_17_GOP_30   # was cfr_15_GOP_30
 
 | Set | Multiview Scaffolded | Training Status |
 |---|---|---|
-| `cfr_15_GOP_30` | ✅ | 🏃 Running (GPU 0) |
-| `cfr_17_GOP_30` | ✅ | ⏳ Queued |
-| `cfr_15_4exp` | ✅ | ⏳ Queued |
+| `cfr_15_GOP_30` | ✅ | ✅ Done |
+| `cfr_17_GOP_30` | ✅ | ✅ Done |
 | `test_raw` | ✅ | ⏳ Queued |
+| `cfr_15_4exp` | ✅ | 🏃 Running (Evaluating at Epoch 750) |
 
 ---
 
@@ -211,6 +211,14 @@ This script computes the Euclidean pixel error between the baseline (`cfr_15_GOP
 | `lightning_pose (dataset.py)` | `ValueError: Folder does not match <session>_<view>` | Renamed `labeled-data/{cam}` folders to `labeled-data/default_{cam}` |
 | `lightning_pose (io.py)` | `RuntimeError: Mismatched video names across views` (substring bug: `Side` matched `MirrorSide`) | Changed view names to `Face, Front, Side, Mirror` and renamed videos |
 | `lightning_pose (scripts.py)` | `TypeError: 'NoneType' is not subscriptable` during `pca_multiview` | Explicitly added `mirrored_column_matches: [0, 1, 2]` to `config.yaml` |
+
+---
+
+## Known Unresolved Bugs (For Next AI Agent)
+
+| File | Bug | Root Cause & Context |
+|---|---|---|
+| `pipeline/preprocess.py` | `RuntimeError: Decoder hardware does not support this video codec and/or chroma format` during the `predict` phase for `SideCam` and `MirrorSideCam` on the `cfr_15_4exp` dataset. | **Root Cause:** `preprocess.py` uses `cv2.VideoWriter(..."mp4v")` to crop `SideCam` and `MirrorSideCam`. `cv2` bakes the files in a non-standard `yuvj420p` (PC color range) format. During the `predict` step, Lightning Pose uses NVIDIA DALI, which attempts to decode the MP4 using the GPU's NVDEC hardware chip. NVDEC does not support `yuvj420p`.<br><br>**Why did other sets work?**<br>- `test_raw` worked because it was compressed with `High 4:4:4 Intra`, which forced DALI to use a software CPU fallback.<br>- `cfr_15_GOP_30` and `cfr_17_GOP_30` worked because heavy compression stripped the PC color range, inadvertently fixing the metadata.<br>- `cfr_15_4exp` crashed because light compression preserved the `yuvj420p` metadata but used a standard `High` profile, triggering the hardware decoder to crash.<br><br>**Fix Required:** Rewrite `split_side_and_mirror` in `pipeline/preprocess.py` to use `ffmpeg` (via subprocess) instead of `cv2` to ensure the crops are natively encoded as standard `yuv420p`.
 
 ---
 

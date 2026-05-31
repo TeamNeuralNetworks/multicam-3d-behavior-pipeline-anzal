@@ -261,10 +261,10 @@ def _repo_root_from_here() -> Path:
     return Path(__file__).resolve().parents[1]
 
 
-def _select_free_gpu() -> str:
-    """Return the index (as str) of the GPU with the most free memory.
+def _select_free_gpu() -> tuple[str, int]:
+    """Return the index (as str) and free VRAM (as int) of the GPU with the most free memory.
 
-    Falls back to "0" if nvidia-smi is unavailable.
+    Falls back to ("0", 0) if nvidia-smi is unavailable.
     Sets CUDA_VISIBLE_DEVICES so the litpose subprocess sees only that GPU.
     """
     import subprocess as _sp
@@ -288,10 +288,10 @@ def _select_free_gpu() -> str:
             if free > best_free:
                 best_free, best_idx = free, idx
         logger.info("GPU selected: %s  (free VRAM: %s MiB)", best_idx, best_free)
-        return best_idx
+        return best_idx, best_free
     except Exception as exc:
         logger.warning("Could not query nvidia-smi (%s); using GPU 0.", exc)
-        return "0"
+        return "0", 0
 
 
 def _is_training_complete(output_dir: Path) -> bool:
@@ -548,12 +548,11 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             raise FileNotFoundError(
                 f"No LP project configs found for '{active_root}'. Run build-lp first."
             )
-        # Pick the GPU with the most free VRAM once and reuse for every camera.
-        gpu_idx = _select_free_gpu()
-        train_env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpu_idx}
-
         # Resolve the litpose binary cross-platform (Windows .exe / Linux / macOS)
         litpose_bin = shutil.which("litpose") or shutil.which("litpose.exe") or "litpose"
+        
+        import time
+        procs = []
         for lp_cfg_path in lp_projects:
             cam = lp_cfg_path.parent.name.replace("LP_", "").replace(f"_{active_root}", "")
             output_dir = lp_cfg_path.parent / "outputs"
@@ -571,18 +570,51 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
                 )
                 continue
 
+            # Wait for available VRAM or launch if it's the only one (for small GPU compatibility)
+            while True:
+                # Clean up finished processes
+                procs = [(c, p, fh, out) for c, p, fh, out in procs if p.poll() is None]
+                
+                gpu_idx, free_vram = _select_free_gpu()
+                
+                # If no models are actively training, we MUST launch to avoid deadlock on small GPUs.
+                # If there are active models, we ensure the best GPU has at least 8000 MiB free.
+                if len(procs) == 0 or free_vram >= 8000:
+                    break
+                    
+                logger.info("Waiting for VRAM. Active trainings: %d. Max free VRAM: %s MiB", len(procs), free_vram)
+                time.sleep(15)
+
+            train_env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpu_idx}
+
             logger.info("=" * 60)
-            logger.info("  Training LP  |  camera: %s  |  GPU: %s", cam, gpu_idx)
+            logger.info("  Training LP  |  camera: %s  |  GPU: %s (Free VRAM: %s MiB)", cam, gpu_idx, free_vram)
             logger.info("  config : %s", lp_cfg_path)
             logger.info("  output : %s", output_dir)
+            logger.info("  logs   : %s/train.log", output_dir)
             logger.info("=" * 60)
-            # stdout/stderr NOT captured — pass-through so training progress
-            # (Lightning epoch bars) is visible directly in the terminal.
-            subprocess.run(
+            
+            # Redirect stdout/stderr so parallel logs don't scramble the console
+            log_fh = open(output_dir / "train.log", "w", encoding="utf-8")
+            p = subprocess.Popen(
                 [litpose_bin, "train", str(lp_cfg_path), "--output_dir", str(output_dir)],
-                check=True,
                 env=train_env,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT
             )
+            procs.append((cam, p, log_fh, output_dir))
+            
+            # Sleep 10s so nvidia-smi has time to register the newly allocated VRAM
+            time.sleep(10)
+
+        # Wait for all remaining processes to finish before returning
+        for cam, p, log_fh, output_dir in procs:
+            p.wait()
+            log_fh.close()
+            if p.returncode != 0:
+                logger.error("Training failed for %s. Check %s/train.log", cam, output_dir)
+                raise subprocess.CalledProcessError(p.returncode, p.args)
+
         return True
 
     # ── LP inference ──────────────────────────────────────────────────────────
@@ -597,28 +629,32 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             if not outputs_root.exists():
                 logger.warning("No outputs/ dir for %s – skipping.", cam)
                 continue
-            # LP nests checkpoints as outputs/{date}/{time}/*.ckpt
+            # LP nests checkpoints inside outputs/tb_logs/…/checkpoints/
             ckpt_files = sorted(outputs_root.rglob("*.ckpt"))
             if not ckpt_files:
                 logger.warning("No trained checkpoint for %s – skipping.", cam)
                 continue
-            # Use the directory containing the most recently modified checkpoint
-            model_dir = max(ckpt_files, key=lambda p: p.stat().st_mtime).parent
-            logger.info("Using checkpoint dir: %s", model_dir)
-            
-            # Fix LP predict bug: litpose expects config.yaml in the model_dir
-            if not (model_dir / "config.yaml").exists() and (outputs_root / "config.yaml").exists():
-                shutil.copy(outputs_root / "config.yaml", model_dir / "config.yaml")
+            logger.info("Using model dir (outputs root): %s", outputs_root)
+
+            # litpose predict expects the outputs/ root: it reads config.yaml
+            # from there and searches outputs/tb_logs/<model_name>/version_*/
+            # checkpoints/ for the best checkpoint.
+            if not (outputs_root / "config.yaml").exists():
+                logger.warning("No config.yaml in outputs/ for %s – skipping.", cam)
+                continue
 
             # Pass the videos/ directory; litpose predict iterates all mp4s inside
             video_dir = lp_project / "videos"
             if not video_dir.exists() or not any(video_dir.glob("*.mp4")):
                 logger.warning("No videos for %s – skipping.", cam)
                 continue
-            subprocess.run(
-                [litpose_bin, "predict", str(model_dir), str(video_dir)],
-                check=True,
-            )
+            try:
+                subprocess.run(
+                    [litpose_bin, "predict", str(outputs_root), str(video_dir)],
+                    check=True,
+                )
+            except subprocess.CalledProcessError as e:
+                logger.error("[FAIL] predict for %s: exit %s — continuing.", cam, e.returncode)
         return True
 
     # ── EKS smoothing ─────────────────────────────────────────────────────────

@@ -32,22 +32,52 @@ from typing import List, Optional, Tuple
 # conda environment without requiring those heavy packages at import time.
 
 # ---------------------------------------------------------------------------
-# USER-CONFIGURABLE GLOBALS
+# CROP COORDINATE DEFAULTS
 # ---------------------------------------------------------------------------
-# Pixel bounding box for the DIRECT (non-mirror) view cropped from the raw
-# combined frame.  Edit these four values to match your camera setup.
-# Format: (x1, y1, x2, y2) — top-left corner to bottom-right corner, in pixels.
-DIRECT_CROP_COORDS: Tuple[int, int, int, int] = (0, 0, 640, 480)
-#  └─ x1  └─ y1  └─ x2 └─ y2
-
-# Pixel bounding box for the MIRROR (reflected) view cropped from the same
-# combined frame.  Adjust to match where the mirror region appears in your rig.
-MIRROR_CROP_COORDS: Tuple[int, int, int, int] = (640, 0, 1280, 480)
-#  └─ x1   └─ y1   └─ x2  └─ y2
-
-# Set to True if the mirror image needs to be horizontally flipped so that
-# body-part labelling coordinates align between the two views.
+# These are intentionally None — crop geometry is rig-specific and must be
+# read from config.yml (under ``preprocess.direct_crop`` /
+# ``preprocess.mirror_crop`` / ``preprocess.mirror_flip``) via
+# ``load_crop_config(cfg)`` before calling ``crop_mirror``.
+# Hard-coding pixel values here caused incorrect crops on the 1440×1080 rig.
+DIRECT_CROP_COORDS: Optional[Tuple[int, int, int, int]] = None
+MIRROR_CROP_COORDS: Optional[Tuple[int, int, int, int]] = None
 MIRROR_FLIP_HORIZONTAL: bool = True
+
+# ---------------------------------------------------------------------------
+
+
+def load_crop_config(
+    cfg: dict,
+) -> Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int], bool]:
+    """Read crop geometry from the ``preprocess`` section of *cfg*.
+
+    Returns
+    -------
+    Tuple
+        ``(direct_coords, mirror_coords, mirror_flip)`` where each coord
+        tuple is ``(x1, y1, x2, y2)``.
+
+    Raises
+    ------
+    KeyError
+        If ``preprocess.direct_crop`` or ``preprocess.mirror_crop`` are
+        absent from *cfg*.  Add them to ``config.yml``.
+    """
+    pre = cfg.get("preprocess", {})
+    if "direct_crop" not in pre or "mirror_crop" not in pre:
+        raise KeyError(
+            "config.yml is missing 'preprocess.direct_crop' and/or "
+            "'preprocess.mirror_crop'.  Add them before using crop_mirror().\n"
+            "Example:\n"
+            "  preprocess:\n"
+            "    direct_crop: [0, 0, 720, 1080]\n"
+            "    mirror_crop: [720, 0, 1440, 1080]\n"
+            "    mirror_flip: true"
+        )
+    d = tuple(int(v) for v in pre["direct_crop"])[:4]
+    m = tuple(int(v) for v in pre["mirror_crop"])[:4]
+    flip = bool(pre.get("mirror_flip", True))
+    return (d[0], d[1], d[2], d[3]), (m[0], m[1], m[2], m[3]), flip
 
 # ---------------------------------------------------------------------------
 
@@ -290,8 +320,26 @@ def crop_mirror(
     _ensure_parent(output_direct)
     _ensure_parent(output_mirror)
 
-    dx1, dy1, dx2, dy2 = direct_coords if direct_coords is not None else DIRECT_CROP_COORDS
-    mx1, my1, mx2, my2 = mirror_coords if mirror_coords is not None else MIRROR_CROP_COORDS
+    if direct_coords is not None:
+        dx1, dy1, dx2, dy2 = direct_coords
+    elif DIRECT_CROP_COORDS is not None:
+        dx1, dy1, dx2, dy2 = DIRECT_CROP_COORDS
+    else:
+        raise ValueError(
+            "direct_coords not provided and DIRECT_CROP_COORDS is None. "
+            "Pass direct_coords explicitly or call load_crop_config(cfg) "
+            "to read crop geometry from config.yml."
+        )
+    if mirror_coords is not None:
+        mx1, my1, mx2, my2 = mirror_coords
+    elif MIRROR_CROP_COORDS is not None:
+        mx1, my1, mx2, my2 = MIRROR_CROP_COORDS
+    else:
+        raise ValueError(
+            "mirror_coords not provided and MIRROR_CROP_COORDS is None. "
+            "Pass mirror_coords explicitly or call load_crop_config(cfg) "
+            "to read crop geometry from config.yml."
+        )
     do_flip: bool = flip_mirror if flip_mirror is not None else MIRROR_FLIP_HORIZONTAL
 
     cap = cv2.VideoCapture(str(input_path))
@@ -309,13 +357,18 @@ def crop_mirror(
                 f"{label} crop {(x1, y1, x2, y2)} exceeds frame size {frame_w}×{frame_h}."
             )
 
+    # Write frames to temp mp4v files first (OpenCV VideoWriter does not
+    # support libx264 on all platforms).  After all frames are written, a
+    # single ffmpeg pass re-encodes each temp file to H.264 / yuv420p.
+    tmp_direct = Path(tempfile.mktemp(suffix="_direct_tmp.mp4"))
+    tmp_mirror = Path(tempfile.mktemp(suffix="_mirror_tmp.mp4"))
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer_direct = cv2.VideoWriter(
-        str(output_direct), fourcc, fps,
+        str(tmp_direct), fourcc, fps,
         (dx2 - dx1, dy2 - dy1),
     )
     writer_mirror = cv2.VideoWriter(
-        str(output_mirror), fourcc, fps,
+        str(tmp_mirror), fourcc, fps,
         (mx2 - mx1, my2 - my1),
     )
 
@@ -329,25 +382,45 @@ def crop_mirror(
     )
 
     frame_count = 0
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
 
-        direct_frame = frame[dy1:dy2, dx1:dx2]
-        mirror_frame = frame[my1:my2, mx1:mx2]
+            direct_frame = frame[dy1:dy2, dx1:dx2]
+            mirror_frame = frame[my1:my2, mx1:mx2]
 
-        if do_flip:
-            mirror_frame = cv2.flip(mirror_frame, 1)
+            if do_flip:
+                mirror_frame = cv2.flip(mirror_frame, 1)
 
-        writer_direct.write(direct_frame)
-        writer_mirror.write(mirror_frame)
-        frame_count += 1
-    cap.release()
-    writer_direct.release()
-    writer_mirror.release()
+            writer_direct.write(direct_frame)
+            writer_mirror.write(mirror_frame)
+            frame_count += 1
+    finally:
+        cap.release()
+        writer_direct.release()
+        writer_mirror.release()
 
-    logger.info("Wrote %d frames to each stream.", frame_count)
+    logger.info("Wrote %d frames to each stream; re-encoding to H.264 …", frame_count)
+
+    def _to_h264(src: Path, dst: Path) -> None:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", str(src),
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-crf", "18", "-preset", "fast",
+                "-movflags", "+faststart",
+                str(dst),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        src.unlink()
+
+    _to_h264(tmp_direct, output_direct)
+    _to_h264(tmp_mirror, output_mirror)
+
     logger.info("Direct : %s", output_direct)
     logger.info("Mirror : %s", output_mirror)
     return output_direct, output_mirror

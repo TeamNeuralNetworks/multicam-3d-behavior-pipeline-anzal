@@ -24,6 +24,8 @@ clip into memory, which is prohibitive for high-FPS experimental recordings.
 from __future__ import annotations
 
 import logging
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -398,8 +400,12 @@ def overlay_labels(
         frame_w, frame_h, src_fps, total_frames,
     )
 
+    # Write frames to a temp file with mp4v (OpenCV VideoWriter does not
+    # support libx264 on all platforms).  After all frames are drawn, a
+    # single ffmpeg pass re-encodes to H.264 / yuv420p.
+    tmp_path = Path(tempfile.mktemp(suffix="_overlay_tmp.mp4"))
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    writer = cv2.VideoWriter(str(output_path), fourcc, src_fps, (frame_w, frame_h))
+    writer = cv2.VideoWriter(str(tmp_path), fourcc, src_fps, (frame_w, frame_h))
     if not writer.isOpened():
         cap.release()
         raise RuntimeError(
@@ -463,6 +469,24 @@ def overlay_labels(
         cap.release()
         writer.release()
         logger.debug("VideoCapture and VideoWriter released (finally block).")
+
+    # Re-encode the temp mp4v file to H.264 / yuv420p so all output videos
+    # use the same codec and colorspace regardless of OpenCV build flags.
+    try:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", str(tmp_path),
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-crf", "18", "-preset", "fast",
+                "-movflags", "+faststart",
+                str(output_path),
+            ],
+            check=True,
+            capture_output=True,
+        )
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
 
     logger.info("Annotated video written to %s  (%d frames)", output_path, frame_idx)
     return output_path
