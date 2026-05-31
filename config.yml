@@ -8,7 +8,7 @@ paths:
   active_analysis_root: "test_raw"
   analysis_root: null
   projects_root: /home2020/home/inci/akannamk/multicam_tracking/projects
-  calibration_root: /home2020/home/inci/akannamk/multicam_tracking/Calibration/calibration
+  calibration_root: /home2020/home/inci/akannamk/multicam_tracking/Calibration
 cameras:
 - FaceCam
 - FrontCam
@@ -48,6 +48,6 @@ preprocess:
   # Pixel bounding box [x1, y1, x2, y2] for each sub-view cropped from the
   # combined raw frame.  1440x1080 full-frame values shown; adjust to match
   # where the direct and mirror views actually appear in your rig geometry.
-  direct_crop: [0, 0, 720, 1080]
-  mirror_crop: [720, 0, 1440, 1080]
+  direct_crop: [0, 0, 1440, 540]
+  mirror_crop: [0, 540, 1440, 1080]
   mirror_flip: true

@@ -679,23 +679,25 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             logger.info("EKS written: %s", eks_csv)
         return True
 
-    # ── EKS → Anipose HDF5 ────────────────────────────────────────────────────
+    # ── RAW → Anipose HDF5 ────────────────────────────────────────────────────
     if step == "eks2anipose":
         from pipeline import format_utils as _fmt
         active_root = cfg.get("paths", {}).get("active_analysis_root", "")
+        pose2d_dir = repo_root / "pose-2d"
+        pose2d_dir.mkdir(exist_ok=True)
         for cam in cameras:
             lp_proj      = projects_root / (f"LP_{cam}_{active_root}" if active_root else f"LP_{cam}")
             outputs_root = lp_proj / "outputs"
-            # Search for the EKS CSV under any nested video_preds/ dir
-            eks_csv = None
-            for candidate in sorted(outputs_root.rglob(f"video_preds/{cam}_eks.csv")):
-                if eks_csv is None or candidate.stat().st_mtime > eks_csv.stat().st_mtime:
-                    eks_csv = candidate
-            if eks_csv is None:
-                logger.warning("EKS CSV not found for %s – skipping.", cam)
+            # Search for the RAW CSV under any nested video_preds/ dir
+            raw_csv = None
+            for candidate in sorted(outputs_root.rglob(f"video_preds/{cam}.csv")):
+                if raw_csv is None or candidate.stat().st_mtime > raw_csv.stat().st_mtime:
+                    raw_csv = candidate
+            if raw_csv is None:
+                logger.warning("RAW CSV not found for %s – skipping.", cam)
                 continue
-            out_h5 = eks_csv.with_suffix(".h5")
-            _fmt.eks_to_anipose_h5(input_csv=eks_csv, output_h5=out_h5, scorer="EKS")
+            out_h5 = pose2d_dir / f"{cam}.h5"
+            _fmt.eks_to_anipose_h5(input_csv=raw_csv, output_h5=out_h5, scorer="RAW", cfg=cfg)
             logger.info("H5 written: %s", out_h5)
         return True
 
@@ -712,7 +714,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
     # ── Anipose 3D triangulation ───────────────────────────────────────────────
     if step == "triangulate":
         _require_env("anipose", "triangulate", "anipose")
-        if not (calib_root / "calibration.toml").exists():
+        if not (calib_root / "calibration" / "calibration.toml").exists():
             raise FileNotFoundError("calibration.toml not found. Run calibrate first.")
         anipose_bin = shutil.which("anipose") or shutil.which("anipose.exe") or "anipose"
         subprocess.run([anipose_bin, "triangulate"], cwd=str(repo_root), check=True)

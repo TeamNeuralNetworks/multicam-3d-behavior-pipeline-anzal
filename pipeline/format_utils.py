@@ -214,6 +214,7 @@ def eks_to_anipose_h5(
     input_csv: str | Path,
     output_h5: str | Path,
     scorer: str = "EKS",
+    cfg: Optional[dict] = None,
 ) -> Path:
     """Convert an Ensemble Kalman Smoother output CSV to Anipose-compatible HDF5.
 
@@ -260,46 +261,84 @@ def eks_to_anipose_h5(
     _ensure_parent(output_h5)
     logger.info("Converting EKS CSV → Anipose H5:  %s → %s", input_csv.name, output_h5.name)
 
-    raw = pd.read_csv(input_csv, index_col=0)
+    raw = pd.read_csv(input_csv, index_col=0, header=None, nrows=3)
+    _COORD_VALUES = {"x", "y", "z", "likelihood", "zscore", "error", "nll"}
+    row2_vals = set(str(v).strip().lower() for v in raw.iloc[2].values)
+    is_multiindex = bool(row2_vals & _COORD_VALUES) and len(row2_vals) <= len(_COORD_VALUES) + 2
 
-    # Convert all data columns to float64.
-    try:
-        data = raw.astype(np.float64)
-    except ValueError as exc:
-        raise ValueError(
-            f"Non-numeric data found in EKS CSV '{input_csv}'. "
-            "Ensure the first column is the index and all remaining columns "
-            "are numeric (x, y, zscore, likelihood)."
-        ) from exc
+    if is_multiindex:
+        logger.debug("Detected MultiIndex header in '%s'.", input_csv.name)
+        data = pd.read_csv(input_csv, header=[0, 1, 2], index_col=0)
+        # Convert all data columns to float64
+        try:
+            data = data.astype(np.float64)
+        except ValueError as exc:
+            raise ValueError(
+                f"Non-numeric data found in EKS CSV '{input_csv}'. "
+                "Ensure the data rows contain only numeric values."
+            ) from exc
+        # Ensure the top level (scorer) is updated if required
+        data.columns = data.columns.set_levels([scorer], level=0)
+    else:
+        logger.debug("Detected flat-column header in '%s'.", input_csv.name)
+        data = pd.read_csv(input_csv, index_col=0)
+        try:
+            data = data.astype(np.float64)
+        except ValueError as exc:
+            raise ValueError(
+                f"Non-numeric data found in EKS CSV '{input_csv}'. "
+                "Ensure the first column is the index and all remaining columns "
+                "are numeric (x, y, zscore, likelihood)."
+            ) from exc
 
-    # Parse flat column names (<bodypart>_<coord>) into a MultiIndex.
-    VALID_COORDS = {"x", "y", "z", "zscore", "likelihood", "error", "nll"}
+        # Parse flat column names (<bodypart>_<coord>) into a MultiIndex.
+        tuples: List[tuple] = []
+        unparsed: List[str] = []
 
-    tuples: List[tuple] = []
-    unparsed: List[str] = []
+        for col in data.columns:
+            parts = col.rsplit("_", 1)
+            if len(parts) == 2 and parts[1].lower() in _COORD_VALUES:
+                bodypart, coord = parts
+                tuples.append((scorer, bodypart, coord.lower()))
+            else:
+                logger.warning(
+                    "Column '%s' could not be parsed as <bodypart>_<coord>; "
+                    "assigning coord='unknown'.",
+                    col,
+                )
+                tuples.append((scorer, col, "unknown"))
+                unparsed.append(col)
 
-    for col in data.columns:
-        parts = col.rsplit("_", 1)
-        if len(parts) == 2 and parts[1].lower() in VALID_COORDS:
-            bodypart, coord = parts
-            tuples.append((scorer, bodypart, coord.lower()))
-        else:
+        if unparsed:
             logger.warning(
-                "Column '%s' could not be parsed as <bodypart>_<coord>; "
-                "assigning coord='unknown'.",
-                col,
+                "%d column(s) had unrecognised coord suffixes: %s",
+                len(unparsed), unparsed[:5],
             )
-            tuples.append((scorer, col, "unknown"))
-            unparsed.append(col)
+        data.columns = pd.MultiIndex.from_tuples(tuples, names=["scorer", "bodyparts", "coords"])
 
-    if unparsed:
-        logger.warning(
-            "%d column(s) had unrecognised coord suffixes: %s",
-            len(unparsed), unparsed,
-        )
-
-    multi_index = pd.MultiIndex.from_tuples(tuples, names=["scorer", "bodyparts", "coords"])
-    data.columns = multi_index
+    # --- Apply crop shifting if cfg is provided ---
+    if cfg is not None:
+        from pipeline import preprocess
+        cam_name = input_csv.stem.replace("_eks", "")
+        if cam_name in ["SideCam", "MirrorSideCam"]:
+            try:
+                d_crop, m_crop, flip = preprocess.load_crop_config(cfg)
+                x_cols = [c for c in data.columns if c[2] == "x"]
+                y_cols = [c for c in data.columns if c[2] == "y"]
+                if cam_name == "SideCam":
+                    data[x_cols] -= d_crop[0]
+                    data[y_cols] -= d_crop[1]
+                    logger.info("Applied SideCam direct crop shift.")
+                elif cam_name == "MirrorSideCam":
+                    data[x_cols] -= m_crop[0]
+                    data[y_cols] -= m_crop[1]
+                    if flip:
+                        w = m_crop[2] - m_crop[0]
+                        data[x_cols] = w - data[x_cols]
+                    logger.info("Applied MirrorSideCam crop shift and flip.")
+            except Exception as e:
+                logger.warning("Failed to apply crop shift: %s", e)
+    # ----------------------------------------------
 
     # Write HDF5 using the same key that DLC / Anipose expect.
     data.to_hdf(str(output_h5), key="df_with_missing", mode="w", complevel=5, complib="blosc")
