@@ -268,16 +268,158 @@ def plot_summary(cameras, qualities, baseline, bodyparts, plot_labels,
     print(f"  Saved summary: {out_path}")
 
 
+def plot_model_comparison(cameras, qualities, baseline, bodyparts, plot_labels,
+                          outdir, mode):
+    """
+    Same axes as camera-comparison (x=quality, y=pixel error).
+    Each quality/model gets ONE colour shared by ALL cameras.
+    Individual cameras are distinguished by marker shape, offset slightly on x.
+    A thicker mean-across-cameras marker is drawn on top.
+    Rows = body parts.  Cols = [raw] | [smoothed (EKS)].
+    """
+    cmap = plt.get_cmap("tab10")
+    # quality → colour  (same quality = same colour regardless of camera)
+    model_colors  = {q: cmap(i) for i, q in enumerate(plot_labels)}
+
+    # camera → marker shape (shape distinguishes cameras within a quality)
+    cam_markers = dict(zip(cameras, ["o", "s", "^", "D"]))
+    # small x-offsets so 4 cameras don't overlap at the same x tick
+    n_cam = len(cameras)
+    offsets = np.linspace(-0.25, 0.25, n_cam)
+
+    smoothings = [("raw", ""), ("smoothed (EKS)", "_eks")]
+    nrows = len(bodyparts)
+
+    # Pre-collect: all_stats[sname][cam][q][bp] = (mean, sem)
+    print("  Collecting data for model comparison…")
+    all_stats = {}
+    for sname, suffix in smoothings:
+        all_stats[sname] = {}
+        for cam in cameras:
+            err_df = _collect_errors(cam, qualities, baseline, bodyparts,
+                                     suffix=suffix, mode=mode)
+            cam_stats = {}
+            if err_df is not None:
+                for q in plot_labels:
+                    q_stats = {}
+                    qdf = err_df[err_df["Quality"] == q]
+                    for bp in bodyparts:
+                        vals = qdf[qdf["BodyPart"] == bp]["Error"].dropna().values
+                        if len(vals):
+                            q_stats[bp] = (
+                                vals.mean(),
+                                vals.std(ddof=1) / np.sqrt(len(vals))
+                                if len(vals) > 1 else 0.0,
+                            )
+                    cam_stats[q] = q_stats
+            all_stats[sname][cam] = cam_stats
+
+    fig, axes = plt.subplots(
+        nrows=nrows, ncols=2,
+        figsize=(14, 4 * nrows + 1),
+        sharey="row",
+    )
+    if nrows == 1:
+        axes = [axes]
+
+    for col_idx, (sname, _) in enumerate(smoothings):
+        for row_idx, bp in enumerate(bodyparts):
+            ax = axes[row_idx][col_idx]
+            legend_handles = {}
+
+            for qi, q in enumerate(plot_labels):
+                c = model_colors[q]
+
+                # ── individual camera dots (offset, small, same quality colour) ──
+                for ci, cam in enumerate(cameras):
+                    entry = all_stats[sname].get(cam, {}).get(q, {}).get(bp)
+                    if entry is None:
+                        continue
+                    xpos = qi + offsets[ci]
+                    ax.errorbar(
+                        xpos, entry[0], yerr=entry[1],
+                        color=c, marker=cam_markers[cam],
+                        markersize=6, markeredgewidth=0.6,
+                        markerfacecolor=c, markeredgecolor="white",
+                        linewidth=0, capsize=2, capthick=1,
+                        alpha=0.75, zorder=3,
+                    )
+
+                # ── cross-camera mean (larger filled diamond, same colour) ──
+                cam_means = [
+                    all_stats[sname].get(cam, {}).get(q, {}).get(bp, (None,))[0]
+                    for cam in cameras
+                ]
+                cam_means = [v for v in cam_means if v is not None]
+                if cam_means:
+                    grand_mean = np.mean(cam_means)
+                    grand_sem  = np.std(cam_means, ddof=1) / np.sqrt(len(cam_means)) \
+                                 if len(cam_means) > 1 else 0.0
+                    h = ax.errorbar(
+                        qi, grand_mean, yerr=grand_sem,
+                        color=c, marker="D",
+                        markersize=9, markeredgewidth=1.2,
+                        markerfacecolor=c, markeredgecolor="white",
+                        linewidth=0, capsize=3, capthick=1.3,
+                        zorder=5, label=q,
+                    )
+                    legend_handles[q] = h
+
+            # connect grand-means across qualities with a thin line per quality
+            for qi, q in enumerate(plot_labels):
+                pass   # lines would cross-cut; skip — dots are clearest here
+
+            ax.set_xticks(range(len(plot_labels)))
+            ax.set_xticklabels(plot_labels, rotation=20, ha="right", fontsize=8)
+            ax.set_xlim(-0.6, len(plot_labels) - 0.5)
+            ax.set_title(f"{bp}  —  {sname}", fontsize=9)
+            ax.set_ylabel("Mean pixel error ± SEM (px)", fontsize=8)
+            ax.grid(axis="y", linestyle="--", alpha=0.5)
+
+            # camera marker legend (shapes)  — draw once in first panel
+            if col_idx == 0 and row_idx == 0:
+                for cam in cameras:
+                    ax.scatter([], [], marker=cam_markers[cam], color="gray",
+                               s=40, label=f"  {cam}", zorder=0)
+                ax.legend(loc="upper left", fontsize=7, framealpha=0.85,
+                          title="Camera (shape)", title_fontsize=7)
+
+            if row_idx == 0 and col_idx == 1 and legend_handles:
+                from matplotlib.lines import Line2D
+                handles = [
+                    Line2D([0], [0], marker="D", color="w",
+                           markerfacecolor=model_colors[q], markersize=8,
+                           label=q, markeredgecolor="white")
+                    for q in plot_labels if q in legend_handles
+                ]
+                ax.legend(handles=handles, loc="upper right", fontsize=7,
+                          framealpha=0.85, title="Model (colour)", title_fontsize=7)
+
+    fig.suptitle(
+        f"Model comparison  (colour=quality, shape=camera)  —  {mode}",
+        fontsize=12, y=1.01,
+    )
+    plt.tight_layout()
+    out_path = Path(outdir) / f"model_comparison_{mode}_error_plot.png"
+    plt.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close()
+    print(f"  Saved: {out_path}")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Evaluate compression artifacts by comparing to baseline.")
-    parser.add_argument("--config",       type=str, default="config.yml")
-    parser.add_argument("--baseline",     type=str, default="test_raw")
-    parser.add_argument("--outdir",       type=str, default="outputs/evaluation")
-    parser.add_argument("--mode",         type=str,
+    parser.add_argument("--config",              type=str, default="config.yml")
+    parser.add_argument("--baseline",            type=str, default="test_raw")
+    parser.add_argument("--outdir",              type=str, default="outputs/evaluation")
+    parser.add_argument("--mode",                type=str,
                         choices=["singleview", "multiview"], default="singleview")
-    parser.add_argument("--summary-only", action="store_true",
-                        help="Only generate the cross-camera summary point plot")
+    parser.add_argument("--summary-only",        action="store_true",
+                        help="(alias) same as --camera-comparison")
+    parser.add_argument("--camera-comparison",   action="store_true",
+                        help="Only plot: camera=colour, x=quality")
+    parser.add_argument("--model-comparison",    action="store_true",
+                        help="Only plot: model/quality=colour, x=camera")
     args = parser.parse_args()
 
     with open(args.config) as f:
@@ -298,11 +440,19 @@ def main():
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
 
-    # ── summary-only: skip per-camera plots ──────────────────────────────
-    if args.summary_only:
-        print(f"\n── Summary plot ({args.mode}) ──────────────────────────────")
-        plot_summary(cameras, qualities, args.baseline, bodyparts,
-                     plot_labels, outdir, args.mode)
+    # ── summary flags: skip per-camera plots ─────────────────────────────
+    do_cam_cmp   = args.summary_only or args.camera_comparison
+    do_model_cmp = args.model_comparison
+
+    if do_cam_cmp or do_model_cmp:
+        if do_cam_cmp:
+            print(f"\n── Camera comparison ({args.mode}) ──────────────────────")
+            plot_summary(cameras, qualities, args.baseline, bodyparts,
+                         plot_labels, outdir, args.mode)
+        if do_model_cmp:
+            print(f"\n── Model comparison ({args.mode}) ───────────────────────")
+            plot_model_comparison(cameras, qualities, args.baseline, bodyparts,
+                                  plot_labels, outdir, args.mode)
         return
 
     for cam in cameras:
