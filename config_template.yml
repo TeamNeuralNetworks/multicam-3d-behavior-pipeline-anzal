@@ -1,0 +1,22 @@
+# Behavior Pipeline - Base Configuration Template
+
+# Hardware settings will be dynamically injected here
+hardware: {}
+
+# Discovered datasets will be dynamically injected here
+datasets: []
+
+# Conversion Settings
+conversion:
+  archive_crf: 15
+  archive_gop: 1
+  archive_preset: slow
+
+# Lightning Pose Settings
+lightning_pose:
+  backbone: resnet50_animal_ap10k
+  max_epochs: 300
+  train_prob: 0.8
+  image_resize: [256, 256]
+
+# Note: The active configuration will be generated at runtime based on this template

@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "behavior-pipeline"
+version = "0.1.0"
+description = "Multi-camera 3D animal behavior tracking pipeline"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "pyyaml",
+    "fasteners",
+    "matplotlib",
+    "pandas",
+    "numpy",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "pytest-mock",
+]
+
+[project.scripts]
+behavior-pipeline = "behavior_pipeline.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
