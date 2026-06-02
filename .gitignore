@@ -91,3 +91,13 @@ venv/
 *.log
 *.tmp
 *.temp
+
+# ── Dynamic Pipeline State ────────────────────────────────────────────────────
+pipeline_state.json
+pipeline_run.log
+pose-3d/
+
+# ── Tests Exceptions ──────────────────────────────────────────────────────────
+!tests/**/*.mp4
+!tests/**/*.avi
+!tests/**/*.h5
