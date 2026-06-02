@@ -3,6 +3,18 @@
 # Hardware settings will be dynamically injected here
 hardware: {}
 
+# Host routing maps hostnames to their respective storage roots
+host_routing:
+  wsl:  # e.g., if hostname contains 'wsl'
+    raw_root: "/mnt/c/data/raw"
+    projects_root: "/mnt/c/data/projects"
+  hpc:  # e.g., if hostname contains 'hpc'
+    raw_root: "/scratch/data/raw"
+    projects_root: "/scratch/data/projects"
+  default:
+    raw_root: "/tmp/behavior/raw"
+    projects_root: "/tmp/behavior/projects"
+
 # Discovered datasets will be dynamically injected here
 datasets: []
 

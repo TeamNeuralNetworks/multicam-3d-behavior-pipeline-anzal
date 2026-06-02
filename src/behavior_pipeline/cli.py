@@ -35,6 +35,7 @@ def main():
     ingest_p = subparsers.add_parser("ingest", help="Ingest raw dropzone files.")
     ingest_p.add_argument("--dropzone", type=Path, required=True, help="Path to raw dropzone")
     ingest_p.add_argument("--output", type=Path, required=True, help="Path to structured output root")
+    ingest_p.add_argument("--template", type=Path, default=Path("config_template.yml"), help="Path to config template")
     
     # Train Subcommand
     train_p = subparsers.add_parser("train", help="Run Lightning Pose training.")
@@ -42,10 +43,17 @@ def main():
     train_p.add_argument("--state-file", type=Path, default=Path("pipeline_state.json"), help="Path to state file")
     train_p.add_argument("--force", action="store_true", help="Force restart from scratch (clears checkpoints).")
     
+    # DeepLabCut GUI Subcommands
+    dlc_setup_p = subparsers.add_parser("dlc-setup", help="[Local execution only] Setup DeepLabCut project (Requires GUI/X11).")
+    dlc_setup_p.add_argument("--project", type=str, required=True, help="Project name")
+    
+    dlc_label_p = subparsers.add_parser("dlc-label", help="[Local execution only] Launch DeepLabCut labeling GUI.")
+    dlc_label_p.add_argument("--project", type=str, required=True, help="Project name")
+    
     args = parser.parse_args()
     
     if args.command == "ingest":
-        discover_and_ingest(args.dropzone, args.output)
+        discover_and_ingest(args.dropzone, args.output, args.template)
         
     elif args.command == "train":
         state = PipelineState(args.state_file)
@@ -65,6 +73,14 @@ def main():
             # Here we would call the env_utils to launch Lightning Pose with resume flag
             # e.g., run_isolated_step("lightning-pose", "train_script.py", ["--resume"])
             pass
+            
+    elif args.command == "dlc-setup":
+        logger.info(f"Launching DLC setup for {args.project}. Ensure X11/GUI forwarding is active.")
+        # run_isolated_step("deeplabcut", "dlc_setup.py", ["--project", args.project])
+        
+    elif args.command == "dlc-label":
+        logger.info(f"Launching DLC labeling GUI for {args.project}. Ensure X11/GUI forwarding is active.")
+        # run_isolated_step("deeplabcut", "dlc_label.py", ["--project", args.project])
             
 if __name__ == "__main__":
     main()

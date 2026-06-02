@@ -41,12 +41,27 @@ def get_conda_python(env_package_name: str) -> str:
 
 def run_isolated_step(env_package_name: str, script_path: Path, args: list) -> None:
     """Run a Python script inside a specific mapped Conda environment."""
+    import os
     python_bin = get_conda_python(env_package_name)
+    
+    env = os.environ.copy()
     
     if "conda run" in python_bin:
         cmd = python_bin.split() + [str(script_path)] + args
     else:
         cmd = [python_bin, str(script_path)] + args
+        # When bypassing conda run, we must inject dynamic linker paths
+        env_root = Path(python_bin).parent.parent
+        env_bin = str(env_root / "bin")
+        env_lib = str(env_root / "lib")
+        
+        # Prepend to PATH
+        current_path = env.get("PATH", "")
+        env["PATH"] = f"{env_bin}{os.pathsep}{current_path}" if current_path else env_bin
+        
+        # Prepend to LD_LIBRARY_PATH
+        current_ld = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{env_lib}{os.pathsep}{current_ld}" if current_ld else env_lib
         
     logger.info(f"Running isolated step for {env_package_name}: {' '.join(cmd)}")
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, env=env, check=True)

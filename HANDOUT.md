@@ -16,8 +16,10 @@ The pipeline has been heavily refactored from loose scripts into an installable 
 - **Installation**: Run `pip install -e .[dev]` to install the `behavior-pipeline` tool.
 - **Environment Routing**: Run `python setup_envs.py` to map or create isolated DeepLabCut, Lightning Pose, and Anipose environments. This replaces the need to manually `conda activate` for different steps.
 - **Fail-Fast Ingestion**: The `behavior-pipeline ingest` command now validates frame counts using `ffprobe` prior to structuring datasets via symlinks.
-- **Dynamic Configuration**: `behavior_pipeline/core/config.py` intelligently arbitrates hardware (scaling FFmpeg workers to CPU count, and LP batch sizes to available GPUs).
-- **State Management**: `pipeline_state.json` now uses `fasteners.InterProcessLock` for process-safe granular progress tracking.
+- **Dynamic Configuration & Hostname Switching**: `behavior_pipeline/core/config.py` uses `DynamicConfigManager` to detect the hostname and auto-switch root paths (e.g., between WSL and HPC). It also intelligently arbitrates hardware (scaling FFmpeg workers via CPU count, and LP batch sizes via PyTorch GPU count).
+- **State Management**: `pipeline_state.json` now uses `fasteners.InterProcessLock` for process-safe atomic progress tracking.
+- **Single & Multiview Scaffolding**: Lightning Pose project generation now builds both single-view (`LP_{cam}`) and unified multiview (`LP_Multiview`) directories with auto-configured PCA and temporal loss parameters.
+- **Pytest Automation Suite**: We replaced manual smoke tests with `tests/` leveraging `unittest.mock.patch` to securely test validation (`ffprobe` interceptions), host fallbacks, and state locking locally.
 
 ---
 
@@ -64,9 +66,15 @@ The `scripts/` directory contains evaluation tools and plotting utilities for po
 
 ---
 
-## Recent Bug Fixes & Refactoring
+## Recent Architectural Fixes & Refactoring (Phase 1-4)
 
 1. **Hardware Decoder Bug (NVDEC)**: Fixed an issue where `yuvj420p` encoding crashed the NVDEC decoder by implementing robust standard re-encoding fallback paths.
 2. **Lightning Pose Checkpoints**: Integrated safe cross-platform checkpoint resumption prompting directly into the `train` command.
 3. **State Corruptions**: Added strict atomic file-locking via `fasteners` to ensure `pipeline_state.json` doesn't corrupt when accessed by multiple workers/processes.
 4. **Environment Conflicts**: Built `setup_envs.py` to automatically detect and provision conflict-free Conda and pip environments.
+5. **Auto-Switching Hostnames**: Handled cross-environment path mapping via `socket.gethostname()` in the new `DynamicConfigManager`.
+6. **Pytest Integration**: Integrated `pytest` tests mocking `ffprobe` to ensure `validate_trial_sync` handles frame discrepancies perfectly without touching disk data.
+7. **Temporal Drift Validation**: Enhanced ingest fail-fast validation by parsing `times.txt` to strictly catch any consecutive frame time drifts exceeding 2.0ms.
+8. **Interactive Annotator Prompt**: Added an interactive prompt during the ingest phase to dynamically inject the user's name as the `scorer` in the generated configs.
+9. **Subprocess Environment Stripping Fix**: Fixed dynamic linking during GPU training by correctly extracting and prepending Conda `bin/` and `lib/` paths to `os.environ["PATH"]` and `LD_LIBRARY_PATH`.
+10. **DLC CLI Isolation**: Added explicit `dlc-setup` and `dlc-label` subcommands to the `behavior-pipeline` CLI with warnings to prevent accidental GUI execution on headless compute nodes.

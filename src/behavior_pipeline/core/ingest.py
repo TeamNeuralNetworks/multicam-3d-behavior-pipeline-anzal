@@ -56,6 +56,42 @@ def get_text_line_count(text_path: Path) -> int:
         raise
 
 
+def check_temporal_drift(txt_path: Path) -> bool:
+    """
+    Parses timestamps inside *-relative times.txt.
+    Calculates time difference between consecutive frames.
+    If the temporal drift exceeds 2.0 milliseconds at any point, returns False.
+    """
+    try:
+        times = []
+        with txt_path.open('r', encoding='utf-8') as f:
+            for line in f:
+                parts = line.strip().split()
+                if len(parts) >= 2:
+                    try:
+                        times.append(float(parts[1]))
+                    except ValueError:
+                        continue
+        
+        if len(times) < 2:
+            return True
+            
+        deltas = [times[i] - times[i-1] for i in range(1, len(times))]
+        
+        # Calculate median delta
+        sorted_deltas = sorted(deltas)
+        median_delta = sorted_deltas[len(sorted_deltas) // 2]
+        
+        for i, delta in enumerate(deltas):
+            if abs(delta - median_delta) > 2.0:
+                logger.error(f"Temporal drift of {abs(delta - median_delta):.2f}ms detected at frame {i+2} in {txt_path.name}")
+                return False
+        return True
+    except Exception as e:
+        logger.error(f"Failed to parse timestamps for drift validation in {txt_path}: {e}")
+        return False
+
+
 def validate_trial_sync(video_path: Path, txt_path: Path) -> bool:
     """
     Fail-Fast Validation: Ensure video frame count matches txt file line count.
@@ -71,6 +107,10 @@ def validate_trial_sync(video_path: Path, txt_path: Path) -> bool:
             )
             return False
             
+        if not check_temporal_drift(txt_path):
+            logger.critical(f"Validation failed for {video_path.name}: Temporal drift exceeded 2.0ms.")
+            return False
+            
         logger.debug(f"Validation passed for {video_path.name}: {vid_frames} frames.")
         return True
     except Exception as e:
@@ -78,12 +118,39 @@ def validate_trial_sync(video_path: Path, txt_path: Path) -> bool:
         return False
 
 
-def discover_and_ingest(dropzone_dir: Path, output_root: Path):
+def discover_and_ingest(dropzone_dir: Path, output_root: Path, template_path: Path):
     """
     Recursively scans the dropzone for videos and text files, groups them by trial,
     validates them, and structures them into YYYY-MM-DD/Exp/Trial using symlinks.
+    Also prompts for annotator and triggers dynamic config generation.
     """
+    import sys
+    from behavior_pipeline.core.config import DynamicConfigManager
+    
     logger.info(f"Starting dropzone crawler in: {dropzone_dir}")
+    
+    # Prompt for annotator
+    annotator = "unknown_scorer"
+    if sys.stdin.isatty():
+        print("\n[Pipeline Setup]")
+        annotator_input = input("Enter the annotator's name (e.g., lab member name): ").strip()
+        if annotator_input:
+            # Normalize string (lowercase, replace spaces with underscores)
+            annotator = annotator_input.lower().replace(" ", "_")
+    else:
+        logger.warning("Non-interactive terminal. Using default annotator 'unknown_scorer'.")
+        
+    logger.info(f"Using annotator: {annotator}")
+    
+    # Initialize Config Manager
+    config_manager = DynamicConfigManager(template_path)
+    if 'annotation' not in config_manager.config:
+        config_manager.config['annotation'] = {}
+    config_manager.config['annotation']['scorer'] = annotator
+    
+    # Save the config
+    config_out = output_root / "config.yml"
+    config_manager.build_config(config_out)
     
     # Regex to identify standard camera names
     camera_pattern = re.compile(r'(FaceCam|FrontCam|SideCam|MirrorSideCam)', re.IGNORECASE)
@@ -181,7 +248,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Dropzone Crawler & Validator")
     parser.add_argument("--dropzone", type=Path, required=True, help="Path to dropzone directory")
     parser.add_argument("--output", type=Path, required=True, help="Path to output root directory")
+    parser.add_argument("--template", type=Path, default=Path("config_template.yml"), help="Path to config template")
     args = parser.parse_args()
     
     setup_logging()
-    discover_and_ingest(args.dropzone, args.output)
+    discover_and_ingest(args.dropzone, args.output, args.template)
