@@ -19,6 +19,7 @@ Behavior_Pipeline_Multicam/
 ├── HANDOUT.md              ← Session state, step checklist, bugs fixed
 ├── run_pipeline.py         ← Single CLI entry point
 ├── pipeline_state.json     ← Step state manifest (auto-generated)
+├── test_*.py               ← Assorted Charuco board detection scripts
 ├── pipeline/
 │   ├── __init__.py
 │   ├── orchestrator.py     ← Config-driven phase/step runner + state manifest
@@ -31,7 +32,11 @@ Behavior_Pipeline_Multicam/
 │   ├── postprocess.py      ← EKS plots, label-overlay videos
 │   └── eks_smoother.py     ← RTS Kalman smoother (pure NumPy, no extra env)
 ├── scripts/
-│   └── run_e2e_test.py     ← Full 14-step end-to-end smoke test
+│   ├── run_e2e_test.py                 ← Full 14-step end-to-end smoke test
+│   ├── evaluate_compression_error.py   ← Model metric evaluation
+│   ├── plot_3d_trajectory.py           ← Animate 3D poses
+│   ├── plot_static_gradient.py         ← Static 3D visualizations
+│   └── overlay_quality_markers.py      ← Dynamic pose-estimation video overlays
 ├── projects/               ← DLC + LP project directories
 │   ├── SideCam_DLC-*/           ← Reference-cam DLC project (manual labels)
 │   ├── FaceCam_dlc-*/           ← Auto-built secondary DLC project
@@ -44,6 +49,7 @@ Behavior_Pipeline_Multicam/
 │   ├── LP_{cam}_{root}/  ...         ← one dir per camera × quality set
 │   └── multiview/                    ← Multiview LP projects (PCA + temporal)
 │       └── LP_Multiview_{root}/      ← Unified config.yaml + symlinked assets
+├── pose-3d/                ← Triangulated 3D output (e.g., trial_.csv)
 ├── Calibration/
 │   └── calibration/        ← Raw calibration AVIs (4 sessions)
 └── docs/
@@ -204,6 +210,13 @@ projects/multiview/LP_Multiview_{root}/
 ├── videos/default_{view}.mp4       ← Symlinked videos (named Face/Front/Side/Mirror)
 └── outputs/                        ← Multiview training checkpoints
 ```
+
+### After `triangulate` (3D Phase)
+
+```
+pose-3d/
+└── trial_.csv             ← 3D pose coordinates (X, Y, Z) for all body parts
+```
 ```
 
 ---
@@ -267,6 +280,7 @@ python run_pipeline.py step train
 python run_pipeline.py step predict
 python run_pipeline.py step eks
 python run_pipeline.py step eks2anipose
+python run_pipeline.py step label-videos
 ```
 
 #### All quality sets in one pass (PowerShell loop)
@@ -282,6 +296,7 @@ foreach ($root in $roots) {
     python run_pipeline.py step predict      --force
     python run_pipeline.py step eks          --force
     python run_pipeline.py step eks2anipose  --force
+    python run_pipeline.py step label-videos --force
 }
 # Restore default active root
 (Get-Content config.yml) -replace 'active_analysis_root:.*',
@@ -294,21 +309,13 @@ foreach ($root in $roots) {
 Each run writes to a **separate** `LP_{cam}_{root}/` directory, so no data is
 overwritten between runs.
 
-**What each step does:**
-
-| Step | Input | Output |
-|---|---|---|
-| `train` | `LP_{cam}_{root}/config.yaml` | trained model weights in `LP_{cam}_{root}/` |
-| `predict` | trained model + `videos/{cam}.mp4` | `outputs/video_preds/{cam}.csv` |
-| `eks` | `{cam}.csv` (raw predictions) | `{cam}_eks.csv` + `{cam}_eks_plot.png` |
-| `eks2anipose` | `{cam}_eks.csv` | `{cam}_eks.h5` (Anipose HDF5 format) |
+*(See the [Pipeline Verification Checklist](#pipeline-verification-checklist) below for details on how to check the outputs of each step).*
 
 ---
 
 ### Phase 3 — 3D: Calibration + Triangulation (`anipose` env)
 
-Calibration reads raw AVIs from `calibration_root`. Triangulation reads the
-`.h5` files from the `LP_{cam}_{active_root}` projects.
+Calibration reads raw AVIs from `calibration_root` and detects the Charuco board using parameters configured in `calibration.toml`. Triangulation reads the `.h5` files from the `LP_{cam}_{active_root}` projects.
 
 ```bash
 # Prerequisite: create config.toml in Calibration/calibration/
@@ -324,6 +331,40 @@ To triangulate a different quality set, just change `active_analysis_root` and r
 # Edit config.yml: active_analysis_root: cfr_17_GOP_30
 python run_pipeline.py step triangulate --force
 ```
+
+---
+
+## Post-Pipeline Evaluation & Plotting
+
+The `scripts/` directory contains tools for analyzing pipeline performance and creating visualizations after the 3D phase is complete:
+
+- **3D Animations**: Use `python scripts/plot_3d_trajectory.py` (or `plot_3d_trajectory_parallel.py`) to animate the triangulated `.csv` outputs.
+- **Static 3D Plots**: `python scripts/plot_static_gradient.py` generates diagnostic static gradient plots.
+- **Video Overlays**: `python scripts/overlay_quality_markers.py` and `scripts/render_multiview_overlays.py` project compressed quality sets onto reference videos.
+- **Compression Analysis**: `python scripts/evaluate_compression_error.py` evaluates the Euclidean pixel error of the compressed sets against the lossless baseline.
+
+---
+
+## Pipeline Verification Checklist
+
+How to manually verify each step succeeded as expected:
+
+| Phase | Step | Expected Output | Human Verification Check |
+|---|---|---|---|
+| **Phase 1** | `ingest` | `conversion_ledger.csv` & `.mp4` videos | Open a few `.mp4` files in a video player. Check that the video plays smoothly and colors look normal. Open `conversion_ledger.csv` and confirm the `Failed / Skipped` count is 0. |
+| | `preflight` | Terminal output | Read terminal output. Ensure it says "All datasets passed sync checks". If it flags drift > 2ms, manually inspect the `.txt` timestamp files. |
+| | `dlc-setup` | `projects/SideCam_DLC-*/` | Navigate to `projects/`. Ensure the `SideCam_DLC-...` directory exists and its `labeled-data` folder contains 250 extracted PNGs. |
+| | `dlc-label` | `.csv` in DLC dir | Open the DLC napari GUI. Label 250 frames. Verify `CollectedData_{scorer}.csv` exists in the `labeled-data/SideCam` directory. |
+| | `build-secondary` | 3 new DLC directories | Check `projects/` for `FaceCam_dlc`, `FrontCam_dlc`, and `MirrorSideCam_dlc`. Verify their `labeled-data` directories contain 250 PNGs. |
+| | `label-*` | `.csv` in secondary dirs | Verify `CollectedData_{scorer}.csv` exists in the `labeled-data` folders for the Face, Front, and MirrorSide projects. |
+| | `build-lp` | 16 `LP_{cam}_{root}` directories | Check `projects/`. You should see one directory per camera per quality set. Verify `config.yaml` exists inside each. |
+| **Phase 2** | `train` | `.ckpt` files in `outputs/` | Check `projects/LP_{cam}_{root}/outputs/tb_logs/test/version_0/checkpoints`. Verify a `.ckpt` file exists. Check `outputs/train.log` for any tracebacks. |
+| | `predict` | `{cam}.csv` in `video_preds/` | Check `projects/LP_{cam}_{root}/outputs/video_preds/`. Verify `{cam}.csv` exists and has rows of numeric coordinate data. |
+| | `eks` | `{cam}_eks.csv` & `_plot.png` | Open `video_preds/{cam}_eks_plot.png`. Verify the red (raw) and blue (smoothed) lines track closely without massive spikes. |
+| | `eks2anipose` | `{cam}_eks.h5` | Check `video_preds/`. Verify `{cam}_eks.h5` exists (this HDF5 is required for Anipose). |
+| | `label-videos` | `*_labeled.mp4` | Open `{cam}_{root}_eks_labeled.mp4` in a video player. Confirm the colored dots track the body parts accurately. |
+| **Phase 3** | `calibrate` | `calibration.toml` | Check `Calibration/calibration/`. Verify `calibration.toml` exists. Open it and ensure camera intrinsic/extrinsic arrays are populated with numbers, not NaNs. |
+| | `triangulate` | `pose-3d/` directory | Check `projects/pose-3d/`. Verify 3D `.csv` or `.h5` files exist containing X,Y,Z coordinates. |
 
 ---
 
@@ -344,6 +385,7 @@ python run_pipeline.py step train
 python run_pipeline.py step predict
 python run_pipeline.py step eks
 python run_pipeline.py step eks2anipose
+python run_pipeline.py step label-videos
 python run_pipeline.py step calibrate
 python run_pipeline.py step triangulate
 
@@ -353,18 +395,6 @@ python run_pipeline.py status
 # Global debug flag
 python run_pipeline.py --log-level DEBUG step ingest
 ```
-
----
-
-## Evaluating Compression Accuracy
-
-If you have trained and generated predictions for multiple video quality sets (e.g., a raw uncompressed baseline alongside highly compressed videos), you can quantify the exact pixel error introduced by compression using this script:
-
-```bash
-# Outputs 8 box plot images (4 cameras x 2 smoothing states) to outputs/evaluation/
-python scripts/evaluate_compression_error.py --mode singleview --baseline cfr_15_GOP_30
-```
-This tool dynamically reads `config.yml` to automatically structure the plots by cameras, body parts, and compression sets. It computes the Euclidean pixel error between the specified baseline and all other compressed models.
 
 ---
 

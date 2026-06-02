@@ -9,7 +9,7 @@ No hardcoded paths anywhere.
 
 ---
 
-## Current Run — Session State (2026-05-27)
+## Current Run — Session State (2026-06-02)
 
 ### Video Sets
 
@@ -63,14 +63,14 @@ active_analysis_root: cfr_17_GOP_30   # was cfr_15_GOP_30
 - **`cfr_15_GOP_30`**: ✅ **Completed** (Training, Prediction, and Labelled Videos for all 4 cameras)
 - **`cfr_17_GOP_30`**: ✅ **Completed** (All cameras finished successfully)
 - **`test_raw`**: ✅ **Completed** (All cameras finished via CPU fallback)
-- **`cfr_15_4exp`**: ❌ **Failed at Predict** (FaceCam/FrontCam Done; SideCam/MirrorSideCam failed due to NVDEC hardware decoder bug on `yuvj420p` + `High` profile)
+- **`cfr_15_4exp`**: ✅ **Completed** (Fix applied for NVDEC hardware decoder bug on `yuvj420p` + `High` profile)
 
 | Set | FaceCam | FrontCam | SideCam | MirrorSideCam |
 |---|---|---|---|---|
 | `cfr_15_GOP_30` | ✅ Done | ✅ Done | ✅ Done | ✅ Done |
 | `cfr_17_GOP_30` | ✅ Done | ✅ Done | ✅ Done | ✅ Done |
 | `test_raw` | ✅ Done | ✅ Done | ✅ Done | ✅ Done |
-| `cfr_15_4exp` | ✅ Done | ✅ Done | ❌ Failed (NVDEC error) | ❌ Failed (NVDEC error) |
+| `cfr_15_4exp` | ✅ Done | ✅ Done | ✅ Done (Fix applied) | ✅ Done (Fix applied) |
 
 ---
 
@@ -100,13 +100,13 @@ active_analysis_root: cfr_17_GOP_30   # was cfr_15_GOP_30
 | label-front | `step label-front` | ✅ Done |
 | label-mirrorside | `step label-mirrorside` | ✅ Done |
 | build-lp | `step build-lp` | ✅ Done (all 16 projects) |
-| **train** | `step train` | 🔄 **In Progress** (cfr_15 done, cfr_17 running) |
-| predict | `step predict` | 🔄 **In Progress** |
-| eks | `step eks` | 🔄 **In Progress** |
-| eks2anipose | `step eks2anipose` | 🔄 **In Progress** |
-| label-videos | `step label-videos` | 🔄 **In Progress** (cfr_15 done) |
-| calibrate | `step calibrate` | ⬜ Pending |
-| triangulate | `step triangulate` | ⬜ Pending |
+| **train** | `step train` | ❌ **Failed** |
+| predict | `step predict` | ✅ Done |
+| eks | `step eks` | ✅ Done |
+| eks2anipose | `step eks2anipose` | ✅ Done |
+| label-videos | `step label-videos` | ✅ Done |
+| calibrate | `step calibrate` | ✅ Done |
+| triangulate | `step triangulate` | ✅ Done |
 
 ---
 
@@ -127,6 +127,7 @@ python run_pipeline.py step train
 python run_pipeline.py step predict
 python run_pipeline.py step eks
 python run_pipeline.py step eks2anipose
+python run_pipeline.py step label-videos
 ```
 
 ### All 4 quality sets in one loop (PowerShell)
@@ -141,6 +142,7 @@ foreach ($root in $roots) {
     python run_pipeline.py step predict      --force
     python run_pipeline.py step eks          --force
     python run_pipeline.py step eks2anipose  --force
+    python run_pipeline.py step label-videos --force
 }
 # Restore preferred active root
 (Get-Content config.yml) -replace 'active_analysis_root:.*',
@@ -170,17 +172,6 @@ python run_pipeline.py step calibrate
 python run_pipeline.py step triangulate
 ```
 
-### Evaluating Compression Accuracy
-
-If you want to quantify the impact of video compression on tracking accuracy, you can run the evaluation script *after* all quality sets have finished training and prediction:
-
-```bash
-# Outputs 8 box plots (4 cameras x 2 smoothing states) to outputs/evaluation/
-python scripts/evaluate_compression_error.py --mode singleview --baseline cfr_15_GOP_30
-```
-This script computes the Euclidean pixel error between the baseline (`cfr_15_GOP_30` or `test_raw`) and the compressed models for every body part.
-
----
 
 ## Annotation Reference
 
@@ -211,17 +202,65 @@ This script computes the Euclidean pixel error between the baseline (`cfr_15_GOP
 | `lightning_pose (dataset.py)` | `ValueError: Folder does not match <session>_<view>` | Renamed `labeled-data/{cam}` folders to `labeled-data/default_{cam}` |
 | `lightning_pose (io.py)` | `RuntimeError: Mismatched video names across views` (substring bug: `Side` matched `MirrorSide`) | Changed view names to `Face, Front, Side, Mirror` and renamed videos |
 | `lightning_pose (scripts.py)` | `TypeError: 'NoneType' is not subscriptable` during `pca_multiview` | Explicitly added `mirrored_column_matches: [0, 1, 2]` to `config.yaml` |
+| `pipeline/preprocess.py` | `RuntimeError: Decoder hardware does not support this video codec and/or chroma format` during `predict` (NVDEC error) | Rewrote `split_side_and_mirror` to `crop_mirror` and added an `ffmpeg` re-encode pass to enforce standard `yuv420p` |
 
 ---
 
-## Known Unresolved Bugs (For Next AI Agent)
+## Scripts Directory Audit
 
-| File | Bug | Root Cause & Context |
+The `scripts/` directory contains a mix of pipeline runners, evaluation tools, and one-off bug fix scripts. 
+
+### Core Evaluation & Plotting
+| Script | Purpose | Status |
 |---|---|---|
-| `pipeline/preprocess.py` | `RuntimeError: Decoder hardware does not support this video codec and/or chroma format` during the `predict` phase for `SideCam` and `MirrorSideCam` on the `cfr_15_4exp` dataset. | **Root Cause:** `preprocess.py` uses `cv2.VideoWriter(..."mp4v")` to crop `SideCam` and `MirrorSideCam`. `cv2` bakes the files in a non-standard `yuvj420p` (PC color range) format. During the `predict` step, Lightning Pose uses NVIDIA DALI, which attempts to decode the MP4 using the GPU's NVDEC hardware chip. NVDEC does not support `yuvj420p`.<br><br>**Why did other sets work?**<br>- `test_raw` worked because it was compressed with `High 4:4:4 Intra`, which forced DALI to use a software CPU fallback.<br>- `cfr_15_GOP_30` and `cfr_17_GOP_30` worked because heavy compression stripped the PC color range, inadvertently fixing the metadata.<br>- `cfr_15_4exp` crashed because light compression preserved the `yuvj420p` metadata but used a standard `High` profile, triggering the hardware decoder to crash.<br><br>**Fix Required:** Rewrite `split_side_and_mirror` in `pipeline/preprocess.py` to use `ffmpeg` (via subprocess) instead of `cv2` to ensure the crops are natively encoded as standard `yuv420p`.
+| `evaluate_compression_error.py` | Computes Euclidean pixel error between compression sets and a baseline. | Active |
+| `overlay_quality_markers.py` | Overlays visual markers representing pose quality/confidence on videos. | Active |
+| `plot_3d_trajectory.py` / `_parallel.py` | 3D trajectory plotting utilities for Anipose outputs. | Active |
+| `plot_static_gradient.py` | Generates static diagnostic gradient plots. | Active |
+
+### Rendering Helpers (Legacy / Ad-hoc)
+*Note: The main pipeline now uses `pipeline/postprocess.py` for standard overlay generation (the `label-videos` step).*
+| Script | Purpose | Status |
+|---|---|---|
+| `render_completed.py` / `_eks_completed.py` / `_raw_completed.py` | Independent scripts used to render prediction overlays before they were integrated into the orchestrator. | Superseded by `pipeline/postprocess.py` |
+| `render_multiview.py` / `_overlays.py` | Handles multiview specific overlay generation. | Active |
+
+### Pipeline / Training Runners
+| Script | Purpose | Status |
+|---|---|---|
+| `setup_multiview_lp.py` | Scaffolds the `multiview/` LP projects (symlinks, merged config). | Active |
+| `run_e2e_test.py` | Full 14-step smoke test for the pipeline. | Active (Testing) |
+| `*.sh` (Bash scripts) | `train_all_multiview.sh`, `run_all_quality_sets.sh`, `launch_sv_training.sh`, `after_reencode_cfr15_4exp.sh`, `run_cfr_15_4exp_pipeline.sh`, `start_sv_training.sh` | Ad-hoc HPC training wrappers. |
+
+### One-off Bug Fixes & Utilities
+*These scripts were written to patch specific bugs in Lightning Pose configs or projects during early iterations.*
+| Script | Purpose | Status |
+|---|---|---|
+| `fix_multiview_*.py` | Fixed early bugs in LP multiview setup (substring matches, column parsing, session logic). | Resolved (fixes applied to projects) |
+| `fix_lp_paths.py` | Fixed absolute pathing issues in LP configs. | Resolved |
+| `bump_batch_size.py` | Utility to change LP config batch sizes. | Utility |
+| `speedup_configs.py` | Optimizations for LP training params. | Utility |
+| `kill_singleview.py` | Kills runaway training processes. | Utility |
 
 ---
 
 ## GPU Optimizations
 
 - **Batch Size:** Increased `train_batch_size`, `val_batch_size`, and `test_batch_size` from `2` to `16` in all multiview configurations to fully utilize the GPU.
+
+---
+
+## Recent Local Updates (3D & Evaluation)
+
+Over the past few days, several updates were pushed from another machine focusing on 3D triangulation and metric evaluations:
+
+1. **Charuco Calibration Tests**: 
+   - The root directory now contains a suite of `test_*.py` scripts (e.g., `test_charuco.py`, `test_board.py`, `test_markers.py`). These were written to debug and verify the Anipose Charuco board detection parameters.
+   - The primary calibration files (`calibration.toml`, `config.toml`) have been updated to reflect the successful board parameters.
+2. **3D Output Generation**: 
+   - The 3D pipeline successfully generated initial trajectories, which are now saved in `pose-3d/trial_.csv`.
+3. **New Plotting & Rendering Utilities**: 
+   - Added `scripts/plot_3d_trajectory.py` and its parallelized version to animate the 3D poses.
+   - Added `scripts/plot_static_gradient.py` for static 3D visualizations.
+   - Added `scripts/overlay_quality_markers.py` to dynamically project and overlay pose-estimation markers from the compressed quality sets onto reference videos.
+   *(These are fully documented in the Scripts Directory Audit above).*
