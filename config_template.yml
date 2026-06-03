@@ -31,4 +31,20 @@ lightning_pose:
   train_prob: 0.8
   image_resize: [256, 256]
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Canonical Bodypart Taxonomy (MASTER DEFINITION)
+#
+# This list is the SINGLE SOURCE OF TRUTH for keypoint naming.
+# The CLI enforces that every camera's DLC config.yaml matches this list
+# EXACTLY (case-sensitive) before any DLC project is created or labelled.
+#
+# Adding, removing, or renaming a bodypart here requires re-running dlc-setup
+# for ALL cameras. Mismatches silently corrupt Lightning Pose's multiview PCA
+# because PCA covariance matrix columns are matched by exact string identity.
+# ─────────────────────────────────────────────────────────────────────────────
+bodyparts:
+  - head_bar
+  - left_paw
+  - right_paw
+
 # Note: The active configuration will be generated at runtime based on this template

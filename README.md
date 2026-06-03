@@ -249,6 +249,30 @@ projects/
 
 ---
 
+## Limitations & Known Failure Modes
+
+> These are not theoretical edge cases. Each failure mode below has been observed in practice during rigorous experimental setups. Review them **before** collecting data.
+
+### ⚠ The "Sleeping Subject" Training Trap
+
+Uniform temporal frame sampling (e.g. "every 100th frame") will systematically over-sample inactive periods if the animal spends the majority of a session resting. A network trained on predominantly static postures will learn to predict a narrow distribution of low-variance body configurations. It will **fail catastrophically during rapid, ballistic movements** — the precise behavioral events (e.g. a lever press, a reach, a startle response) that are time-locked to electrophysiology or optogenetics stimulation.
+
+**Consequence:** Predicted keypoints snap to the nearest learned resting pose, producing large tracking errors exactly during the behaviorally relevant epochs. Trial-locked neural data becomes uninterpretable.
+
+**Mitigation:** Manually curate extracted frames to ensure they span the full kinematic envelope of your protocol. Use the DLC GUI's "extract outlier frames" feature during active behavior segments. The `dlc-setup` command will now emit an explicit terminal warning if you attempt to proceed without acknowledging this requirement.
+
+---
+
+### ⚠ Physical Calibration Spatial Coverage — Arena Boundary Distortion
+
+Anipose's triangulation algorithm applies the calibration matrix fit to the spatial distribution of ChArUco/checkerboard detections. If the calibration video only covers the **center** of the enclosure, the algorithm has no constraints from the boundary regions and will extrapolate the distortion model beyond its valid domain.
+
+**Consequence:** 3D coordinates in the corners and edges of the arena — and especially along the extreme vertical Z-axis (e.g. when the animal rears up on its hind legs) — will be **systematically warped**. The distortion is nonlinear and poses will appear plausible frame-to-frame while being absolutely wrong in world coordinates.
+
+**Mitigation:** Move the calibration board through the **entire physical 3D volume** of the recording arena, including all four corners, the floor, and the maximum vertical height the animal can reach. Devote specific segments of the calibration video to extreme Z positions. Verify by checking the Z-axis continuity in `behavior-pipeline visualize-3d` — Z-snapping during rearing is the primary symptom of insufficient vertical calibration coverage. See [`docs/03_anipose_and_3d_rendering.md`](docs/03_anipose_and_3d_rendering.md) for calibration quality thresholds and diagnostic procedures.
+
+---
+
 ## Reference
 
 | Resource | Description |

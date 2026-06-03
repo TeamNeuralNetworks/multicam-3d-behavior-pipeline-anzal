@@ -198,3 +198,72 @@ columns = pd.MultiIndex.from_tuples(
 df = pd.DataFrame(np.zeros((n_frames, len(columns))), columns=columns)
 df.to_csv("predictions.csv")
 ```
+
+---
+
+## 5. Strict Bodypart Taxonomy Enforcement
+
+### Why Exact String Matching Is a Mathematical Prerequisite
+
+Lightning Pose's multiview PCA (Pose PCA) constructs a joint covariance matrix across all camera views. Concretely, for a two-camera setup with `K` body parts, the algorithm builds a `(2K × 2K)` covariance matrix where **column ordering is determined by bodypart name**. The matrix has this structure:
+
+```
+                Cam1/head_bar  Cam1/left_paw  Cam2/head_bar  Cam2/left_paw
+Cam1/head_bar  [   var_hb_c1       cov ...        cov ...        cov ...  ]
+Cam1/left_paw  [   cov ...         var_lp_c1      cov ...        cov ...  ]
+Cam2/head_bar  [   cov ...         cov ...        var_hb_c2      cov ...  ]
+Cam2/left_paw  [   cov ...         cov ...        cov ...        var_lp_c2]
+```
+
+The PCA eigenvectors that are learned as "plausible pose constraints" only make biological sense if `Cam1/head_bar` and `Cam2/head_bar` refer to **the same anatomical landmark**. This mapping is performed by **exact string lookup** in the DataFrame column index — there is no fuzzy matching, no synonym resolution.
+
+**A single character difference breaks this silently:**
+
+| Cam 1 label | Cam 2 label | Outcome |
+|---|---|---|
+| `head_bar` | `head_bar` | ✅ Correct — PCA cross-camera covariance computed |
+| `head_bar` | `Head_bar` | ❌ PCA treats these as different body parts. Cross-camera cov = 0. Multiview loss disabled without error. |
+| `left_paw` | `LeftPaw` | ❌ Same failure. Both views are modelled independently. 3-D reconstruction silently degrades to single-view. |
+
+There is no exception, no warning from Lightning Pose. The model will train to numerical convergence and produce predictions that look plausible while being geometrically wrong.
+
+### The Master YAML Template Pattern
+
+This pipeline enforces taxonomy consistency by maintaining a single authoritative `bodyparts` list in `config_template.yml`:
+
+```yaml
+# config_template.yml
+bodyparts:
+  - head_bar
+  - left_paw
+  - right_paw
+```
+
+The `dlc-setup` CLI command reads this list and:
+
+1. **Validates at project creation:** If `projects/{project}/config.yaml` already exists (re-run scenario), its `bodyparts` list is checked against the master. Any extra or missing label halts with a specific error naming the offending strings.
+2. **Propagates at replication:** `dlc_builder.py` copies the `bodyparts` block verbatim from the reference camera config to all secondary camera configs — it does not allow per-camera overrides.
+
+### Adding or Renaming a Body Part
+
+If your experimental protocol changes (e.g. you add a nose keypoint):
+
+1. Edit `bodyparts` in `config_template.yml`.
+2. Delete all existing DLC projects for all cameras.
+3. Re-run `behavior-pipeline dlc-setup --project {cam}_DLC` for every camera.
+4. Re-label all frames from scratch.
+
+There is no migration path that preserves existing labels across a bodypart rename. Attempting one will produce the silent mapping failure described above.
+
+### Skeleton Definition Must Also Match
+
+In addition to `bodyparts`, the `skeleton` field in `config_template.yml` defines the edges drawn in DLC's labeled video overlay and passed to Lightning Pose's skeleton loss. Each edge is a `[source, target]` pair using the same string names. Ensure these also match exactly:
+
+```yaml
+# config_template.yml
+skeleton:
+  - [head_bar, left_paw]
+  - [head_bar, right_paw]
+```
+
+A mismatch between `bodyparts` and `skeleton` entries will cause DLC to silently drop skeleton edges from its diagnostic overlays — the labels will still be saved but you will lose the visual sanity-check of connected skeleton rendering.

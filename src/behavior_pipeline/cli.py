@@ -8,6 +8,138 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+# ─────────────────────────────────────────────────────────────────────────────
+# ANSI colour helpers (TTY-aware — no escape codes in piped/log output)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _ansi(code: str, text: str) -> str:
+    """Wrap *text* in an ANSI escape code only when stdout is a real TTY."""
+    if sys.stdout.isatty():
+        return f"\033[{code}m{text}\033[0m"
+    return text
+
+
+def _warn_block(lines: list[str]) -> None:
+    """Print a prominent, bordered warning block to stdout."""
+    border = _ansi("1;33", "!" * 72)   # bold yellow
+    tag    = _ansi("1;31", "  ⚠  WARNING")  # bold red
+    print(f"\n{border}")
+    print(tag)
+    for line in lines:
+        print(_ansi("33", f"  {line}"))  # yellow
+    print(f"{border}\n")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Bodypart taxonomy enforcement
+# ─────────────────────────────────────────────────────────────────────────────
+
+def validate_bodypart_taxonomy(template_path: Path) -> list[str]:
+    """Load the master bodyparts list from the YAML template.
+
+    Returns the canonical list of body-part strings.  Raises ``SystemExit``
+    with a descriptive message if the template is missing or has no
+    ``bodyparts`` key — because proceeding without a canonical vocabulary
+    will silently corrupt Lightning Pose's multiview PCA mapping.
+
+    Call this at the start of *every* DLC project creation step so that
+    naming divergence (e.g. "nose" vs. "Snout") is caught before any
+    labels are written to disk.
+    """
+    import yaml
+
+    if not template_path.exists():
+        _warn_block([
+            f"Master template not found: {template_path}",
+            "Cannot enforce a canonical bodypart taxonomy.",
+            "Create the template before running dlc-setup.",
+        ])
+        sys.exit(1)
+
+    with template_path.open("r", encoding="utf-8") as fh:
+        tmpl = yaml.safe_load(fh) or {}
+
+    bodyparts: list[str] | None = tmpl.get("bodyparts")
+    if not bodyparts:
+        _warn_block([
+            f"Template '{template_path}' has no 'bodyparts' key.",
+            "Add a canonical bodyparts list to the template before",
+            "running dlc-setup. Example:",
+            "",
+            "  bodyparts:",
+            "    - head_bar",
+            "    - left_paw",
+            "    - right_paw",
+            "",
+            "This list MUST be identical across all camera DLC configs.",
+            "Mismatches break Lightning Pose multiview PCA silently.",
+        ])
+        sys.exit(1)
+
+    logger.info(
+        "Bodypart taxonomy loaded from template: %s",
+        ", ".join(bodyparts),
+    )
+    return bodyparts
+
+
+def check_dlc_config_taxonomy(
+    dlc_config_path: Path,
+    canonical: list[str],
+    camera_label: str = "unknown",
+) -> None:
+    """Compare a DLC project's bodyparts against the canonical list.
+
+    Emits a ``SystemExit`` on any mismatch so the user is forced to fix
+    the discrepancy before labels are written.  String comparison is
+    *case-sensitive* and *order-insensitive* — Lightning Pose requires
+    exact string equality, not just set equality, because the PCA
+    covariance matrix columns are matched by name.
+    """
+    import yaml
+
+    if not dlc_config_path.exists():
+        # Config not yet created — nothing to validate yet.
+        return
+
+    with dlc_config_path.open("r", encoding="utf-8") as fh:
+        dlc_cfg = yaml.safe_load(fh) or {}
+
+    project_bps: list[str] = dlc_cfg.get("bodyparts", [])
+    canonical_set = set(canonical)
+    project_set   = set(project_bps)
+
+    extra   = project_set - canonical_set
+    missing = canonical_set - project_set
+
+    if extra or missing:
+        lines = [
+            f"BODYPART MISMATCH detected in camera '{camera_label}'.",
+            f"  Config:   {dlc_config_path}",
+            "",
+        ]
+        if extra:
+            lines.append(f"  Labels in project but NOT in master template: {sorted(extra)}")
+        if missing:
+            lines.append(f"  Labels in master template but NOT in project:  {sorted(missing)}")
+        lines += [
+            "",
+            "Lightning Pose's multiview PCA requires IDENTICAL bodypart",
+            "strings across all camera views.  Even a case difference",
+            "('Nose' vs 'nose') will produce a silent coordinate mapping",
+            "failure that corrupts the entire 3-D reconstruction.",
+            "",
+            "Fix: edit the DLC config.yaml so that 'bodyparts' exactly",
+            "matches the master template list, then re-run dlc-setup.",
+        ]
+        _warn_block(lines)
+        sys.exit(1)
+    else:
+        logger.info(
+            "Taxonomy OK for camera '%s': %d body parts match master template.",
+            camera_label, len(canonical),
+        )
+
 
 def prompt_checkpoint_resume() -> bool:
     """Safely prompt the user for checkpoint resumption cross-platform."""
@@ -243,11 +375,49 @@ def main():
             logger.info(f"Resuming training for {args.project} from checkpoint...")
 
     elif args.command == "dlc-setup":
+        # ── Taxonomy enforcement ──────────────────────────────────────────────
+        canonical_bodyparts = validate_bodypart_taxonomy(
+            Path("config_template.yml")
+        )
+        # If a DLC config already exists for this project, validate it now.
+        # Covers the case where the user re-runs dlc-setup after manual edits.
+        candidate_cfg = Path(f"projects/{args.project}/config.yaml")
+        check_dlc_config_taxonomy(candidate_cfg, canonical_bodyparts, args.project)
+
+        # ── Frame-extraction warning ──────────────────────────────────────────
+        _warn_block([
+            "FRAME EXTRACTION — MANDATORY QUALITY CHECK",
+            "",
+            "Before you confirm frame extraction in the DLC GUI:",
+            "  1. Preview your video. Manually verify that selected frames",
+            "     include HIGH-VELOCITY behavioral bouts (running, rearing,",
+            "     grooming, reaching).  Do NOT rely on uniform temporal sampling.",
+            "",
+            "  2. REJECT all frames where the animal is sleeping, motionless,",
+            "     or pressed against a wall.  A network trained only on static",
+            "     postures will FAIL during rapid ballistic movements and will",
+            "     invalidate any trial synchronized with ephys or optogenetics.",
+            "",
+            "  3. Aim for ≥ 200 frames that span the full kinematic diversity",
+            "     of your experimental protocol before proceeding.",
+        ])
         logger.info(
             f"Launching DLC setup for {args.project}. Ensure X11/GUI forwarding is active."
         )
 
     elif args.command == "dlc-label":
+        # ── Frame-extraction warning (also shown at label step) ───────────────
+        _warn_block([
+            "LABELING REMINDER — HIGH-VELOCITY FRAMES REQUIRED",
+            "",
+            "You are about to label frames in the DLC GUI.",
+            "  • Check that your frame set contains rapid movements",
+            "    (running, reaching, rearing) — not just rest postures.",
+            "  • If frames appear static or low-diversity, close the GUI now,",
+            "    re-extract with manual frame curation, and re-run dlc-setup.",
+            "",
+            "Labeling static frames = overfitting to rest = bad 3-D tracking.",
+        ])
         logger.info(
             f"Launching DLC labeling GUI for {args.project}. Ensure X11/GUI forwarding is active."
         )

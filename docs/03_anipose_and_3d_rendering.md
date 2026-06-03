@@ -53,6 +53,88 @@ A final reprojection error below **0.5 pixels** is excellent. Below **1.0 pixel*
 
 ---
 
+## 1.5 Physical Calibration Requirements: Full 3D Volume Coverage
+
+> **Critical:** This section describes the most commonly misunderstood calibration requirement. Failing to satisfy it produces coordinate distortions that are impossible to detect without ground-truth measurement.
+
+### Why Spatial Coverage Determines Accuracy at the Boundaries
+
+Camera distortion is modelled by a polynomial in image coordinates. For a radial distortion model:
+
+```
+x_corrected = x_raw · (1 + k1·r² + k2·r⁴ + k3·r⁶)
+y_corrected = y_raw · (1 + k1·r² + k2·r⁴ + k3·r⁶)
+r = sqrt((x - cx)² + (y - cy)²)
+```
+
+The coefficients `(k1, k2, k3)` are fit by minimizing reprojection error **at the detected board corners**. If all detected corners cluster in the image center, the polynomial is well-constrained only near `r ≈ 0`. At large `r` (corners and edges of the image — which correspond to the boundaries of the physical arena), the polynomial is **extrapolated** far beyond its training data. Extrapolation of a degree-6 polynomial is numerically unstable and produces divergent corrections.
+
+**In world coordinates:** Anipose projects the 2D pixel coordinates through the distortion model and then triangulates. Any systematic bias in the corrected 2D coordinates becomes a systematic warp in the 3D world coordinates. This warp is:
+- **Non-linear:** It is not a uniform scale or shift. It cannot be corrected by a post-hoc affine transform.
+- **Spatially concentrated at the boundaries:** Arena corners and extreme vertical positions are most affected.
+- **Frame-consistent:** The same warp applies to every frame, so the trajectory will look smooth and plausible while being absolutely incorrect in world units.
+
+### Concrete Coverage Requirements
+
+#### XY (Horizontal Plane)
+
+| Region | Minimum coverage |
+|---|---|
+| Arena center (inner 50% of XY area) | ≥ 30% of detected board frames |
+| Arena perimeter (outer 25% of XY area) | ≥ 30% of detected board frames |
+| Four arena corners | At least 5 unambiguous corner detections each |
+
+**Practical approach:** Begin at one corner, move in a slow diagonal sweep to the opposite corner, then complete a perimeter pass. Include stationary holds at each corner for 2–3 seconds to accumulate multiple detection frames.
+
+#### Z (Vertical Axis) — Frequently Neglected
+
+Anipose's calibration captures 3D information because the board is detected from multiple camera angles simultaneously. The Z-axis constraint comes from **co-visibility of the board at different heights**:
+
+| Z position | Minimum coverage |
+|---|---|
+| Floor level (Z ≈ 0) | ≥ 20% of detected frames |
+| Mid-height (Z ≈ arena_height / 2) | ≥ 40% of detected frames |
+| Maximum animal reach height | ≥ 20% of detected frames |
+
+> **Why the Z axis matters:** If the animal can rear up to 30 cm but the calibration board never exceeded 10 cm, the triangulation of the head keypoint during rearing is extrapolated. This manifests as **Z-snapping** — sudden discrete jumps in the Z coordinate during rearing bouts visible in `behavior-pipeline visualize-3d`.
+
+#### Multi-Camera Co-visibility
+
+Intrinsics (per-camera) and extrinsics (between cameras) are estimated from different frame subsets:
+- **Intrinsics:** Estimated from frames where any single camera detects the board. More total detections → better intrinsics.
+- **Extrinsics:** Estimated **only** from frames where ≥ 2 cameras simultaneously detect the board. If cameras have limited fields of view overlap, you may need to record the calibration board in the overlap region specifically.
+
+Check co-detection counts in the Anipose log. If `n_frames_used_for_extrinsics` is below 20 for any camera pair, extend the calibration video.
+
+### Diagnosing Calibration Coverage Failures
+
+After running `anipose calibrate`, check the debug overlay videos in `calibration/`:
+
+```bash
+# Inspect board detections per camera
+ls -la AniposeProject/calibration/*_calibration.mp4
+```
+
+Scrub through each `{cam}_calibration.mp4`. Detected board frames show the board corners highlighted in color. Count how many frames show the board at:
+- [ ] Arena corners
+- [ ] Perimeter
+- [ ] Maximum vertical reach
+
+If any region has sparse coverage, collect a supplementary calibration video focused on that region and append it to your calibration directory before re-running `anipose calibrate`.
+
+### Reprojection Error Is Necessary But Not Sufficient
+
+A reprojection error below 0.5 px does **not** guarantee valid boundary triangulation. Reprojection error measures fit quality at the calibration board positions — not at arbitrary 3D points. You can achieve a perfect reprojection error with a calibration board that never left the arena center, and still have severe triangulation distortion at the boundaries.
+
+**Ground-truth validation protocol (recommended):**
+1. Place a ruler or calibration object of known length at three positions: arena center, one arena corner, maximum vertical extent.
+2. After triangulating, compute the Euclidean distance between the ruler endpoints in `pose-3d/trial_.csv` coordinates.
+3. Compare to the known physical length. Deviation > 5% indicates boundary distortion requiring re-calibration.
+
+---
+
+
+
 ## 2. Expected Directory Structure
 
 After running `anipose calibrate`, `anipose triangulate`, and `anipose run-viz`, your project directory will look like:
