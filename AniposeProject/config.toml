@@ -1,8 +1,0 @@
-project_name = "mouse_trial"
-nesting = 0
-
-[pipeline]
-videos = "videos"
-
-[triangulation]
-cam_regex = "(FaceCam|FrontCam|SideCam|MirrorSideCam)"
