@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+"""
+behavior_pipeline.analytics.kinematics
+========================================
+Unified 3D trajectory visualisation, consolidating:
+
+    archive/legacy_analytics/plot_3d_trajectory.py
+    archive/legacy_analytics/plot_3d_trajectory_parallel.py
+
+And extending with an optional Anipose-native visualization path.
+
+Public API
+----------
+def plot_3d_trajectory(
+    input_csv       : Path,
+    out_dir         : Path = Path("outputs/3d_triangulation"),
+    bodyparts       : list | None = None,
+    trail_len       : int  = 230,
+    parallel        : bool = False,
+    n_workers       : int | None = None,
+    anipose_viz     : bool = False,
+    anipose_project_dir: Path | None = None,
+) -> None
+
+Execution paths
+~~~~~~~~~~~~~~~
+parallel=False, anipose_viz=False (default)
+    Serial matplotlib.animation.FuncAnimation render.
+    Output: outputs/3d_triangulation/3d_trajectory.mp4
+            outputs/3d_triangulation/3d_trajectory_static.png
+
+parallel=True,  anipose_viz=False
+    Multiprocessing frame-chunk render + ffmpeg stitch.
+    Uses (cpu_count - 2) workers by default, configurable via n_workers.
+    trail_len is reduced to 50 in this mode for memory efficiency.
+    Output: outputs/3d_triangulation/3d_trajectory.mp4
+
+parallel=False, anipose_viz=True
+    Delegates to `anipose run-viz` (subprocess) which calls
+    label-2d → label-3d → label-combined using the Anipose project's
+    calibrated camera context.  Fastest for multi-view overlays.
+    Requires anipose_project_dir to be set.
+    Output: determined by Anipose project structure.
+"""
+
+from __future__ import annotations
+
+import logging
+import multiprocessing as mp
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import matplotlib
+matplotlib.use("Agg")
+
+import matplotlib.animation as animation
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
+
+logger = logging.getLogger(__name__)
+
+#: Default body-part set for the 3D rig
+DEFAULT_BODYPARTS: List[str] = ["head_bar", "left_paw", "right_paw"]
+
+#: Body-part colours for animation
+_COLORS: Dict[str, str] = {
+    "head_bar":  "red",
+    "left_paw":  "blue",
+    "right_paw": "green",
+}
+
+#: Colormaps for static gradient plot
+_CMAPS: Dict[str, str] = {
+    "head_bar":  "Reds",
+    "left_paw":  "Blues",
+    "right_paw": "Greens",
+}
+
+#: Standard H.264 output encoding args (CRF 15, GOP 1 = all-keyframe)
+_FFMPEG_ENCODE_ARGS: List[str] = [
+    "-vcodec", "libx264",
+    "-pix_fmt", "yuv420p",
+    "-crf",     "15",
+    "-g",       "1",
+]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Data loading
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _load_coords(input_csv: Path, bodyparts: List[str]) -> Tuple[Dict[str, np.ndarray], int]:
+    """Load and forward-fill pose-3d CSV; return coords dict and frame count."""
+    df = pd.read_csv(input_csv).ffill().bfill()
+    num_frames = len(df)
+    coords: Dict[str, np.ndarray] = {}
+    for bp in bodyparts:
+        x = df[f"{bp}_x"].values
+        y = df[f"{bp}_y"].values
+        z = df[f"{bp}_z"].values
+        coords[bp] = np.stack([x, y, z], axis=1)   # shape (N, 3)
+    return coords, num_frames
+
+
+def _compute_axis_limits(
+    coords: Dict[str, np.ndarray], bodyparts: List[str]
+) -> Dict[str, Tuple[float, float]]:
+    """Return {axis: (min, max)} across all body-parts, NaN-safe."""
+    all_x = np.concatenate([coords[bp][:, 0] for bp in bodyparts])
+    all_y = np.concatenate([coords[bp][:, 1] for bp in bodyparts])
+    all_z = np.concatenate([coords[bp][:, 2] for bp in bodyparts])
+    return {
+        "x": (float(np.nanmin(all_x)), float(np.nanmax(all_x))),
+        "y": (float(np.nanmin(all_y)), float(np.nanmax(all_y))),
+        "z": (float(np.nanmin(all_z)), float(np.nanmax(all_z))),
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Serial path  (plot_3d_trajectory.py)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _render_serial(
+    coords: Dict[str, np.ndarray],
+    num_frames: int,
+    out_dir: Path,
+    bodyparts: List[str],
+    trail_len: int,
+) -> None:
+    """Serial FuncAnimation render — mirrors plot_3d_trajectory.py exactly."""
+    limits = _compute_axis_limits(coords, bodyparts)
+    margin = 10
+
+    # Static plot with gradient
+    fig_s = plt.figure(figsize=(10, 8))
+    ax_s  = fig_s.add_subplot(111, projection="3d")
+    time_arr = np.linspace(0, 1, num_frames)
+    for bp in bodyparts:
+        pts = coords[bp]
+        ax_s.scatter(pts[:, 0], pts[:, 1], pts[:, 2],
+                     c=time_arr, cmap=_CMAPS.get(bp, "viridis"),
+                     alpha=0.3, s=2, edgecolors="none")
+        ax_s.plot([], [], [], "o",
+                  color=plt.get_cmap(_CMAPS.get(bp, "viridis"))(0.8), label=bp)
+    ax_s.set_xlabel("X (mm)"); ax_s.set_ylabel("Y (mm)"); ax_s.set_zlabel("Z (mm)")
+    ax_s.set_title(f"3D Trajectories ({num_frames} frames) — FaceCam View")
+    ax_s.legend()
+    ax_s.view_init(elev=15, azim=90)
+    ax_s.invert_xaxis()
+    static_out = out_dir / "3d_trajectory_static.png"
+    plt.savefig(static_out, dpi=300)
+    plt.close(fig_s)
+    logger.info(f"Static plot saved to {static_out}")
+
+    # Animated plot
+    fig = plt.figure(figsize=(10, 8))
+    ax  = fig.add_subplot(111, projection="3d")
+    ax.set_xlim(limits["x"][0] - margin, limits["x"][1] + margin)
+    ax.set_ylim(limits["y"][0] - margin, limits["y"][1] + margin)
+    ax.set_zlim(limits["z"][0] - margin, limits["z"][1] + margin)
+    ax.set_xlabel("X (mm)"); ax.set_ylabel("Y (mm)"); ax.set_zlabel("Z (mm)")
+    ax.view_init(elev=15, azim=90)
+    ax.invert_xaxis()
+
+    scatters = {
+        bp: ax.plot([], [], [], "o", color=_COLORS.get(bp, "gray"), label=bp)[0]
+        for bp in bodyparts
+    }
+    lines = [
+        ax.plot([], [], [], "-", color="gray", alpha=0.8)[0],
+        ax.plot([], [], [], "-", color="gray", alpha=0.8)[0],
+    ]
+    trails = {
+        "left_paw":  ax.plot([], [], [], "-", color="blue",  alpha=0.4, linewidth=2)[0],
+        "right_paw": ax.plot([], [], [], "-", color="green", alpha=0.4, linewidth=2)[0],
+    }
+    ax.legend()
+
+    def _update(frame_idx: int):
+        if frame_idx % 1000 == 0:
+            logger.info(f"Rendering frame {frame_idx}/{num_frames}")
+
+        for bp in bodyparts:
+            pt = coords[bp][frame_idx]
+            scatters[bp].set_data(np.array([pt[0]]), np.array([pt[1]]))
+            scatters[bp].set_3d_properties(np.array([pt[2]]))
+
+        h = coords["head_bar"][frame_idx]
+        l = coords["left_paw"][frame_idx]
+        r = coords["right_paw"][frame_idx]
+
+        lines[0].set_data(np.array([h[0], l[0]]), np.array([h[1], l[1]]))
+        lines[0].set_3d_properties(np.array([h[2], l[2]]))
+        lines[1].set_data(np.array([h[0], r[0]]), np.array([h[1], r[1]]))
+        lines[1].set_3d_properties(np.array([h[2], r[2]]))
+
+        start_idx = max(0, frame_idx - trail_len)
+        for bp in ["left_paw", "right_paw"]:
+            trail_pts = coords[bp][start_idx : frame_idx + 1]
+            trails[bp].set_data(trail_pts[:, 0], trail_pts[:, 1])
+            trails[bp].set_3d_properties(trail_pts[:, 2])
+
+        ax.set_title(f"Frame {frame_idx}")
+        return list(scatters.values()) + lines + list(trails.values())
+
+    ani = animation.FuncAnimation(fig, _update, frames=num_frames, blit=False)
+    out_vid = out_dir / "3d_trajectory.mp4"
+    logger.info(f"Saving video to {out_vid}…")
+    ani.save(str(out_vid), writer="ffmpeg", fps=230,
+             extra_args=_FFMPEG_ENCODE_ARGS)
+    logger.info("Serial render done.")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Parallel path  (plot_3d_trajectory_parallel.py)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _render_chunk(args: tuple) -> int:
+    """Worker: render a contiguous block of frames and save PNGs."""
+    start_frame, end_frame, coords, bps, trail_len, limits, out_dir = args
+
+    fig = plt.figure(figsize=(10, 8))
+    ax  = fig.add_subplot(111, projection="3d")
+    margin = 10
+    ax.set_xlim(limits["x"][0] - margin, limits["x"][1] + margin)
+    ax.set_ylim(limits["y"][0] - margin, limits["y"][1] + margin)
+    ax.set_zlim(limits["z"][0] - margin, limits["z"][1] + margin)
+    ax.set_xlabel("X (mm)"); ax.set_ylabel("Y (mm)"); ax.set_zlabel("Z (mm)")
+    ax.view_init(elev=15, azim=90)
+    ax.invert_xaxis()
+
+    scatters = {
+        bp: ax.plot([], [], [], "o", color=_COLORS.get(bp, "gray"), label=bp)[0]
+        for bp in bps
+    }
+    lines = [
+        ax.plot([], [], [], "-", color="gray", alpha=0.8)[0],
+        ax.plot([], [], [], "-", color="gray", alpha=0.8)[0],
+    ]
+    trails = {
+        "left_paw":  ax.plot([], [], [], "-", color=_COLORS["left_paw"],  alpha=0.4, linewidth=2)[0],
+        "right_paw": ax.plot([], [], [], "-", color=_COLORS["right_paw"], alpha=0.4, linewidth=2)[0],
+    }
+
+    for frame_idx in range(start_frame, end_frame):
+        ax.set_title(f"Frame {frame_idx}")
+        for bp in bps:
+            pt = coords[bp][frame_idx]
+            scatters[bp].set_data(np.array([pt[0]]), np.array([pt[1]]))
+            scatters[bp].set_3d_properties(np.array([pt[2]]))
+
+        h = coords["head_bar"][frame_idx]
+        l = coords["left_paw"][frame_idx]
+        r = coords["right_paw"][frame_idx]
+        lines[0].set_data(np.array([h[0], l[0]]), np.array([h[1], l[1]]))
+        lines[0].set_3d_properties(np.array([h[2], l[2]]))
+        lines[1].set_data(np.array([h[0], r[0]]), np.array([h[1], r[1]]))
+        lines[1].set_3d_properties(np.array([h[2], r[2]]))
+
+        start_idx = max(0, frame_idx - trail_len)
+        for bp in ["left_paw", "right_paw"]:
+            trail_pts = coords[bp][start_idx : frame_idx + 1]
+            trails[bp].set_data(trail_pts[:, 0], trail_pts[:, 1])
+            trails[bp].set_3d_properties(trail_pts[:, 2])
+
+        out_file = Path(out_dir) / f"frame_{frame_idx:05d}.png"
+        fig.savefig(out_file, dpi=100)
+
+    plt.close(fig)
+    return end_frame - start_frame
+
+
+def _render_parallel(
+    coords: Dict[str, np.ndarray],
+    num_frames: int,
+    out_dir: Path,
+    bodyparts: List[str],
+    trail_len: int,
+    n_workers: Optional[int],
+) -> None:
+    """Parallel frame-chunk render + ffmpeg stitch — mirrors plot_3d_trajectory_parallel.py."""
+    frames_dir = out_dir / "frames"
+    if frames_dir.exists():
+        shutil.rmtree(frames_dir)
+    frames_dir.mkdir(parents=True, exist_ok=True)
+
+    limits     = _compute_axis_limits(coords, bodyparts)
+    _n_workers = n_workers or max(1, mp.cpu_count() - 2)
+    chunk_size = int(np.ceil(num_frames / _n_workers))
+
+    args_list = [
+        (
+            i,
+            min(i + chunk_size, num_frames),
+            coords,
+            bodyparts,
+            trail_len,
+            limits,
+            str(frames_dir),
+        )
+        for i in range(0, num_frames, chunk_size)
+    ]
+
+    print(f"Rendering {num_frames} frames using {_n_workers} cores "
+          f"({len(args_list)} chunks of ~{chunk_size} frames)…")
+
+    pool = mp.Pool(processes=_n_workers)
+    completed = 0
+    for chunk_frames in pool.imap_unordered(_render_chunk, args_list):
+        completed += chunk_frames
+        print(f"Rendered {completed}/{num_frames} frames")
+    pool.close()
+    pool.join()
+
+    print("Stitching frames with ffmpeg…")
+    out_vid = out_dir / "3d_trajectory.mp4"
+    if out_vid.exists():
+        out_vid.unlink()
+
+    cmd = [
+        "ffmpeg", "-y",
+        "-framerate", "230",
+        "-i",         str(frames_dir / "frame_%05d.png"),
+        *_FFMPEG_ENCODE_ARGS,
+        str(out_vid),
+    ]
+    subprocess.run(cmd, check=True)
+
+    print("Done! Cleaning up frames…")
+    shutil.rmtree(frames_dir)
+    logger.info(f"Parallel render saved to {out_vid}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Anipose-native path
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _render_anipose(anipose_project_dir: Path) -> None:
+    """
+    Delegate to `anipose run-viz` for native label-2d / label-3d / label-combined.
+
+    Anipose's run-viz is faster than the custom matplotlib path for multi-view
+    overlays because it reads calibration context directly from calibration.toml.
+
+    Parameters
+    ----------
+    anipose_project_dir : Path
+        Root of the Anipose project (must contain config.toml / config.yaml).
+    """
+    project_dir = Path(anipose_project_dir).resolve()
+    if not project_dir.is_dir():
+        raise FileNotFoundError(f"Anipose project directory not found: {project_dir}")
+
+    config_candidates = list(project_dir.glob("config.toml")) + \
+                        list(project_dir.glob("config.yaml"))
+    if not config_candidates:
+        raise FileNotFoundError(
+            f"No config.toml or config.yaml found in {project_dir}. "
+            "Ensure this is a valid Anipose project directory."
+        )
+
+    print(f"[anipose-viz] Running `anipose run-viz` in {project_dir} …")
+    print("[anipose-viz] This executes: label-2d → label-3d → label-combined")
+    result = subprocess.run(
+        ["anipose", "run-viz"],
+        cwd=str(project_dir),
+        capture_output=False,   # stream stdout/stderr live so user can monitor progress
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"`anipose run-viz` exited with code {result.returncode}. "
+            "Check Anipose output above for details."
+        )
+    print("[anipose-viz] Done ✓")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Unified public entry point
+# ─────────────────────────────────────────────────────────────────────────────
+
+def plot_3d_trajectory(
+    input_csv: Path,
+    out_dir: Path = Path("outputs/3d_triangulation"),
+    bodyparts: Optional[List[str]] = None,
+    trail_len: int = 230,
+    parallel: bool = False,
+    n_workers: Optional[int] = None,
+    anipose_viz: bool = False,
+    anipose_project_dir: Optional[Path] = None,
+) -> None:
+    """
+    Generate 3D trajectory visualisation from an Anipose pose-3d CSV.
+
+    Parameters
+    ----------
+    input_csv : Path
+        Anipose 3D output CSV (e.g. pose-3d/trial_.csv).
+    out_dir : Path
+        Output directory.  Default "outputs/3d_triangulation".
+    bodyparts : list of str, optional
+        Body-part names to plot.  Default: ["head_bar", "left_paw", "right_paw"].
+    trail_len : int
+        Trail length in frames for paw trajectories.  Default 230 (≈ 1 s at 230 fps).
+        In parallel mode, automatically reduced to 50 to keep per-chunk memory low.
+    parallel : bool
+        If True, use multiprocessing frame-chunk rendering + ffmpeg stitch.
+        Faster for long recordings.  Default False.
+    n_workers : int, optional
+        Number of parallel worker processes.  Default: cpu_count - 2.
+    anipose_viz : bool
+        If True, delegate to `anipose run-viz` instead of matplotlib rendering.
+        Requires anipose_project_dir.
+    anipose_project_dir : Path, optional
+        Anipose project directory (must contain config.toml / config.yaml).
+        Required when anipose_viz=True.
+    """
+    logging.basicConfig(level=logging.INFO)
+    _bps = bodyparts or DEFAULT_BODYPARTS
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # ── Anipose-native path ───────────────────────────────────────────────────
+    if anipose_viz:
+        if anipose_project_dir is None:
+            raise ValueError(
+                "--anipose-dir / anipose_project_dir is required when anipose_viz=True."
+            )
+        _render_anipose(anipose_project_dir)
+        return
+
+    # ── Load CSV data ─────────────────────────────────────────────────────────
+    input_csv = Path(input_csv)
+    if not input_csv.exists():
+        raise FileNotFoundError(f"Input CSV not found: {input_csv}")
+
+    coords, num_frames = _load_coords(input_csv, _bps)
+    logger.info(f"Loaded {num_frames} frames from {input_csv}")
+
+    # ── Dispatch to serial or parallel render ─────────────────────────────────
+    if parallel:
+        _parallel_trail_len = min(trail_len, 50)   # memory-efficient for chunk mode
+        logger.info(f"Parallel mode: {n_workers or 'auto'} workers, "
+                    f"trail_len={_parallel_trail_len}")
+        _render_parallel(coords, num_frames, out_dir, _bps, _parallel_trail_len, n_workers)
+    else:
+        logger.info(f"Serial mode: trail_len={trail_len}")
+        _render_serial(coords, num_frames, out_dir, _bps, trail_len)

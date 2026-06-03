@@ -1,0 +1,665 @@
+#!/usr/bin/env python3
+"""
+behavior_pipeline.analytics.metrics
+=====================================
+Class-based consolidation of two legacy analytics scripts:
+
+    archive/legacy_analytics/evaluate_compression_error.py
+    archive/legacy_analytics/plot_static_gradient.py
+
+All original plot types are preserved exactly:
+
+    Per-camera raincloud figures
+        {cam}_{mode}_error_plot.png
+        Rows = body parts, Cols = [raw | smoothed (EKS)]
+        Left half-violin (KDE) + box + right jitter strip
+
+    Camera-comparison summary (--camera-comparison / summary_only)
+        summary_{mode}_error_plot.png
+        Camera = colour, Quality = x-axis, mean ± SEM
+
+    Model-comparison summary (--model-comparison)
+        model_comparison_{mode}_error_plot.png
+        Quality = colour, Camera = marker shape, cross-camera grand mean
+
+Public API
+----------
+class CompressionEvaluator
+    __init__(config_path, mode, baseline, outdir)
+    run(camera_comparison, model_comparison)
+
+def generate_static_gradient_plot(input_csv, out_dir, bodyparts)
+"""
+
+from __future__ import annotations
+
+import io
+import subprocess
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.gridspec as gridspec
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import yaml
+from PIL import Image
+from scipy.stats import gaussian_kde
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CSV helpers  (mirrored from evaluate_compression_error.py)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _parse_lp_csv(csv_path: Path) -> Optional[pd.DataFrame]:
+    """Parse a DeepLabCut/LightningPose style multi-index CSV."""
+    try:
+        return pd.read_csv(csv_path, header=[0, 1, 2], index_col=0)
+    except FileNotFoundError:
+        return None
+
+
+def _get_bodypart_coords(
+    df: pd.DataFrame, bodypart: str
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Extract x, y, likelihood arrays for *bodypart*."""
+    cols  = [c for c in df.columns if c[1] == bodypart]
+    x_col = [c for c in cols if c[2] == "x"]
+    y_col = [c for c in cols if c[2] == "y"]
+    l_col = [c for c in cols if c[2] == "likelihood"]
+    if not x_col or not y_col or not l_col:
+        raise ValueError(f"Could not find x/y/likelihood columns for '{bodypart}'")
+    return df[x_col[0]].values, df[y_col[0]].values, df[l_col[0]].values
+
+
+def _find_first_frame(
+    analysis_roots: Dict[str, str], cam: str
+) -> Optional[np.ndarray]:
+    """Return the first RGB frame for *cam* across any analysis root (ffmpeg pipe)."""
+    for _root_name, root_path in analysis_roots.items():
+        root_dir = Path(root_path)
+        if not root_dir.is_dir():
+            continue
+        for mp4 in sorted(root_dir.rglob(f"{cam}.mp4")):
+            cmd = [
+                "ffmpeg", "-y", "-i", str(mp4),
+                "-vframes", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1",
+            ]
+            result = subprocess.run(cmd, capture_output=True)
+            if result.returncode == 0 and result.stdout:
+                img = Image.open(io.BytesIO(result.stdout)).convert("RGB")
+                return np.array(img)
+    return None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Raincloud helper  (identical to evaluate_compression_error.py)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _raincloud_plot(
+    ax,
+    data: pd.DataFrame,
+    x_col: str,
+    y_col: str,
+    order: List[str],
+    color: str = "#4C9BE8",
+) -> None:
+    """Raincloud: left half-violin (KDE) + IQR box + right jittered strip."""
+    rng = np.random.default_rng(42)
+
+    VIO_W  = 0.38
+    BOX_HW = 0.10
+    DOT_LO = 0.13
+    DOT_HI = 0.42
+
+    VIO_FILL = "#A8C8E8"
+    VIO_EDGE = "#5A9EC9"
+    BOX_EDGE = "#3A7CA5"
+    MED_COL  = "#1B4F72"
+    DOT_COL  = "#5B9DC9"
+
+    for i, cat in enumerate(order):
+        vals = data[data[x_col] == cat][y_col].dropna().values
+        if len(vals) < 2:
+            continue
+
+        if np.std(vals) < 1e-6:
+            ax.hlines(vals[0], i - VIO_W, i + DOT_HI,
+                      colors=MED_COL, lw=1.5, zorder=5, linestyles="dashed")
+            continue
+
+        # Left: KDE half-violin
+        kde = gaussian_kde(vals, bw_method="scott")
+        y_min, y_max = vals.min(), vals.max()
+        pad = (y_max - y_min) * 0.05 + 0.1
+        y_range = np.linspace(y_min - pad, y_max + pad, 300)
+        density = kde(y_range)
+        density = density / density.max() * VIO_W
+
+        ax.fill_betweenx(y_range, i - density, i,
+                         alpha=0.70, color=VIO_FILL, linewidth=0)
+        ax.plot(i - density, y_range, color=VIO_EDGE, lw=0.9)
+        ax.vlines(i, y_range[0], y_range[-1], colors=VIO_EDGE, lw=0.6, alpha=0.5)
+
+        # Centre: IQR box
+        q25, med, q75 = np.percentile(vals, [25, 50, 75])
+        iqr = q75 - q25
+        wlo = max(vals.min(), q25 - 1.5 * iqr)
+        whi = min(vals.max(), q75 + 1.5 * iqr)
+
+        box = plt.Rectangle(
+            (i - BOX_HW, q25), 2 * BOX_HW, iqr,
+            linewidth=1.3, edgecolor=BOX_EDGE, facecolor="white", zorder=4,
+        )
+        ax.add_patch(box)
+        ax.hlines(med, i - BOX_HW, i + BOX_HW, colors=MED_COL, lw=2.2, zorder=5)
+        ax.vlines(i, wlo, q25, colors=BOX_EDGE, lw=1.0, zorder=3)
+        ax.vlines(i, q75, whi, colors=BOX_EDGE, lw=1.0, zorder=3)
+        cap_hw = BOX_HW * 0.5
+        ax.hlines([wlo, whi], i - cap_hw, i + cap_hw, colors=BOX_EDGE, lw=1.0, zorder=3)
+
+        # Right: jittered strip
+        jitter = rng.uniform(DOT_LO, DOT_HI, size=len(vals))
+        ax.scatter(i + jitter, vals, alpha=0.35, s=7, color=DOT_COL, zorder=3, linewidths=0)
+
+    ax.set_xticks(range(len(order)))
+    ax.set_xticklabels(order, rotation=20, ha="right", fontsize=8)
+    ax.set_xlim(-0.6, len(order) - 0.5)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Error collection  (mirrored from evaluate_compression_error.py)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _collect_errors(
+    cam: str,
+    qualities: List[str],
+    baseline: str,
+    bodyparts: List[str],
+    suffix: str,
+    mode: str,
+) -> Optional[pd.DataFrame]:
+    """Return a concatenated error DataFrame for one camera + smoothing type."""
+    mv_cam_map = {
+        "FaceCam":       "default_Face",
+        "FrontCam":      "default_Front",
+        "SideCam":       "default_Side",
+        "MirrorSideCam": "default_Mirror",
+    }
+
+    def _csv_path(q: str, suf: str) -> Path:
+        if mode == "multiview":
+            mc = mv_cam_map.get(cam, cam)
+            return Path(
+                f"projects/multiview/LP_Multiview_{q}/outputs/video_preds/{mc}{suf}.csv"
+            )
+        return Path(f"projects/LP_{cam}_{q}/outputs/video_preds/{cam}{suf}.csv")
+
+    df_base = _parse_lp_csv(_csv_path(baseline, suffix))
+    if df_base is None:
+        return None
+
+    all_errors: List[pd.DataFrame] = []
+    num_frames = len(df_base)
+
+    # Baseline = 0 error by definition
+    for bp in bodyparts:
+        all_errors.append(
+            pd.DataFrame({"Quality": baseline, "BodyPart": bp, "Error": np.zeros(num_frames)})
+        )
+
+    for q in qualities:
+        df_q = _parse_lp_csv(_csv_path(q, suffix))
+        if df_q is None:
+            print(f"  Warning: CSV missing for {cam} {q}")
+            continue
+
+        min_len = min(len(df_q), num_frames)
+        if len(df_q) != num_frames:
+            print(f"  Warning: frame count mismatch {cam} {q} ({len(df_q)} vs {num_frames})")
+        db = df_base.iloc[:min_len]
+        dq = df_q.iloc[:min_len]
+
+        for bp in bodyparts:
+            try:
+                xb, yb, lb = _get_bodypart_coords(db, bp)
+                xq, yq, lq = _get_bodypart_coords(dq, bp)
+            except ValueError as exc:
+                print(f"  Warning: {exc}")
+                continue
+            mask = (lb > 0.6) & (lq > 0.6)
+            err  = np.sqrt((xb[mask] - xq[mask]) ** 2 + (yb[mask] - yq[mask]) ** 2)
+            all_errors.append(pd.DataFrame({"Quality": q, "BodyPart": bp, "Error": err}))
+
+    return pd.concat(all_errors, ignore_index=True) if all_errors else None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CompressionEvaluator
+# ─────────────────────────────────────────────────────────────────────────────
+
+class CompressionEvaluator:
+    """
+    Class-based interface for evaluating pose-tracking compression error.
+
+    Consolidates evaluate_compression_error.py exactly, producing
+    pixel-identical plots to the original script.
+
+    Parameters
+    ----------
+    config_path : Path
+        Path to the project config.yml.
+    mode : {"singleview", "multiview"}
+        Which model type to evaluate.
+    baseline : str
+        Quality key to use as the zero-error reference (default "test_raw").
+    outdir : Path
+        Directory for output PNG files (default "outputs/evaluation").
+    """
+
+    # Camera colours and markers — match evaluate_compression_error.py exactly
+    _CAM_COLORS = {
+        "FaceCam":       "#E74C3C",
+        "FrontCam":      "#2980B9",
+        "SideCam":       "#27AE60",
+        "MirrorSideCam": "#F39C12",
+    }
+    _CAM_MARKERS = {
+        "FaceCam": "o", "FrontCam": "s",
+        "SideCam": "^", "MirrorSideCam": "D",
+    }
+
+    def __init__(
+        self,
+        config_path: Path,
+        mode: str = "singleview",
+        baseline: str = "test_raw",
+        outdir: Path = Path("outputs/evaluation"),
+    ) -> None:
+        self.config_path = Path(config_path)
+        self.mode        = mode
+        self.baseline    = baseline
+        self.outdir      = Path(outdir)
+
+        if not self.config_path.exists():
+            raise FileNotFoundError(f"Config not found: {self.config_path}")
+
+        with open(self.config_path) as fh:
+            self._cfg = yaml.safe_load(fh)
+
+        self.cameras         = ["FaceCam", "FrontCam", "SideCam", "MirrorSideCam"]
+        self.analysis_roots  = self._cfg.get("paths", {}).get("analysis_roots", {})
+        self.bodyparts       = self._cfg.get("annotation", {}).get("bodyparts", [])
+
+        all_root_keys = list(self.analysis_roots.keys())
+        if self.baseline not in all_root_keys:
+            raise ValueError(
+                f"Baseline '{self.baseline}' not in config analysis_roots. "
+                f"Available: {all_root_keys}"
+            )
+
+        self.qualities   = [q for q in all_root_keys if q != self.baseline]
+        self.plot_labels = [self.baseline] + self.qualities
+
+        self.outdir.mkdir(parents=True, exist_ok=True)
+
+    # ── Public entry point ──────────────────────────────────────────────────
+
+    def run(
+        self,
+        camera_comparison: bool = False,
+        model_comparison: bool = False,
+    ) -> None:
+        """
+        Generate all evaluation plots.
+
+        If camera_comparison or model_comparison is True, generate only those
+        summary figures.  Otherwise generate the full per-camera raincloud
+        plots (original default behaviour).
+
+        Parameters
+        ----------
+        camera_comparison : bool
+            Plot camera-colour summary (mean ± SEM per quality, colour=camera).
+        model_comparison : bool
+            Plot model-colour comparison (colour=quality, shape=camera).
+        """
+        if camera_comparison or model_comparison:
+            if camera_comparison:
+                print(f"\n── Camera comparison ({self.mode}) ──────────────────────")
+                self._plot_summary()
+            if model_comparison:
+                print(f"\n── Model comparison ({self.mode}) ───────────────────────")
+                self._plot_model_comparison()
+            return
+
+        # Default: per-camera raincloud plots
+        for cam in self.cameras:
+            print(f"\n── {cam} ──────────────────────────────────────────")
+            self._plot_per_camera(cam)
+
+    # ── Per-camera raincloud figure ─────────────────────────────────────────
+
+    def _plot_per_camera(self, cam: str) -> None:
+        error_raw      = _collect_errors(
+            cam, self.qualities, self.baseline, self.bodyparts, suffix="", mode=self.mode
+        )
+        error_smoothed = _collect_errors(
+            cam, self.qualities, self.baseline, self.bodyparts, suffix="_eks", mode=self.mode
+        )
+
+        if error_raw is None and error_smoothed is None:
+            print(f"  No data for {cam} — skipping.")
+            return
+
+        frame_img = _find_first_frame(self.analysis_roots, cam)
+
+        nrows = len(self.bodyparts)
+        fig   = plt.figure(figsize=(20, 4 * nrows + 1))
+        gs    = gridspec.GridSpec(
+            nrows, 3, width_ratios=[2, 1.8, 2], figure=fig, hspace=0.45, wspace=0.35
+        )
+
+        axes_raw    = [fig.add_subplot(gs[i, 0]) for i in range(nrows)]
+        ax_frame    =  fig.add_subplot(gs[:, 1])
+        axes_smooth = [fig.add_subplot(gs[i, 2]) for i in range(nrows)]
+
+        # Middle column: camera still frame
+        if frame_img is not None:
+            ax_frame.imshow(frame_img)
+        else:
+            ax_frame.text(
+                0.5, 0.5, f"{cam}\n(no frame found)",
+                ha="center", va="center", transform=ax_frame.transAxes, fontsize=10,
+            )
+        ax_frame.set_title(f"{cam}\nsource frame", fontsize=9, pad=4)
+        ax_frame.axis("off")
+
+        # Left / right: raincloud plots
+        for axes, err_df, sname in [
+            (axes_raw,    error_raw,      "raw"),
+            (axes_smooth, error_smoothed, "smoothed (EKS)"),
+        ]:
+            for i, bp in enumerate(self.bodyparts):
+                ax = axes[i]
+                if err_df is not None:
+                    bp_df = err_df[err_df["BodyPart"] == bp]
+                    _raincloud_plot(ax, bp_df, "Quality", "Error", self.plot_labels)
+                else:
+                    ax.text(0.5, 0.5, "no data", ha="center", va="center",
+                            transform=ax.transAxes, fontsize=9)
+
+                ax.set_title(f"{bp}  [{sname}]", fontsize=8, pad=3)
+                ax.set_ylabel("Pixel error (px)", fontsize=8)
+                ax.grid(axis="y", linestyle="--", alpha=0.5)
+                ax.set_xlabel(
+                    "Compression setting" if i == nrows - 1 else "", fontsize=8
+                )
+
+        fig.suptitle(f"{cam} — Compression Error  ({self.mode})", fontsize=12, y=1.01)
+        out_path = self.outdir / f"{cam}_{self.mode}_error_plot.png"
+        plt.savefig(out_path, dpi=150, bbox_inches="tight")
+        plt.close()
+        print(f"  Saved: {out_path}")
+
+    # ── Camera-comparison summary figure ───────────────────────────────────
+
+    def _plot_summary(self) -> None:
+        """Mean ± SEM point plot — camera=colour, quality=x-axis."""
+        smoothings = [("raw", ""), ("smoothed (EKS)", "_eks")]
+        nrows = len(self.bodyparts)
+
+        fig, axes = plt.subplots(
+            nrows=nrows, ncols=2, figsize=(14, 4 * nrows + 1), sharey="row"
+        )
+        if nrows == 1:
+            axes = [axes]
+
+        for col_idx, (sname, suffix) in enumerate(smoothings):
+            for row_idx, bp in enumerate(self.bodyparts):
+                ax = axes[row_idx][col_idx]
+
+                for cam in self.cameras:
+                    err_df = _collect_errors(
+                        cam, self.qualities, self.baseline, self.bodyparts,
+                        suffix=suffix, mode=self.mode,
+                    )
+                    if err_df is None:
+                        continue
+
+                    bp_df = err_df[err_df["BodyPart"] == bp]
+                    means, sems, xs = [], [], []
+                    for xi, q in enumerate(self.plot_labels):
+                        vals = bp_df[bp_df["Quality"] == q]["Error"].dropna().values
+                        if len(vals) == 0:
+                            continue
+                        means.append(vals.mean())
+                        sems.append(
+                            vals.std(ddof=1) / np.sqrt(len(vals)) if len(vals) > 1 else 0.0
+                        )
+                        xs.append(xi)
+
+                    if not xs:
+                        continue
+
+                    c = self._CAM_COLORS.get(cam, "gray")
+                    m = self._CAM_MARKERS.get(cam, "o")
+                    ax.errorbar(
+                        xs, means, yerr=sems,
+                        color=c, marker=m, markersize=6,
+                        linewidth=1.6, capsize=3, capthick=1.2,
+                        label=cam, zorder=3,
+                    )
+
+                ax.set_title(f"{bp}  —  {sname}", fontsize=9)
+                ax.set_xticks(range(len(self.plot_labels)))
+                ax.set_xticklabels(self.plot_labels, rotation=20, ha="right", fontsize=8)
+                ax.set_xlim(-0.5, len(self.plot_labels) - 0.5)
+                ax.set_ylabel("Mean pixel error ± SEM (px)", fontsize=8)
+                ax.grid(axis="y", linestyle="--", alpha=0.5)
+                ax.axvline(0.5, color="gray", lw=0.8, linestyle=":", alpha=0.6)
+
+                if row_idx == 0 and col_idx == len(smoothings) - 1:
+                    ax.legend(loc="upper right", fontsize=8, framealpha=0.85)
+
+        fig.suptitle(
+            f"Summary — mean compression error across cameras  ({self.mode})",
+            fontsize=12, y=1.01,
+        )
+        plt.tight_layout()
+        out_path = self.outdir / f"summary_{self.mode}_error_plot.png"
+        plt.savefig(out_path, dpi=150, bbox_inches="tight")
+        plt.close()
+        print(f"  Saved summary: {out_path}")
+
+    # ── Model-comparison figure ─────────────────────────────────────────────
+
+    def _plot_model_comparison(self) -> None:
+        """Quality=colour, Camera=shape, grand-mean diamond on top."""
+        cmap         = plt.get_cmap("tab10")
+        model_colors = {q: cmap(i) for i, q in enumerate(self.plot_labels)}
+        cam_markers  = dict(zip(self.cameras, ["o", "s", "^", "D"]))
+        n_cam        = len(self.cameras)
+        offsets      = np.linspace(-0.25, 0.25, n_cam)
+        smoothings   = [("raw", ""), ("smoothed (EKS)", "_eks")]
+        nrows        = len(self.bodyparts)
+
+        print("  Collecting data for model comparison…")
+        all_stats: Dict[str, dict] = {}
+        for sname, suffix in smoothings:
+            all_stats[sname] = {}
+            for cam in self.cameras:
+                err_df = _collect_errors(
+                    cam, self.qualities, self.baseline, self.bodyparts,
+                    suffix=suffix, mode=self.mode,
+                )
+                cam_stats: dict = {}
+                if err_df is not None:
+                    for q in self.plot_labels:
+                        q_stats: dict = {}
+                        qdf = err_df[err_df["Quality"] == q]
+                        for bp in self.bodyparts:
+                            vals = qdf[qdf["BodyPart"] == bp]["Error"].dropna().values
+                            if len(vals):
+                                q_stats[bp] = (
+                                    vals.mean(),
+                                    vals.std(ddof=1) / np.sqrt(len(vals))
+                                    if len(vals) > 1 else 0.0,
+                                )
+                        cam_stats[q] = q_stats
+                all_stats[sname][cam] = cam_stats
+
+        fig, axes = plt.subplots(
+            nrows=nrows, ncols=2, figsize=(14, 4 * nrows + 1), sharey="row"
+        )
+        if nrows == 1:
+            axes = [axes]
+
+        for col_idx, (sname, _) in enumerate(smoothings):
+            for row_idx, bp in enumerate(self.bodyparts):
+                ax = axes[row_idx][col_idx]
+                legend_handles: dict = {}
+
+                for qi, q in enumerate(self.plot_labels):
+                    c = model_colors[q]
+
+                    for ci, cam in enumerate(self.cameras):
+                        entry = all_stats[sname].get(cam, {}).get(q, {}).get(bp)
+                        if entry is None:
+                            continue
+                        xpos = qi + offsets[ci]
+                        ax.errorbar(
+                            xpos, entry[0], yerr=entry[1],
+                            color=c, marker=cam_markers[cam],
+                            markersize=6, markeredgewidth=0.6,
+                            markerfacecolor=c, markeredgecolor="white",
+                            linewidth=0, capsize=2, capthick=1,
+                            alpha=0.75, zorder=3,
+                        )
+
+                    cam_means = [
+                        all_stats[sname].get(cam, {}).get(q, {}).get(bp, (None,))[0]
+                        for cam in self.cameras
+                    ]
+                    cam_means = [v for v in cam_means if v is not None]
+                    if cam_means:
+                        grand_mean = np.mean(cam_means)
+                        grand_sem  = (
+                            np.std(cam_means, ddof=1) / np.sqrt(len(cam_means))
+                            if len(cam_means) > 1 else 0.0
+                        )
+                        h = ax.errorbar(
+                            qi, grand_mean, yerr=grand_sem,
+                            color=c, marker="D", markersize=9, markeredgewidth=1.2,
+                            markerfacecolor=c, markeredgecolor="white",
+                            linewidth=0, capsize=3, capthick=1.3,
+                            zorder=5, label=q,
+                        )
+                        legend_handles[q] = h
+
+                ax.set_xticks(range(len(self.plot_labels)))
+                ax.set_xticklabels(self.plot_labels, rotation=20, ha="right", fontsize=8)
+                ax.set_xlim(-0.6, len(self.plot_labels) - 0.5)
+                ax.set_title(f"{bp}  —  {sname}", fontsize=9)
+                ax.set_ylabel("Mean pixel error ± SEM (px)", fontsize=8)
+                ax.grid(axis="y", linestyle="--", alpha=0.5)
+
+                if col_idx == 0 and row_idx == 0:
+                    for cam in self.cameras:
+                        ax.scatter([], [], marker=cam_markers[cam], color="gray",
+                                   s=40, label=f"  {cam}", zorder=0)
+                    ax.legend(loc="upper left", fontsize=7, framealpha=0.85,
+                              title="Camera (shape)", title_fontsize=7)
+
+                if row_idx == 0 and col_idx == 1 and legend_handles:
+                    from matplotlib.lines import Line2D
+                    handles = [
+                        Line2D(
+                            [0], [0], marker="D", color="w",
+                            markerfacecolor=model_colors[q], markersize=8,
+                            label=q, markeredgecolor="white",
+                        )
+                        for q in self.plot_labels if q in legend_handles
+                    ]
+                    ax.legend(handles=handles, loc="upper right", fontsize=7,
+                              framealpha=0.85, title="Model (colour)", title_fontsize=7)
+
+        fig.suptitle(
+            f"Model comparison  (colour=quality, shape=camera)  —  {self.mode}",
+            fontsize=12, y=1.01,
+        )
+        plt.tight_layout()
+        out_path = self.outdir / f"model_comparison_{self.mode}_error_plot.png"
+        plt.savefig(out_path, dpi=150, bbox_inches="tight")
+        plt.close()
+        print(f"  Saved: {out_path}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Static gradient plot  (from plot_static_gradient.py)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def generate_static_gradient_plot(
+    input_csv: Path = Path("pose-3d/trial_.csv"),
+    out_dir: Path = Path("outputs/3d_triangulation"),
+    bodyparts: Optional[List[str]] = None,
+) -> None:
+    """
+    Generate a static 3D scatter plot with a time-gradient colouring.
+
+    Directly replaces plot_static_gradient.py.
+
+    Parameters
+    ----------
+    input_csv : Path
+        Path to Anipose 3D output CSV (default "pose-3d/trial_.csv").
+    out_dir : Path
+        Output directory (default "outputs/3d_triangulation").
+    bodyparts : list of str, optional
+        Body-part names to plot.  Defaults to ["head_bar", "left_paw", "right_paw"].
+    """
+    from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
+
+    _bps    = bodyparts or ["head_bar", "left_paw", "right_paw"]
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    df         = pd.read_csv(input_csv)
+    df         = df.ffill().bfill()
+    num_frames = len(df)
+
+    coords: dict = {}
+    for bp in _bps:
+        x = df[f"{bp}_x"].values
+        y = df[f"{bp}_y"].values
+        z = df[f"{bp}_z"].values
+        coords[bp] = np.stack([x, y, z], axis=1)
+
+    fig = plt.figure(figsize=(10, 8))
+    ax  = fig.add_subplot(111, projection="3d")
+
+    cmaps     = {"head_bar": "Reds", "left_paw": "Blues", "right_paw": "Greens"}
+    time_arr  = np.linspace(0, 1, num_frames)
+
+    for bp in _bps:
+        pts = coords[bp]
+        ax.scatter(pts[:, 0], pts[:, 1], pts[:, 2],
+                   c=time_arr, cmap=cmaps.get(bp, "viridis"),
+                   alpha=0.3, s=2, edgecolors="none")
+        ax.plot([], [], [], "o",
+                color=plt.get_cmap(cmaps.get(bp, "viridis"))(0.8), label=bp)
+
+    ax.set_xlabel("X (mm)")
+    ax.set_ylabel("Y (mm)")
+    ax.set_zlabel("Z (mm)")
+    ax.set_title(f"3D Trajectories ({num_frames} frames) — Time Gradient")
+    ax.legend()
+    ax.view_init(elev=15, azim=90)
+    ax.invert_xaxis()
+
+    out_file = out_dir / "3d_trajectory_static.png"
+    plt.savefig(out_file, dpi=300)
+    plt.close()
+    print(f"Static plot saved to {out_file}")

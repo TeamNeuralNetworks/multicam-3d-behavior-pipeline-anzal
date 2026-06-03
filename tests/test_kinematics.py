@@ -1,0 +1,163 @@
+"""
+tests/test_kinematics.py
+=========================
+Unit tests for behavior_pipeline.analytics.kinematics
+
+Covers:
+    - plot_3d_trajectory: serial path argument passing
+    - plot_3d_trajectory: parallel path flag
+    - plot_3d_trajectory: anipose_viz guard (requires anipose_project_dir)
+    - _render_anipose: missing directory raises FileNotFoundError
+    - _render_anipose: missing config raises FileNotFoundError
+    - _load_coords: correct shape and forward-fill
+    - _compute_axis_limits: NaN-safe limits
+"""
+import pytest
+import numpy as np
+import pandas as pd
+from pathlib import Path
+from unittest.mock import patch, MagicMock
+
+
+@pytest.fixture()
+def minimal_pose_csv(tmp_path):
+    """Create a minimal pose-3d CSV with 3 body-parts × 3 axes."""
+    bps = ["head_bar", "left_paw", "right_paw"]
+    n   = 50
+    data = {}
+    for bp in bps:
+        data[f"{bp}_x"] = np.random.rand(n)
+        data[f"{bp}_y"] = np.random.rand(n)
+        data[f"{bp}_z"] = np.random.rand(n)
+    df = pd.DataFrame(data)
+    csv_path = tmp_path / "trial_.csv"
+    df.to_csv(csv_path, index=False)
+    return csv_path
+
+
+@pytest.fixture()
+def minimal_pose_csv_with_nans(tmp_path):
+    """CSV with some NaN values to test forward-fill."""
+    bps = ["head_bar", "left_paw", "right_paw"]
+    data = {}
+    for bp in bps:
+        arr = np.random.rand(30)
+        arr[5:8] = np.nan
+        data[f"{bp}_x"] = arr
+        data[f"{bp}_y"] = np.random.rand(30)
+        data[f"{bp}_z"] = np.random.rand(30)
+    df = pd.DataFrame(data)
+    csv_path = tmp_path / "trial_nan.csv"
+    df.to_csv(csv_path, index=False)
+    return csv_path
+
+
+class TestLoadCoords:
+    def test_correct_shape(self, minimal_pose_csv):
+        from behavior_pipeline.analytics.kinematics import _load_coords
+        coords, n = _load_coords(minimal_pose_csv, ["head_bar", "left_paw", "right_paw"])
+        assert n == 50
+        assert coords["head_bar"].shape == (50, 3)
+
+    def test_forward_fill_removes_nans(self, minimal_pose_csv_with_nans):
+        from behavior_pipeline.analytics.kinematics import _load_coords
+        coords, n = _load_coords(minimal_pose_csv_with_nans, ["head_bar"])
+        assert not np.isnan(coords["head_bar"]).any()
+
+
+class TestComputeAxisLimits:
+    def test_returns_correct_axes(self, minimal_pose_csv):
+        from behavior_pipeline.analytics.kinematics import _load_coords, _compute_axis_limits
+        coords, _ = _load_coords(minimal_pose_csv, ["head_bar", "left_paw"])
+        limits = _compute_axis_limits(coords, ["head_bar", "left_paw"])
+        assert set(limits.keys()) == {"x", "y", "z"}
+
+    def test_nan_safe(self):
+        from behavior_pipeline.analytics.kinematics import _compute_axis_limits
+        coords = {
+            "bp1": np.array([[np.nan, 1.0, 2.0], [3.0, 4.0, 5.0]]),
+        }
+        limits = _compute_axis_limits(coords, ["bp1"])
+        assert np.isfinite(limits["x"][0])  # nanmin skips NaN
+
+
+class TestAniposeVizGuard:
+    def test_anipose_viz_without_dir_raises(self, minimal_pose_csv):
+        from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
+        with pytest.raises(ValueError, match="anipose_project_dir is required"):
+            plot_3d_trajectory(
+                input_csv=minimal_pose_csv,
+                anipose_viz=True,
+                anipose_project_dir=None,
+            )
+
+    def test_anipose_viz_with_missing_dir_raises(self, tmp_path, minimal_pose_csv):
+        from behavior_pipeline.analytics.kinematics import _render_anipose
+        with pytest.raises(FileNotFoundError, match="not found"):
+            _render_anipose(tmp_path / "nonexistent_anipose_project")
+
+    def test_anipose_viz_with_no_config_raises(self, tmp_path, minimal_pose_csv):
+        from behavior_pipeline.analytics.kinematics import _render_anipose
+        # Directory exists but no config.toml or config.yaml
+        project_dir = tmp_path / "empty_anipose"
+        project_dir.mkdir()
+        with pytest.raises(FileNotFoundError, match="config.toml"):
+            _render_anipose(project_dir)
+
+    def test_anipose_viz_delegates_to_subprocess(self, tmp_path, minimal_pose_csv):
+        from behavior_pipeline.analytics.kinematics import _render_anipose
+        project_dir = tmp_path / "valid_anipose"
+        project_dir.mkdir()
+        (project_dir / "config.toml").write_text("[project]\ncameras = []\n")
+
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            _render_anipose(project_dir)
+            mock_run.assert_called_once()
+            cmd = mock_run.call_args[0][0]
+            assert cmd == ["anipose", "run-viz"]
+
+
+class TestPlot3DTrajectory:
+    def test_missing_input_csv_raises(self, tmp_path):
+        from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
+        with pytest.raises(FileNotFoundError):
+            plot_3d_trajectory(input_csv=tmp_path / "missing.csv")
+
+    def test_parallel_flag_dispatches_to_parallel_render(self, minimal_pose_csv, tmp_path):
+        from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
+        with patch("behavior_pipeline.analytics.kinematics._render_parallel") as mock_par:
+            with patch("behavior_pipeline.analytics.kinematics._render_serial") as mock_ser:
+                plot_3d_trajectory(
+                    input_csv=minimal_pose_csv,
+                    out_dir=tmp_path / "out",
+                    parallel=True,
+                )
+                mock_par.assert_called_once()
+                mock_ser.assert_not_called()
+
+    def test_serial_flag_dispatches_to_serial_render(self, minimal_pose_csv, tmp_path):
+        from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
+        with patch("behavior_pipeline.analytics.kinematics._render_parallel") as mock_par:
+            with patch("behavior_pipeline.analytics.kinematics._render_serial") as mock_ser:
+                plot_3d_trajectory(
+                    input_csv=minimal_pose_csv,
+                    out_dir=tmp_path / "out",
+                    parallel=False,
+                )
+                mock_ser.assert_called_once()
+                mock_par.assert_not_called()
+
+    def test_anipose_viz_dispatches_to_anipose(self, tmp_path, minimal_pose_csv):
+        from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
+        project_dir = tmp_path / "anipose_proj"
+        project_dir.mkdir()
+        (project_dir / "config.toml").write_text("[project]\n")
+
+        with patch("behavior_pipeline.analytics.kinematics._render_anipose") as mock_ani:
+            plot_3d_trajectory(
+                input_csv=minimal_pose_csv,
+                anipose_viz=True,
+                anipose_project_dir=project_dir,
+            )
+            mock_ani.assert_called_once_with(project_dir)

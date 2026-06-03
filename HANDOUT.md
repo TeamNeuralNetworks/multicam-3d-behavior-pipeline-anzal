@@ -78,3 +78,5 @@ The `scripts/` directory contains evaluation tools and plotting utilities for po
 8. **Interactive Annotator Prompt**: Added an interactive prompt during the ingest phase to dynamically inject the user's name as the `scorer` in the generated configs.
 9. **Subprocess Environment Stripping Fix**: Fixed dynamic linking during GPU training by correctly extracting and prepending Conda `bin/` and `lib/` paths to `os.environ["PATH"]` and `LD_LIBRARY_PATH`.
 10. **DLC CLI Isolation**: Added explicit `dlc-setup` and `dlc-label` subcommands to the `behavior-pipeline` CLI with warnings to prevent accidental GUI execution on headless compute nodes.
+11. **Repository Modularization**: Migrated the loose pipeline engine into a structured `src/behavior_pipeline/` package. Segregated all utility and test scripts into `archive/`, `tests/`, and `scripts/` based on a full AST-driven codebase audit.
+12. **Targeted Clutter Purge**: Systematically purged orphaned configuration backups, random test outputs, and stale logs from the repository root, while explicitly preserving all active datasets and project folders.
