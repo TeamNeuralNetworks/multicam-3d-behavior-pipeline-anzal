@@ -53,7 +53,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -206,9 +206,19 @@ def count_frames(video_path: Path) -> int:
 def convert_avi_to_mp4(
     src_avi: Path, dst_mp4: Path, crf: int, gop: int, pix_fmt: str,
     preset: str = "slow",
+    end_frame: Optional[int] = None,
 ) -> None:
     """
     Re-encode MJPEG .avi directly to H.264 .mp4.
+
+    Parameters
+    ----------
+    end_frame : int, optional
+        If supplied, only the first *end_frame* frames are encoded.  Used to
+        auto-crop cameras that recorded more frames than the shortest camera in
+        the trial, enforcing equal-length streams for synchronised playback and
+        pose estimation.  Implemented via ``-vframes N`` placed immediately
+        before the output path so the source AVI is never modified.
 
     Notes
     -----
@@ -229,8 +239,11 @@ def convert_avi_to_mp4(
         "-fps_mode", "passthrough",
         "-an",
         "-movflags", "+faststart",
-        str(dst_mp4),
     ]
+    if end_frame is not None:
+        # -vframes must come BEFORE the output path
+        cmd += ["-vframes", str(end_frame)]
+    cmd.append(str(dst_mp4))
     _run(cmd)
 
 
@@ -395,6 +408,7 @@ def process_one_avi(
     crf: int,
     gop: int,
     preset: str = "slow",
+    end_frame: Optional[int] = None,
 ) -> str:
     """
     Convert one source .avi to H.264 MP4.
@@ -408,6 +422,7 @@ def process_one_avi(
     crf             : H.264 CRF; 15 = high quality, noticeably smaller than MJPEG
     gop             : H.264 GOP; 1 = all-keyframe (no B-frame temporal smearing)
     preset          : H.264 preset; "slow" = better compression at cost of CPU time
+    end_frame       : if set, encode only this many frames (auto-crop for sync)
 
     Returns
     -------
@@ -427,14 +442,32 @@ def process_one_avi(
     avi_size   = size_mb(src_avi)
     trial_cam_mismatch = (avi_frames - baseline_frames) if baseline_frames >= 0 else -1
 
+    # ── Highly-visible crop notice ─────────────────────────────────────────────
+    if end_frame is not None and avi_frames >= 0:
+        lost = avi_frames - end_frame
+        logger.warning(
+            "\n  ┌─ AUTO-CROP ─────────────────────────────────────────────────\n"
+            "  │  Camera  : %s\n"
+            "  │  Trial   : %s\n"
+            "  │  Source  : %d frames\n"
+            "  │  Encoded : %d frames  (keeping)\n"
+            "  │  Dropped : %d frames  (tail-cropped for sync)\n"
+            "  │  Source AVI is UNTOUCHED — only the H.264 output is trimmed.\n"
+            "  └─────────────────────────────────────────────────────────────",
+            cam_name, src_avi.parent.name,
+            avi_frames, end_frame, lost,
+        )
+
     t_start = time.perf_counter()
     mp4_ok    = False
     error_msg: str = ""
 
     dst_mp4.parent.mkdir(parents=True, exist_ok=True)
-    logger.info("  [CV]   %s  →  %s  (H.264 CRF %d) …", src_avi.name, dst_mp4.name, crf)
+    crop_tag = f" [CROPPED to {end_frame} frames]" if end_frame is not None else ""
+    logger.info("  [CV]   %s  →  %s  (H.264 CRF %d)%s …",
+                src_avi.name, dst_mp4.name, crf, crop_tag)
     try:
-        convert_avi_to_mp4(src_avi, dst_mp4, crf, gop, "yuv420p", preset)
+        convert_avi_to_mp4(src_avi, dst_mp4, crf, gop, "yuv420p", preset, end_frame)
         mp4_ok = True
         logger.info("  [CV✓]  %s  done", dst_mp4.name)
     except subprocess.CalledProcessError as exc:
@@ -505,6 +538,11 @@ def discover_trial_tasks(
     The inter-camera baseline frame count is computed by probing all source
     .avi files sequentially before any parallel tasks are submitted.
 
+    Where cameras have unequal frame counts the MINIMUM frame count across all
+    cameras is calculated and passed as ``end_frame`` so every H.264 output is
+    trimmed to the same length (time-synchronised).  The source AVIs are never
+    modified; only the output MP4s are cropped.
+
     Outputs go to ``trial_converted`` along with copies of auxiliary
     ``.txt`` / ``.mat`` files.
 
@@ -532,26 +570,57 @@ def discover_trial_tasks(
 
     baseline_frames = cam_frame_counts[baseline_file]
 
-    for avi, n_frames in cam_frame_counts.items():
-        if avi == baseline_file:
-            logger.info("    %s: %d frames  [BASELINE]", avi.name, n_frames)
-        else:
-            mismatch = n_frames - baseline_frames
-            flag = "  ← MISMATCH" if mismatch != 0 else ""
-            logger.info("    %s: %d frames  (Δ%+d)%s", avi.name, n_frames, mismatch, flag)
+    # ── Compute minimum valid frame count (auto-sync crop target) ─────────────
+    valid_counts = [n for n in cam_frame_counts.values() if n >= 0]
+    min_frames   = min(valid_counts) if valid_counts else -1
+
+    # Log a detailed mismatch summary if any camera differs
+    has_mismatch = any(n != min_frames for n in cam_frame_counts.values() if n >= 0)
+    if has_mismatch:
+        logger.warning(
+            "\n  ╔══ FRAME MISMATCH IN TRIAL: %s ══╗",
+            trial_src.name,
+        )
+        for avi, n_frames in cam_frame_counts.items():
+            cam = derive_camera_name(avi.stem)
+            if n_frames < 0:
+                logger.warning("  ║  %-18s  ffprobe failed — skipping crop", cam)
+            elif n_frames == min_frames:
+                logger.warning("  ║  %-18s  %6d frames  [SHORTEST — reference]", cam, n_frames)
+            else:
+                lost = n_frames - min_frames
+                logger.warning(
+                    "  ║  %-18s  %6d frames  → will CROP %d tail frames to sync",
+                    cam, n_frames, lost,
+                )
+        logger.warning("  ╚══ Sync target: %d frames ════════════════════════╝", min_frames)
+    else:
+        for avi, n_frames in cam_frame_counts.items():
+            if avi == baseline_file:
+                logger.info("    %s: %d frames  [BASELINE]", avi.name, n_frames)
+            else:
+                logger.info("    %s: %d frames  (Δ%+d)", avi.name, n_frames, n_frames - baseline_frames)
 
     # Mirror auxiliary files into the converted destination
     trial_converted.mkdir(parents=True, exist_ok=True)
     mirror_aux_files(trial_src, trial_converted)
 
-    # Build task list — each .avi gets a dedicated MP4
+    # Build task list — each .avi gets a dedicated MP4, with end_frame when needed
     tasks: list[dict] = []
     for avi in avi_files:
-        dst_mp4 = trial_converted / (avi.stem + ".mp4")
+        dst_mp4    = trial_converted / (avi.stem + ".mp4")
+        n_frames   = cam_frame_counts[avi]
+        needs_crop = (n_frames >= 0 and min_frames >= 0 and n_frames > min_frames)
+        lost_frames = (n_frames - min_frames) if needs_crop else 0
         tasks.append({
             "src_avi":         avi,
             "dst_mp4":         dst_mp4,
             "baseline_frames": baseline_frames,
+            "end_frame":       min_frames if needs_crop else None,
+            # Crop-tracking fields returned to the caller for the diagnostic plot
+            "trial_name":      trial_src.name,
+            "camera_name":     derive_camera_name(avi.stem),
+            "lost_frames":     lost_frames,
         })
 
     return tasks
@@ -595,7 +664,7 @@ def run_batch_ingestion(
     crf: int = 15,
     gop: int = 1,
     preset: str = "slow",
-) -> None:
+) -> List[dict]:
     """
     Walk *source_root* and convert every .avi found under the expected
     ``YYYY-MM-DD / Experiment_Name / Trial_Name`` hierarchy to H.264 MP4.
@@ -620,6 +689,16 @@ def run_batch_ingestion(
         longer encode time.  Default: "slow".
     gop:
         H.264 GOP.  1 = all-keyframe (every frame independently seekable).  Default: 1.
+
+    Returns
+    -------
+    list[dict]
+        One record per camera-trial where frames were auto-cropped for
+        synchronisation.  Each record contains:
+        ``{trial_name, camera_name, lost_frames}``.
+        An empty list is returned when all cameras in all trials had matching
+        frame counts (no cropping needed).  The caller (orchestrator) uses this
+        list to generate the frame-loss diagnostic scatter plot.
 
     Raises
     ------
@@ -659,6 +738,9 @@ def run_batch_ingestion(
 
     ledger = LedgerWriter(ledger_path)
     ledger.start()
+
+    # Accumulates crop records across all trials for the diagnostic plot
+    all_crop_data: List[dict] = []
 
     # ─────────────────────────────────────────────────────────────────────────
     # Streaming design: the ThreadPoolExecutor is opened BEFORE the directory
@@ -708,6 +790,15 @@ def run_batch_ingestion(
                         )
                         continue
 
+                    # Collect crop records for the diagnostic plot
+                    for task in tasks:
+                        if task.get("lost_frames", 0) > 0:
+                            all_crop_data.append({
+                                "trial_name":  task["trial_name"],
+                                "camera_name": task["camera_name"],
+                                "lost_frames": task["lost_frames"],
+                            })
+
                     # Submit immediately — workers start while scan continues
                     for task in tasks:
                         future = pool.submit(
@@ -719,6 +810,7 @@ def run_batch_ingestion(
                             crf,
                             gop,
                             preset,
+                            task.get("end_frame"),
                         )
                         future_to_label[future] = task["src_avi"].name
 
@@ -753,11 +845,15 @@ def run_batch_ingestion(
     hours, rem    = divmod(int(wall_elapsed), 3600)
     minutes, secs = divmod(rem, 60)
 
+    n_cropped = len(all_crop_data)
     logger.info("=" * 72)
     logger.info("  BATCH COMPLETE")
     logger.info("  Total files processed : %d", total)
     logger.info("  Successful            : %d", completed)
     logger.info("  Failed / Skipped      : %d", failed)
+    logger.info("  Auto-cropped cameras  : %d  (frame-count sync)", n_cropped)
     logger.info("  Wall-clock time       : %02dh %02dm %02ds", hours, minutes, secs)
-    logger.info("  Ledger        : %s", ledger_path)
+    logger.info("  Ledger                : %s", ledger_path)
     logger.info("=" * 72)
+
+    return all_crop_data

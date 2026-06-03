@@ -87,6 +87,7 @@ PHASE_STEPS: Dict[str, List[str]] = {
     "3d": [
         "calibrate",
         "triangulate",
+        "visualize-3d",   # auto-generate 3D plots + video after triangulation
     ],
 }
 
@@ -392,15 +393,22 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
     # ── batch ingest ─────────────────────────────────────────────────────────
     if step == "ingest":
         from pipeline import batch_convert as _bc
+        from behavior_pipeline.analytics.metrics import plot_crop_statistics
         conv = cfg.get("conversion", {})
-        _bc.run_batch_ingestion(
+        crop_data = _bc.run_batch_ingestion(
             source_root   = raw_root,
             analysis_root = analysis_root,
             max_workers   = conv.get("workers", 3),
-            crf           = conv.get("archive_crf", 10),
+            crf           = conv.get("archive_crf", 15),   # blueprint mandates CRF 15
             gop           = conv.get("archive_gop", 1),
             preset        = conv.get("archive_preset", "slow"),
         )
+        # Generate frame-loss diagnostic scatter plot if any crops occurred
+        if crop_data:
+            summary_dir = repo_root / "outputs" / "summary"
+            summary_dir.mkdir(parents=True, exist_ok=True)
+            plot_crop_statistics(crop_data, summary_dir)
+            logger.info("Frame-loss scatter plot saved to %s", summary_dir)
         return True
 
     # ── preflight ─────────────────────────────────────────────────────────────
@@ -450,7 +458,15 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             copy_videos=False,
         )
         bodyparts  = ann_cfg.get("bodyparts", [])
-        num_frames = ann_cfg.get("num_frames", 10)
+        num_frames = ann_cfg.get("num_frames", 250)   # blueprint: 250 frames
+        if num_frames < 200:
+            logger.warning(
+                "[dlc-setup] annotation.num_frames=%d is below 200. "
+                "Networks trained on fewer than 200 frames are prone to overfitting "
+                "to static postures and will fail on rapid ballistic movements. "
+                "Set annotation.num_frames >= 250 in config.yml.",
+                num_frames,
+            )
         with open(config_path, "r", encoding="utf-8") as fh:
             dlc_cfg = _yaml.safe_load(fh)
         dlc_cfg.update({
@@ -714,8 +730,11 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
     # ── Anipose 3D triangulation ───────────────────────────────────────────────
     if step == "triangulate":
         _require_env("anipose", "triangulate", "anipose")
-        if not (calib_root / "calibration" / "calibration.toml").exists():
-            raise FileNotFoundError("calibration.toml not found. Run calibrate first.")
+        if not (calib_root / "calibration.toml").exists():   # Bug B1 fixed
+            raise FileNotFoundError(
+                f"calibration.toml not found at {calib_root / 'calibration.toml'}. "
+                "Run the 'calibrate' step first."
+            )
         anipose_bin = shutil.which("anipose") or shutil.which("anipose.exe") or "anipose"
         subprocess.run([anipose_bin, "triangulate"], cwd=str(repo_root), check=True)
         return True
@@ -774,6 +793,46 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
                 logger.info("EKS Labeled video: %s", out_path_eks)
             else:
                 logger.warning("EKS CSV not found for %s – run eks step first.", cam)
+
+        return True
+
+    # ── Auto 3D visualisation (runs after every triangulate) ──────────────────
+    if step == "visualize-3d":
+        from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
+
+        pose3d_dir = repo_root / "pose-3d"
+        if not pose3d_dir.exists():
+            raise FileNotFoundError(
+                f"pose-3d/ directory not found at {pose3d_dir}. "
+                "Run the 'triangulate' step first."
+            )
+
+        csv_candidates = sorted(pose3d_dir.glob("*.csv"))
+        if not csv_candidates:
+            raise FileNotFoundError(
+                f"No pose-3d CSVs found under {pose3d_dir}. "
+                "Run the 'triangulate' step first."
+            )
+
+        for csv_path in csv_candidates:
+            out_dir = repo_root / "outputs" / "3d_triangulation" / csv_path.stem
+            out_dir.mkdir(parents=True, exist_ok=True)
+            logger.info(
+                "[visualize-3d] Generating 3D plots for '%s' → %s",
+                csv_path.name, out_dir,
+            )
+            try:
+                plot_3d_trajectory(
+                    input_csv=csv_path,
+                    out_dir=out_dir,
+                    parallel=False,
+                )
+                logger.info("[visualize-3d] Done: %s", out_dir)
+            except Exception as exc:
+                logger.error(
+                    "[visualize-3d] Failed for '%s': %s — continuing.",
+                    csv_path.name, exc,
+                )
 
         return True
 

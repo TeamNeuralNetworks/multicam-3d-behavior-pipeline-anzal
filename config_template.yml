@@ -18,6 +18,11 @@ host_routing:
 # Discovered datasets will be dynamically injected here
 datasets: []
 
+# Annotation Settings
+annotation:
+  num_frames: 250          # number of frames to extract per camera for labeling
+  scorer: unknown_scorer   # set to your lab member name before running dlc-setup
+
 # Conversion Settings
 conversion:
   archive_crf: 15

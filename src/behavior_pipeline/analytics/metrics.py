@@ -658,8 +658,143 @@ def generate_static_gradient_plot(
     ax.legend()
     ax.view_init(elev=15, azim=90)
     ax.invert_xaxis()
-
     out_file = out_dir / "3d_trajectory_static.png"
     plt.savefig(out_file, dpi=300)
     plt.close()
     print(f"Static plot saved to {out_file}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Frame-loss diagnostic scatter plot  (ingest phase — auto-crop summary)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def plot_crop_statistics(
+    crop_data: List[Dict],
+    output_dir: Path,
+) -> Optional[Path]:
+    """Generate a jittered scatter plot showing per-trial frame-loss by camera.
+
+    Called automatically at the end of the ``ingest`` orchestrator step when
+    at least one camera required auto-cropping for frame-count synchronisation.
+    Saves ``frame_loss_scatter.png`` to *output_dir*.
+
+    Plot structure
+    --------------
+    * **X-axis** — Camera semantic name (e.g. FaceCam, SideCam).  One column
+      per unique camera in *crop_data*.
+    * **Y-axis** — Number of frames dropped (tail-cropped) from that camera
+      in that trial to achieve time-synchronisation across all views.
+    * **Each dot** — One trial × camera pair that required cropping.  A
+      pseudo-random horizontal jitter (seed-fixed, ±0.18) is applied so
+      overlapping points from different trials remain separately visible.
+    * **Median line** — A thick horizontal bar across each column marks the
+      median lost-frame count for that camera.
+    * **Colour coding** — Each camera receives a distinct colour from the
+      module-standard ``_CAM_COLORS`` palette (falls back to ``tab10`` for
+      cameras not in the palette).
+
+    Parameters
+    ----------
+    crop_data:
+        List of dicts, each with keys:
+        ``{"trial_name": str, "camera_name": str, "lost_frames": int}``.
+        Produced by :func:`~pipeline.batch_convert.run_batch_ingestion`.
+    output_dir:
+        Directory where the PNG is saved.  Created if it does not exist.
+
+    Returns
+    -------
+    Path | None
+        Absolute path to the saved PNG, or ``None`` if *crop_data* is empty.
+    """
+    if not crop_data:
+        return None
+
+    output_dir = Path(output_dir).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # ── Organise data by camera ───────────────────────────────────────────────
+    df = pd.DataFrame(crop_data)
+    cameras: List[str] = sorted(df["camera_name"].unique().tolist())
+    n_cams = len(cameras)
+
+    rng = np.random.default_rng(42)
+
+    # Extend the standard palette for cameras not in _CAM_COLORS
+    _FALLBACK = plt.get_cmap("tab10")
+    cam_colors: Dict[str, str] = {}
+    fallback_idx = 0
+    for cam in cameras:
+        if cam in CompressionEvaluator._CAM_COLORS:
+            cam_colors[cam] = CompressionEvaluator._CAM_COLORS[cam]
+        else:
+            cam_colors[cam] = _FALLBACK(fallback_idx % 10)
+            fallback_idx += 1
+
+    # ── Figure layout ─────────────────────────────────────────────────────────
+    fig_width  = max(6.0, n_cams * 1.8)
+    fig, ax    = plt.subplots(figsize=(fig_width, 5))
+
+    JITTER_AMP = 0.18   # ±pixels in categorical x-space
+
+    for xi, cam in enumerate(cameras):
+        cam_df  = df[df["camera_name"] == cam]
+        vals    = cam_df["lost_frames"].values.astype(float)
+        color   = cam_colors[cam]
+
+        if len(vals) == 0:
+            continue
+
+        # Horizontal jitter so overlapping trial-points are visible
+        jitter = rng.uniform(-JITTER_AMP, JITTER_AMP, size=len(vals))
+        x_pos  = xi + jitter
+
+        ax.scatter(
+            x_pos, vals,
+            color=color, alpha=0.75, s=55,
+            edgecolors="white", linewidths=0.6,
+            zorder=3, label=cam,
+        )
+
+        # Median reference line
+        median_val = float(np.median(vals))
+        ax.hlines(
+            median_val,
+            xi - 0.35, xi + 0.35,
+            colors=color, linewidths=2.5, linestyles="solid",
+            zorder=4, alpha=0.90,
+        )
+
+    # ── Axis formatting ───────────────────────────────────────────────────────
+    ax.set_xticks(range(n_cams))
+    ax.set_xticklabels(cameras, fontsize=10)
+    ax.set_xlim(-0.6, n_cams - 0.4)
+    ax.set_ylabel("Frames dropped (tail-cropped for sync)", fontsize=11)
+    ax.set_xlabel("Camera", fontsize=11)
+    ax.set_title(
+        "Frame-Loss Diagnostic — Auto-Crop Summary\n"
+        "(each dot = one trial; thick bar = median; source AVIs are untouched)",
+        fontsize=11, fontweight="bold", pad=10,
+    )
+    ax.yaxis.set_major_locator(plt.MaxNLocator(integer=True))
+    ax.grid(axis="y", linestyle="--", alpha=0.4, linewidth=0.8)
+    ax.set_axisbelow(True)
+
+    # Annotate total cropped-trial count
+    n_trials = len(df["trial_name"].unique())
+    ax.text(
+        0.98, 0.97,
+        f"{len(df)} camera-trial(s) cropped across {n_trials} trial(s)",
+        transform=ax.transAxes,
+        ha="right", va="top",
+        fontsize=8, color="gray",
+        style="italic",
+    )
+
+    plt.tight_layout()
+    out_png = output_dir / "frame_loss_scatter.png"
+    fig.savefig(str(out_png), dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+    print(f"[plot_crop_statistics] Saved: {out_png}  ({len(df)} records)")
+    return out_png
