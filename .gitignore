@@ -1,103 +1,53 @@
-# ─────────────────────────────────────────────────────────────────────────────
-# .gitignore  –  Behavior Pipeline Multicam
-# ─────────────────────────────────────────────────────────────────────────────
-# Rule: ONLY source code and config live in git.
-# Everything else (data, DLC projects, LP projects, derived outputs) is excluded.
-# ─────────────────────────────────────────────────────────────────────────────
-
-# ── DLC / LP / analysis projects (live inside repo root but never tracked) ───
-# projects/**  ignores all contents; the .gitkeep exception keeps the empty dir
-projects/**
-!projects/.gitkeep
-
-# ── Raw & converted video data ───────────────────────────────────────────────
-conversion comparison/
-Calibration/
-Test_Raw_Data_4Exp/
-behaviour_pc_datra/
-cfr_15_GOP_30/
-cfr_17_GOP_30/
-cfr_15_4exp_converted/
-test_raw_converted/
-
-# ── Video / audio / binary data files anywhere in the tree ───────────────────
-*.avi
+# ---------------------------------------------------
+# 1. Media & Raw Data Dropzones
+# ---------------------------------------------------
 *.mp4
-*.mkv
-*.mov
-*.h264
-*.mp3
-*.wav
+*.avi
+*.jpg
+*.png
+/Calibration/
+/calibration/
+/*_converted/
+/cfr_*/
 
-# ── MATLAB / numpy / HDF5 / model weights ────────────────────────────────────
-*.mat
+# ---------------------------------------------------
+# 2. Deep Learning Projects (DLC & Lightning Pose)
+# ---------------------------------------------------
+/projects/
 *.h5
-*.hdf5
-*.pt
-*.pth
-*.pb
-*.onnx
-*.pkl
 *.pickle
-*.npy
-*.npz
+*.mat
 
-# ── DLC project artefacts (if a project folder ever drifts above projects/) ──
-**/dlc-models/
-**/evaluation-results/
-**/labeled-data/
-**/training-datasets/
-**/videos/
-**/*DLC_resnet*
-**/*DeepCut*
+# ---------------------------------------------------
+# 3. Model Weights & TensorBoard Logs
+# ---------------------------------------------------
+*.ckpt
+*.pth
+tb_logs/
+events.out.tfevents.*
 
-# ── Lightning Pose artefacts ──────────────────────────────────────────────────
-**/tb_logs/
-**/hydra_outputs/
-**/outputs/
-**/predictions/
-**/video_preds/
+# ---------------------------------------------------
+# 4. Pipeline Outputs & Kinematics
+# ---------------------------------------------------
+/outputs/
+/pose-2d/
+/pose-3d/
+/AniposeProject/
+CollectedData_*.csv
+predictions*.csv
 
-# ── Python build / cache ──────────────────────────────────────────────────────
-__pycache__/
-*.py[cod]
-*$py.class
-*.egg-info/
-dist/
-build/
-.eggs/
-*.egg
-
-# ── Jupyter / IPython ─────────────────────────────────────────────────────────
-.ipynb_checkpoints/
-*.ipynb
-
-# ── Editors / OS ──────────────────────────────────────────────────────────────
-.DS_Store
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
-Thumbs.db
-
-# ── Conda / virtual envs (if created inside repo) ────────────────────────────
-env/
-venv/
-.env/
-*.env
-
-# ── Logs / temp ───────────────────────────────────────────────────────────────
+# ---------------------------------------------------
+# 5. Local State & System Logs
+# ---------------------------------------------------
 *.log
-*.tmp
-*.temp
-
-# ── Dynamic Pipeline State ────────────────────────────────────────────────────
 pipeline_state.json
-pipeline_run.log
-pose-3d/
+train_status.json
+env_registry.json
 
-# ── Tests Exceptions ──────────────────────────────────────────────────────────
-!tests/**/*.mp4
-!tests/**/*.avi
-!tests/**/*.h5
+# ---------------------------------------------------
+# 6. Python & Environment Caches
+# ---------------------------------------------------
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.DS_Store
