@@ -41,9 +41,9 @@ ffprobe -version
 ## Quick Start
 
 ```bash
-python run_pipeline.py batch-ingest \
-    --src-root      /data/RawRecordings \
-    --analysis-root /data/cfr_15_converted
+behavior-pipeline ingest \
+    --dropzone      /data/RawRecordings \
+    --output        /data/cfr_15_converted
 ```
 
 The pipeline walks **three levels deep** (`Date → Experiment → Trial`) and
@@ -202,9 +202,9 @@ where it stopped. No duplicate CSV rows will be written for resumed files.
 After a batch completes, generate a two-panel scatter plot from the ledger:
 
 ```bash
-python run_pipeline.py visualize \
-    --mode           qc-plot \
-    --analysis-root  /data/Processed
+behavior-pipeline evaluate \
+    --metric         compression \
+    --outdir         /data/Processed
 ```
 
 This reads `conversion_ledger.csv` from `--analysis-root` and writes
@@ -241,9 +241,9 @@ conversion:
 
 All values can be overridden at runtime:
 ```bash
-python run_pipeline.py batch-ingest \
-    --src-root      /data/RawRecordings \
-    --analysis-root /data/cfr_15_converted \
+behavior-pipeline ingest \
+    --dropzone      /data/RawRecordings \
+    --output        /data/cfr_15_converted \
     --crf 12 --preset medium --workers 6
 ```
 
@@ -253,10 +253,9 @@ python run_pipeline.py batch-ingest \
 
 ```
 Behavior_Pipeline_Multicam/
-├── run_pipeline.py              ← CLI entry point (`batch-ingest` subcommand)
-└── pipeline/
-    ├── batch_convert.py         ← conversion engine (this module)
-    └── postprocess.py           ← QC plot (`plot_conversion_analysis`)
+├── src/behavior_pipeline/cli.py         ← CLI entry point (`ingest` subcommand)
+└── src/behavior_pipeline/pipeline/
+    └── batch_convert.py                 ← conversion engine
 ```
 
 

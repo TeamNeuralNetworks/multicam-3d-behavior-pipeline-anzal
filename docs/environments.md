@@ -114,20 +114,8 @@ conda deactivate
 
 ---
 
-## Using `run_pipeline.py`'s `run_in_env` Helper
+## Automatic Environment Routing
 
-The `run_pipeline.py` orchestrator exposes a Python function that wraps
-`conda run` for programmatic use:
+The new `behavior-pipeline` CLI handles environment routing automatically. Once you have run `python setup_envs.py` to map your environments, you no longer need to manually manage environment variables for the main pipeline steps.
 
-```python
-from run_pipeline import run_in_env
-
-# Run a DLC analysis from within a parent script:
-run_in_env("dlc", "python analyze_videos.py --config config.yaml")
-
-# Run an EKS smoothing job:
-run_in_env("eks", "python multicam_example.py --config eks_config.yaml")
-```
-
-This does **not** replace manual activation for interactive sessions —
-it is intended for scripted batch runs only.
+The CLI will dynamically activate the correct Conda environment behind the scenes (e.g., using `lp` during training and `anipose` during 3D triangulation).

@@ -1,8 +1,10 @@
 # Multi-Camera 3D Animal Behavior Tracking Protocol
 
-Welcome to the **Behavior Pipeline Multicam** — a fully CLI-driven pipeline that takes raw `.avi` MJPEG recordings from a 4-camera rig all the way to 3D kinematics.
+This repository provides the Behavior Pipeline Multicam: a comprehensive command-line interface (CLI) pipeline designed for 3-D animal behavior tracking. It processes raw `.avi` MJPEG recordings from a multi-camera array through an automated pose-estimation and triangulation workflow.
 
-Everything you need to complete a full experiment run is a `behavior-pipeline` command. **Copy-paste the commands below in order.**
+> **Beginner Walkthrough:** The following sections provide a step-by-step execution guide. Each step includes a brief technical rationale explaining the underlying mechanics. For a deeper dive into the scientific methodology (such as Conda environment isolation or video compression analysis), refer to the detailed guides in the `docs/` folder linked in the Reference section.
+
+Execute the following sequence of `behavior-pipeline` commands to complete a full experimental analysis.
 
 For deep technical detail on the mechanics, hardware routing, and data formats, see the [`docs/`](docs/) folder.
 
@@ -32,7 +34,7 @@ pip install -e .[dev]
 python setup_envs.py
 ```
 
-> ⚠️ Do **not** run `dlc-setup` or `dlc-label` on HPC nodes. These commands require X11 and will crash on headless login nodes.
+> Note: Do **not** execute `dlc-setup` or `dlc-label` on HPC nodes. These processes require an active X11 display server and will crash on headless login nodes.
 > See [`docs/01_infrastructure_and_hardware.md`](docs/01_infrastructure_and_hardware.md) for X11 constraints and Slurm job templates.
 
 ---
@@ -42,7 +44,8 @@ python setup_envs.py
 *This phase requires a local workstation with an active display. Do not run on HPC.*
 
 ### Step 1 · Ingest Raw Data
-Converts your raw `.avi` MJPEG files to H.264 `.mp4` while verifying temporal synchronization across cameras.
+
+**Under the Hood:** This step validates frame-by-frame temporal synchronization across all connected cameras. It converts raw MJPEG `.avi` files into H.264 `.mp4` format using an all-keyframe encoding scheme (GOP 1). This is scientifically critical to prevent B-frame temporal smearing, ensuring causal independence for precise kinematic analysis.
 
 ```bash
 behavior-pipeline ingest \
@@ -51,26 +54,29 @@ behavior-pipeline ingest \
 ```
 
 Default encoding: **CRF 15, GOP 1** (all-keyframe, near-lossless, ~50% smaller than MJPEG).
-See [`docs/02_data_conversions_and_mapping.md`](docs/02_data_conversions_and_mapping.md) for FFmpeg flag details.
+See [`docs/02_data_conversions_and_mapping.md`](docs/02_data_conversions_and_mapping.md) for detailed algorithm mechanics.
 
 ### Step 2 · Create DLC Project for Reference Camera
-Set up the DeepLabCut configuration for your reference camera (e.g. `SideCam`):
+
+**Under the Hood:** DeepLabCut (DLC) requires an initialized project structure. This command generates the required `config.yaml` file and folder hierarchy for your chosen reference camera.
 
 ```bash
 behavior-pipeline dlc-setup --project SideCam_DLC
 ```
 
 ### Step 3 · Label Frames via GUI
-Extract frames and open the DLC labeling GUI. Label your ground-truth keypoints here:
+
+**Under the Hood:** Frame extraction uses a K-means clustering algorithm over the temporal axis to isolate diverse behavioral postures. Accurate ground-truth keypoint annotation here dictates the ultimate quality of the neural network. 
 
 ```bash
 behavior-pipeline dlc-label --project SideCam_DLC
 ```
 
-> Label at minimum ~200 frames per camera view. The GUI will open automatically.
+> Note: Annotate a minimum of 200 frames per camera view. The graphical interface will launch automatically.
 
 ### Step 4 · Replicate to Multi-Camera Views
-Once the reference camera is labeled, auto-replicate the project to all secondary cameras. This extracts *exactly the same frame numbers* from every synchronized camera:
+
+**Under the Hood:** To ensure multi-view consistency for 3D triangulation, the training frames must be temporally identical across all cameras. This script queries the reference camera's labeled frames and extracts the exact corresponding synchronized timestamps from all secondary cameras.
 
 ```bash
 python -m behavior_pipeline.pipeline.dlc_builder \
@@ -78,13 +84,13 @@ python -m behavior_pipeline.pipeline.dlc_builder \
   --ref-camera SideCam
 ```
 
-See [`docs/02_data_conversions_and_mapping.md`](docs/02_data_conversions_and_mapping.md) for the frame-synchronization algorithm.
+See [`docs/02_data_conversions_and_mapping.md`](docs/02_data_conversions_and_mapping.md) for the mathematical frame-synchronization algorithm.
 
 ---
 
 ## Phase 2 — The Handoff *(Local or HPC)*
 
-Convert completed DLC projects into Lightning Pose (LP) format:
+**Under the Hood:** This stage bridges the annotation interface with the training framework. The pipeline parses the DeepLabCut HDF5 annotations and reformats them into standard CSV-based Lightning Pose datasets. It also scaffolds both single-view and multi-view configuration YAMLs, injecting necessary PCA and temporal loss parameters.
 
 ```bash
 python -m behavior_pipeline.pipeline.lp_builder \
@@ -92,14 +98,14 @@ python -m behavior_pipeline.pipeline.lp_builder \
   --output     lp_project/
 ```
 
-> **🔀 Decision Point:** You must now decide where to run Phase 3.
+> **Deployment Node Decision Point:**
 >
-> | Option | When to use |
+> | Compute Environment | Application Scenario |
 > |---|---|
-> | **Stay local** | You have a dedicated GPU with ≥ 8 GB VRAM and can leave it running overnight |
-> | **Move to HPC** | Preferred for speed. Transfer your data with `rsync -avz structured/ lp_project/ user@hpc:/path/` |
+> | **Local Execution** | A dedicated local workstation with ≥ 8 GB VRAM is available. |
+> | **HPC Cluster** | Compute-heavy training is preferred. Transfer data utilizing: `rsync -avz structured/ lp_project/ user@hpc:/path/` |
 >
-> The pipeline uses `pipeline_state.json` with file-locking to ensure state is safely resumable after transfer.
+> The pipeline architecture utilizes `pipeline_state.json` with atomic inter-process file locking to guarantee a safe, resumable execution state across cluster nodes.
 
 ---
 
@@ -108,25 +114,27 @@ python -m behavior_pipeline.pipeline.lp_builder \
 *This phase runs without a display. Safe for Slurm/SGE job submission.*
 
 ### Step 1 · Train Lightning Pose
-Start (or resume) the neural network training:
+
+**Under the Hood:** The command initiates the PyTorch Lightning trainer utilizing the parameters generated in Phase 2. The network iteratively optimizes for pose estimation, outputting checkpoint files during training convergence.
 
 ```bash
 behavior-pipeline train --project lp_project
 ```
 
-To force a clean restart (clears checkpoints):
+To enforce a deterministic restart (purging prior checkpoints):
 ```bash
 behavior-pipeline train --project lp_project --force
 ```
 
 ### Step 2 · Run Inference
-Once training is complete, run predictions on unlabeled videos:
+
+**Under the Hood:** Post-training, the network executes a forward pass over the full unlabeled `.mp4` recordings, producing raw 2D pixel coordinates and confidence scores for each tracked keypoint across every frame.
 
 ```bash
 litpose predict lp_project --videos /path/to/structured_data/videos
 ```
 
-Predictions are written to `lp_project/outputs/video_preds/{cam}.csv`.
+Predictions are serialized to `lp_project/outputs/video_preds/{cam}.csv`.
 
 ### Step 3 · Render Overlay Videos *(optional sanity check)*
 Preview your predictions before 3D reconstruction:
@@ -154,8 +162,10 @@ All output videos use **CRF 15, GOP 1** by default. Override with `--crf` and `-
 Transform 2D predictions into 3D world coordinates.
 
 ### Step 1 · Anipose Calibration
-Calibrate the multi-camera array using your checkerboard or ChArUco videos.
-Run from inside your Anipose project directory:
+
+**Under the Hood:** Anipose uses OpenCV sub-pixel detection on calibration videos (checkerboard/ChArUco) to perform a bundle adjustment. This resolves the intrinsic parameters (lens distortion) and extrinsic parameters (translation/rotation matrices relative to the origin) for all cameras, creating a unified 3D coordinate space.
+
+Execute this from within your Anipose project directory:
 
 ```bash
 cd AniposeProject/
@@ -163,18 +173,20 @@ anipose calibrate
 ```
 
 Outputs:
-- `calibration/calibration.toml` — intrinsic + extrinsic camera matrices
-- Per-camera reprojection error logs
+- `calibration/calibration.toml` — Resolves intrinsic and extrinsic camera matrices.
+- Per-camera reprojection error logs.
 
-See [`docs/03_anipose_and_3d_rendering.md`](docs/03_anipose_and_3d_rendering.md) for calibration quality thresholds.
+See [`docs/03_anipose_and_3d_rendering.md`](docs/03_anipose_and_3d_rendering.md) for calibration quality thresholds and lens distortion physics.
 
 ### Step 2 · Triangulate 3D Coordinates
+
+**Under the Hood:** The 2D tracking predictions generated by Lightning Pose are passed through the calibration matrices via DLT (Direct Linear Transform). This triangulates intersecting rays from multiple cameras into precise 3D (x, y, z) spatial coordinates.
 
 ```bash
 anipose triangulate
 ```
 
-Output: `pose-3d/trial_.csv` — one row per frame, columns `{bp}_x`, `{bp}_y`, `{bp}_z`.
+Output: `pose-3d/trial_.csv` — One vector per frame, encoding `{bp}_x`, `{bp}_y`, `{bp}_z`.
 
 ### Step 3 · Evaluate Tracking Quality
 
@@ -253,7 +265,7 @@ projects/
 
 > These are not theoretical edge cases. Each failure mode below has been observed in practice during rigorous experimental setups. Review them **before** collecting data.
 
-### ⚠ The "Sleeping Subject" Training Trap
+### The "Sleeping Subject" Training Trap
 
 Uniform temporal frame sampling (e.g. "every 100th frame") will systematically over-sample inactive periods if the animal spends the majority of a session resting. A network trained on predominantly static postures will learn to predict a narrow distribution of low-variance body configurations. It will **fail catastrophically during rapid, ballistic movements** — the precise behavioral events (e.g. a lever press, a reach, a startle response) that are time-locked to electrophysiology or optogenetics stimulation.
 
@@ -263,7 +275,7 @@ Uniform temporal frame sampling (e.g. "every 100th frame") will systematically o
 
 ---
 
-### ⚠ Physical Calibration Spatial Coverage — Arena Boundary Distortion
+### Physical Calibration Spatial Coverage — Arena Boundary Distortion
 
 Anipose's triangulation algorithm applies the calibration matrix fit to the spatial distribution of ChArUco/checkerboard detections. If the calibration video only covers the **center** of the enclosure, the algorithm has no constraints from the boundary regions and will extrapolate the distortion model beyond its valid domain.
 
@@ -280,3 +292,6 @@ Anipose's triangulation algorithm applies the calibration matrix fit to the spat
 | [`docs/01_infrastructure_and_hardware.md`](docs/01_infrastructure_and_hardware.md) | Local/HPC split, X11 constraints, GPU VRAM allocation, CPU scaling |
 | [`docs/02_data_conversions_and_mapping.md`](docs/02_data_conversions_and_mapping.md) | FFmpeg flags, DLC→LP mapping, frame sync algorithm |
 | [`docs/03_anipose_and_3d_rendering.md`](docs/03_anipose_and_3d_rendering.md) | Calibration steps, output directories, plotting methodology |
+| [`docs/batch_conversion_guide.md`](docs/batch_conversion_guide.md) | Deep dive into the `ingest` parallel batch conversion |
+| [`docs/video_conversion_guide.md`](docs/video_conversion_guide.md) | Workflows for comparing tracking quality across video compressions |
+| [`docs/environments.md`](docs/environments.md) | Details on Python/CUDA Conda environment isolations |

@@ -20,10 +20,10 @@ Always perform frame extraction and labeling on **raw AVI files**. All three con
 # Raw files are in Test_Raw_Data_4Exp/
 # DLC labeling always uses raw frames:
 conda activate DEEPLABCUT
-python run_pipeline.py phase local  # Stops at dlc-label (interactive)
-python run_pipeline.py step dlc-label
+behavior-pipeline dlc-setup --project SideCam_DLC
+behavior-pipeline dlc-label --project SideCam_DLC
 # ... label frames in DLC GUI, close window ...
-python run_pipeline.py phase local  # Continues to build-lp
+python -m behavior_pipeline.pipeline.dlc_builder --config config.yml --ref-camera SideCam
 ```
 
 ### Step 2: Switch Video Set and Train
@@ -39,7 +39,7 @@ paths:
 Then run the local phase again (it will skip labeling and use existing labels):
 
 ```bash
-python run_pipeline.py phase local
+behavior-pipeline train --project LP_SideCam
 ```
 
 Switch to `cfr_17_GOP_30` and repeat to train a second model.
@@ -49,12 +49,10 @@ Switch to `cfr_17_GOP_30` and repeat to train a second model.
 After training on both sets, compare the resulting EKS trajectories:
 
 ```bash
-python run_pipeline.py compare-trajectories \
-  --csvs \
-    projects/LP_SideCam/outputs/video_preds/SideCam_eks.csv \
-    projects_cfr17/LP_SideCam/outputs/video_preds/SideCam_eks.csv \
-  --labels cfr15_GOP30 cfr17_GOP30 \
-  --output comparisons/
+behavior-pipeline evaluate \
+  --metric compression \
+  --config config.yml \
+  --outdir comparisons/
 ```
 
 ## Creating New Video Sets
@@ -113,7 +111,7 @@ paths:
    ```
 4. **Run training**:
    ```bash
-   python run_pipeline.py phase hpc
+   behavior-pipeline train --project LP_SideCam
    ```
 
 ### Multi-OS Sync

@@ -1,11 +1,8 @@
 # Behavior Pipeline Multicam — Session Handout (v4)
 
-**Multicam 3-D animal-behavior tracking pipeline.**  
-A modular, OS-agnostic, discovery-driven Python package CLI toolset that takes raw multi-camera AVI recordings through every stage of a 3-D pose-estimation workflow.
+This repository provides the Behavior Pipeline Multicam: a modular, cross-platform Python package and command-line interface (CLI) toolset for 3-D animal behavior tracking. The pipeline processes raw multi-camera AVI recordings through a complete 3-D pose-estimation workflow.
 
-All pipeline stages are now driven by dynamic configuration generation and run via the new unified CLI: **`behavior-pipeline`**.
-
-No hardcoded paths anywhere.
+All pipeline stages are driven by dynamic configuration generation and execute via the unified CLI: **`behavior-pipeline`**. The architecture ensures robust path abstraction without hardcoded dependencies.
 
 ---
 
@@ -29,10 +26,10 @@ The pipeline has been heavily refactored from loose scripts into an installable 
 
 | Key | CRF | GOP | Description | Converted |
 |---|---|---|---|---|
-| `cfr_15_GOP_30` | 15 | 30 | Primary training set | ✅ 16 MP4s (4 cams × 4 trials) |
-| `cfr_17_GOP_30` | 17 | 30 | Alt training set (smaller files) | ✅ 16 MP4s |
-| `cfr_15_4exp` | 15 | 1 | All-keyframe archive | ✅ 16 MP4s |
-| `test_raw` | 0 | 1 | Lossless ingest reference | ✅ 16 MP4s |
+| `cfr_15_GOP_30` | 15 | 30 | Primary training set | Complete: 16 MP4s (4 cams × 4 trials) |
+| `cfr_17_GOP_30` | 17 | 30 | Alt training set (smaller files) | Complete: 16 MP4s |
+| `cfr_15_4exp` | 15 | 1 | All-keyframe archive | Complete: 16 MP4s |
+| `test_raw` | 0 | 1 | Lossless ingest reference | Complete: 16 MP4s |
 
 All 80 videos verified: **1440×1080 @ 230 fps CFR, no VFR**.
 
@@ -44,25 +41,21 @@ Use the `behavior-pipeline` command to progress through the pipeline:
 
 | Step | CLI Command | Status |
 |---|---|---|
-| ingest | `behavior-pipeline ingest --dropzone <in> --output <out>` | ✅ Done |
-| preflight | (Auto-handled during ingest) | ✅ Done |
-| train | `behavior-pipeline train --project LP_SideCam` | ✅ Done |
+| ingest | `behavior-pipeline ingest --dropzone <in> --output <out>` | Complete |
+| preflight | (Auto-handled during ingest) | Complete |
+| train | `behavior-pipeline train --project LP_SideCam` | Complete |
 
 *(The CLI now interactively prompts you to resume checkpoints or restart from scratch if training is interrupted).*
 
 ---
 
-## Scripts Directory Audit
+## Archive Directory (`archive/`)
 
-The `scripts/` directory contains evaluation tools and plotting utilities for post-3D analysis.
+Legacy standalone evaluation and rendering scripts from prior pipeline versions have been moved to the `archive/` directory for reference. The modern pipeline logic has been cleanly encapsulated in `src/behavior_pipeline/` and is accessible directly via the `behavior-pipeline` CLI.
 
-### Core Evaluation & Plotting
-| Script | Purpose | Status |
-|---|---|---|
-| `evaluate_compression_error.py` | Computes Euclidean pixel error between compression sets and a baseline. | Active |
-| `overlay_quality_markers.py` | Overlays visual markers representing pose quality/confidence on videos. | Active |
-| `plot_3d_trajectory.py` / `_parallel.py` | 3D trajectory plotting utilities for Anipose outputs. | Active |
-| `plot_static_gradient.py` | Generates static diagnostic gradient plots. | Active |
+If you need to inspect legacy code, you can find it under:
+- `archive/legacy_analytics/` (e.g., `evaluate_compression_error.py`)
+- `archive/legacy_render/` (e.g., `overlay_quality_markers.py`)
 
 ---
 
