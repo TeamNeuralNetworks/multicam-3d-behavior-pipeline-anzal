@@ -401,26 +401,41 @@ def main():
             preset=args.preset,
         )
         
-        config_path = Path("config.yml")
-        if config_path.exists():
-            content = config_path.read_text()
-            new_content = re.sub(
-                r'^(data_root\s*:\s*).*$',
-                rf'\1"{str(run_output.resolve())}"',
-                content,
-                flags=re.MULTILINE
-            )
-            config_path.write_text(new_content)
-            logger.info("Automatically updated config.yml data_root to -> %s", run_output.resolve())
+        config_path = args.output / "config.yml"
+        if not config_path.exists():
+            import shutil
+            shutil.copy2(REPO_ROOT / "config_template.yml", config_path)
+            logger.info("Bootstrapped new config.yml to -> %s", config_path)
+            
+        import yaml
+        with open(config_path, "r") as f:
+            cfg_data = yaml.safe_load(f) or {}
+            
+        if "paths" not in cfg_data:
+            cfg_data["paths"] = {}
+            
+        if "analysis_roots" not in cfg_data["paths"]:
+            cfg_data["paths"]["analysis_roots"] = {}
+            
+        run_name = run_output.name
+        cfg_data["paths"]["analysis_roots"][run_name] = str(run_output.resolve())
+        cfg_data["paths"]["active_analysis_root"] = run_name
+        
+        with open(config_path, "w") as f:
+            yaml.dump(cfg_data, f, default_flow_style=False, sort_keys=False)
+            
+        logger.info("Automatically updated config.yml active_analysis_root to -> %s", run_name)
 
     elif args.command == "phase":
         cfg = _orch.load_config(args.config)
         
-        # Apply CLI overrides if provided
         if getattr(args, "data_root", None):
-            cfg["data_root"] = str(Path(args.data_root).resolve())
+            if "paths" not in cfg: cfg["paths"] = {}
+            cfg["paths"]["analysis_root"] = str(Path(args.data_root).resolve())
+            cfg["paths"].pop("active_analysis_root", None)
         if getattr(args, "projects_root", None):
-            cfg["projects_root"] = str(Path(args.projects_root).resolve())
+            if "paths" not in cfg: cfg["paths"] = {}
+            cfg["paths"]["projects_root"] = str(Path(args.projects_root).resolve())
             
         paths = _orch.resolve_paths(cfg)
         state = _orch.load_state(REPO_ROOT)
@@ -431,9 +446,12 @@ def main():
         
         # Apply CLI overrides if provided
         if getattr(args, "data_root", None):
-            cfg["data_root"] = str(Path(args.data_root).resolve())
+            if "paths" not in cfg: cfg["paths"] = {}
+            cfg["paths"]["analysis_root"] = str(Path(args.data_root).resolve())
+            cfg["paths"].pop("active_analysis_root", None)
         if getattr(args, "projects_root", None):
-            cfg["projects_root"] = str(Path(args.projects_root).resolve())
+            if "paths" not in cfg: cfg["paths"] = {}
+            cfg["paths"]["projects_root"] = str(Path(args.projects_root).resolve())
             
         if args.step_name == "extract-outliers":
             cfg["outlier_threshold"] = getattr(args, "threshold", 0.6)
