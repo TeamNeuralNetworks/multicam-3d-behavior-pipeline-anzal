@@ -248,9 +248,9 @@ The `dlc-setup` CLI command reads this list and:
 
 If your experimental protocol changes (e.g. you add a nose keypoint):
 
-1. Edit `bodyparts` in `config_template.yml`.
-2. Delete all existing DLC projects for all cameras.
-3. Re-run `behavior-pipeline dlc-setup --project {cam}_DLC` for every camera.
+1. Edit `bodyparts` in `config.yml`.
+2. Delete all existing DLC projects for all cameras in `model_weights/projects/`.
+3. Re-run `behavior-pipeline step dlc-setup` (it will autonomously recreate all camera projects).
 4. Re-label all frames from scratch.
 
 There is no migration path that preserves existing labels across a bodypart rename. Attempting one will produce the silent mapping failure described above.

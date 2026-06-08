@@ -2,51 +2,70 @@
 
 ## Overview
 
-The pipeline now supports three pre-converted video sets for comparing tracking quality across different encoding parameters:
+The pipeline supports generating and analyzing multiple pre-converted video sets to compare tracking quality across different FFmpeg encoding parameters (e.g., comparing a near-lossless archive against a highly-compressed training set).
 
 | Set | CRF | GOP | File Size | Quality | Use Case |
 |-----|-----|-----|-----------|---------|----------|
-| `cfr_15_4exp_converted` | 10 | 1 (all-keyframe) | ~320 MB/camera | Archive-quality | Reference / baseline |
-| `cfr_15_GOP_30` | 15 | 30 | ~300 MB/camera | High quality | Training set 1 |
-| `cfr_17_GOP_30` | 17 | 30 | ~150 MB/camera | Good quality | Training set 2 |
+| `run_cfr_10_gop_1` | 10 | 1 (all-keyframe) | ~320 MB/camera | Archive-quality | Reference / baseline |
+| `run_cfr_15_gop_30` | 15 | 30 | ~300 MB/camera | High quality | Training set 1 |
+| `run_cfr_17_gop_30` | 17 | 30 | ~150 MB/camera | Good quality | Training set 2 |
 
 ## Workflow
 
-### Step 1: Label Frames (Raw Video)
+### Step 1: Create Converted Sets (Ingest)
 
-Always perform frame extraction and labeling on **raw AVI files**. All three converted sets use the same label coordinates (pixel positions are identical across all conversions).
-
-```bash
-# Raw files are in Test_Raw_Data_4Exp/
-# DLC labeling always uses raw frames:
-conda activate DEEPLABCUT
-behavior-pipeline dlc-setup --project SideCam_DLC
-behavior-pipeline dlc-label --project SideCam_DLC
-# ... label frames in DLC GUI, close window ...
-python -m behavior_pipeline.pipeline.dlc_builder --config config.yml --ref-camera SideCam
-```
-
-### Step 2: Switch Video Set and Train
-
-Edit `config.yml` to change the active analysis root:
-
-```yaml
-paths:
-  active_analysis_root: "cfr_15_GOP_30"  # Switch between sets here
-  # analysis_roots and other settings remain the same
-```
-
-Then run the local phase again (it will skip labeling and use existing labels):
+You can generate multiple video conversions directly from your raw data dropzone. The `ingest` command allows you to specify custom `--crf` and `--gop` values, and it will automatically append a timestamp to your output directory so they don't mix.
 
 ```bash
-behavior-pipeline train --project LP_SideCam
+# Generate the High-Quality Set (CRF 15, GOP 30)
+behavior-pipeline ingest \
+  --dropzone /media/lab/Raw_Data \
+  --output /home/user/data/cfr_15_gop_30 \
+  --crf 15 --gop 30
+
+# Generate the Compressed Set (CRF 17, GOP 30)
+behavior-pipeline ingest \
+  --dropzone /media/lab/Raw_Data \
+  --output /home/user/data/cfr_17_gop_30 \
+  --crf 17 --gop 30
 ```
 
-Switch to `cfr_17_GOP_30` and repeat to train a second model.
+*(Note: Every time you run `ingest`, it automatically updates your `config.yml`'s `data_root` to point to the newest folder).*
 
-### Step 3: Compare Trajectories
+### Step 2: Extract and Label Frames
 
-After training on both sets, compare the resulting EKS trajectories:
+Always perform your initial DeepLabCut frame extraction and labeling on your highest-quality or baseline conversion (the one currently set in your `config.yml` after ingest).
+
+```bash
+# Setup DLC projects and label frames
+behavior-pipeline step dlc-setup
+behavior-pipeline step dlc-label
+behavior-pipeline step build-secondary
+```
+
+### Step 3: Switch Video Sets and Train (Zero Config Edits)
+
+You can now train independent Lightning Pose models on your different video compressions without ever editing your `config.yml`. You simply use the `--data-root` CLI override!
+
+```bash
+# 1. Build LP configs and train on the CRF 15 set
+behavior-pipeline step build-lp --data-root /home/user/data/cfr_15_gop_30/run_YYYYMMDD
+behavior-pipeline step train --data-root /home/user/data/cfr_15_gop_30/run_YYYYMMDD
+
+# 2. Build LP configs and train on the CRF 17 set
+# (You may want to override --projects-root as well so it saves to a separate models folder)
+behavior-pipeline step build-lp \
+  --data-root /home/user/data/cfr_17_gop_30/run_YYYYMMDD \
+  --projects-root model_weights/projects_crf17
+  
+behavior-pipeline step train \
+  --data-root /home/user/data/cfr_17_gop_30/run_YYYYMMDD \
+  --projects-root model_weights/projects_crf17
+```
+
+### Step 4: Compare Trajectories
+
+After training on both sets, you can evaluate the spatial differences in their predictions:
 
 ```bash
 behavior-pipeline evaluate \
@@ -55,63 +74,23 @@ behavior-pipeline evaluate \
   --outdir comparisons/
 ```
 
-## Creating New Video Sets
-
-To create a new conversion with different parameters:
-
-### Using the batch conversion script
-
-```python
-from pathlib import Path
-from pipeline import batch_convert
-
-repo_root = Path.cwd()
-raw_root = repo_root / 'Test_Raw_Data_4Exp'
-output_root = repo_root / 'my_new_set'
-
-batch_convert.run_batch_ingestion(
-    raw_root, 
-    output_root, 
-    max_workers=3, 
-    crf=14,           # Adjust CRF (lower = better quality)
-    gop=30,           # Adjust GOP (lower = more keyframes)
-    preset="slow"     # Or "medium" for faster, larger files
-)
-```
-
-### Then update config.yml
-
-```yaml
-paths:
-  analysis_roots:
-    cfr_15_4exp:     "..."
-    cfr_15_GOP_30:   "..."
-    cfr_17_GOP_30:   "..."
-    my_new_set:      "/path/to/my_new_set"
-  active_analysis_root: "my_new_set"
-```
-
 ## Cross-Platform Deployment
 
 ### Windows → HPC (Linux)
 
-1. **On Windows**: run labeling and create projects/
+Because all paths are dynamically resolved, you can easily shift workloads to the HPC:
+
+1. **On Windows**: Run ingestion, `dlc-setup`, and labeling.
 2. **Copy to HPC**:
    ```bash
-   scp -r projects/ user@hpc:/work/user/projects/
+   scp -r model_weights/projects/ user@hpc:/work/user/model_weights/projects/
    scp config.yml user@hpc:/work/user/
    ```
-3. **On HPC**, edit config.yml paths:
-   ```yaml
-   paths:
-     raw_root:        "/scratch/user/raw_avi"
-     analysis_roots:
-       cfr_15_GOP_30: "/scratch/user/cfr_15_GOP_30"
-     projects_root:   "/work/user/projects"
-   ```
-4. **Run training**:
+3. **On HPC**: Use the CLI overrides to tell the pipeline where the data lives on the Linux scratch drive!
    ```bash
-   behavior-pipeline train --project LP_SideCam
+   behavior-pipeline step train \
+     --data-root /scratch/user/converted_videos/run_YYYYMMDD \
+     --projects-root /work/user/model_weights/projects
    ```
 
 ### Multi-OS Sync
@@ -120,70 +99,6 @@ All path handling is automatic:
 - **Windows** uses `C:/...` or `\\server\...` paths
 - **Linux** uses `/home/...` or `/scratch/...` paths
 - **macOS** uses `/Users/...` paths
-- **Python's pathlib** normalises separators and case sensitivity per OS
-- **No code changes required** — just update config.yml paths
+- **Python's pathlib** normalizes separators and case sensitivity per OS natively.
 
-## File Organization
-
-```
-repo_root/
-├── Test_Raw_Data_4Exp/              # Raw AVI recordings (labeling only)
-│   └── 2026-05-08/experiment_1/09-35-24/*.avi
-├── cfr_15_4exp_converted/           # Archive set (CRF 10, all-keyframe)
-│   └── 2026-05-08/experiment_1/09-35-24/*.mp4
-├── cfr_15_GOP_30/                   # Training set 1 (CRF 15, GOP 30)
-│   └── 2026-05-08/experiment_1/09-35-24/*.mp4
-├── cfr_17_GOP_30/                   # Training set 2 (CRF 17, GOP 30)
-│   └── 2026-05-08/experiment_1/09-35-24/*.mp4
-├── projects/                        # DLC and LP projects (shared)
-│   ├── SideCam_DLC-*/
-│   └── LP_SideCam/
-├── config.yml                       # Main config (edit paths and active_analysis_root)
-└── pipeline_state.json              # Step status (auto-generated)
-```
-
-## Troubleshooting
-
-### "analysis_root not found in analysis_roots"
-
-**Fix**: Ensure the key in `active_analysis_root` exactly matches a key in `analysis_roots`.
-
-```yaml
-# Correct:
-analysis_roots:
-  cfr_15_GOP_30: "..."
-active_analysis_root: "cfr_15_GOP_30"  # Exact match
-
-# Incorrect:
-active_analysis_root: "cfr15_gop30"     # Typo!
-```
-
-### Files on different mount points
-
-If raw AVIs are on `/mnt/storage` and conversions on `/scratch`, just update `config.yml` paths — the pipeline will handle it automatically:
-
-```yaml
-paths:
-  raw_root:        "/mnt/storage/raw"
-  analysis_roots:
-    my_set:        "/scratch/converted"
-```
-
-### Using symlinks or network shares
-
-Use absolute paths with forward slashes:
-
-```yaml
-# Network share on Windows:
-paths:
-  raw_root: "//server/data/raw"
-
-# NFS mount on Linux:
-paths:
-  raw_root: "/mnt/nfs_storage/raw"
-
-# Local symlink (works transparently):
-paths:
-  raw_root: "/path/to/symlink"  # Python resolves symlinks automatically
-```
-
+You never need to edit your code; just pass the paths via `--data-root` or update them in `config.yml`.

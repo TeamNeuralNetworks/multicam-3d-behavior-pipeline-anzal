@@ -235,6 +235,7 @@ Anipose's triangulation algorithm applies the calibration matrix fit to the spat
 
 | Resource | Description |
 |---|---|
+| [`docs/daily_lab_routine.md`](docs/daily_lab_routine.md) | Step-by-step daily workflow from raw ingestion to 3D triangulation |
 | [`docs/01_infrastructure_and_hardware.md`](docs/01_infrastructure_and_hardware.md) | Local/HPC split, X11 constraints, GPU VRAM allocation, CPU scaling |
 | [`docs/02_data_conversions_and_mapping.md`](docs/02_data_conversions_and_mapping.md) | FFmpeg flags, DLC→LP mapping, frame sync algorithm |
 | [`docs/03_anipose_and_3d_rendering.md`](docs/03_anipose_and_3d_rendering.md) | Calibration steps, output directories, plotting methodology |

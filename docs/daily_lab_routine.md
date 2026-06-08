@@ -1,0 +1,88 @@
+# Daily Lab Routine: Multicam Behavior Pipeline
+
+Welcome to your fully automated daily workflow! This guide outlines exactly how a researcher will process a brand new day of data from start to finish.
+
+## Phase 1: Data Ingestion (End of the Experiment Day)
+
+At the end of your recording session, you have a massive folder of raw `.avi` videos on an external hard drive (e.g., `/media/lab/Raw_Data_Monday/`). 
+
+You sit down at your workstation and run a single command:
+
+```bash
+behavior-pipeline ingest --dropzone /media/lab/Raw_Data_Monday --output /home/user/processed_data
+```
+
+**What the code does under the hood:**
+1. It scans your dropzone for any new `.avi` files.
+2. It generates a brand new folder called `/home/user/processed_data/run_YYYYMMDD_HHMMSS` (timestamped exactly when you hit enter).
+3. It spins up parallel FFmpeg workers to compress all `.avi` files to H.264 `.mp4` and drops them perfectly into the new timestamped folder.
+4. **The Magic:** It silently opens your `config.yml` file and automatically rewrites the `data_root` variable to point to `run_YYYYMMDD_HHMMSS`. You don't have to touch anything.
+
+---
+
+## Phase 2: Inference & Prediction (The Next Morning)
+
+Now that the data is compressed and your `config.yml` is automatically pointing to the new timestamped folder, you are ready to predict 2D keypoints using the models you trained months ago!
+
+```bash
+# Verify the cameras were synchronized properly
+behavior-pipeline step preflight
+
+# Predict 2D coordinates
+behavior-pipeline step predict
+```
+
+**What the code does under the hood:**
+1. **Prediction Fallback:** It iterates over all your cameras. When it looks for `MirrorSideCam.mp4` and sees you only have a combined `SideCam.mp4`, it doesn't crash! It automatically falls back and runs the prediction on the full combined sensor.
+2. It reads the model weights from your centralized `model_weights/projects` folder.
+3. It outputs the raw `.csv` coordinate predictions **directly into the video folder** alongside the `.mp4`s.
+
+---
+
+## Phase 3: Smoothing & 3D Triangulation
+
+Your 2D coordinates are a little jittery, so you want to smooth them and then build the 3D skeleton.
+
+```bash
+# Smooth the predictions
+behavior-pipeline step eks
+
+# Format coordinates for Anipose
+behavior-pipeline step eks2anipose
+```
+
+**What the code does under the hood during `eks2anipose`:**
+1. It reads the `preprocess` block in your `config.yml`.
+2. It mathematically shifts the predicted coordinates from the full sensor space into the isolated mirror crop box (`[720, 0, 1440, 1080]`), mathematically flipping the mirror coordinates so they face the right way.
+3. It packages these perfectly aligned coordinates into an Anipose HDF5 file.
+
+---
+
+## Phase 4: Calibration & 3D Solving
+
+Finally, it's time to build the 3D world. You copy your standard Anipose `config.toml` into the `Calibration` folder inside your new timestamped directory.
+
+```bash
+# Calibrate the 3D space
+behavior-pipeline step calibrate
+
+# Triangulate the 3D points
+behavior-pipeline step triangulate
+```
+
+**What the code does under the hood during `calibrate`:**
+1. **Physical Auto-Split:** It enters your `Calibration` folder and sees you only have a checkerboard `SideCam.mp4`.
+2. It automatically fires up OpenCV and uses your `config.yml` bounds to physically slice the video into two perfectly dimensioned files (`SideCam_cropped.mp4` and `MirrorSideCam.mp4`), completely hiding the mirror from the main view.
+3. It passes these cleanly separated videos into Anipose, which successfully computes the 3D matrices without ever getting confused by the mirror reflection!
+
+---
+
+## The "I'm in a Rush" Alternative 
+
+If you don't even want to run the ingest step and just want to predict on a random folder a colleague gave you, you can bypass the config file entirely using the CLI overrides:
+
+```bash
+behavior-pipeline step predict --data-root /path/to/colleagues_data
+```
+
+This overrides the config in memory and runs the prediction directly on their folder.
