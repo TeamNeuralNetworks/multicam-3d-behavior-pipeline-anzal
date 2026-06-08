@@ -744,7 +744,6 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
                         mirror_coords=m,
                         flip_mirror=f
                     )
-                    import shutil
                     shutil.move(str(sidecam_vid.with_name("SideCam_cropped.mp4")), str(sidecam_vid))
                 except Exception as e:
                     logger.warning("Failed to auto-split calibration video: %s", e)
@@ -937,6 +936,11 @@ def _require_env(module_name: str, step: str, env_pkg_name: str) -> None:
         
         current_ld = env.get("LD_LIBRARY_PATH", "")
         env["LD_LIBRARY_PATH"] = f"{env_lib}{os.pathsep}{current_ld}" if current_ld else env_lib
+        
+        # Inject PYTHONPATH so behavior_pipeline is available without pip installation
+        src_dir = str(Path(__file__).resolve().parents[2])
+        current_pythonpath = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{current_pythonpath}" if current_pythonpath else src_dir
         
         logger.warning(f"\n--- Auto-Switching Environment ---")
         logger.warning(f"Missing module '{module_name}'. Rebooting into '{env_pkg_name}' environment...")
