@@ -45,191 +45,134 @@ python setup_envs.py
 
 ### Step 1 · Ingest Raw Data
 
-**Under the Hood:** This step validates frame-by-frame temporal synchronization across all connected cameras. It converts raw MJPEG `.avi` files into H.264 `.mp4` format using an all-keyframe encoding scheme (GOP 1). This is scientifically critical to prevent B-frame temporal smearing, ensuring causal independence for precise kinematic analysis.
+**Under the Hood:** Converts raw MJPEG `.avi` files into H.264 `.mp4` format using an all-keyframe encoding scheme (GOP 1). Validates frame-by-frame temporal synchronization across all connected cameras and automatically crops tail frames to ensure identical length.
 
 ```bash
-behavior-pipeline ingest \
-  --dropzone /path/to/raw_dropzone \
-  --output   /path/to/structured_data
+behavior-pipeline step ingest
 ```
+*(Or use `behavior-pipeline ingest --dropzone ...` for ad-hoc ingestion outside the pipeline config)*
 
-Default encoding: **CRF 15, GOP 1** (all-keyframe, near-lossless, ~50% smaller than MJPEG).
-See [`docs/02_data_conversions_and_mapping.md`](docs/02_data_conversions_and_mapping.md) for detailed algorithm mechanics.
+### Step 2 · Preflight Sync Check
 
-### Step 2 · Create DLC Project for Reference Camera
-
-**Under the Hood:** DeepLabCut (DLC) requires an initialized project structure. This command generates the required `config.yaml` file and folder hierarchy for your chosen reference camera.
+**Under the Hood:** Reads the actual hardware timestamp files (`times.txt`) and proves mathematically that temporal drift between cameras never exceeds 2 ms.
 
 ```bash
-behavior-pipeline dlc-setup --project SideCam_DLC
+behavior-pipeline step preflight
 ```
 
-### Step 3 · Label Frames via GUI
+### Step 3 · Scaffold and Label DeepLabCut (DLC)
 
-**Under the Hood:** Frame extraction uses a K-means clustering algorithm over the temporal axis to isolate diverse behavioral postures. Accurate ground-truth keypoint annotation here dictates the ultimate quality of the neural network. 
+**Under the Hood:** Scaffolds the master DLC project for the reference camera, allows you to label frames, builds the secondary camera projects using temporally synchronized frames, and lets you label them.
 
 ```bash
-behavior-pipeline dlc-label --project SideCam_DLC
+behavior-pipeline step dlc-setup
+behavior-pipeline step dlc-label         # Interactive GUI
+behavior-pipeline step build-secondary
+behavior-pipeline step label-face        # Interactive GUI
+behavior-pipeline step label-front       # Interactive GUI
+behavior-pipeline step label-mirrorside  # Interactive GUI
 ```
 
-> Note: Annotate a minimum of 200 frames per camera view. The graphical interface will launch automatically.
+### Step 4 · Build Lightning Pose Projects
 
-### Step 4 · Replicate to Multi-Camera Views
-
-**Under the Hood:** To ensure multi-view consistency for 3D triangulation, the training frames must be temporally identical across all cameras. This script queries the reference camera's labeled frames and extracts the exact corresponding synchronized timestamps from all secondary cameras.
+**Under the Hood:** Parses the DLC HDF5 annotations and reformats them into standard CSV-based Lightning Pose datasets, configuring the required multi-view PCA losses.
 
 ```bash
-python -m behavior_pipeline.pipeline.dlc_builder \
-  --config    config.yml \
-  --ref-camera SideCam
+behavior-pipeline step build-lp
 ```
 
-See [`docs/02_data_conversions_and_mapping.md`](docs/02_data_conversions_and_mapping.md) for the mathematical frame-synchronization algorithm.
+*(Alternatively, run all of Phase 1 sequentially with `behavior-pipeline phase local`)*
 
 ---
 
-## Phase 2 — The Handoff *(Local or HPC)*
-
-**Under the Hood:** This stage bridges the annotation interface with the training framework. The pipeline parses the DeepLabCut HDF5 annotations and reformats them into standard CSV-based Lightning Pose datasets. It also scaffolds both single-view and multi-view configuration YAMLs, injecting necessary PCA and temporal loss parameters.
-
-```bash
-python -m behavior_pipeline.pipeline.lp_builder \
-  --dlc-config projects/SideCam_DLC/config.yaml \
-  --output     lp_project/
-```
-
-> **Deployment Node Decision Point:**
->
-> | Compute Environment | Application Scenario |
-> |---|---|
-> | **Local Execution** | A dedicated local workstation with ≥ 8 GB VRAM is available. |
-> | **HPC Cluster** | Compute-heavy training is preferred. Transfer data utilizing: `rsync -avz structured/ lp_project/ user@hpc:/path/` |
->
-> The pipeline architecture utilizes `pipeline_state.json` with atomic inter-process file locking to guarantee a safe, resumable execution state across cluster nodes.
-
----
-
-## Phase 3 — Train & Predict *(Headless, Local or HPC)*
+## Phase 2 — HPC (Train & Inference)
 
 *This phase runs without a display. Safe for Slurm/SGE job submission.*
 
 ### Step 1 · Train Lightning Pose
 
-**Under the Hood:** The command initiates the PyTorch Lightning trainer utilizing the parameters generated in Phase 2. The network iteratively optimizes for pose estimation, outputting checkpoint files during training convergence.
+**Under the Hood:** Initiates the PyTorch Lightning trainer for all cameras, dynamically allocating GPUs.
 
 ```bash
-behavior-pipeline train --project lp_project
+behavior-pipeline step train
 ```
 
-To enforce a deterministic restart (purging prior checkpoints):
-```bash
-behavior-pipeline train --project lp_project --force
-```
+### Step 2 · Run Inference & Smooth (EKS)
 
-### Step 2 · Run Inference
-
-**Under the Hood:** Post-training, the network executes a forward pass over the full unlabeled `.mp4` recordings, producing raw 2D pixel coordinates and confidence scores for each tracked keypoint across every frame.
+**Under the Hood:** Executes a forward pass over the full `.mp4` recordings to produce raw 2D pixel coordinates, then applies an Extended Kalman Smoother (EKS) to remove physically impossible jumps.
 
 ```bash
-litpose predict lp_project --videos /path/to/structured_data/videos
+behavior-pipeline step predict
+behavior-pipeline step eks
 ```
 
-Predictions are serialized to `lp_project/outputs/video_preds/{cam}.csv`.
+### Step 3 · Render Overlay Videos
 
-### Step 3 · Render Overlay Videos *(optional sanity check)*
-Preview your predictions before 3D reconstruction:
+**Under the Hood:** Draws the tracking dots onto the MP4s for visual diagnosis.
 
 ```bash
-# Auto-discovers quality sets; renders raw + EKS-smoothed overlays (default: both)
-behavior-pipeline render --mode single
-
-# Render only EKS-smoothed for a specific quality set
-behavior-pipeline render --mode single --quality cfr_15_GOP_30 --filter eks
-
-# Multiview model overlays
-behavior-pipeline render --mode multiview
-
-# Multi-quality marker overlay (composites all quality sets with alpha blending)
-behavior-pipeline render --quality-markers --config config.yml
+behavior-pipeline step label-videos
 ```
 
-All output videos use **CRF 15, GOP 1** by default. Override with `--crf` and `--gop`.
+*(Alternatively, run all of Phase 2 sequentially with `behavior-pipeline phase hpc`)*
 
 ---
 
-## Phase 4 — 3D Kinematics *(Local or HPC)*
+## Phase 3 — 3D Kinematics *(Local or HPC)*
 
 Transform 2D predictions into 3D world coordinates.
 
-### Step 1 · Anipose Calibration
+### Step 1 · Format for Anipose
 
-**Under the Hood:** Anipose uses OpenCV sub-pixel detection on calibration videos (checkerboard/ChArUco) to perform a bundle adjustment. This resolves the intrinsic parameters (lens distortion) and extrinsic parameters (translation/rotation matrices relative to the origin) for all cameras, creating a unified 3D coordinate space.
-
-Execute this from within your Anipose project directory:
+**Under the Hood:** Converts the smoothed EKS CSV files into HDF5 format required by Anipose.
 
 ```bash
-cd AniposeProject/
-anipose calibrate
+behavior-pipeline step eks2anipose
 ```
 
-Outputs:
-- `calibration/calibration.toml` — Resolves intrinsic and extrinsic camera matrices.
-- Per-camera reprojection error logs.
+### Step 2 · Calibrate & Triangulate
 
-See [`docs/03_anipose_and_3d_rendering.md`](docs/03_anipose_and_3d_rendering.md) for calibration quality thresholds and lens distortion physics.
-
-### Step 2 · Triangulate 3D Coordinates
-
-**Under the Hood:** The 2D tracking predictions generated by Lightning Pose are passed through the calibration matrices via DLT (Direct Linear Transform). This triangulates intersecting rays from multiple cameras into precise 3D (x, y, z) spatial coordinates.
+**Under the Hood:** Resolves intrinsic and extrinsic camera matrices via checkerboard videos, then triangulates the smoothed 2D coordinates into 3D (x,y,z) space.
 
 ```bash
-anipose triangulate
+behavior-pipeline step calibrate
+behavior-pipeline step triangulate
 ```
 
-Output: `pose-3d/trial_.csv` — One vector per frame, encoding `{bp}_x`, `{bp}_y`, `{bp}_z`.
+### Step 3 · Visualize 3D Trajectories
 
-### Step 3 · Evaluate Tracking Quality
+**Under the Hood:** Automatically generates animated 3D scatter plots and trajectory videos.
 
 ```bash
-# Compression error evaluation (raincloud + camera + model comparison plots)
-behavior-pipeline evaluate \
-  --metric compression \
-  --config  config.yml \
-  --outdir  outputs/evaluation
-
-# Camera-comparison summary only
-behavior-pipeline evaluate --metric compression --camera-comparison
-
-# Model-comparison plot
-behavior-pipeline evaluate --metric compression --model-comparison
-
-# Static 3D time-gradient scatter (from pose-3d CSV)
-behavior-pipeline evaluate \
-  --metric   gradient \
-  --input-csv pose-3d/trial_.csv
+behavior-pipeline step visualize-3d
 ```
 
-> The `compression` metric computes Euclidean **pixel error** between tracks from different encoding settings vs. the baseline (`test_raw`). It is **not** SSIM. See [`docs/03_anipose_and_3d_rendering.md`](docs/03_anipose_and_3d_rendering.md).
+*(Alternatively, run all of Phase 3 sequentially with `behavior-pipeline phase 3d`)*
 
-### Step 4 · Visualize 3D Trajectories
+## Fast Track: Inference-Only Workflow
+
+If you already have a trained model and simply want to run a new batch of videos through prediction and 3D reconstruction, you can skip Phase 1 and the `train` step entirely.
+
+Run the following commands sequentially:
 
 ```bash
-# Serial render (default — small recordings, interactive inspection)
-behavior-pipeline visualize-3d --input pose-3d/trial_.csv
+# 1. Prepare and synchronize the new data
+behavior-pipeline step ingest
+behavior-pipeline step preflight
 
-# Parallel render (large recordings, uses all CPU cores)
-behavior-pipeline visualize-3d --input pose-3d/trial_.csv --parallel
+# 2. Predict and smooth (skips training)
+behavior-pipeline step predict
+behavior-pipeline step eks
+behavior-pipeline step label-videos  # Optional: generate diagnostic overlays
 
-# Parallel render with custom worker count
-behavior-pipeline visualize-3d --input pose-3d/trial_.csv --parallel --n-workers 8
-
-# Anipose-native visualization (fastest for multi-view; uses calibrated camera context)
-behavior-pipeline visualize-3d \
-  --anipose-viz \
-  --anipose-dir AniposeProject/
+# 3. 3D Triangulation
+behavior-pipeline step eks2anipose
+behavior-pipeline step calibrate
+behavior-pipeline step triangulate
+behavior-pipeline step visualize-3d
 ```
 
-All output videos use **CRF 15, GOP 1** encoding.
+*Note: You can also just run `behavior-pipeline phase hpc` and `behavior-pipeline phase 3d`. If the orchestrator detects your models are already fully trained, it will safely skip the `train` step and immediately begin prediction!*
 
 ---
 

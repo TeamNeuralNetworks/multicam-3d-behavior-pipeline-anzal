@@ -6,6 +6,10 @@ from behavior_pipeline.core.state import PipelineState
 from behavior_pipeline.utils.log_utils import setup_logging
 import logging
 
+from behavior_pipeline.pipeline import batch_convert as _bc
+from behavior_pipeline.pipeline import orchestrator as _orch
+
+
 logger = logging.getLogger(__name__)
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -169,37 +173,22 @@ def main():
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    # ── Ingest ────────────────────────────────────────────────────────────────
-    ingest_p = subparsers.add_parser("ingest", help="Ingest raw dropzone files.")
-    ingest_p.add_argument("--dropzone", type=Path, required=True, help="Path to raw dropzone")
-    ingest_p.add_argument("--output",   type=Path, required=True, help="Path to structured output root")
-    ingest_p.add_argument(
-        "--template", type=Path, default=Path("config_template.yml"),
-        help="Path to config template",
+    # ── Ingest (Powered by orchestrator's batch_convert) ──────────────────────
+    ingest_p = subparsers.add_parser(
+        "ingest",
+        help="Convert raw AVIs -> analysis-root/ (H.264 MP4) via FFmpeg.",
+        description=(
+            "Walks --dropzone / YYYY-MM-DD / Experiment / Trial / *.avi\n"
+            "and converts every .avi directly to H.264 MP4 (CRF 15, GOP 1).\n"
+        )
     )
+    ingest_p.add_argument("--dropzone", required=True, type=Path, help="Root directory of raw .avi recordings.")
+    ingest_p.add_argument("--output", required=True, type=Path, help="Output root for converted MP4s.")
+    ingest_p.add_argument("--workers", type=int, default=3, help="Concurrent FFmpeg workers (default: 3).")
+    ingest_p.add_argument("--crf", type=int, default=15, help="H.264 CRF (default: 15).")
+    ingest_p.add_argument("--gop", type=int, default=1, help="H.264 GOP (default: 1).")
+    ingest_p.add_argument("--preset", type=str, default="slow", help="H.264 encoder preset.")
 
-    # ── Train ─────────────────────────────────────────────────────────────────
-    train_p = subparsers.add_parser("train", help="Run Lightning Pose training.")
-    train_p.add_argument("--project",    type=str,  required=True,  help="Lightning Pose project name")
-    train_p.add_argument(
-        "--state-file", type=Path, default=Path("pipeline_state.json"),
-        help="Path to state file",
-    )
-    train_p.add_argument("--force", action="store_true",
-                         help="Force restart from scratch (clears checkpoints).")
-
-    # ── DLC GUI ───────────────────────────────────────────────────────────────
-    dlc_setup_p = subparsers.add_parser(
-        "dlc-setup",
-        help="[Local only] Setup DeepLabCut project (requires X11/GUI).",
-    )
-    dlc_setup_p.add_argument("--project", type=str, required=True, help="Project name")
-
-    dlc_label_p = subparsers.add_parser(
-        "dlc-label",
-        help="[Local only] Launch DeepLabCut labeling GUI.",
-    )
-    dlc_label_p.add_argument("--project", type=str, required=True, help="Project name")
 
     # ── Render ────────────────────────────────────────────────────────────────
     render_p = subparsers.add_parser(
@@ -354,73 +343,50 @@ def main():
         help="[--anipose-viz] Path to Anipose project directory (must contain config.toml).",
     )
 
+    # ── Orchestrator (Phase & Step) ───────────────────────────────────────────
+    phase_p = subparsers.add_parser("phase", help="Run an entire pipeline phase (local / hpc / 3d).")
+    phase_p.add_argument("phase", choices=list(_orch.PHASE_STEPS), help="Phase to run.")
+    phase_p.add_argument("--config", default="config.yml", type=Path, help="Path to config.yml")
+    phase_p.add_argument("--force", action="store_true", help="Re-run steps even if done.")
+
+    step_p = subparsers.add_parser("step", help="Run a single orchestrator step.")
+    step_p.add_argument("step_name", choices=_orch.ALL_STEPS, help="Step to run.")
+    step_p.add_argument("--config", default="config.yml", type=Path, help="Path to config.yml")
+    step_p.add_argument("--force", action="store_true", help="Re-run even if done.")
+
+    status_p = subparsers.add_parser("status", help="Print current pipeline step states.")
+
     # ── Dispatch ──────────────────────────────────────────────────────────────
     args = parser.parse_args()
+    REPO_ROOT = Path(__file__).resolve().parents[2]
 
     if args.command == "ingest":
-        discover_and_ingest(args.dropzone, args.output, args.template)
-
-    elif args.command == "train":
-        state = PipelineState(args.state_file)
-        training_info = state.get_training_info(args.project)
-
-        resume = False
-        if training_info.get("status") in ["in_progress", "completed"] and not args.force:
-            resume = prompt_checkpoint_resume()
-
-        if not resume or args.force:
-            logger.info(f"Starting clean training for {args.project}...")
-            state.update_training_status(args.project, "in_progress", 0)
-        else:
-            logger.info(f"Resuming training for {args.project} from checkpoint...")
-
-    elif args.command == "dlc-setup":
-        # ── Taxonomy enforcement ──────────────────────────────────────────────
-        canonical_bodyparts = validate_bodypart_taxonomy(
-            Path("config_template.yml")
-        )
-        # If a DLC config already exists for this project, validate it now.
-        # Covers the case where the user re-runs dlc-setup after manual edits.
-        candidate_cfg = Path(f"projects/{args.project}/config.yaml")
-        check_dlc_config_taxonomy(candidate_cfg, canonical_bodyparts, args.project)
-
-        # ── Frame-extraction warning ──────────────────────────────────────────
-        _warn_block([
-            "FRAME EXTRACTION — MANDATORY QUALITY CHECK",
-            "",
-            "Before you confirm frame extraction in the DLC GUI:",
-            "  1. Preview your video. Manually verify that selected frames",
-            "     include HIGH-VELOCITY behavioral bouts (running, rearing,",
-            "     grooming, reaching).  Do NOT rely on uniform temporal sampling.",
-            "",
-            "  2. REJECT all frames where the animal is sleeping, motionless,",
-            "     or pressed against a wall.  A network trained only on static",
-            "     postures will FAIL during rapid ballistic movements and will",
-            "     invalidate any trial synchronized with ephys or optogenetics.",
-            "",
-            "  3. Aim for ≥ 200 frames that span the full kinematic diversity",
-            "     of your experimental protocol before proceeding.",
-        ])
-        logger.info(
-            f"Launching DLC setup for {args.project}. Ensure X11/GUI forwarding is active."
+        _bc.run_batch_ingestion(
+            source_root=args.dropzone,
+            analysis_root=args.output,
+            max_workers=args.workers,
+            crf=args.crf,
+            gop=args.gop,
+            preset=args.preset,
         )
 
-    elif args.command == "dlc-label":
-        # ── Frame-extraction warning (also shown at label step) ───────────────
-        _warn_block([
-            "LABELING REMINDER — HIGH-VELOCITY FRAMES REQUIRED",
-            "",
-            "You are about to label frames in the DLC GUI.",
-            "  • Check that your frame set contains rapid movements",
-            "    (running, reaching, rearing) — not just rest postures.",
-            "  • If frames appear static or low-diversity, close the GUI now,",
-            "    re-extract with manual frame curation, and re-run dlc-setup.",
-            "",
-            "Labeling static frames = overfitting to rest = bad 3-D tracking.",
-        ])
-        logger.info(
-            f"Launching DLC labeling GUI for {args.project}. Ensure X11/GUI forwarding is active."
-        )
+    elif args.command == "phase":
+        cfg = _orch.load_config(args.config)
+        paths = _orch.resolve_paths(cfg)
+        state = _orch.load_state(REPO_ROOT)
+        _orch.run_phase(args.phase, cfg, paths, state, REPO_ROOT, args.force)
+
+    elif args.command == "step":
+        cfg = _orch.load_config(args.config)
+        paths = _orch.resolve_paths(cfg)
+        state = _orch.load_state(REPO_ROOT)
+        ok = _orch.run_step(args.step_name, cfg, paths, state, REPO_ROOT, args.force)
+        if not ok:
+            sys.exit(1)
+
+    elif args.command == "status":
+        state = _orch.load_state(REPO_ROOT)
+        _orch.print_state(state)
 
     elif args.command == "render":
         _handle_render(args)
