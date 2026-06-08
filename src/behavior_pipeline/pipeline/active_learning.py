@@ -1,0 +1,122 @@
+"""
+pipeline/active_learning.py
+===========================
+Contains the active learning / outlier refinement logic to extract diverse bad frames from videos.
+"""
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Dict, List, Any
+from datetime import datetime
+
+import pandas as pd
+import numpy as np
+import cv2
+
+logger = logging.getLogger(__name__)
+
+def extract_diverse_outliers(
+    analysis_root: Path,
+    cameras: List[str],
+    paths: Dict[str, Path],
+    cfg: Dict[str, Any],
+) -> bool:
+    """
+    Extract frames with low likelihood from all cameras and save them to DLC labeled-data folders.
+    Uses K-Means clustering to select diverse postures if the number of bad frames exceeds max_frames.
+    """
+    threshold = cfg.get("outlier_threshold", 0.6)
+    max_frames = cfg.get("outlier_max_frames", 100)
+    
+    trial_dirs = set(mp4_file.parent for mp4_file in analysis_root.rglob("*.mp4"))
+    
+    for trial_dir in sorted(trial_dirs):
+        logger.info("Extracting outliers from %s", trial_dir)
+        bad_frames = set()
+        
+        # Find low likelihood frames
+        for cam in cameras:
+            csv_path = trial_dir / f"{cam}.csv"
+            if not csv_path.exists():
+                continue
+            df = pd.read_csv(csv_path, header=[0, 1, 2], index_col=0)
+            if "likelihood" not in df.columns.get_level_values(2):
+                continue
+            likelihoods = df.xs("likelihood", level=2, axis=1)
+            mask = (likelihoods < threshold).any(axis=1)
+            bad_idx = df.index[mask].tolist()
+            bad_frames.update(bad_idx)
+        
+        bad_frames = sorted(list(bad_frames))
+        if not bad_frames:
+            logger.info("  No outliers found (likelihood < %s)", threshold)
+            continue
+            
+        logger.info("  Found %d total bad frames. Sampling %d max.", len(bad_frames), max_frames)
+        
+        # Diversity sampling using reference camera coordinates
+        ref_csv = trial_dir / f"{cfg.get('reference_camera', cameras[0])}.csv"
+        if ref_csv.exists() and len(bad_frames) > max_frames:
+            df = pd.read_csv(ref_csv, header=[0, 1, 2], index_col=0)
+            # Make sure we don't try to access bad_frames that don't exist in the CSV index
+            valid_bad_frames = [f for f in bad_frames if f in df.index]
+            
+            if valid_bad_frames:
+                X = df.loc[valid_bad_frames].xs("x", level=2, axis=1).values
+                Y = df.loc[valid_bad_frames].xs("y", level=2, axis=1).values
+                coords = np.hstack([X, Y])
+                coords = np.nan_to_num(coords)
+                
+                try:
+                    from sklearn.cluster import KMeans
+                    # n_clusters must be <= n_samples
+                    n_clusters = min(max_frames, len(valid_bad_frames))
+                    kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
+                    kmeans.fit(coords)
+                    selected_frames = []
+                    for center in kmeans.cluster_centers_:
+                        dists = np.linalg.norm(coords - center, axis=1)
+                        idx = np.argmin(dists)
+                        selected_frames.append(valid_bad_frames[idx])
+                    selected_frames = sorted(list(set(selected_frames)))
+                except ImportError:
+                    logger.warning("scikit-learn not found. Falling back to uniform temporal sampling.")
+                    idx = np.linspace(0, len(valid_bad_frames)-1, max_frames).astype(int)
+                    selected_frames = [valid_bad_frames[i] for i in idx]
+            else:
+                selected_frames = bad_frames[:max_frames]
+        else:
+            selected_frames = bad_frames[:max_frames]
+            
+        # Extract these frames from all cameras
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        for cam in cameras:
+            vid_path = trial_dir / f"{cam}.mp4"
+            if not vid_path.exists():
+                if cam == "MirrorSideCam" and (trial_dir / "SideCam.mp4").exists():
+                    vid_path = trial_dir / "SideCam.mp4" # fallback
+                else:
+                    continue
+            
+            out_dir = paths["projects_root"] / f"{cam}_DLC" / "labeled-data" / f"outliers_{timestamp}"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            
+            cap = cv2.VideoCapture(str(vid_path))
+            extracted = 0
+            for fidx in selected_frames:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, fidx)
+                ret, frame = cap.read()
+                if ret:
+                    cv2.imwrite(str(out_dir / f"img{fidx:05d}.png"), frame)
+                    extracted += 1
+            cap.release()
+            logger.info("  Extracted %d frames for %s into %s", extracted, cam, out_dir.name)
+            
+    logger.warning("\n==================================================================")
+    logger.warning("OUTLIER EXTRACTION COMPLETE!")
+    logger.warning("You must now open DeepLabCut GUI and label these new frames.")
+    logger.warning("Run: behavior-pipeline step dlc-label (and label-face, etc.)")
+    logger.warning("NOTE: Your old labels are perfectly safe! DLC will just add these new folders to the GUI.")
+    logger.warning("==================================================================\n")
+    return True
