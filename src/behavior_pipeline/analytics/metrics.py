@@ -22,6 +22,10 @@ All original plot types are preserved exactly:
         model_comparison_{mode}_error_plot.png
         Quality = colour, Camera = marker shape, cross-camera grand mean
 
+Data Decoupling
+---------------
+This module automatically pulls raw coordinates from the decoupled `outputs/LP_{cam}_{quality}/video_preds/` directory rather than the training project folder, ensuring analytical safety.
+
 Public API
 ----------
 class CompressionEvaluator

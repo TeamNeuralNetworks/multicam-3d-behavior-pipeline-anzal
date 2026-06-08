@@ -1,4 +1,17 @@
 """
+behavior_pipeline.pipeline.active_learning
+==========================================
+
+Implements the multi-stage heuristic engine for extracting diverse failure frames.
+
+The `extract_diverse_outliers` command performs three automated checks:
+1. Low Confidence: Flags frames where the model likelihood drops below `--threshold`
+2. Kinematic Jumps: Flags high-confidence frames where body parts travel > `--jump-threshold` pixels in a single frame.
+3. K-Means Diversity: Passes all flagged frames into a coordinate-space clustering algorithm to extract a maximum of `--max-frames` distinct poses for DeepLabCut relabeling.
+
+This allows robust Transfer Learning workflows without manually scrolling through thousands of predictions.
+"""
+from __future__ import annotations
 pipeline/active_learning.py
 ===========================
 Contains the active learning / outlier refinement logic to extract diverse bad frames from videos.

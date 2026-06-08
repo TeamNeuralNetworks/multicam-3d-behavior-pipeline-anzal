@@ -6,39 +6,22 @@ Config-driven phase runner with a JSON state manifest.
 Responsibilities
 ----------------
 - Load config.yml and resolve all absolute paths from it.
-- Maintain  pipeline_state.json  (in the repo root) as the single source of
-  truth about which steps have been completed.
-- Expose ``run_phase(phase)`` and ``run_step(step)`` so that run_pipeline.py
-  can call them from its ``--phase`` / ``--step`` subcommands.
-- Never re-run a step whose sentinel output already exists (unless ``--force``).
-
-State file format (pipeline_state.json)
-----------------------------------------
-{
-  "version": 1,
-  "steps": {
-    "ingest":         {"status": "done",    "ts": "2026-05-08T10:01:23"},
-    "preflight":      {"status": "done",    "ts": "2026-05-08T10:05:11"},
-    "dlc-setup":      {"status": "done",    "ts": "..."},
-    "dlc-label":      {"status": "pending", "ts": null},
-    ...
-  }
-}
-
-Status values: "pending" | "done" | "failed"
+- Uses DynamicConfigManager to automatically map paths based on the host OS.
+- Maintain pipeline_state.json as the single source of truth about completed steps.
+- Provide a robust entry point for the behavior-pipeline CLI.
+- Ensure outputs and model weights are decoupled from project datasets.
 
 Phase definitions
 -----------------
   local    ingest → preflight → dlc-setup → (interactive) dlc-label →
-           build-secondary → (interactive) label-face → label-front →
-           label-mirrorside → build-lp
-           Ends here.  Transfer projects/ + config.yml to HPC; edit paths_root
-           values in the HPC copy of config.yml then run --phase hpc.
+           extract-outliers → build-secondary → (interactive) label-face → 
+           label-front → label-mirrorside → build-lp
+           Ends here. Your config.yml paths auto-swap when moved to HPC.
 
-  hpc      train → predict → eks → eks2anipose
-           Ends here.  Copy outputs back.
+  hpc      train → predict → eks → eks2anipose → label-videos
+           Ends here. The training outputs are structurally decoupled into outputs/.
 
-  3d       calibrate → triangulate
+  3d       calibrate → triangulate → visualize-3d
            Depends on HPC outputs being present locally.
 """
 from __future__ import annotations
@@ -71,6 +54,7 @@ PHASE_STEPS: Dict[str, List[str]] = {
         "preflight",
         "dlc-setup",
         "dlc-label",          # interactive — pauses for user
+        "extract-outliers",   # active learning heuristic sampling
         "build-secondary",
         "label-face",         # interactive
         "label-front",        # interactive
@@ -94,7 +78,7 @@ PHASE_STEPS: Dict[str, List[str]] = {
 # Which steps require user interaction (GUI) — they block and are not run
 # automatically inside --phase all; they rely on the user calling --step
 # explicitly from inside the right conda env.
-INTERACTIVE_STEPS = {"dlc-label", "label-face", "label-front", "label-mirrorside"}
+INTERACTIVE_STEPS = {"dlc-label", "label-face", "label-front", "label-mirrorside", "extract-outliers"}
 
 ALL_STEPS: List[str] = [s for steps in PHASE_STEPS.values() for s in steps]
 
@@ -238,6 +222,7 @@ def _sentinel_exists(step: str, paths: dict, cfg: dict) -> bool:
         "dlc-setup":       next(projects.glob(f"{ref_cam}*/config.yaml"), None)
                            if projects.exists() else None,
         "dlc-label":       None,          # interactive; state file governs
+        "extract-outliers":None,
         "build-secondary": None,          # presence of secondary projects
         "label-face":           None,
         "label-front":          None,
@@ -247,8 +232,10 @@ def _sentinel_exists(step: str, paths: dict, cfg: dict) -> bool:
         "predict":         None,
         "eks":             None,
         "eks2anipose":     None,
+        "label-videos":    None,
         "calibrate":       paths["calibration_root"] / "calibration.toml",
         "triangulate":     None,
+        "visualize-3d":    None,
     }
     s = sentinels.get(step)
     return bool(s is not None and s.exists())

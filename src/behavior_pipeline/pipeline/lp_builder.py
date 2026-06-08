@@ -13,7 +13,7 @@ DIRECTORY LAYOUT CREATED
 -------------------------
 ::
 
-    output_lp_dir/
+    model_weights/projects/LP_{cam}/
     ├── video/
     │   ├── FaceCam_trial01.mp4
     │   ├── FrontCam_trial01.mp4
@@ -23,6 +23,10 @@ DIRECTORY LAYOUT CREATED
     │   ├── FrontCam_trial01.csv
     │   └── SideCam_trial01.csv
     └── config.yaml                    ← dynamically generated LP config
+
+DATA DECOUPLING
+---------------
+Note that Lightning Pose model weights (`.ckpt`), tensorboard logs (`tb_logs`), and prediction CSVs are no longer saved inside the project directory. The pipeline automatically routes them to `outputs/LP_{cam}/` to physically separate inference and training outputs from the raw dataset.
 
 SOURCE CONVENTIONS
 ------------------

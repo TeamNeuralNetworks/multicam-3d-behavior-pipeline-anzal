@@ -19,10 +19,10 @@ Your local machine must have a display (required for GUI annotation). Run this o
 git clone <repository_url>
 cd multicam_tracking
 pip install -e .[dev]
-behavior-pipeline setup-envs   # maps conda envs for DLC / Lightning Pose / Anipose
+behavior-pipeline setup   # maps conda envs for DLC / Lightning Pose / Anipose
 ```
 
-> `behavior-pipeline setup-envs` is interactive. It will ask you to confirm the names of your `deeplabcut`, `lp`, and `anipose` conda environments, and it will save the absolute python paths into `env_registry.json` so you never have to manually activate environments again.
+> `behavior-pipeline setup` is interactive. It will ask you to confirm the names of your `deeplabcut`, `lp`, and `anipose` conda environments, and it will save the absolute python paths into `env_registry.json` so you never have to manually activate environments again.
 
 ### HPC Cluster *(Phase 3 — Training only)*
 Run this on your HPC **login node** (no GPU or display required for setup):
@@ -31,7 +31,7 @@ Run this on your HPC **login node** (no GPU or display required for setup):
 git clone <repository_url>
 cd multicam_tracking
 pip install -e .[dev]
-behavior-pipeline setup-envs
+behavior-pipeline setup
 ```
 
 > Note: Do **not** execute `behavior-pipeline step dlc-setup` or `dlc-label` on HPC nodes. These processes require an active X11 display server and will crash on headless login nodes.
@@ -71,6 +71,14 @@ behavior-pipeline step build-secondary
 behavior-pipeline step label-face        # Interactive GUI
 behavior-pipeline step label-front       # Interactive GUI
 behavior-pipeline step label-mirrorside  # Interactive GUI
+```
+
+### Step 3.5 · Active Learning (Outlier Extraction)
+
+**Under the Hood:** Scans initial predictions (if any exist) for physically impossible jumps or low confidence. Uses K-Means clustering to extract the most diverse failure frames and drops them into DLC for relabeling.
+
+```bash
+behavior-pipeline step extract-outliers --threshold 0.6 --max-frames 50
 ```
 
 ### Step 4 · Build Lightning Pose Projects
@@ -168,7 +176,10 @@ behavior-pipeline step predict
 behavior-pipeline step eks
 behavior-pipeline step label-videos  # Optional: generate diagnostic overlays
 
-# 3. 3D Triangulation
+# 3. Evaluate Predictions (Raincloud Plots)
+behavior-pipeline evaluate --metric compression --config config.yml --outdir comparisons/
+
+# 4. 3D Triangulation
 behavior-pipeline step eks2anipose
 behavior-pipeline step calibrate
 behavior-pipeline step triangulate
@@ -196,11 +207,16 @@ outputs/
 pose-3d/
 └── trial_.csv                             # Anipose triangulated output
 
+outputs/
+├── LP_{cam}_{quality}/
+│   ├── tb_logs/                           # TensorBoard training logs and .ckpt weights
+│   ├── video_preds/{cam}.csv              # raw predictions
+│   └── labeled_videos_custom/             # overlay renders
+└── LP_Multiview_{quality}/
+
 model_weights/
 └── projects/
-    ├── LP_{cam}_{quality}/
-    │   ├── outputs/video_preds/{cam}.csv  # raw predictions
-    │   └── labeled_videos_custom/         # overlay renders
+    ├── LP_{cam}_{quality}/                # ONLY training configs, images, and labeled CSVs
     └── multiview/
         └── LP_Multiview_{quality}/
 ```

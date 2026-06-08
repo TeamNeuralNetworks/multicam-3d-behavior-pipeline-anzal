@@ -34,8 +34,8 @@ behavior-pipeline step predict
 
 **What the code does under the hood:**
 1. **Prediction Fallback:** It iterates over all your cameras. When it looks for `MirrorSideCam.mp4` and sees you only have a combined `SideCam.mp4`, it doesn't crash! It automatically falls back and runs the prediction on the full combined sensor.
-2. It reads the model weights from your centralized `model_weights/projects` folder.
-3. It outputs the raw `.csv` coordinate predictions **directly into the video folder** alongside the `.mp4`s.
+2. It reads the model weights from your newly decoupled `outputs/` folder.
+3. It outputs the raw `.csv` coordinate predictions **directly into the decoupled outputs directory**, safely separate from your training data.
 
 ## Phase 2.5: Active Learning (Optional)
 

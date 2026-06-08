@@ -1,3 +1,15 @@
+"""
+behavior_pipeline.cli
+=====================
+
+Primary entry point for the Behavior Pipeline CLI.
+
+This module exposes the `behavior-pipeline` commands, including the core pipeline execution logic (`phase` and `step`). 
+
+Important CLI Overrides:
+  --data-root: Dynamically overrides the `paths.analysis_root` in config.yml, allowing you to quickly hot-swap video quality datasets for inference or training without touching configuration files.
+  --projects-root: Dynamically overrides the location where Lightning Pose reads/writes model projects and weights, critical for decoupled training environments.
+"""
 import argparse
 import sys
 from pathlib import Path
