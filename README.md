@@ -239,6 +239,5 @@ Anipose's triangulation algorithm applies the calibration matrix fit to the spat
 | [`docs/01_infrastructure_and_hardware.md`](docs/01_infrastructure_and_hardware.md) | Local/HPC split, X11 constraints, GPU VRAM allocation, CPU scaling |
 | [`docs/02_data_conversions_and_mapping.md`](docs/02_data_conversions_and_mapping.md) | FFmpeg flags, DLC→LP mapping, frame sync algorithm |
 | [`docs/03_anipose_and_3d_rendering.md`](docs/03_anipose_and_3d_rendering.md) | Calibration steps, output directories, plotting methodology |
-| [`docs/batch_conversion_guide.md`](docs/batch_conversion_guide.md) | Deep dive into the `ingest` parallel batch conversion |
-| [`docs/video_conversion_guide.md`](docs/video_conversion_guide.md) | Workflows for comparing tracking quality across video compressions |
+| [`docs/04_active_learning_and_training.md`](docs/04_active_learning_and_training.md) | Workflows for active learning, outlier extraction, and transfer learning |
 | [`docs/environments.md`](docs/environments.md) | Details on Python/CUDA Conda environment isolations |

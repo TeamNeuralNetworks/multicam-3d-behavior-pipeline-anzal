@@ -37,6 +37,22 @@ behavior-pipeline step predict
 2. It reads the model weights from your centralized `model_weights/projects` folder.
 3. It outputs the raw `.csv` coordinate predictions **directly into the video folder** alongside the `.mp4`s.
 
+## Phase 2.5: Active Learning (Optional)
+
+If you notice the model is struggling to predict coordinates accurately on a new mouse, you should trigger the active learning engine to extract the failure cases for relabeling.
+
+```bash
+# Extract high-confidence errors and low-likelihood failures
+behavior-pipeline step extract-outliers --threshold 0.6 --max-frames 50 --jump-threshold 50.0
+```
+
+**What the code does under the hood during `extract-outliers`:**
+1. It scans your freshly generated 2D `.csv` predictions.
+2. It mathematically calculates the pixel-distance every body part moves between frames. If it jumps more than 50 pixels (physically impossible) and the model was confident, it flags it as an error.
+3. It also flags frames where the likelihood drops below `0.6`.
+4. It groups these errors and uses a K-Means diversity algorithm to extract exactly 50 distinct failure frames across all cameras and drops them into your DeepLabCut folders.
+5. You can then run `behavior-pipeline step dlc-label` to fix these mistakes in the GUI, and run `behavior-pipeline step train` to fine-tune your model via Transfer Learning!
+
 ---
 
 ## Phase 3: Smoothing & 3D Triangulation

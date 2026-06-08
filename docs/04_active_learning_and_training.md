@@ -1,4 +1,4 @@
-# Video Conversion and Comparison Guide
+# Active Learning & Model Training Guide
 
 ## Overview
 
@@ -87,11 +87,11 @@ Because all paths are dynamically resolved, you can easily shift workloads to th
    scp config.yml user@hpc:/work/user/
    ```
 3. **On HPC**: Use the CLI overrides to tell the pipeline where the data lives on the Linux scratch drive!
-   ```bash
-   behavior-pipeline step train \
-     --data-root /scratch/user/converted_videos/run_YYYYMMDD \
-     --projects-root /work/user/model_weights/projects
-   ```
+    ```bash
+    behavior-pipeline step train \
+      --data-root /scratch/user/converted_videos/run_YYYYMMDD \
+      --projects-root /work/user/model_weights/projects
+    ```
 
 ### Multi-OS Sync
 
@@ -102,3 +102,31 @@ All path handling is automatic:
 - **Python's pathlib** normalizes separators and case sensitivity per OS natively.
 
 You never need to edit your code; just pass the paths via `--data-root` or update them in `config.yml`.
+
+---
+
+## Step 5: Active Learning & Refinement
+
+If you evaluate your models and notice that the predictions are jittery on a novel mouse strain or new camera angle, do not throw the model away! You should trigger the active learning engine to extract failure cases from your videos and add them to your training set.
+
+```bash
+# Automatically hunt for errors across the entire data-root
+behavior-pipeline step extract-outliers \
+  --threshold 0.6 \
+  --jump-threshold 50.0 \
+  --max-frames 50
+```
+
+### How the Outlier Extraction Works
+When you run this command, the pipeline performs a 3-part heuristic check:
+1. **Low Confidence Check:** It flags any frame where the model's likelihood drops below `--threshold`.
+2. **High-Confidence Error Check:** It calculates the pixel distance each body part traveled since the previous frame. If a paw jumps 60 pixels in a single frame (violating physics) but the model still reports high confidence, it is flagged via `--jump-threshold`.
+3. **K-Means Diversity:** It passes all flagged frames into a physical K-Means coordinate clustering algorithm to pick out exactly `--max-frames` (50) diverse postures.
+
+### Transfer Learning
+After extracting the outliers, simply open DeepLabCut (`behavior-pipeline step dlc-label`), fix the bad labels, and re-run your training pipeline:
+```bash
+behavior-pipeline step build-lp
+behavior-pipeline step train
+```
+*Note: The `build-lp` step will automatically scan your `tb_logs` for the latest `.ckpt` file and configure PyTorch Lightning to resume training from those weights instead of starting from scratch!*
