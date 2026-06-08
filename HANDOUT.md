@@ -43,7 +43,8 @@ Use the `behavior-pipeline` command to progress through the pipeline:
 |---|---|---|
 | ingest | `behavior-pipeline ingest --dropzone <in> --output <out>` | Complete |
 | preflight | (Auto-handled during ingest) | Complete |
-| train | `behavior-pipeline train --project LP_SideCam` | Complete |
+| train | `behavior-pipeline step train` | Complete |
+| extract-outliers | `behavior-pipeline step extract-outliers` | Complete |
 
 *(The CLI now interactively prompts you to resume checkpoints or restart from scratch if training is interrupted).*
 
@@ -73,3 +74,6 @@ If you need to inspect legacy code, you can find it under:
 10. **DLC CLI Isolation**: Added explicit `dlc-setup` and `dlc-label` subcommands to the `behavior-pipeline` CLI with warnings to prevent accidental GUI execution on headless compute nodes.
 11. **Repository Modularization**: Migrated the loose pipeline engine into a structured `src/behavior_pipeline/` package. Segregated all utility and test scripts into `archive/`, `tests/`, and `scripts/` based on a full AST-driven codebase audit.
 12. **Targeted Clutter Purge**: Systematically purged orphaned configuration backups, random test outputs, and stale logs from the repository root, while explicitly preserving all active datasets and project folders.
+13. **Active Learning & Outlier Extraction**: Added `behavior-pipeline step extract-outliers` with a 3-part heuristic (Low likelihood, Kinematic Jumps via pixel distance, and physical K-Means spatial diversity) to extract hard failure cases.
+14. **Automated Transfer Learning**: Updated `lp_builder.py` to auto-discover the latest `.ckpt` file in the `tb_logs` directory, configuring PyTorch Lightning to natively resume and fine-tune from existing weights.
+15. **Documentation Overhaul**: Deprecated `batch_conversion_guide.md` and consolidated training, inference, and active learning mechanics into the new `04_active_learning_and_training.md`.
