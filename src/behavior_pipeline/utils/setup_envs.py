@@ -37,25 +37,22 @@ def prompt_for_env(package_name, available_envs):
         try:
             idx = int(choice)
             if 0 <= idx < len(available_envs):
-                return env_names[idx]
+                py_path = Path(available_envs[idx]) / "bin" / "python"
+                return {"name": env_names[idx], "path": str(py_path)}
             else:
                 print("Invalid index. Try again.")
         except ValueError:
             print("Invalid input. Try again.")
 
 def create_new_env(package_name):
-    """Creates a fresh isolated Conda environment and pip installs dependencies to resolve conflicts."""
+    """Creates a fresh isolated Conda environment and pip installs dependencies."""
     env_name = f"bp_{package_name.lower()}"
     print(f"\nCreating new isolated Conda environment '{env_name}' (Python 3.10)...")
     try:
-        # Create conda environment with just python
         subprocess.run(["conda", "create", "-n", env_name, "python=3.10", "-y"], check=True)
-        
         print(f"\nEnvironment '{env_name}' created. Installing {package_name} via pip...")
         
-        # We use pip to install the package to avoid conda conflicts (per user request)
         pip_cmd = ["conda", "run", "-n", env_name, "pip", "install"]
-        
         if package_name.lower() == "deeplabcut":
             pip_cmd.append("deeplabcut[gui]")
         elif package_name.lower() == "lightning-pose":
@@ -65,7 +62,15 @@ def create_new_env(package_name):
             
         subprocess.run(pip_cmd, check=True)
         print(f"\nSuccessfully created and provisioned {env_name}.")
-        return env_name
+        
+        # Look up the new path
+        envs = get_conda_envs()
+        for env_path in envs:
+            if Path(env_path).name == env_name:
+                return {"name": env_name, "path": str(Path(env_path) / "bin" / "python")}
+                
+        # Fallback if not found
+        return {"name": env_name, "path": f"conda run -n {env_name} python"}
     except subprocess.CalledProcessError as e:
         print(f"\nFailed to create or provision environment {env_name}: {e}")
         print("Please ensure conda is functioning correctly.")
@@ -99,7 +104,7 @@ def main():
         
     print(f"\nSuccess! Environment mappings saved to {ENV_REGISTRY}")
     print("Note: If you need to change these mappings in the future, you can directly edit this JSON file.")
-    print("Run `pip install -e .` in the root directory to finish installing the `behavior-pipeline` CLI.")
+    
 
 if __name__ == "__main__":
     main()

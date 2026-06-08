@@ -877,13 +877,46 @@ def run_phase(
 # Utility
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _require_env(module_name: str, step: str, env_name: str) -> None:
-    """Raise ImportError with a helpful message if *module_name* is not importable."""
+def _require_env(module_name: str, step: str, env_pkg_name: str) -> None:
+    """Try to import module_name. If fail, auto-switch using absolute path in env_registry.json."""
     try:
         __import__(module_name)
-    except ImportError as exc:
-        raise ImportError(
-            f"Step '{step}' requires the '{env_name}' conda environment.\n"
-            f"Run:  conda activate {env_name}\n"
-            f"      python run_pipeline.py step {step}"
-        ) from exc
+    except ImportError:
+        import sys, subprocess, os, json
+        registry_path = Path(__file__).resolve().parent.parent / "utils" / "env_registry.json"
+        
+        if not registry_path.exists():
+            raise RuntimeError(f"Cannot run '{step}'. The environment registry is missing.\nRun 'behavior-pipeline setup-envs' first.")
+            
+        with open(registry_path, 'r') as f:
+            registry = json.load(f)
+            
+        env_data = registry.get(env_pkg_name)
+        if not env_data or "path" not in env_data:
+            raise RuntimeError(f"No valid path found for {env_pkg_name} in registry. Run 'behavior-pipeline setup-envs' to rebuild registry.")
+            
+        python_bin = env_data["path"]
+        
+        # Inject LD_LIBRARY_PATH
+        env = os.environ.copy()
+        env_root = Path(python_bin).parent.parent
+        env_bin = str(env_root / "bin")
+        env_lib = str(env_root / "lib")
+        
+        current_path = env.get("PATH", "")
+        env["PATH"] = f"{env_bin}{os.pathsep}{current_path}" if current_path else env_bin
+        
+        current_ld = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{env_lib}{os.pathsep}{current_ld}" if current_ld else env_lib
+        
+        logger.warning(f"\n--- Auto-Switching Environment ---")
+        logger.warning(f"Missing module '{module_name}'. Rebooting into '{env_pkg_name}' environment...")
+        logger.warning(f"Using python: {python_bin}\n")
+        
+        args = sys.argv[1:]
+        cmd = [python_bin, "-m", "behavior_pipeline.cli"] + args
+        
+        try:
+            sys.exit(subprocess.run(cmd, env=env, check=True).returncode)
+        except subprocess.CalledProcessError as e:
+            sys.exit(e.returncode)
