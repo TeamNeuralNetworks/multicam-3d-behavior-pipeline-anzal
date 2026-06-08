@@ -352,6 +352,8 @@ def main():
     phase_p.add_argument("phase", choices=list(_orch.PHASE_STEPS), help="Phase to run.")
     phase_p.add_argument("--config", default="config.yml", type=Path, help="Path to config.yml")
     phase_p.add_argument("--force", action="store_true", help="Re-run steps even if done.")
+    phase_p.add_argument("--data-root", type=str, default=None, help="Override config.yml data_root")
+    phase_p.add_argument("--projects-root", type=str, default=None, help="Override config.yml projects_root")
 
     step_p = subparsers.add_parser("step", help="Run a single orchestrator step.")
     step_p.add_argument("step_name", choices=_orch.ALL_STEPS, help="Step to run.")
@@ -398,6 +400,13 @@ def main():
 
     elif args.command == "phase":
         cfg = _orch.load_config(args.config)
+        
+        # Apply CLI overrides if provided
+        if getattr(args, "data_root", None):
+            cfg["data_root"] = str(Path(args.data_root).resolve())
+        if getattr(args, "projects_root", None):
+            cfg["projects_root"] = str(Path(args.projects_root).resolve())
+            
         paths = _orch.resolve_paths(cfg)
         state = _orch.load_state(REPO_ROOT)
         _orch.run_phase(args.phase, cfg, paths, state, REPO_ROOT, args.force)
