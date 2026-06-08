@@ -758,61 +758,47 @@ def run_batch_ingestion(
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
 
         # ── Phase 1: Walk + submit ────────────────────────────────────────────
-        for date_dir in sorted(source_root.iterdir()):
-            if not date_dir.is_dir():
-                continue
+        # Dynamically discover any directory containing .avi files
+        trial_dirs = set()
+        for avi_file in source_root.rglob("*.avi"):
+            trial_dirs.add(avi_file.parent)
 
-            # ── Naming convention: date folder must be YYYY-MM-DD ─────────────
-            if not _DATE_DIR_RE.match(date_dir.name):
-                logger.warning(
-                    "Skipping '%s': directory name does not match the required "
-                    "date format YYYY-MM-DD (e.g. 2024-01-15).  "
-                    "Rename the folder to proceed.",
-                    date_dir,
+        for trial_dir in sorted(trial_dirs):
+            rel_path        = trial_dir.relative_to(source_root)
+            trial_converted = analysis_root / rel_path
+            try:
+                tasks = discover_trial_tasks(
+                    trial_dir, trial_converted
+                )
+            except Exception as exc:
+                logger.error(
+                    "Failed to scan trial %s: %s", trial_dir, exc
                 )
                 continue
 
-            for exp_dir in sorted(date_dir.iterdir()):
-                if not exp_dir.is_dir():
-                    continue
-                for trial_dir in sorted(exp_dir.iterdir()):
-                    if not trial_dir.is_dir():
-                        continue
-                    rel_path        = trial_dir.relative_to(source_root)
-                    trial_converted = analysis_root / rel_path
-                    try:
-                        tasks = discover_trial_tasks(
-                            trial_dir, trial_converted
-                        )
-                    except Exception as exc:
-                        logger.error(
-                            "Failed to scan trial %s: %s", trial_dir, exc
-                        )
-                        continue
+            # Collect crop records for the diagnostic plot
+            for task in tasks:
+                if task.get("lost_frames", 0) > 0:
+                    all_crop_data.append({
+                        "trial_name":  task["trial_name"],
+                        "camera_name": task["camera_name"],
+                        "lost_frames": task["lost_frames"],
+                    })
 
-                    # Collect crop records for the diagnostic plot
-                    for task in tasks:
-                        if task.get("lost_frames", 0) > 0:
-                            all_crop_data.append({
-                                "trial_name":  task["trial_name"],
-                                "camera_name": task["camera_name"],
-                                "lost_frames": task["lost_frames"],
-                            })
-
-                    # Submit immediately — workers start while scan continues
-                    for task in tasks:
-                        future = pool.submit(
-                            process_one_avi,
-                            task["src_avi"],
-                            task["dst_mp4"],
-                            task["baseline_frames"],
-                            ledger,
-                            crf,
-                            gop,
-                            preset,
-                            task.get("end_frame"),
-                        )
-                        future_to_label[future] = task["src_avi"].name
+            # Submit immediately — workers start while scan continues
+            for task in tasks:
+                future = pool.submit(
+                    process_one_avi,
+                    task["src_avi"],
+                    task["dst_mp4"],
+                    task["baseline_frames"],
+                    ledger,
+                    crf,
+                    gop,
+                    preset,
+                    task.get("end_frame"),
+                )
+                future_to_label[future] = task["src_avi"].name
 
         total = len(future_to_label)
         logger.info("All trials scanned. Total conversion tasks: %d", total)

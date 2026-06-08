@@ -639,82 +639,79 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
         active_root = cfg.get("paths", {}).get("active_analysis_root", "")
         lp_pattern  = f"LP_*_{active_root}" if active_root else "LP_*"
         litpose_bin = shutil.which("litpose") or shutil.which("litpose.exe") or "litpose"
+        
+        trial_dirs = set()
+        for mp4_file in analysis_root.rglob("*.mp4"):
+            trial_dirs.add(mp4_file.parent)
+            
         for lp_project in sorted(projects_root.glob(f"{lp_pattern}/")):
             cam = lp_project.name.replace("LP_", "").replace(f"_{active_root}", "")
             outputs_root = lp_project / "outputs"
             if not outputs_root.exists():
                 logger.warning("No outputs/ dir for %s – skipping.", cam)
                 continue
-            # LP nests checkpoints inside outputs/tb_logs/…/checkpoints/
             ckpt_files = sorted(outputs_root.rglob("*.ckpt"))
             if not ckpt_files:
                 logger.warning("No trained checkpoint for %s – skipping.", cam)
                 continue
-            logger.info("Using model dir (outputs root): %s", outputs_root)
-
-            # litpose predict expects the outputs/ root: it reads config.yaml
-            # from there and searches outputs/tb_logs/<model_name>/version_*/
-            # checkpoints/ for the best checkpoint.
             if not (outputs_root / "config.yaml").exists():
                 logger.warning("No config.yaml in outputs/ for %s – skipping.", cam)
                 continue
 
-            # Pass the videos/ directory; litpose predict iterates all mp4s inside
-            video_dir = lp_project / "videos"
-            if not video_dir.exists() or not any(video_dir.glob("*.mp4")):
-                logger.warning("No videos for %s – skipping.", cam)
-                continue
-            try:
-                subprocess.run(
-                    [litpose_bin, "predict", str(outputs_root), str(video_dir)],
-                    check=True,
-                )
-            except subprocess.CalledProcessError as e:
-                logger.error("[FAIL] predict for %s: exit %s — continuing.", cam, e.returncode)
+            for trial_dir in sorted(trial_dirs):
+                cam_vid = trial_dir / f"{cam}.mp4"
+                if not cam_vid.exists():
+                    continue
+                    
+                logger.info("Predicting %s on trial: %s", cam, trial_dir.name)
+                try:
+                    subprocess.run(
+                        [litpose_bin, "predict", str(outputs_root), str(cam_vid)],
+                        check=True,
+                    )
+                except subprocess.CalledProcessError as e:
+                    logger.error("[FAIL] predict for %s in %s: exit %s", cam, trial_dir.name, e.returncode)
+                    continue
+                    
+                # Move CSV securely into trial directory
+                raw_csv = None
+                for candidate in sorted(outputs_root.rglob(f"video_preds/{cam}.csv")):
+                    if raw_csv is None or candidate.stat().st_mtime > raw_csv.stat().st_mtime:
+                        raw_csv = candidate
+                if raw_csv is not None:
+                    dest_csv = trial_dir / f"{cam}.csv"
+                    shutil.move(str(raw_csv), str(dest_csv))
+                    logger.info("  -> Secured CSV into %s", dest_csv)
+                else:
+                    logger.error("  -> Could not find generated CSV for %s in outputs", cam)
         return True
 
     # ── EKS smoothing ─────────────────────────────────────────────────────────
     if step == "eks":
         from pipeline import eks_smoother as _eks
-        active_root  = cfg.get("paths", {}).get("active_analysis_root", "")
         smooth_param = lp_cfg.get("smooth_param", 1e-2)
-        for cam in cameras:
-            lp_project   = projects_root / (f"LP_{cam}_{active_root}" if active_root else f"LP_{cam}")
-            outputs_root = lp_project / "outputs"
-            # LP nests predictions inside checkpoint dir: outputs/{date}/{time}/video_preds/{stem}.csv
-            # Search for the prediction CSV by looking in all video_preds subdirs
-            raw_csv = None
-            for candidate in sorted(outputs_root.rglob(f"video_preds/{cam}.csv")):
-                if raw_csv is None or candidate.stat().st_mtime > raw_csv.stat().st_mtime:
-                    raw_csv = candidate
-            if raw_csv is None:
-                logger.warning("No prediction CSV for %s – skipping.", cam)
-                continue
-            eks_csv = raw_csv.with_name(f"{cam}_eks.csv")
-            _eks.smooth_pose_csv(input_csv=raw_csv, output_csv=eks_csv, smooth_param=smooth_param)
-            logger.info("EKS written: %s", eks_csv)
+        trial_dirs = set()
+        for mp4_file in analysis_root.rglob("*.mp4"):
+            trial_dirs.add(mp4_file.parent)
+        for trial_dir in sorted(trial_dirs):
+            for cam in cameras:
+                raw_csv = trial_dir / f"{cam}.csv"
+                if not raw_csv.exists():
+                    continue
+                eks_csv = trial_dir / f"{cam}_eks.csv"
+                _eks.smooth_pose_csv(input_csv=raw_csv, output_csv=eks_csv, smooth_param=smooth_param)
+                logger.info("EKS written: %s", eks_csv)
         return True
 
     # ── RAW → Anipose HDF5 ────────────────────────────────────────────────────
     if step == "eks2anipose":
         from pipeline import format_utils as _fmt
-        active_root = cfg.get("paths", {}).get("active_analysis_root", "")
-        pose2d_dir = repo_root / "pose-2d"
-        pose2d_dir.mkdir(exist_ok=True)
-        for cam in cameras:
-            lp_proj      = projects_root / (f"LP_{cam}_{active_root}" if active_root else f"LP_{cam}")
-            outputs_root = lp_proj / "outputs"
-            # Search for the RAW CSV under any nested video_preds/ dir
-            raw_csv = None
-            for candidate in sorted(outputs_root.rglob(f"video_preds/{cam}.csv")):
-                if raw_csv is None or candidate.stat().st_mtime > raw_csv.stat().st_mtime:
-                    raw_csv = candidate
-            if raw_csv is None:
-                logger.warning("RAW CSV not found for %s – skipping.", cam)
-                continue
-            out_h5 = pose2d_dir / f"{cam}.h5"
-            _fmt.eks_to_anipose_h5(input_csv=raw_csv, output_h5=out_h5, scorer="RAW", cfg=cfg)
-            logger.info("H5 written: %s", out_h5)
+        trial_dirs = set()
+        for mp4_file in analysis_root.rglob("*.mp4"):
+            trial_dirs.add(mp4_file.parent)
+        for trial_dir in sorted(trial_dirs):
+            logger.info("Formatting trial %s for Anipose", trial_dir.name)
+            _fmt.process_trial_eks2anipose(trial_dir=trial_dir, scorer="RAW", cfg=cfg)
         return True
 
     # ── Anipose calibration ────────────────────────────────────────────────────
@@ -742,58 +739,26 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
     # ── Labeled video overlays (raw and EKS predictions) ─────────────
     if step == "label-videos":
         from pipeline import postprocess as _post
-        active_root = cfg.get("paths", {}).get("active_analysis_root", "")
-        for cam in cameras:
-            lp_proj      = projects_root / (f"LP_{cam}_{active_root}" if active_root else f"LP_{cam}")
-            outputs_root = lp_proj / "outputs"
-            video_src    = lp_proj / "videos" / f"{cam}.mp4"
-            if not video_src.exists():
-                logger.warning("Source video not found for %s – skipping overlay.", cam)
-                continue
-            
-            out_dir = lp_proj / "labeled_videos"
-            out_dir.mkdir(parents=True, exist_ok=True)
-
-            # 1. Find and render RAW predictions
-            raw_csv = None
-            for candidate in sorted(outputs_root.rglob(f"video_preds/{cam}.csv")):
-                if raw_csv is None or candidate.stat().st_mtime > raw_csv.stat().st_mtime:
-                    raw_csv = candidate
-            
-            if raw_csv is not None:
-                out_path_raw = out_dir / f"{cam}_{active_root}_raw_labeled.mp4"
-                _post.overlay_labels(
-                    video_path=video_src,
-                    csv_path=raw_csv,
-                    output_path=out_path_raw,
-                    likelihood_threshold=0.6,
-                    dot_radius=6,
-                    show_labels=True,
-                )
-                logger.info("Raw Labeled video: %s", out_path_raw)
-            else:
-                logger.warning("RAW CSV not found for %s – run predict step first.", cam)
-
-            # 2. Find and render EKS predictions
-            eks_csv = None
-            for candidate in sorted(outputs_root.rglob(f"video_preds/{cam}_eks.csv")):
-                if eks_csv is None or candidate.stat().st_mtime > eks_csv.stat().st_mtime:
-                    eks_csv = candidate
-            
-            if eks_csv is not None:
-                out_path_eks = out_dir / f"{cam}_{active_root}_eks_labeled.mp4"
-                _post.overlay_labels(
-                    video_path=video_src,
-                    csv_path=eks_csv,
-                    output_path=out_path_eks,
-                    likelihood_threshold=0.6,
-                    dot_radius=6,
-                    show_labels=True,
-                )
-                logger.info("EKS Labeled video: %s", out_path_eks)
-            else:
-                logger.warning("EKS CSV not found for %s – run eks step first.", cam)
-
+        trial_dirs = set()
+        for mp4_file in analysis_root.rglob("*.mp4"):
+            trial_dirs.add(mp4_file.parent)
+        for trial_dir in sorted(trial_dirs):
+            out_dir = trial_dir / "labeled_videos"
+            out_dir.mkdir(exist_ok=True)
+            for cam in cameras:
+                video_src = trial_dir / f"{cam}.mp4"
+                if not video_src.exists():
+                    continue
+                raw_csv = trial_dir / f"{cam}.csv"
+                if raw_csv.exists():
+                    out_path_raw = out_dir / f"{cam}_raw_labeled.mp4"
+                    _post.overlay_labels(video_path=video_src, csv_path=raw_csv, output_path=out_path_raw, likelihood_threshold=0.6, dot_radius=6, show_labels=True)
+                    logger.info("Raw Labeled video: %s", out_path_raw)
+                eks_csv = trial_dir / f"{cam}_eks.csv"
+                if eks_csv.exists():
+                    out_path_eks = out_dir / f"{cam}_eks_labeled.mp4"
+                    _post.overlay_labels(video_path=video_src, csv_path=eks_csv, output_path=out_path_eks, likelihood_threshold=0.6, dot_radius=6, show_labels=True)
+                    logger.info("EKS Labeled video: %s", out_path_eks)
         return True
 
     # ── Auto 3D visualisation (runs after every triangulate) ──────────────────

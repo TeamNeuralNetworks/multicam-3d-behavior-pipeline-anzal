@@ -441,7 +441,7 @@ def align_csv_dimensions(csv_file_paths: List[str | Path]) -> int:
 # Trial-based batch helper
 # ---------------------------------------------------------------------------
 
-def process_trial_eks2anipose(trial_dir: Path, scorer: str = "EKS") -> List[Path]:
+def process_trial_eks2anipose(trial_dir: Path, scorer: str = "EKS", cfg: Optional[dict] = None) -> List[Path]:
     """Process all EKS output CSVs in a Trial directory into Anipose HDF5 files.
 
     This function implements the trial-based workflow for the EKS → Anipose
@@ -516,6 +516,7 @@ def process_trial_eks2anipose(trial_dir: Path, scorer: str = "EKS") -> List[Path
                 input_csv=csv_path,
                 output_h5=h5_path,
                 scorer=scorer,
+                cfg=cfg,
             )
             output_paths.append(result)
             logger.info("  Converted: %s  →  %s", csv_path.name, result.name)
