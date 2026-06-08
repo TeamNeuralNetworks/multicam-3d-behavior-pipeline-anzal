@@ -141,10 +141,13 @@ def resolve_paths(cfg: dict) -> dict:
 
     labeling_trial_dir = analysis_root / date / exp / trial if all([date, exp, trial]) else None
 
+    dlc_projects_root = Path(p.get("dlc_projects_root", projects_root)).resolve()
+
     return {
         "raw_root":          raw_root,
         "analysis_root":     analysis_root,
         "projects_root":     projects_root,
+        "dlc_projects_root": dlc_projects_root,
         "calibration_root":  calibration_root,
         "labeling_trial_dir": labeling_trial_dir,
     }
@@ -519,9 +522,10 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
     if step == "build-lp":
         from behavior_pipeline.pipeline import lp_builder as _lp
         trial_dir  = paths.get("labeling_trial_dir")
+        dlc_root = paths.get("dlc_projects_root", projects_root)
         active_root = cfg.get("paths", {}).get("active_analysis_root", "default")
         for cam in cameras:
-            dlc_cfg_path = next(projects_root.glob(f"{cam}*/config.yaml"), None)
+            dlc_cfg_path = next(dlc_root.glob(f"{cam}*/config.yaml"), None)
             if dlc_cfg_path is None:
                 logger.warning("No DLC project for %s – skipping.", cam)
                 continue

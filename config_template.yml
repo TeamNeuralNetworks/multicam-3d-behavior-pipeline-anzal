@@ -15,6 +15,12 @@ host_routing:
     raw_root: "/tmp/behavior/raw"
     projects_root: "/tmp/behavior/projects"
 
+# Paths override (Optional)
+# Use dlc_projects_root to cleanly decouple Lightning Pose output workspaces
+# from your centralized DeepLabCut labels pool.
+paths:
+  # dlc_projects_root: "/path/to/central/dlc/projects"
+
 # Discovered datasets will be dynamically injected here
 datasets: []
 
