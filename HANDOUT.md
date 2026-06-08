@@ -12,11 +12,11 @@ The pipeline has been heavily refactored from loose scripts into an installable 
 
 - **Installation**: Run `pip install -e .[dev]` to install the `behavior-pipeline` tool.
 - **Environment Routing**: Run `python setup_envs.py` to map or create isolated DeepLabCut, Lightning Pose, and Anipose environments. This replaces the need to manually `conda activate` for different steps.
-- **Fail-Fast Ingestion**: The `behavior-pipeline ingest` command now validates frame counts using `ffprobe` prior to structuring datasets via symlinks.
-- **Dynamic Configuration & Hostname Switching**: `behavior_pipeline/core/config.py` uses `DynamicConfigManager` to detect the hostname and auto-switch root paths (e.g., between WSL and HPC). It also intelligently arbitrates hardware (scaling FFmpeg workers via CPU count, and LP batch sizes via PyTorch GPU count).
-- **State Management**: `pipeline_state.json` now uses `fasteners.InterProcessLock` for process-safe atomic progress tracking.
+- **Fail-Fast Ingestion**: The `behavior-pipeline ingest` command validates frame counts using `ffprobe` prior to structuring datasets via symlinks.
+- **Static Configuration Orchestration**: The pipeline explicitly reads paths from `config.yml` avoiding unpredictable hostname-guessing bugs.
+- **State Management**: `pipeline_state.json` tracks pipeline phase completion using standard file read/writes managed natively by the pipeline orchestrator.
 - **Single & Multiview Scaffolding**: Lightning Pose project generation now builds both single-view (`LP_{cam}`) and unified multiview (`LP_Multiview`) directories with auto-configured PCA and temporal loss parameters.
-- **Pytest Automation Suite**: We replaced manual smoke tests with `tests/` leveraging `unittest.mock.patch` to securely test validation (`ffprobe` interceptions), host fallbacks, and state locking locally.
+- **Pytest Automation Suite**: Replaced manual smoke tests with a comprehensive `tests/` suite.
 
 ---
 
@@ -67,12 +67,12 @@ If you need to inspect legacy code, you can find it under:
 3. **State Corruptions**: Added strict atomic file-locking via `fasteners` to ensure `pipeline_state.json` doesn't corrupt when accessed by multiple workers/processes.
 4. **Environment Conflicts**: Built `setup_envs.py` to automatically detect and provision conflict-free Conda and pip environments.
 5. **Auto-Switching Hostnames**: Handled cross-environment path mapping via `socket.gethostname()` in the new `DynamicConfigManager`.
-6. **Pytest Integration**: Integrated `pytest` tests mocking `ffprobe` to ensure `validate_trial_sync` handles frame discrepancies perfectly without touching disk data.
-7. **Temporal Drift Validation**: Enhanced ingest fail-fast validation by parsing `times.txt` to strictly catch any consecutive frame time drifts exceeding 2.0ms.
-8. **Interactive Annotator Prompt**: Added an interactive prompt during the ingest phase to dynamically inject the user's name as the `scorer` in the generated configs.
+6. **Pytest Integration**: Integrated `pytest` tests mocking `ffprobe` to ensure script behaviors execute perfectly without touching disk data.
+7. **Temporal Drift Validation**: Preflight step checks parsed `times.txt` to strictly catch any consecutive frame time drifts exceeding 2.0ms.
+8. **Static Scorer Configuration**: Removed the interactive prompt in favor of directly reading the default `scorer` from `config.yml`.
 9. **Subprocess Environment Stripping Fix**: Fixed dynamic linking during GPU training by correctly extracting and prepending Conda `bin/` and `lib/` paths to `os.environ["PATH"]` and `LD_LIBRARY_PATH`.
 10. **DLC CLI Isolation**: Added explicit `dlc-setup` and `dlc-label` subcommands to the `behavior-pipeline` CLI with warnings to prevent accidental GUI execution on headless compute nodes.
-11. **Repository Modularization**: Migrated the loose pipeline engine into a structured `src/behavior_pipeline/` package. Segregated all utility and test scripts into `archive/`, `tests/`, and `scripts/` based on a full AST-driven codebase audit.
+11. **Repository Modularization**: Migrated the loose pipeline engine into a structured `src/behavior_pipeline/` package. Segregated all legacy code into `archive/`.
 12. **Targeted Clutter Purge**: Systematically purged orphaned configuration backups, random test outputs, and stale logs from the repository root, while explicitly preserving all active datasets and project folders.
 13. **Active Learning & Outlier Extraction**: Added `behavior-pipeline step extract-outliers` with a 3-part heuristic (Low likelihood, Kinematic Jumps via pixel distance, and physical K-Means spatial diversity) to extract hard failure cases.
 14. **Automated Transfer Learning**: Updated `lp_builder.py` to auto-discover the latest `.ckpt` file in the `tb_logs` directory, configuring PyTorch Lightning to natively resume and fine-tune from existing weights.

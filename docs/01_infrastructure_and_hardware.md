@@ -142,31 +142,22 @@ Conversion failed!
 
 ### The Solution
 
-The pipeline detects `yuvj420p` streams at ingest time by running ffprobe:
-
-```python
-result = subprocess.run(
-    ["ffprobe", "-v", "quiet", "-show_streams", "-of", "json", str(src_path)],
-    capture_output=True, text=True,
-)
-info   = json.loads(result.stdout)
-pixfmt = info["streams"][0]["pix_fmt"]    # e.g. "yuvj420p"
-```
-
-If `pixfmt` contains `yuvj` or if `-hwaccel cuda` fails on a test probe, the pipeline forces software decoding:
+The pipeline circumvents this by relying purely on CPU/software decoding during the initial ingest phase, and explicitly forcing the output into the standard `yuv420p` format. 
 
 ```bash
 ffmpeg -y \
   -i  "{src}" \
-  -vcodec libx264 \
+  -c:v libx264 \
   -crf 15 \
-  -g   1 \
+  -preset slow \
+  -g 1 \
   -pix_fmt yuv420p \
-  -preset fast \
-  "{dst}"
+  -fps_mode passthrough \
+  -an \
+  "{dst}.mp4"
 ```
 
-The `pix_fmt yuv420p` flag (without the `j` suffix) ensures full-range color is correctly handled downstream.
+Because software decoding inherently supports `yuvj420p`, the stream is cleanly read and flawlessly transcoded. The `pix_fmt yuv420p` flag (without the `j` suffix) ensures full-range color is correctly mapped so that downstream GPU processes (like Lightning Pose) will not crash.
 
 ---
 

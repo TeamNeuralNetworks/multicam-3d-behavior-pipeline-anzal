@@ -13,8 +13,6 @@ Important CLI Overrides:
 import argparse
 import sys
 from pathlib import Path
-from behavior_pipeline.core.ingest import discover_and_ingest
-from behavior_pipeline.core.state import PipelineState
 from behavior_pipeline.utils.log_utils import setup_logging
 import logging
 

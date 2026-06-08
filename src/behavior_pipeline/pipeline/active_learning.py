@@ -12,11 +12,6 @@ The `extract_diverse_outliers` command performs three automated checks:
 This allows robust Transfer Learning workflows without manually scrolling through thousands of predictions.
 """
 from __future__ import annotations
-pipeline/active_learning.py
-===========================
-Contains the active learning / outlier refinement logic to extract diverse bad frames from videos.
-"""
-from __future__ import annotations
 
 import logging
 from pathlib import Path

@@ -15,6 +15,9 @@ dependencies = [
     "matplotlib",
     "pandas",
     "numpy",
+    "scipy",
+    "opencv-python",
+    "scikit-learn",
 ]
 
 [project.optional-dependencies]

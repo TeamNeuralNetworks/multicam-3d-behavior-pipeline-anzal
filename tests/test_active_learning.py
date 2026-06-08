@@ -26,7 +26,7 @@ def mock_csv_data(tmp_path):
             [["scorer"], ["head_bar", "left_paw"], ["x", "y", "likelihood"]],
             names=["scorer", "bodyparts", "coords"]
         )
-        df = pd.DataFrame(np.random.rand(n_frames, 6), columns=columns)
+        df = pd.DataFrame(np.ones((n_frames, 6)), columns=columns)
         
         # Inject bad likelihoods at specific frames
         # Frame 10 is bad in SideCam
