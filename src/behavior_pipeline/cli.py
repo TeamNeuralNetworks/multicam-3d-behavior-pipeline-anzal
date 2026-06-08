@@ -357,6 +357,8 @@ def main():
     step_p.add_argument("step_name", choices=_orch.ALL_STEPS, help="Step to run.")
     step_p.add_argument("--config", default="config.yml", type=Path, help="Path to config.yml")
     step_p.add_argument("--force", action="store_true", help="Re-run even if done.")
+    step_p.add_argument("--data-root", type=str, default=None, help="Override config.yml data_root")
+    step_p.add_argument("--projects-root", type=str, default=None, help="Override config.yml projects_root")
 
     status_p = subparsers.add_parser("status", help="Print current pipeline step states.")
 
@@ -368,14 +370,31 @@ def main():
         _se.main()
 
     elif args.command == "ingest":
+        import datetime
+        import re
+        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        run_output = args.output / f"run_{timestamp}"
+        
         _bc.run_batch_ingestion(
             source_root=args.dropzone,
-            analysis_root=args.output,
+            analysis_root=run_output,
             max_workers=args.workers,
             crf=args.crf,
             gop=args.gop,
             preset=args.preset,
         )
+        
+        config_path = Path("config.yml")
+        if config_path.exists():
+            content = config_path.read_text()
+            new_content = re.sub(
+                r'^(data_root\s*:\s*).*$',
+                rf'\1"{str(run_output.resolve())}"',
+                content,
+                flags=re.MULTILINE
+            )
+            config_path.write_text(new_content)
+            logger.info("Automatically updated config.yml data_root to -> %s", run_output.resolve())
 
     elif args.command == "phase":
         cfg = _orch.load_config(args.config)
@@ -385,6 +404,13 @@ def main():
 
     elif args.command == "step":
         cfg = _orch.load_config(args.config)
+        
+        # Apply CLI overrides if provided
+        if getattr(args, "data_root", None):
+            cfg["data_root"] = str(Path(args.data_root).resolve())
+        if getattr(args, "projects_root", None):
+            cfg["projects_root"] = str(Path(args.projects_root).resolve())
+            
         paths = _orch.resolve_paths(cfg)
         state = _orch.load_state(REPO_ROOT)
         ok = _orch.run_step(args.step_name, cfg, paths, state, REPO_ROOT, args.force)
