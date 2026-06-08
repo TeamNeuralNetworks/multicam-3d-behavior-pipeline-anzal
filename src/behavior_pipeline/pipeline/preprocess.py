@@ -226,7 +226,7 @@ def concatenate_videos(
             "-c", "copy",
             str(output_path),
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
         if result.returncode != 0:
             logger.warning(
                 "Stream-copy concat failed (likely mixed codecs); retrying with re-encode.\n%s",
@@ -243,7 +243,7 @@ def concatenate_videos(
                 "-acodec", "aac",
                 str(output_path),
             ]
-            result2 = subprocess.run(cmd_reencode, capture_output=True, text=True)
+            result2 = subprocess.run(cmd_reencode, capture_output=True, text=True, stdin=subprocess.DEVNULL)
             if result2.returncode != 0:
                 raise RuntimeError(
                     f"ffmpeg concat (re-encode fallback) failed:\n{result2.stderr}"
@@ -415,6 +415,8 @@ def crop_mirror(
             ],
             check=True,
             capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL
         )
         src.unlink()
 

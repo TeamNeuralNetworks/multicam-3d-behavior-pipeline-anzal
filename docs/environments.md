@@ -5,7 +5,7 @@ The tools in this pipeline have **deeply conflicting Python and CUDA dependencie
 **The Easy Way:**
 You no longer need to build these manually! Run the following command:
 ```bash
-behavior-pipeline setup
+behavior-pipeline setup-envs
 ```
 When prompted, simply type `n` and the script will automatically create the isolated Conda environments and securely install `deeplabcut`, `lightning-pose`, and `anipose` for you via pip.
 
@@ -112,6 +112,6 @@ conda deactivate
 
 ## Automatic Environment Routing
 
-The new `behavior-pipeline` CLI handles environment routing automatically. Once you have run `behavior-pipeline setup` to map your environments, you no longer need to manually manage environment variables for the main pipeline steps.
+The new `behavior-pipeline` CLI handles environment routing automatically. Once you have run `behavior-pipeline setup-envs` to map your environments, you no longer need to manually manage environment variables for the main pipeline steps.
 
 The CLI will dynamically activate the correct Conda environment behind the scenes (e.g., using `lp` during training and `anipose` during 3D triangulation).

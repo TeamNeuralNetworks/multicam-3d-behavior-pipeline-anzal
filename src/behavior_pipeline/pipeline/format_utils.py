@@ -318,7 +318,7 @@ def eks_to_anipose_h5(
 
     # --- Apply crop shifting if cfg is provided ---
     if cfg is not None:
-        from pipeline import preprocess
+        from behavior_pipeline.pipeline import preprocess
         cam_name = input_csv.stem.replace("_eks", "")
         if cam_name in ["SideCam", "MirrorSideCam"]:
             try:

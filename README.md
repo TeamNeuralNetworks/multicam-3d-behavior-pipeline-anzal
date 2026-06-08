@@ -19,10 +19,10 @@ Your local machine must have a display (required for GUI annotation). Run this o
 git clone <repository_url>
 cd multicam_tracking
 pip install -e .[dev]
-behavior-pipeline setup   # maps conda envs for DLC / Lightning Pose / Anipose
+behavior-pipeline setup-envs   # maps conda envs for DLC / Lightning Pose / Anipose
 ```
 
-> `behavior-pipeline setup` is interactive. It will ask you to confirm the names of your `deeplabcut`, `lp`, and `anipose` conda environments, and it will save the absolute python paths into `env_registry.json` so you never have to manually activate environments again.
+> `behavior-pipeline setup-envs` is interactive. It will ask you to confirm the names of your `deeplabcut`, `lp`, and `anipose` conda environments, and it will save the absolute python paths into `env_registry.json` so you never have to manually activate environments again.
 
 ### HPC Cluster *(Phase 3 — Training only)*
 Run this on your HPC **login node** (no GPU or display required for setup):
@@ -31,7 +31,7 @@ Run this on your HPC **login node** (no GPU or display required for setup):
 git clone <repository_url>
 cd multicam_tracking
 pip install -e .[dev]
-behavior-pipeline setup
+behavior-pipeline setup-envs
 ```
 
 > Note: Do **not** execute `behavior-pipeline step dlc-setup` or `dlc-label` on HPC nodes. These processes require an active X11 display server and will crash on headless login nodes.

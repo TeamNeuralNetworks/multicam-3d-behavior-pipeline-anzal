@@ -438,6 +438,7 @@ def main():
             cfg["paths"]["projects_root"] = str(Path(args.projects_root).resolve())
             
         paths = _orch.resolve_paths(cfg)
+        paths["config_path"] = Path(args.config).resolve()
         state = _orch.load_state(REPO_ROOT)
         _orch.run_phase(args.phase, cfg, paths, state, REPO_ROOT, args.force)
 
@@ -459,6 +460,7 @@ def main():
             cfg["outlier_jump_threshold"] = getattr(args, "jump_threshold", 50.0)
             
         paths = _orch.resolve_paths(cfg)
+        paths["config_path"] = Path(args.config).resolve()
         state = _orch.load_state(REPO_ROOT)
         ok = _orch.run_step(args.step_name, cfg, paths, state, REPO_ROOT, args.force)
         if not ok:

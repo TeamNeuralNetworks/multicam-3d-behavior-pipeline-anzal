@@ -11,7 +11,7 @@ All pipeline stages are driven by dynamic configuration generation and execute v
 The pipeline has been heavily refactored from loose scripts into an installable CLI. 
 
 - **Installation**: Run `pip install -e .[dev]` to install the `behavior-pipeline` tool.
-- **Environment Routing**: Run `python setup_envs.py` to map or create isolated DeepLabCut, Lightning Pose, and Anipose environments. This replaces the need to manually `conda activate` for different steps.
+- **Environment Routing**: Run `behavior-pipeline setup-envs` to map or create isolated DeepLabCut, Lightning Pose, and Anipose environments. This replaces the need to manually `conda activate` for different steps.
 - **Fail-Fast Ingestion**: The `behavior-pipeline ingest` command validates frame counts using `ffprobe` prior to structuring datasets via symlinks.
 - **Static Configuration Orchestration**: The pipeline explicitly reads paths from `config.yml` avoiding unpredictable hostname-guessing bugs.
 - **State Management**: `pipeline_state.json` tracks pipeline phase completion using standard file read/writes managed natively by the pipeline orchestrator.

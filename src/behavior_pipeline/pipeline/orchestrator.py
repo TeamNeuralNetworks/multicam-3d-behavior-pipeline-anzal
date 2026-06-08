@@ -379,7 +379,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
 
     # ── batch ingest ─────────────────────────────────────────────────────────
     if step == "ingest":
-        from pipeline import batch_convert as _bc
+        from behavior_pipeline.pipeline import batch_convert as _bc
         from behavior_pipeline.analytics.metrics import plot_crop_statistics
         conv = cfg.get("conversion", {})
         crop_data = _bc.run_batch_ingestion(
@@ -400,7 +400,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
 
     # ── preflight ─────────────────────────────────────────────────────────────
     if step == "preflight":
-        from pipeline import preflight as _pf
+        from behavior_pipeline.pipeline import preflight as _pf
         errors = []
         for trial_dir in sorted(analysis_root.rglob("*-*-*")):  # HH-MM-SS dirs
             if not trial_dir.is_dir():
@@ -409,7 +409,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             if not tsvs:
                 continue
             try:
-                _pf.verify_trial_sync(trial_dir=trial_dir, config_path=repo_root / "config.yml")
+                _pf.verify_trial_sync(trial_dir=trial_dir, config_path=paths.get("config_path", repo_root / "config.yml"))
             except _pf.SyncError as e:
                 logger.error("[preflight] %s", e)
                 errors.append(str(e))
@@ -508,16 +508,16 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
 
     # ── build secondary DLC projects ─────────────────────────────────────────
     if step == "build-secondary":
-        from pipeline import dlc_builder as _dlc
+        from behavior_pipeline.pipeline import dlc_builder as _dlc
         _dlc.auto_build_dlc(
             analysis_root = projects_root,
-            config_path   = repo_root / "config.yml",
+            config_path   = paths.get("config_path", repo_root / "config.yml"),
             ref_camera    = ref_cam,
         )
         return True
     # ── build LP projects from all labeled DLC projects ───────────────────────
     if step == "build-lp":
-        from pipeline import lp_builder as _lp
+        from behavior_pipeline.pipeline import lp_builder as _lp
         trial_dir  = paths.get("labeling_trial_dir")
         active_root = cfg.get("paths", {}).get("active_analysis_root", "default")
         for cam in cameras:
@@ -546,7 +546,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
 
     # ── LP training ───────────────────────────────────────────────────────────
     if step == "train":
-        _require_env("lightning_pose", "train", "lp")
+        _require_env("lightning_pose", "train", "lightning-pose")
         active_root = cfg.get("paths", {}).get("active_analysis_root", "")
         lp_pattern  = f"LP_*_{active_root}/config.yaml" if active_root else "LP_*/config.yaml"
         lp_projects = sorted(projects_root.glob(lp_pattern))
@@ -627,7 +627,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
 
     # ── LP inference ──────────────────────────────────────────────────────────
     if step == "predict":
-        _require_env("lightning_pose", "predict", "lp")
+        _require_env("lightning_pose", "predict", "lightning-pose")
         active_root = cfg.get("paths", {}).get("active_analysis_root", "")
         lp_pattern  = f"LP_*_{active_root}" if active_root else "LP_*"
         litpose_bin = shutil.which("litpose") or shutil.which("litpose.exe") or "litpose"
@@ -690,12 +690,12 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
 
     # ── Active Learning / Outlier Extraction ──────────────────────────────────
     if step == "extract-outliers":
-        from pipeline import active_learning as _al
+        from behavior_pipeline.pipeline import active_learning as _al
         return _al.extract_diverse_outliers(analysis_root, cameras, paths, cfg)
 
     # ── EKS smoothing ─────────────────────────────────────────────────────────
     if step == "eks":
-        from pipeline import eks_smoother as _eks
+        from behavior_pipeline.pipeline import eks_smoother as _eks
         smooth_param = lp_cfg.get("smooth_param", 1e-2)
         trial_dirs = set()
         for mp4_file in analysis_root.rglob("*.mp4"):
@@ -712,7 +712,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
 
     # ── RAW → Anipose HDF5 ────────────────────────────────────────────────────
     if step == "eks2anipose":
-        from pipeline import format_utils as _fmt
+        from behavior_pipeline.pipeline import format_utils as _fmt
         trial_dirs = set()
         for mp4_file in analysis_root.rglob("*.mp4"):
             trial_dirs.add(mp4_file.parent)
@@ -729,7 +729,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             return True
 
         # Auto-crop calibration videos if needed
-        from pipeline import preprocess
+        from behavior_pipeline.pipeline import preprocess
         for sidecam_vid in calib_root.rglob("SideCam.mp4"):
             mirror_vid = sidecam_vid.with_name("MirrorSideCam.mp4")
             if not mirror_vid.exists():
@@ -767,7 +767,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
 
     # ── Labeled video overlays (raw and EKS predictions) ─────────────
     if step == "label-videos":
-        from pipeline import postprocess as _post
+        from behavior_pipeline.pipeline import postprocess as _post
         trial_dirs = set()
         for mp4_file in analysis_root.rglob("*.mp4"):
             trial_dirs.add(mp4_file.parent)

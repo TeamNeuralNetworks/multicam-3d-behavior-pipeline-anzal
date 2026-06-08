@@ -163,6 +163,7 @@ def _run(cmd: list[str], *, timeout: int = 7200) -> subprocess.CompletedProcess:
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
+        stdin=subprocess.DEVNULL,
         check=True,
         **_POPEN_FLAGS,
     )
