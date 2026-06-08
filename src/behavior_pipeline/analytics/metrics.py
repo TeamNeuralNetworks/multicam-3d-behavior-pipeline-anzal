@@ -193,9 +193,9 @@ def _collect_errors(
         if mode == "multiview":
             mc = mv_cam_map.get(cam, cam)
             return Path(
-                f"projects/multiview/LP_Multiview_{q}/outputs/video_preds/{mc}{suf}.csv"
+                f"outputs/LP_Multiview_{q}/video_preds/{mc}{suf}.csv"
             )
-        return Path(f"projects/LP_{cam}_{q}/outputs/video_preds/{cam}{suf}.csv")
+        return Path(f"outputs/LP_{cam}_{q}/video_preds/{cam}{suf}.csv")
 
     df_base = _parse_lp_csv(_csv_path(baseline, suffix))
     if df_base is None:

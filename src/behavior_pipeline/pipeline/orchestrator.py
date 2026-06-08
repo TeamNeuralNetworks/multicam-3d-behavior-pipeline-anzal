@@ -528,7 +528,6 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             ref_camera    = ref_cam,
         )
         return True
-
     # ── build LP projects from all labeled DLC projects ───────────────────────
     if step == "build-lp":
         from pipeline import lp_builder as _lp
@@ -575,8 +574,10 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
         procs = []
         for lp_cfg_path in lp_projects:
             cam = lp_cfg_path.parent.name.replace("LP_", "").replace(f"_{active_root}", "")
-            output_dir = lp_cfg_path.parent / "outputs"
-            output_dir.mkdir(exist_ok=True)
+            
+            # Decoupled output directory (e.g. outputs/LP_SideCam instead of projects/LP_SideCam/outputs)
+            output_dir = projects_root.parent / "outputs" / lp_cfg_path.parent.name
+            output_dir.mkdir(parents=True, exist_ok=True)
 
             # ── Skip cameras whose training already completed ──────────────────
             # litpose writes outputs/train_status.json with {"status": "COMPLETED",
@@ -650,7 +651,9 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             
         for lp_project in sorted(projects_root.glob(f"{lp_pattern}/")):
             cam = lp_project.name.replace("LP_", "").replace(f"_{active_root}", "")
-            outputs_root = lp_project / "outputs"
+            
+            # Decoupled output directory for this LP project
+            outputs_root = projects_root.parent / "outputs" / lp_project.name
             if not outputs_root.exists():
                 logger.warning("No outputs/ dir for %s – skipping.", cam)
                 continue

@@ -123,10 +123,15 @@ When you run this command, the pipeline performs a 3-part heuristic check:
 2. **High-Confidence Error Check:** It calculates the pixel distance each body part traveled since the previous frame. If a paw jumps 60 pixels in a single frame (violating physics) but the model still reports high confidence, it is flagged via `--jump-threshold`.
 3. **K-Means Diversity:** It passes all flagged frames into a physical K-Means coordinate clustering algorithm to pick out exactly `--max-frames` (50) diverse postures.
 
-### Transfer Learning
+### Transfer Learning & Decoupled Outputs
 After extracting the outliers, simply open DeepLabCut (`behavior-pipeline step dlc-label`), fix the bad labels, and re-run your training pipeline:
 ```bash
 behavior-pipeline step build-lp
 behavior-pipeline step train
 ```
-*Note: The `build-lp` step will automatically scan your `tb_logs` for the latest `.ckpt` file and configure PyTorch Lightning to resume training from those weights instead of starting from scratch!*
+
+*Note: The `build-lp` step will automatically scan your `outputs/` directory for the latest `.ckpt` file and configure PyTorch Lightning to resume training from those weights instead of starting from scratch!*
+
+**Data Decoupling**: All Lightning Pose model weights, tensorboard logs (`tb_logs`), and predicted CSVs are entirely separated from your training dataset configurations. The pipeline automatically splits them into two sibling directories to keep your repository clean:
+- `model_weights/projects/LP_SideCam`: Contains ONLY the raw training images, `CollectedData.csv`, and your configuration files.
+- `model_weights/outputs/LP_SideCam`: Contains your heavy `.ckpt` weights, training logs, and inference outputs. You never have to manually move or sort these.

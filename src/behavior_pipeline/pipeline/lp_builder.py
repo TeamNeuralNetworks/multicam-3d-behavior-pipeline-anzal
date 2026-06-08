@@ -553,7 +553,7 @@ def build_lp_from_dlc(
 
     # Search for existing checkpoint for Transfer Learning
     latest_ckpt = None
-    tb_logs_dir = output_lp_dir / "tb_logs"
+    tb_logs_dir = output_projects_dir.parent / "outputs" / lp_folder / "tb_logs"
     if tb_logs_dir.exists():
         ckpt_files = list(tb_logs_dir.rglob("*.ckpt"))
         if ckpt_files:
