@@ -236,3 +236,26 @@ behavior-pipeline step train
 source activate lp
 behavior-pipeline step train
 ```
+
+---
+
+## 6. Single-Sensor Mirror Configurations
+
+### The Problem
+Some recording setups use a physical mirror angled in front of the lens to capture two distinct perspectives (e.g. `SideCam` and `MirrorSideCam`) on a single hardware sensor. Traditional pipelines require physically splitting this video externally before running any analysis, which creates massive storage overhead and synchronization risks.
+
+### The Automated Solution
+The Behavior Pipeline natively supports these configurations without requiring external pre-processing. By defining a `preprocess` block in your `config.yml`, the pipeline mathematically and physically abstracts the mirror:
+
+```yaml
+preprocess:
+  direct_crop: [0, 0, 720, 1080]      # [x_start, y_start, x_end, y_end]
+  mirror_crop: [720, 0, 1440, 1080]   # [x_start, y_start, x_end, y_end]
+  mirror_flip: true                   # Re-orient the reflection
+```
+
+**How the Pipeline Handles This:**
+1. **Labeling Fallback (`dlc-setup`)**: If the pipeline is asked to initialize `MirrorSideCam` but only finds the combined `SideCam.mp4`, it automatically uses the combined video for frame extraction. You label the mirror portion directly on the full frame.
+2. **Prediction Fallback (`predict`)**: Inference runs exactly once on the combined `SideCam.mp4`. The model predicts all coordinates relative to the full 1920x1080 sensor space.
+3. **Mathematical Alignment (`eks2anipose`)**: During the Anipose formatting step, `format_utils.py` reads your crop coordinates and dynamically shifts and flips the predicted coordinates into the correct virtual camera space. The `(0,0)` origin is mathematically moved to the corner of the crop bounding box.
+4. **Physical Splitting for Calibration (`calibrate`)**: Anipose requires separate videos for camera calibration (to calculate intrinsic matrices). The orchestrator intercepts the `calibrate` step, detects if `MirrorSideCam.mp4` is missing, and automatically uses OpenCV to physically split the checkerboard video into two properly cropped files exactly matching your mathematical shift. Anipose then processes them as if they were two physically distinct cameras.

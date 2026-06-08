@@ -442,7 +442,11 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
 
         video_path = trial_dir / f"{ref_cam}.mp4"
         if not video_path.exists():
-            raise FileNotFoundError(f"Reference video not found: {video_path}")
+            if ref_cam == "MirrorSideCam" and (trial_dir / "SideCam.mp4").exists():
+                logger.info("MirrorSideCam.mp4 not found for dlc-setup. Falling back to SideCam.mp4")
+                video_path = trial_dir / "SideCam.mp4"
+            else:
+                raise FileNotFoundError(f"Reference video not found: {video_path}")
 
         existing = next(projects_root.glob(f"{ref_cam}*/config.yaml"), None)
         if existing:
@@ -661,7 +665,11 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             for trial_dir in sorted(trial_dirs):
                 cam_vid = trial_dir / f"{cam}.mp4"
                 if not cam_vid.exists():
-                    continue
+                    if cam == "MirrorSideCam" and (trial_dir / "SideCam.mp4").exists():
+                        logger.info("MirrorSideCam.mp4 not found for prediction. Falling back to SideCam.mp4")
+                        cam_vid = trial_dir / "SideCam.mp4"
+                    else:
+                        continue
                     
                 logger.info("Predicting %s on trial: %s", cam, trial_dir.name)
                 try:
@@ -720,6 +728,28 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
         if (calib_root / "calibration.toml").exists():
             logger.info("calibration.toml already exists – skipping.")
             return True
+
+        # Auto-crop calibration videos if needed
+        from pipeline import preprocess
+        for sidecam_vid in calib_root.rglob("SideCam.mp4"):
+            mirror_vid = sidecam_vid.with_name("MirrorSideCam.mp4")
+            if not mirror_vid.exists():
+                logger.info("Auto-splitting %s for calibration", sidecam_vid)
+                try:
+                    d, m, f = preprocess.load_crop_config(cfg)
+                    preprocess.crop_mirror(
+                        input_path=sidecam_vid,
+                        output_direct=sidecam_vid.with_name("SideCam_cropped.mp4"),
+                        output_mirror=mirror_vid,
+                        direct_coords=d,
+                        mirror_coords=m,
+                        flip_mirror=f
+                    )
+                    import shutil
+                    shutil.move(str(sidecam_vid.with_name("SideCam_cropped.mp4")), str(sidecam_vid))
+                except Exception as e:
+                    logger.warning("Failed to auto-split calibration video: %s", e)
+
         anipose_bin = shutil.which("anipose") or shutil.which("anipose.exe") or "anipose"
         subprocess.run([anipose_bin, "calibrate"], cwd=str(calib_root), check=True)
         return True

@@ -53,3 +53,4 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 test_inference_piepline/
+model_weights/

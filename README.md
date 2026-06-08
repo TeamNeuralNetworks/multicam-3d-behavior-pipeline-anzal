@@ -19,10 +19,10 @@ Your local machine must have a display (required for GUI annotation). Run this o
 git clone <repository_url>
 cd multicam_tracking
 pip install -e .[dev]
-python setup_envs.py   # maps conda envs for DLC / Lightning Pose / Anipose
+behavior-pipeline setup   # maps conda envs for DLC / Lightning Pose / Anipose
 ```
 
-> `setup_envs.py` is interactive. It will ask you to confirm the names of your `deeplabcut`, `lp`, and `anipose` conda environments.
+> `behavior-pipeline setup` is interactive. It will ask you to confirm the names of your `deeplabcut`, `lp`, and `anipose` conda environments, and it will save the absolute python paths into `env_registry.json` so you never have to manually activate environments again.
 
 ### HPC Cluster *(Phase 3 — Training only)*
 Run this on your HPC **login node** (no GPU or display required for setup):
@@ -31,10 +31,10 @@ Run this on your HPC **login node** (no GPU or display required for setup):
 git clone <repository_url>
 cd multicam_tracking
 pip install -e .[dev]
-python setup_envs.py
+behavior-pipeline setup
 ```
 
-> Note: Do **not** execute `dlc-setup` or `dlc-label` on HPC nodes. These processes require an active X11 display server and will crash on headless login nodes.
+> Note: Do **not** execute `behavior-pipeline step dlc-setup` or `dlc-label` on HPC nodes. These processes require an active X11 display server and will crash on headless login nodes.
 > See [`docs/01_infrastructure_and_hardware.md`](docs/01_infrastructure_and_hardware.md) for X11 constraints and Slurm job templates.
 
 ---
@@ -116,6 +116,9 @@ behavior-pipeline step label-videos
 
 *(Alternatively, run all of Phase 2 sequentially with `behavior-pipeline phase hpc`)*
 
+### Handling Single-Sensor Mirrors
+If your rig captures two views on a single physical sensor (e.g. `SideCam` and `MirrorSideCam`), simply add the `preprocess` block to your `config.yml`. The orchestrator will automatically run prediction on the combined video and dynamically crop/shift the coordinates into the virtual mirror camera space during formatting!
+
 ---
 
 ## Phase 3 — 3D Kinematics *(Local or HPC)*
@@ -193,13 +196,13 @@ outputs/
 pose-3d/
 └── trial_.csv                             # Anipose triangulated output
 
-projects/
-├── LP_{cam}_{quality}/
-│   ├── outputs/video_preds/{cam}.csv      # raw predictions
-│   └── labeled_videos_custom/             # overlay renders
-└── multiview/
-    └── LP_Multiview_{quality}/
-        └── labeled_videos_custom/
+model_weights/
+└── projects/
+    ├── LP_{cam}_{quality}/
+    │   ├── outputs/video_preds/{cam}.csv  # raw predictions
+    │   └── labeled_videos_custom/         # overlay renders
+    └── multiview/
+        └── LP_Multiview_{quality}/
 ```
 
 ---

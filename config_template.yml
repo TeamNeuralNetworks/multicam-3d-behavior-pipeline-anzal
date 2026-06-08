@@ -53,3 +53,12 @@ bodyparts:
   - right_paw
 
 # Note: The active configuration will be generated at runtime based on this template
+
+# Preprocess / Mirror settings
+# Used to handle combined camera views (e.g., SideCam and MirrorSideCam on one physical sensor).
+# The pipeline will predict on the full frame, and format_utils.py will apply these crops
+# to shift the coordinates into the correct virtual camera spaces for Anipose.
+preprocess:
+  direct_crop: [0, 0, 720, 1080]      # [x_start, y_start, x_end, y_end]
+  mirror_crop: [720, 0, 1440, 1080]   # [x_start, y_start, x_end, y_end]
+  mirror_flip: true                   # Flip horizontally to match real-world orientation

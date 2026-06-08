@@ -46,8 +46,8 @@ behavior-pipeline ingest \
     --output        /data/cfr_15_converted
 ```
 
-The pipeline walks **three levels deep** (`Date → Experiment → Trial`) and
-processes every `.avi` it finds inside each Trial folder.
+The pipeline walks **arbitrarily deep** through your input directory and
+processes every `.avi` it finds, replicating the exact hierarchy in the output folder.
 
 ---
 
@@ -67,7 +67,7 @@ processes every `.avi` it finds inside each Trial folder.
             └── sync.mat      ← (optional)
 ```
 
-> Date folders **must** match `YYYY-MM-DD`.  Others are skipped with a warning.
+> The ingest process preserves the exact folder structure you provide. You can nest it as deep as you want.
 
 ---
 
