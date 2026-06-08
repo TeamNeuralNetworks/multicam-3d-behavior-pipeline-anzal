@@ -551,6 +551,15 @@ def build_lp_from_dlc(
     m2 = max(1, int(max_epochs * 0.67))
     m3 = max(1, int(max_epochs * 0.83))
 
+    # Search for existing checkpoint for Transfer Learning
+    latest_ckpt = None
+    tb_logs_dir = output_lp_dir / "tb_logs"
+    if tb_logs_dir.exists():
+        ckpt_files = list(tb_logs_dir.rglob("*.ckpt"))
+        if ckpt_files:
+            latest_ckpt = str(max(ckpt_files, key=lambda p: p.stat().st_mtime).resolve())
+            logger.info("  Found checkpoint for transfer learning: %s", latest_ckpt)
+
     lp_hydra_cfg: Dict[str, object] = {
         "data": {
             "image_resize_dims": {"height": h, "width": w},
@@ -598,7 +607,7 @@ def build_lp_from_dlc(
             "model_type": "heatmap",
             "heatmap_loss_type": "mse",
             "model_name": model_name,
-            "checkpoint": None,
+            "checkpoint": latest_ckpt,
         },
         "dali": {
             "base": {
