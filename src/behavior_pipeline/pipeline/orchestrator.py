@@ -635,8 +635,12 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
         trial_dirs = set()
         for mp4_file in analysis_root.rglob("*.mp4"):
             trial_dirs.add(mp4_file.parent)
-            
-        for lp_project in sorted(projects_root.glob(f"{lp_pattern}/")):
+        project_dirs = sorted(projects_root.glob(f"{lp_pattern}/"))
+        if not project_dirs and active_root:
+            logger.info("No specific models found for '%s'. Falling back to generic base models.", active_root)
+            project_dirs = [p for p in projects_root.glob("LP_*/") if not str(p.name).endswith(f"_{active_root}") and len(p.name.split("_")) == 2]
+
+        for lp_project in project_dirs:
             cam = lp_project.name.replace("LP_", "").replace(f"_{active_root}", "")
             
             # Decoupled output directory for this LP project
