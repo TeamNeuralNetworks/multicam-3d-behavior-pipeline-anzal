@@ -367,6 +367,7 @@ def build_lp_from_dlc(
     train_prob: float = 0.8,
     backbone: str = "resnet50_animal_ap10k",
     model_name: str = "test",
+    multiview_training: bool = True,
 ) -> Path:
     """Scaffold a ready-to-train Lightning Pose project from a single DLC project.
 
@@ -557,7 +558,7 @@ def build_lp_from_dlc(
 
     # Search for existing checkpoint for Transfer Learning
     latest_ckpt = None
-    tb_logs_dir = output_projects_dir.parent / "outputs" / lp_folder / "tb_logs"
+    tb_logs_dir = output_lp_dir.parent.parent / "outputs" / output_lp_dir.name / "tb_logs"
     if tb_logs_dir.exists():
         ckpt_files = list(tb_logs_dir.rglob("*.ckpt"))
         if ckpt_files:
@@ -623,23 +624,30 @@ def build_lp_from_dlc(
                 "predict": {"sequence_length": 96},
             },
         },
-        "losses": {
-            "pca_multiview": {
-                "log_weight": 5.0,
-                "components_to_keep": 3,
-                "epsilon": None,
-            },
-            "pca_singleview": {
-                "log_weight": 5.0,
-                "components_to_keep": 0.99,
-                "epsilon": None,
-            },
-            "temporal": {
-                "log_weight": 5.0,
-                "epsilon": 20.0,
-                "prob_threshold": 0.05,
-            },
-        },
+    }
+    
+    # Conditionally add multiview losses
+    losses = {
+        "pca_singleview": {
+            "log_weight": 5.0,
+            "components_to_keep": 0.99,
+            "epsilon": None,
+        }
+    }
+    if multiview_training:
+        losses["pca_multiview"] = {
+            "log_weight": 5.0,
+            "components_to_keep": 3,
+            "epsilon": None,
+        }
+        losses["temporal"] = {
+            "log_weight": 5.0,
+            "epsilon": 20.0,
+            "prob_threshold": 0.05,
+        }
+    lp_hydra_cfg["losses"] = losses
+    
+    lp_hydra_cfg.update({
         "eval": {
             "predict_vids_after_training": video_dir is not None,
             "test_videos_directory": str(lp_video_dir) if video_dir else str(lp_video_dir),
@@ -657,7 +665,7 @@ def build_lp_from_dlc(
                 "freeze_until_epoch": 0,
             }
         },
-    }
+    })
 
     lp_config_path = output_lp_dir / "config.yaml"
     with lp_config_path.open("w", encoding="utf-8") as fh:

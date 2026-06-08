@@ -42,6 +42,7 @@ lightning_pose:
   max_epochs: 300
   train_prob: 0.8
   image_resize: [256, 256]
+  multiview: true  # Toggle false to disable 3D PCA constraints and train a purely 2D model
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Canonical Bodypart Taxonomy (MASTER DEFINITION)

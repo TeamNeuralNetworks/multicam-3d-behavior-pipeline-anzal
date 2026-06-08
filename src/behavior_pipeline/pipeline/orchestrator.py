@@ -541,6 +541,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
                 backbone      = lp_cfg.get("backbone",     "resnet50_animal_ap10k"),
                 image_resize  = (lp_cfg.get("image_height", 256), lp_cfg.get("image_width", 256)),
                 train_prob    = lp_cfg.get("train_prob",   0.8),
+                multiview_training = lp_cfg.get("multiview", True),
             )
         return True
 
