@@ -27,7 +27,8 @@ def extract_diverse_outliers(
     Uses K-Means clustering to select diverse postures if the number of bad frames exceeds max_frames.
     """
     threshold = cfg.get("outlier_threshold", 0.6)
-    max_frames = cfg.get("outlier_max_frames", 100)
+    max_frames = cfg.get("outlier_max_frames", 50)
+    jump_threshold = cfg.get("outlier_jump_threshold", 50.0)
     
     trial_dirs = set(mp4_file.parent for mp4_file in analysis_root.rglob("*.mp4"))
     
@@ -35,7 +36,7 @@ def extract_diverse_outliers(
         logger.info("Extracting outliers from %s", trial_dir)
         bad_frames = set()
         
-        # Find low likelihood frames
+        # Find low likelihood frames and high-confidence kinematic jumps
         for cam in cameras:
             csv_path = trial_dir / f"{cam}.csv"
             if not csv_path.exists():
@@ -43,10 +44,26 @@ def extract_diverse_outliers(
             df = pd.read_csv(csv_path, header=[0, 1, 2], index_col=0)
             if "likelihood" not in df.columns.get_level_values(2):
                 continue
+                
             likelihoods = df.xs("likelihood", level=2, axis=1)
-            mask = (likelihoods < threshold).any(axis=1)
-            bad_idx = df.index[mask].tolist()
-            bad_frames.update(bad_idx)
+            X = df.xs("x", level=2, axis=1)
+            Y = df.xs("y", level=2, axis=1)
+            
+            # 1. Low likelihood errors
+            low_conf_mask = (likelihoods < threshold).any(axis=1)
+            bad_frames.update(df.index[low_conf_mask].tolist())
+            
+            # 2. High-confidence kinematic jumps
+            dx = X.diff()
+            dy = Y.diff()
+            jumps = np.sqrt(dx**2 + dy**2)
+            
+            # A jump is an error if it moves too fast but the model is highly confident
+            jump_mask = ((jumps > jump_threshold) & (likelihoods >= threshold)).any(axis=1)
+            jump_idx = df.index[jump_mask].tolist()
+            if jump_idx:
+                logger.info("    -> Found %d high-confidence kinematic jumps in %s", len(jump_idx), cam)
+            bad_frames.update(jump_idx)
         
         bad_frames = sorted(list(bad_frames))
         if not bad_frames:

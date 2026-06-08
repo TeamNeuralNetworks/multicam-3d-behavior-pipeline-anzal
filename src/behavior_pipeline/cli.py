@@ -362,7 +362,8 @@ def main():
     step_p.add_argument("--data-root", type=str, default=None, help="Override config.yml data_root")
     step_p.add_argument("--projects-root", type=str, default=None, help="Override config.yml projects_root")
     step_p.add_argument("--threshold", type=float, default=0.6, help="Confidence threshold for outlier extraction (default 0.6)")
-    step_p.add_argument("--max-frames", type=int, default=100, help="Max outlier frames to extract per camera (default 100)")
+    step_p.add_argument("--max-frames", type=int, default=50, help="Max outlier frames to extract per camera (default 50)")
+    step_p.add_argument("--jump-threshold", type=float, default=50.0, help="Pixel jump threshold for high-confidence errors (default 50.0)")
 
     status_p = subparsers.add_parser("status", help="Print current pipeline step states.")
 
@@ -422,8 +423,10 @@ def main():
         if getattr(args, "projects_root", None):
             cfg["projects_root"] = str(Path(args.projects_root).resolve())
             
-        cfg["outlier_threshold"] = getattr(args, "threshold", 0.6)
-        cfg["outlier_max_frames"] = getattr(args, "max_frames", 100)
+        if args.step_name == "extract-outliers":
+            cfg["outlier_threshold"] = getattr(args, "threshold", 0.6)
+            cfg["outlier_max_frames"] = getattr(args, "max_frames", 50)
+            cfg["outlier_jump_threshold"] = getattr(args, "jump_threshold", 50.0)
             
         paths = _orch.resolve_paths(cfg)
         state = _orch.load_state(REPO_ROOT)
