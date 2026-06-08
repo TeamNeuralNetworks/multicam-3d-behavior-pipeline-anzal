@@ -1,21 +1,17 @@
 # Conda Environments for the Multicam Tracking Pipeline
 
-The tools in this pipeline have **deeply conflicting Python and CUDA dependencies**
-and cannot be installed into a single environment.  You must create and maintain
-**four isolated conda environments**, one per major tool.
+The tools in this pipeline have **deeply conflicting Python and CUDA dependencies**. You must use **four isolated conda environments**, one per major tool.
+
+**The Easy Way:**
+You no longer need to build these manually! Run the following command:
+```bash
+behavior-pipeline setup-envs
+```
+When prompted, simply type `n` and the script will automatically create the isolated Conda environments and securely install `deeplabcut`, `lightning-pose`, and `anipose` for you via pip.
 
 ---
 
-## Why Separate Environments?
-
-| Conflict source | Detail |
-|---|---|
-| PyTorch versions | DLC ≤ 1.13, Lightning Pose ≥ 2.0 |
-| TensorFlow vs PyTorch | DLC uses TF (optional), LP is PyTorch-only |
-| NumPy ABI | Pre-built wheels target different NumPy major versions |
-| CUDA toolkit | EKS / Anipose may require different CUDA versions than LP |
-
----
+## Manual Specifications (For Reference)
 
 ## Environment Specifications
 
@@ -116,6 +112,6 @@ conda deactivate
 
 ## Automatic Environment Routing
 
-The new `behavior-pipeline` CLI handles environment routing automatically. Once you have run `python setup_envs.py` to map your environments, you no longer need to manually manage environment variables for the main pipeline steps.
+The new `behavior-pipeline` CLI handles environment routing automatically. Once you have run `behavior-pipeline setup-envs` to map your environments, you no longer need to manually manage environment variables for the main pipeline steps.
 
 The CLI will dynamically activate the correct Conda environment behind the scenes (e.g., using `lp` during training and `anipose` during 3D triangulation).

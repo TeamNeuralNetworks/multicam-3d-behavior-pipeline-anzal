@@ -7,6 +7,7 @@ from behavior_pipeline.utils.log_utils import setup_logging
 import logging
 
 from behavior_pipeline.pipeline import batch_convert as _bc
+from behavior_pipeline.utils import setup_envs as _se
 from behavior_pipeline.pipeline import orchestrator as _orch
 
 
@@ -343,6 +344,9 @@ def main():
         help="[--anipose-viz] Path to Anipose project directory (must contain config.toml).",
     )
 
+    # ── Environment Setup ─────────────────────────────────────────────────────
+    setup_p = subparsers.add_parser("setup-envs", help="Map or create Conda environments for DLC/LP/Anipose.")
+
     # ── Orchestrator (Phase & Step) ───────────────────────────────────────────
     phase_p = subparsers.add_parser("phase", help="Run an entire pipeline phase (local / hpc / 3d).")
     phase_p.add_argument("phase", choices=list(_orch.PHASE_STEPS), help="Phase to run.")
@@ -360,7 +364,10 @@ def main():
     args = parser.parse_args()
     REPO_ROOT = Path(__file__).resolve().parents[2]
 
-    if args.command == "ingest":
+    if args.command == "setup-envs":
+        _se.main()
+
+    elif args.command == "ingest":
         _bc.run_batch_ingestion(
             source_root=args.dropzone,
             analysis_root=args.output,

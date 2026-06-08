@@ -7,6 +7,7 @@ name = "behavior-pipeline"
 version = "0.1.0"
 description = "Multi-camera 3D animal behavior tracking pipeline"
 readme = "README.md"
+license = { text = "AGPL-3.0-only" }
 requires-python = ">=3.9"
 dependencies = [
     "pyyaml",

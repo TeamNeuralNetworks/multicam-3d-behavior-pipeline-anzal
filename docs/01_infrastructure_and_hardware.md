@@ -11,15 +11,15 @@ The pipeline enforces a strict bifurcation of tasks based on hardware requiremen
 | Task | Required Hardware | Where to Run |
 |---|---|---|
 | `behavior-pipeline ingest` | Multi-core CPU, disk I/O | Local or HPC |
-| `behavior-pipeline dlc-setup` | X11 Display, wxPython GUI | **Local only** |
-| `behavior-pipeline dlc-label` | X11 Display, wxPython GUI | **Local only** |
-| `behavior-pipeline train` | GPU ≥ 8 GB VRAM | Local (if available) or **HPC** |
-| `litpose predict` | GPU ≥ 8 GB VRAM | Local or **HPC** |
+| `behavior-pipeline step dlc-setup` | X11 Display, wxPython GUI | **Local only** |
+| `behavior-pipeline step dlc-label` | X11 Display, wxPython GUI | **Local only** |
+| `behavior-pipeline step train` | GPU ≥ 8 GB VRAM | Local (if available) or **HPC** |
+| `behavior-pipeline step predict` | GPU ≥ 8 GB VRAM | Local or **HPC** |
 | `behavior-pipeline render` | CPU (OpenCV), ffmpeg | Local or HPC |
 | `behavior-pipeline evaluate` | CPU, matplotlib | Local or HPC |
 | `behavior-pipeline visualize-3d` | CPU, matplotlib | Local or HPC |
-| `anipose calibrate` | CPU | Local or HPC |
-| `anipose triangulate` | CPU | Local or HPC |
+| `behavior-pipeline step calibrate` | CPU | Local or HPC |
+| `behavior-pipeline step triangulate` | CPU | Local or HPC |
 
 ### State Portability Between Local and HPC
 
@@ -32,7 +32,7 @@ rsync -avz --progress \
   user@hpc.institution.edu:/scratch/user/multicam_experiment/
 
 # On HPC: resume training (reads existing pipeline_state.json)
-behavior-pipeline train --project lp_project
+behavior-pipeline step train
 ```
 
 The `--force` flag clears the checkpoint state if you need a clean restart.
@@ -76,7 +76,7 @@ ssh -X user@hpc.institution.edu
 echo $DISPLAY   # should output something like: localhost:10.0
 
 # Then run DLC commands as normal
-behavior-pipeline dlc-setup --project SideCam_DLC
+behavior-pipeline step dlc-setup
 ```
 
 > **Note:** X11 forwarding is slow for interactive labeling. A local workstation with direct display access is always preferred.
@@ -220,7 +220,7 @@ This value is written into `lp_project/config.yaml` under `training.batch_size` 
 
 source activate lp
 cd /scratch/$USER/multicam_experiment
-behavior-pipeline train --project lp_project
+behavior-pipeline step train
 ```
 
 **SGE:**
@@ -234,5 +234,5 @@ behavior-pipeline train --project lp_project
 #$ -cwd
 
 source activate lp
-behavior-pipeline train --project lp_project
+behavior-pipeline step train
 ```

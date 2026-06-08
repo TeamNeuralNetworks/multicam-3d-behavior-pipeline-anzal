@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import sys
 
-ENV_REGISTRY = Path("src/behavior_pipeline/utils/env_registry.json")
+ENV_REGISTRY = Path(__file__).resolve().parent / "env_registry.json"
 
 def get_conda_envs():
     """Retrieve a list of all conda environments."""

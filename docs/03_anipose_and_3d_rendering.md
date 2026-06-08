@@ -8,7 +8,7 @@ This document details the Anipose calibration pipeline, expected output director
 
 ### Prerequisites
 
-Before running `anipose calibrate`, you must have:
+Before running `behavior-pipeline step calibrate`, you must have:
 - Synchronized calibration videos (checkerboard or ChArUco board) for all cameras
 - An `AniposeProject/config.toml` configured with camera names, board type, and board dimensions
 
@@ -20,7 +20,7 @@ Anipose calibration runs in four internal stages:
 Anipose uses OpenCV's `findChessboardCorners` (checkerboard) or `detectMarkers` + `estimatePoseBoard` (ChArUco) to find the calibration target in each frame of every camera.
 
 ```bash
-anipose calibrate
+behavior-pipeline step calibrate
 ```
 
 Internally, Anipose processes all videos matching `calibration/*.mp4` (or the path set in `config.toml`). Detection runs per-frame; frames where the board is not found are silently skipped.
@@ -108,7 +108,7 @@ Check co-detection counts in the Anipose log. If `n_frames_used_for_extrinsics` 
 
 ### Diagnosing Calibration Coverage Failures
 
-After running `anipose calibrate`, check the debug overlay videos in `calibration/`:
+After running `behavior-pipeline step calibrate`, check the debug overlay videos in `calibration/`:
 
 ```bash
 # Inspect board detections per camera
@@ -120,7 +120,7 @@ Scrub through each `{cam}_calibration.mp4`. Detected board frames show the board
 - [ ] Perimeter
 - [ ] Maximum vertical reach
 
-If any region has sparse coverage, collect a supplementary calibration video focused on that region and append it to your calibration directory before re-running `anipose calibrate`.
+If any region has sparse coverage, collect a supplementary calibration video focused on that region and append it to your calibration directory before re-running `behavior-pipeline step calibrate`.
 
 ### Reprojection Error Is Necessary But Not Sufficient
 
@@ -137,7 +137,7 @@ A reprojection error below 0.5 px does **not** guarantee valid boundary triangul
 
 ## 2. Expected Directory Structure
 
-After running `anipose calibrate`, `anipose triangulate`, and `anipose run-viz`, your project directory will look like:
+After running `behavior-pipeline step calibrate`, `behavior-pipeline step triangulate`, and `anipose run-viz`, your project directory will look like:
 
 ```
 AniposeProject/

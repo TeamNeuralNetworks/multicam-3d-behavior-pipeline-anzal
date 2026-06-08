@@ -1,4 +1,4 @@
-# Batch Conversion Guide (`batch-ingest`)
+# Batch Conversion Guide (`behavior-pipeline step ingest`)
 
 Single-stage parallel video conversion pipeline for 3-camera 8-bit grayscale
 MJPEG `.avi` behavioural recordings.

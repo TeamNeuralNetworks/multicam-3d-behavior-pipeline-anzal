@@ -4,7 +4,7 @@ This document explains the full mechanics of every data transformation in the pi
 
 ---
 
-## 1. FFmpeg Conversion of Raw `.avi` Files
+## 1. FFmpeg Conversion (`behavior-pipeline step ingest`)
 
 ### Why Re-encode?
 
