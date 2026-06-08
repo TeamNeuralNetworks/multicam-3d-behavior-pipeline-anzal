@@ -199,6 +199,7 @@ def main():
     ingest_p.add_argument("--crf", type=int, default=15, help="H.264 CRF (default: 15).")
     ingest_p.add_argument("--gop", type=int, default=1, help="H.264 GOP (default: 1).")
     ingest_p.add_argument("--preset", type=str, default="slow", help="H.264 encoder preset.")
+    ingest_p.add_argument("--force", action="store_true", help="Force re-encode even if MP4 exists.")
 
 
     # ── Render ────────────────────────────────────────────────────────────────
@@ -389,7 +390,7 @@ def main():
         import re
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         run_output = args.output / f"run_{timestamp}"
-        
+        import behavior_pipeline.pipeline.batch_convert as _bc
         _bc.run_batch_ingestion(
             source_root=args.dropzone,
             analysis_root=run_output,
@@ -397,6 +398,7 @@ def main():
             crf=args.crf,
             gop=args.gop,
             preset=args.preset,
+            force=args.force
         )
         
         config_path = args.output / "config.yml"

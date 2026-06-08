@@ -409,6 +409,7 @@ def process_one_avi(
     gop: int,
     preset: str = "slow",
     end_frame: Optional[int] = None,
+    force: bool = False,
 ) -> str:
     """
     Convert one source .avi to H.264 MP4.
@@ -433,7 +434,7 @@ def process_one_avi(
 
     # ── Resume / skip check ───────────────────────────────────────────────────
     mp4_done = dst_mp4.exists() and dst_mp4.stat().st_size > 0
-    if mp4_done:
+    if mp4_done and not force:
         return f"[SKIP] {label}  →  already complete"
 
     # ── Pre-conversion: count source frames and measure file size ─────────────
@@ -664,6 +665,7 @@ def run_batch_ingestion(
     crf: int = 15,
     gop: int = 1,
     preset: str = "slow",
+    force: bool = False,
 ) -> List[dict]:
     """
     Walk *source_root* and convert every .avi found under the expected
@@ -793,10 +795,11 @@ def run_batch_ingestion(
                     task["dst_mp4"],
                     task["baseline_frames"],
                     ledger,
-                    crf,
-                    gop,
-                    preset,
-                    task.get("end_frame"),
+                    crf=crf,
+                    gop=gop,
+                    preset=preset,
+                    end_frame=task.get("end_frame"),
+                    force=force,
                 )
                 future_to_label[future] = task["src_avi"].name
 

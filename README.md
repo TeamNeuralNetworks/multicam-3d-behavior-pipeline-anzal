@@ -48,9 +48,9 @@ behavior-pipeline setup
 **Under the Hood:** Converts raw MJPEG `.avi` files into H.264 `.mp4` format using an all-keyframe encoding scheme (GOP 1). Validates frame-by-frame temporal synchronization across all connected cameras and automatically crops tail frames to ensure identical length.
 
 ```bash
-behavior-pipeline step ingest
+behavior-pipeline ingest --dropzone <path/to/raw/data> --output <path/to/output>
 ```
-*(Or use `behavior-pipeline ingest --dropzone ...` for ad-hoc ingestion outside the pipeline config)*
+*(You can append `--force` to aggressively re-encode existing `.mp4`s)*
 
 ### Step 2 · Preflight Sync Check
 
@@ -102,7 +102,7 @@ behavior-pipeline step build-lp
 **Under the Hood:** Initiates the PyTorch Lightning trainer for all cameras, dynamically allocating GPUs.
 
 ```bash
-behavior-pipeline step train
+behavior-pipeline step lp-train
 ```
 
 ### Step 2 · Run Inference & Smooth (EKS)
@@ -168,7 +168,7 @@ Run the following commands sequentially:
 
 ```bash
 # 1. Prepare and synchronize the new data
-behavior-pipeline step ingest
+behavior-pipeline ingest --dropzone <path> --output <path>
 behavior-pipeline step preflight
 
 # 2. Predict and smooth (skips training)
