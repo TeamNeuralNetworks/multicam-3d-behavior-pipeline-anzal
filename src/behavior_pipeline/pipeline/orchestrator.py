@@ -363,8 +363,10 @@ def run_step(
 
     if success:
         mark_step(state, step, "done")
+        logger.info("[PASS] %s — completed successfully.", step)
     else:
         mark_step(state, step, "failed")
+        logger.error("[FAIL] %s — failed to complete.", step)
     save_state(state, repo_root)
     return success
 
