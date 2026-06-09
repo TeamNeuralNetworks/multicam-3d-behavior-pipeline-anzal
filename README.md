@@ -49,8 +49,11 @@ behavior-pipeline setup-envs
 
 ```bash
 behavior-pipeline ingest --dropzone <path/to/raw/data> --output <path/to/output>
+cd <path/to/output>
 ```
 *(You can append `--force` to aggressively re-encode existing `.mp4`s)*
+
+> **Important**: The `ingest` command creates your `config.yml` in your `<path/to/output>` directory. You must `cd` into that directory (or pass `--config`) before running any subsequent `step` commands!
 
 ### Step 2 · Preflight Sync Check
 
@@ -102,7 +105,7 @@ behavior-pipeline step build-lp
 **Under the Hood:** Initiates the PyTorch Lightning trainer for all cameras, dynamically allocating GPUs.
 
 ```bash
-behavior-pipeline step lp-train
+behavior-pipeline step train
 ```
 
 ### Step 2 · Run Inference & Smooth (EKS)
@@ -168,7 +171,8 @@ Run the following commands sequentially:
 
 ```bash
 # 1. Prepare and synchronize the new data
-behavior-pipeline ingest --dropzone <path> --output <path>
+behavior-pipeline ingest --dropzone <path/to/raw/data> --output <path/to/output>
+cd <path/to/output>
 behavior-pipeline step preflight
 
 # 2. Predict and smooth (skips training)
