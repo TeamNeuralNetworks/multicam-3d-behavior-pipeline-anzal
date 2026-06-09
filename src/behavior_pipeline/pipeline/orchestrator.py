@@ -734,7 +734,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
                     
                 # Move CSV securely into trial directory
                 raw_csv = None
-                for candidate in sorted(outputs_root.rglob(f"video_preds/{cam}.csv")):
+                for candidate in sorted(outputs_root.rglob(f"video_preds/{cam_vid.stem}.csv")):
                     if raw_csv is None or candidate.stat().st_mtime > raw_csv.stat().st_mtime:
                         raw_csv = candidate
                 if raw_csv is not None:
@@ -849,7 +849,11 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             for cam in cameras:
                 video_src = trial_dir / f"{cam}.mp4"
                 if not video_src.exists():
-                    continue
+                    if cam == "MirrorSideCam" and (trial_dir / "SideCam.mp4").exists():
+                        logger.info("MirrorSideCam.mp4 not found for labeling. Falling back to SideCam.mp4")
+                        video_src = trial_dir / "SideCam.mp4"
+                    else:
+                        continue
                 
                 raw_csv = pred_dir / f"{cam}.csv"
                 if not raw_csv.exists() and (trial_dir / f"{cam}.csv").exists():

@@ -880,6 +880,9 @@ class OverlayRenderer:
             for exp_dir in sorted(d for d in date_dir.iterdir() if d.is_dir()):
                 for trial_dir in sorted(d for d in exp_dir.iterdir() if d.is_dir()):
                     mp4 = trial_dir / f"{cam}.mp4"
+                    if not mp4.exists() and cam == "MirrorSideCam":
+                        mp4 = trial_dir / "SideCam.mp4"
+                        
                     if mp4.exists() and not mp4.name.endswith(".tmp.mp4"):
                         videos.append((mp4, date_dir.name, exp_dir.name, trial_dir.name))
         return videos
