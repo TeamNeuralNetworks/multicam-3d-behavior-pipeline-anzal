@@ -82,7 +82,7 @@ in `05_EKS/`.
 ```bash
 conda create -n anipose python=3.8 -y
 conda activate anipose
-pip install anipose
+pip install anipose tables
 # Some systems require:
 #   conda install -c conda-forge aniposelib
 # Verify:

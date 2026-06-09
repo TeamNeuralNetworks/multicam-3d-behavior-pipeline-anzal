@@ -58,7 +58,7 @@ def create_new_env(package_name):
         elif package_name.lower() == "lightning-pose":
             pip_cmd.append("lightning-pose")
         elif package_name.lower() == "anipose":
-            pip_cmd.append("anipose")
+            pip_cmd.extend(["anipose", "tables"])
             
         subprocess.run(pip_cmd, check=True)
         print(f"\nSuccessfully created and provisioned {env_name}.")
