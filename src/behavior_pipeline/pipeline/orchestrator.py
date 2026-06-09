@@ -688,6 +688,37 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
                         continue
                     
                 logger.info("Predicting %s on trial: %s", cam, trial_dir.name)
+                
+                # --- AUTO-PATCH LP CONFIG FOR INFERENCE-ONLY MACHINES ---
+                # LP hardcodes absolute paths to the training machine's CSV file.
+                # If we are on a new machine, we must dynamically generate a dummy CSV
+                # or point to the local projects_root to prevent Dataset initialization crashes.
+                cfg_yaml_path = outputs_root / "config.yaml"
+                if cfg_yaml_path.exists():
+                    import yaml
+                    with open(cfg_yaml_path, "r") as f:
+                        lp_c = yaml.safe_load(f)
+                    
+                    csv_path_str = lp_c.get("data", {}).get("csv_file", "")
+                    if csv_path_str and not Path(csv_path_str).exists():
+                        local_csv = projects_root / outputs_root.name / f"CollectedData_{cam}.csv"
+                        if local_csv.exists():
+                            lp_c["data"]["csv_file"] = str(local_csv.resolve())
+                        else:
+                            # Generate a dummy CSV with the correct keypoints
+                            keypoints = lp_c.get("data", {}).get("keypoint_names", [])
+                            dummy_csv = outputs_root / f"dummy_{cam}.csv"
+                            header = "scorer," + ",".join([f"inference"]*len(keypoints)*2) + "\n"
+                            header += "bodyparts," + ",".join([kp for kp in keypoints for _ in range(2)]) + "\n"
+                            header += "coords," + ",".join(["x", "y"] * len(keypoints)) + "\n"
+                            dummy_csv.write_text(header)
+                            lp_c["data"]["csv_file"] = str(dummy_csv.resolve())
+                        
+                        # Save the patched config back
+                        with open(cfg_yaml_path, "w") as f:
+                            yaml.safe_dump(lp_c, f)
+                # --------------------------------------------------------
+
                 try:
                     subprocess.run(
                         [litpose_bin, "predict", str(outputs_root), str(cam_vid)],

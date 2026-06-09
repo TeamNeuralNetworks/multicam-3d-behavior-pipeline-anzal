@@ -281,11 +281,17 @@ def convert_avi_to_mp4(
                 
                 if frame is not None and proc.stdin:
                     proc.stdin.write(frame.tobytes())
-        except BrokenPipeError:
+        except Exception as e:
+            # If the pipe breaks or write fails, FFmpeg likely crashed.
+            # Catch everything so we can proceed to proc.communicate() to get the actual stderr.
             pass
         finally:
             if proc.stdin:
-                proc.stdin.close()
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+
             cap.release()
             _, stderr = proc.communicate()
             if proc.returncode != 0:
