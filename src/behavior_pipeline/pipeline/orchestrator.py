@@ -759,6 +759,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
         from behavior_pipeline.pipeline import eks_smoother as _eks
         smooth_param = lp_cfg.get("smooth_param", 1e-2)
         active_root = cfg.get("paths", {}).get("active_analysis_root", "")
+        model_tag = cfg.get("paths", {}).get("model_tag", None)
         pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
 
         from behavior_pipeline.utils.path_utils import get_trial_dirs
