@@ -251,6 +251,7 @@ def convert_avi_to_mp4(
         
         cmd = [
             FFMPEG, "-y",
+            "-loglevel", "error",
             "-f", "rawvideo",
             "-vcodec", "rawvideo",
             "-s", f"{width}x{height}",
@@ -294,7 +295,12 @@ def convert_avi_to_mp4(
                     pass
 
             cap.release()
-            _, stderr = proc.communicate()
+            
+            # communicate() tries to flush stdin, which crashes if we already closed it.
+            # Since we manage stdin manually, we must use wait() and read() instead.
+            proc.wait()
+            stderr = proc.stderr.read() if proc.stderr else b""
+            
             if proc.returncode != 0:
                 raise RuntimeError(f"FFmpeg failed with code {proc.returncode}:\n{stderr.decode(errors='replace')}")
         return
