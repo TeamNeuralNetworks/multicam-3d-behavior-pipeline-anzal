@@ -680,7 +680,8 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
                 logger.warning("No config.yaml in outputs/ for %s – skipping.", cam)
                 continue
 
-            for trial_dir in sorted(trial_dirs):
+            total_trials = len(trial_dirs)
+            for i, trial_dir in enumerate(sorted(trial_dirs), 1):
                 cam_vid = trial_dir / f"{cam}.mp4"
                 if not cam_vid.exists():
                     if cam == "MirrorSideCam" and (trial_dir / "SideCam.mp4").exists():
@@ -689,7 +690,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
                     else:
                         continue
                     
-                logger.info("Predicting %s on trial: %s", cam, trial_dir.name)
+                logger.info("Predicting %s on trial %d/%d: %s", cam, i, total_trials, trial_dir.name)
                 
                 # --- AUTO-PATCH LP CONFIG FOR INFERENCE-ONLY MACHINES ---
                 # LP hardcodes absolute paths to the training machine's CSV file.
@@ -763,8 +764,10 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
         pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
 
         from behavior_pipeline.utils.path_utils import get_trial_dirs
-        trial_dirs = get_trial_dirs(analysis_root)
-        for trial_dir in trial_dirs:
+        trial_dirs = sorted(get_trial_dirs(analysis_root))
+        total_trials = len(trial_dirs)
+        for i, trial_dir in enumerate(trial_dirs, 1):
+            logger.info("Smoothing trial %d/%d: %s", i, total_trials, trial_dir.name)
             pred_dir = trial_dir / "predictions" / pred_dir_name
             for cam in cameras:
                 raw_csv = pred_dir / f"{cam}.csv"
@@ -783,9 +786,10 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
     if step == "eks2anipose":
         from behavior_pipeline.pipeline import format_utils as _fmt
         from behavior_pipeline.utils.path_utils import get_trial_dirs
-        trial_dirs = get_trial_dirs(analysis_root)
-        for trial_dir in trial_dirs:
-            logger.info("Formatting trial %s for Anipose", trial_dir.name)
+        trial_dirs = sorted(get_trial_dirs(analysis_root))
+        total_trials = len(trial_dirs)
+        for i, trial_dir in enumerate(trial_dirs, 1):
+            logger.info("Formatting trial %d/%d for Anipose: %s", i, total_trials, trial_dir.name)
             _fmt.process_trial_eks2anipose(trial_dir=trial_dir, scorer="RAW", cfg=cfg)
         return True
 
@@ -840,8 +844,11 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
         pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
 
         from behavior_pipeline.utils.path_utils import get_trial_dirs
-        trial_dirs = get_trial_dirs(analysis_root)
-        for trial_dir in trial_dirs:
+        trial_dirs = sorted(get_trial_dirs(analysis_root))
+        total_trials = len(trial_dirs)
+        
+        for i, trial_dir in enumerate(trial_dirs, 1):
+            logger.info("Labeling trial %d/%d: %s", i, total_trials, trial_dir.name)
             out_dir = trial_dir / "labeled_videos"
             out_dir.mkdir(exist_ok=True)
             pred_dir = trial_dir / "predictions" / pred_dir_name
