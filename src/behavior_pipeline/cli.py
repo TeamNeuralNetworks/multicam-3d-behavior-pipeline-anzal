@@ -522,7 +522,10 @@ def main():
             
         paths = _orch.resolve_paths(cfg)
         if hasattr(args, "config"): paths["config_path"] = Path(args.config).resolve()
-        state = _orch.load_state(REPO_ROOT)
+        
+        # Scope state to the specific experiment folder, not the global repo
+        target_root = paths.get("analysis_root", REPO_ROOT)
+        state = _orch.load_state(target_root)
         
         if args.command == "phase":
             _orch.run_phase(args.phase, cfg, paths, state, REPO_ROOT, getattr(args, "force", False))
@@ -536,7 +539,8 @@ def main():
             if not ok:
                 sys.exit(1)
         elif args.command == "status":
-            state = _orch.load_state(REPO_ROOT)
+            target_root = paths.get("analysis_root", REPO_ROOT)
+            state = _orch.load_state(target_root)
             _orch.print_state(state)
         elif args.command == "render":
             _handle_render(args, cfg)

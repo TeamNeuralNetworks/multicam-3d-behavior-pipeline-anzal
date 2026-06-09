@@ -345,6 +345,8 @@ def run_step(
     logger.info("  STEP: %s", step)
     logger.info("=" * 72)
 
+    target_root = paths.get("analysis_root", repo_root)
+
     try:
         success = _dispatch(step, cfg, paths, repo_root)
     except SystemExit as se:
@@ -352,13 +354,13 @@ def run_step(
         # Catch it here so we can mark the step done before the process exits.
         if se.code == 0:
             mark_step(state, step, "done")
-            save_state(state, repo_root)
+            save_state(state, target_root)
             logger.info("[DONE] %s — marked complete.", step)
         sys.exit(se.code)
     except Exception as exc:
         logger.error("[FAIL] %s: %s", step, exc)
         mark_step(state, step, "failed")
-        save_state(state, repo_root)
+        save_state(state, target_root)
         return False
 
     if success:
@@ -367,7 +369,7 @@ def run_step(
     else:
         mark_step(state, step, "failed")
         logger.error("[FAIL] %s — failed to complete.", step)
-    save_state(state, repo_root)
+    save_state(state, target_root)
     return success
 
 
