@@ -176,7 +176,17 @@ def prompt_checkpoint_resume() -> bool:
             print("Invalid choice. Please enter 'R' or 'C'.")
 
 
+def _cleanup_terminal():
+    """Aggressively restore terminal state to ensure no ghost cursor or muted keyboard."""
+    if sys.stdout.isatty():
+        sys.stdout.write("\033[?25h")  # Un-hide cursor
+        sys.stdout.flush()
+        os.system("stty sane 2>/dev/null")
+
 def main():
+    import atexit
+    atexit.register(_cleanup_terminal)
+    
     setup_logging()
 
     parser = argparse.ArgumentParser(

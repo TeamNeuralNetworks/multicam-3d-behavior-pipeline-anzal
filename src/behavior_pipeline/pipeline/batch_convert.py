@@ -299,7 +299,12 @@ def convert_avi_to_mp4(
             
             # communicate() tries to flush stdin, which crashes if we already closed it.
             # Since we manage stdin manually, we must use wait() and read() instead.
-            proc.wait()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            
             stderr = proc.stderr.read() if proc.stderr else b""
             
             if proc.returncode != 0:
