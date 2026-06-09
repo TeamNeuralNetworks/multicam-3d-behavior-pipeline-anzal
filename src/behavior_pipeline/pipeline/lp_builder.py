@@ -94,7 +94,12 @@ def _collect_mp4s(experiment_dir: Path, cameras: List[str]) -> List[Path]:
     Only files whose stem contains at least one of the camera names are
     returned; unmatched files are logged as warnings.
     """
-    all_mp4s = sorted(experiment_dir.rglob("*.mp4"))
+    from behavior_pipeline.utils.path_utils import get_trial_dirs
+    trial_dirs = get_trial_dirs(experiment_dir)
+    all_mp4s = []
+    for td in trial_dirs:
+        all_mp4s.extend(td.glob("*.mp4"))
+    
     matched: List[Path] = []
     unmatched: List[Path] = []
 
@@ -526,10 +531,13 @@ def build_lp_from_dlc(
         found_vids = sorted(video_dir.rglob(f"{cam_name}.mp4"))
         if not found_vids:
             # Fallback: any mp4 whose name contains cam_name
-            found_vids = [
-                p for p in video_dir.rglob("*.mp4")
-                if cam_name.lower() in p.stem.lower()
-            ]
+            from behavior_pipeline.utils.path_utils import get_trial_dirs
+            trial_dirs = get_trial_dirs(video_dir)
+            found_vids = []
+            for td in trial_dirs:
+                for p in td.glob("*.mp4"):
+                    if cam_name.lower() in p.stem.lower():
+                        found_vids.append(p)
         for src_vid in found_vids:
             dest_vid = lp_video_dir / src_vid.name
             if not dest_vid.exists():

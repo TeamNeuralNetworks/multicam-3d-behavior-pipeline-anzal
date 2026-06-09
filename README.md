@@ -54,6 +54,8 @@ cd <path/to/output>
 *(You can append `--force` to aggressively re-encode existing `.mp4`s)*
 
 > **Important**: The `ingest` command creates your `config.yml` in your `<path/to/output>` directory. You must `cd` into that directory (or pass `--config`) before running any subsequent `step` commands!
+>
+> **Smart Auto-Tracking**: Every time you run `ingest`, it automatically updates your `config.yml` to save the newly created folder as the `active_analysis_root`. All downstream steps (`preflight`, `dlc-setup`, `predict`) will automatically process this latest folder. You never need to manually pass `--analysis-root` unless you want to explicitly process a historical dataset!
 
 ### Step 2 · Preflight Sync Check
 
@@ -171,7 +173,7 @@ If you already have a trained model and simply want to run a new batch of videos
 
 > **Model Selection & Fallbacks**: If your models were trained on a different video set, you can force the pipeline to use them by passing the `--model-tag` flag (e.g. `--model-tag v2_model`). To use a generic master model (e.g. `LP_SideCam`), use `--model-tag ""` to strip all suffixes. See [Predicting on Novel Runs](docs/04_active_learning_and_training.md#smart-tagging-with---model-tag) for exact folder naming and selection instructions.
 >
-> **Inference-Only Auto-CD**: You do not need to pass rigorous `--data-root` paths! Simply `cd` into your trial folder (e.g. `run_20260609`) or your master `Exp1/` folder. The pipeline will intelligently Auto-Discover your `.mp4` videos and `config.yml`. Furthermore, for pure inference machines, you only need to copy the `outputs/` folder (the `projects` folder is no longer required for inference)!
+> **Inference-Only Auto-CD**: You do not need to pass rigorous `--analysis-root` paths! Simply `cd` into your trial folder (e.g. `run_20260609`) or your master `Exp1/` folder. The pipeline will intelligently Auto-Discover your `.mp4` videos and `config.yml`. Furthermore, for pure inference machines, you only need to copy the `outputs/` folder (the `projects` folder is no longer required for inference)!
 
 Run the following commands sequentially:
 
@@ -184,13 +186,13 @@ behavior-pipeline step preflight
 # 2. Predict and smooth (skips training)
 behavior-pipeline step predict --model-tag <tag>
 
-# Smart Auto-Tagging: The pipeline dynamically remembers your last active model tag! 
-# You DO NOT need to pass `--model-tag` again for the downstream steps:
+# Smart Auto-Tagging: The pipeline dynamically saves your active model tag to config.yml! 
+# You DO NOT need to pass `--model-tag` again for any downstream analysis steps:
 behavior-pipeline step eks
 behavior-pipeline step label-videos  # Optional: generate diagnostic overlays
 
 # 3. Evaluate Predictions (Raincloud Plots)
-behavior-pipeline evaluate --metric compression --config config.yml --outdir comparisons/
+behavior-pipeline evaluate --metric compression --outdir comparisons/
 
 # 4. 3D Triangulation
 behavior-pipeline step eks2anipose

@@ -129,10 +129,14 @@ def _collect_mp4s_for_camera(analysis_root: Path, camera_name: str) -> List[Path
     """
     Return all MP4 files under *analysis_root* whose stem contains *camera_name*.
     """
-    return sorted(
-        p for p in analysis_root.rglob("*.mp4")
-        if camera_name.lower() in p.stem.lower()
-    )
+    from behavior_pipeline.utils.path_utils import get_trial_dirs
+    trial_dirs = get_trial_dirs(analysis_root)
+    mp4s = []
+    for td in trial_dirs:
+        for p in td.glob("*.mp4"):
+            if camera_name.lower() in p.stem.lower():
+                mp4s.append(p)
+    return sorted(mp4s)
 
 
 def _collect_extracted_frame_dirs(

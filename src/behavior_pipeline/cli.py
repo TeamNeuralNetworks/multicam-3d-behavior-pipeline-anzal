@@ -256,6 +256,10 @@ def main():
         help="Override projects root directory (default: read from config or ./projects).",
     )
     render_p.add_argument(
+        "--model-tag", type=str, default=None,
+        help="Override model suffix (e.g., 'default', or '' for generic)",
+    )
+    render_p.add_argument(
         "--crf", type=int, default=15,
         help="H.264 CRF for output video encoding. Default: 15 (near-lossless).",
     )
@@ -297,6 +301,10 @@ def main():
     evaluate_p.add_argument(
         "--config", type=Path, default=Path("config.yml"),
         help="Path to project config.yml. Default: config.yml",
+    )
+    evaluate_p.add_argument(
+        "--model-tag", type=str, default=None,
+        help="Override model suffix (e.g., 'default', or '' for generic)",
     )
     evaluate_p.add_argument(
         "--mode", choices=["singleview", "multiview"], default="singleview",
@@ -344,6 +352,10 @@ def main():
         help="Output directory. Default: outputs/3d_triangulation.",
     )
     viz3d_p.add_argument(
+        "--model-tag", type=str, default=None,
+        help="Override model suffix (e.g., 'default', or '' for generic)",
+    )
+    viz3d_p.add_argument(
         "--parallel", action="store_true",
         help="Use multiprocessing frame-chunk rendering (faster for long recordings).",
     )
@@ -375,7 +387,7 @@ def main():
     phase_p.add_argument("phase", choices=list(_orch.PHASE_STEPS), help="Phase to run.")
     phase_p.add_argument("--config", default="config.yml", type=Path, help="Path to config.yml")
     phase_p.add_argument("--force", action="store_true", help="Re-run steps even if done.")
-    phase_p.add_argument("--data-root", type=str, default=None, help="Override config.yml data_root")
+    phase_p.add_argument("--analysis-root", type=str, default=None, help="Override config.yml active_analysis_root")
     phase_p.add_argument("--projects-root", type=str, default=None, help="Override config.yml projects_root")
     phase_p.add_argument("--model-tag", type=str, default=None, help="Override model suffix (e.g., 'default', or '' for generic)")
 
@@ -383,7 +395,7 @@ def main():
     step_p.add_argument("step_name", choices=_orch.ALL_STEPS + ["extract-outliers"], help="Step to run.")
     step_p.add_argument("--config", default="config.yml", type=Path, help="Path to config.yml")
     step_p.add_argument("--force", action="store_true", help="Re-run even if done.")
-    step_p.add_argument("--data-root", type=str, default=None, help="Override config.yml data_root")
+    step_p.add_argument("--analysis-root", type=str, default=None, help="Override config.yml active_analysis_root")
     step_p.add_argument("--projects-root", type=str, default=None, help="Override config.yml projects_root")
     step_p.add_argument("--model-tag", type=str, default=None, help="Override model suffix (e.g., 'default', or '' for generic)")
     step_p.add_argument("--threshold", type=float, default=0.6, help="Confidence threshold for outlier extraction (default 0.6)")
@@ -448,15 +460,15 @@ def main():
             
         logger.info("Automatically updated config.yml active_analysis_root to -> %s", run_name)
 
-    elif args.command in ["phase", "step"]:
+    elif args.command in ["phase", "step", "render", "evaluate", "visualize-3d"]:
         # --- Auto-Context Resolution ---
         cwd = Path.cwd()
-        if args.config == Path("config.yml"):  # If user didn't explicitly override
+        if hasattr(args, "config") and args.config == Path("config.yml"):  # If user didn't explicitly override
             # 1. Are we inside a trial folder? (contains .mp4s but no config.yml)
             if list(cwd.glob("*.mp4")) and not (cwd / "config.yml").exists():
                 if (cwd.parent / "config.yml").exists():
                     args.config = cwd.parent / "config.yml"
-                    args.data_root = str(cwd.parent.resolve())
+                    if hasattr(args, "analysis_root"): args.analysis_root = str(cwd.parent.resolve())
                     # Temporarily inject active_analysis_root for this session
                     os.environ["BEHAVIOR_ACTIVE_ROOT"] = cwd.name
                     logger.info("[Auto-CD] Detected trial directory. Scoped processing to: %s", cwd.name)
@@ -467,18 +479,19 @@ def main():
                 candidates = list(cwd.glob("*/config.yml"))
                 if len(candidates) == 1:
                     args.config = candidates[0]
-                    args.data_root = str(candidates[0].parent.resolve())
+                    if hasattr(args, "analysis_root"): args.analysis_root = str(candidates[0].parent.resolve())
                     logger.info("[Auto-CD] Found config at %s", candidates[0])
 
-        cfg = _orch.load_config(args.config)
+        cfg = _orch.load_config(getattr(args, "config", Path("config.yml"))) if hasattr(args, "config") else {}
         
         # Apply CLI overrides if provided
-        if getattr(args, "data_root", None):
+        if getattr(args, "analysis_root", None):
             if "paths" not in cfg: cfg["paths"] = {}
-            cfg["paths"]["analysis_root"] = str(Path(args.data_root).resolve())
+            cfg["paths"]["analysis_root"] = str(Path(args.analysis_root).resolve())
             cfg["paths"].pop("active_analysis_root", None)
             
         if os.environ.get("BEHAVIOR_ACTIVE_ROOT"):
+            if "paths" not in cfg: cfg["paths"] = {}
             cfg["paths"]["active_analysis_root"] = os.environ["BEHAVIOR_ACTIVE_ROOT"]
             
         if getattr(args, "projects_root", None):
@@ -492,47 +505,45 @@ def main():
         if provided_tag is not None:
             cfg["paths"]["model_tag"] = provided_tag
             # Auto-save it to config.yml for downstream steps
-            import yaml
-            with open(args.config, "r") as f:
-                raw_cfg = yaml.safe_load(f)
-            if "paths" not in raw_cfg: raw_cfg["paths"] = {}
-            raw_cfg["paths"]["active_model_tag"] = provided_tag
-            with open(args.config, "w") as f:
-                yaml.dump(raw_cfg, f, default_flow_style=False, sort_keys=False)
-            logger.info("Automatically updated config.yml active_model_tag to -> %s", provided_tag)
+            if hasattr(args, "config") and Path(args.config).exists():
+                import yaml
+                with open(args.config, "r") as f:
+                    raw_cfg = yaml.safe_load(f) or {}
+                if "paths" not in raw_cfg: raw_cfg["paths"] = {}
+                raw_cfg["paths"]["active_model_tag"] = provided_tag
+                with open(args.config, "w") as f:
+                    yaml.dump(raw_cfg, f, default_flow_style=False, sort_keys=False)
+                logger.info("Automatically updated config.yml active_model_tag to -> %s", provided_tag)
         else:
             # Smartly fetch last used tag from config, fallback to 'default'
             saved_tag = cfg.get("paths", {}).get("active_model_tag", "default")
             cfg["paths"]["model_tag"] = saved_tag
             logger.info("[Auto-Tag] Using active_model_tag: %s", saved_tag)
+            
         paths = _orch.resolve_paths(cfg)
-        paths["config_path"] = Path(args.config).resolve()
+        if hasattr(args, "config"): paths["config_path"] = Path(args.config).resolve()
         state = _orch.load_state(REPO_ROOT)
         
         if args.command == "phase":
-            _orch.run_phase(args.phase, cfg, paths, state, REPO_ROOT, args.force)
-        else:
+            _orch.run_phase(args.phase, cfg, paths, state, REPO_ROOT, getattr(args, "force", False))
+        elif args.command == "step":
             if args.step_name == "extract-outliers":
                 cfg["outlier_threshold"] = getattr(args, "threshold", 0.6)
                 cfg["outlier_max_frames"] = getattr(args, "max_frames", 50)
                 cfg["outlier_jump_threshold"] = getattr(args, "jump_threshold", 50.0)
                 
-            ok = _orch.run_step(args.step_name, cfg, paths, state, REPO_ROOT, args.force)
+            ok = _orch.run_step(args.step_name, cfg, paths, state, REPO_ROOT, getattr(args, "force", False))
             if not ok:
                 sys.exit(1)
-
-    elif args.command == "status":
-        state = _orch.load_state(REPO_ROOT)
-        _orch.print_state(state)
-
-    elif args.command == "render":
-        _handle_render(args)
-
-    elif args.command == "evaluate":
-        _handle_evaluate(args)
-
-    elif args.command == "visualize-3d":
-        _handle_visualize_3d(args)
+        elif args.command == "status":
+            state = _orch.load_state(REPO_ROOT)
+            _orch.print_state(state)
+        elif args.command == "render":
+            _handle_render(args, cfg)
+        elif args.command == "evaluate":
+            _handle_evaluate(args, cfg)
+        elif args.command == "visualize-3d":
+            _handle_visualize_3d(args, cfg)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -554,7 +565,7 @@ def _resolve_projects_root(args) -> Path:
     return Path("projects")
 
 
-def _handle_render(args) -> None:
+def _handle_render(args, cfg) -> None:
     from behavior_pipeline.render.overlays import OverlayRenderer
 
     projects_root = _resolve_projects_root(args)
@@ -580,11 +591,18 @@ def _handle_render(args) -> None:
         renderer.render_multiview(mode=args.filter)
 
 
-def _handle_evaluate(args) -> None:
+def _handle_evaluate(args, cfg) -> None:
     if args.metric == "gradient":
         from behavior_pipeline.analytics.metrics import generate_static_gradient_plot
+        # Resolve dynamic pose-3d path if input-csv is relative and active root is set
+        input_csv = args.input_csv
+        if not input_csv.is_absolute() and "active_analysis_root" in cfg.get("paths", {}):
+            analysis_root = Path(cfg["paths"]["analysis_roots"][cfg["paths"]["active_analysis_root"]])
+            # Try to construct the path if not fully provided
+            if not (analysis_root / input_csv).exists():
+                input_csv = list(analysis_root.rglob(input_csv.name))[0] if list(analysis_root.rglob(input_csv.name)) else input_csv
         generate_static_gradient_plot(
-            input_csv=args.input_csv,
+            input_csv=input_csv,
             out_dir=args.outdir,
         )
     else:
@@ -602,7 +620,7 @@ def _handle_evaluate(args) -> None:
         )
 
 
-def _handle_visualize_3d(args) -> None:
+def _handle_visualize_3d(args, cfg) -> None:
     from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
 
     if args.anipose_viz and args.anipose_dir is None:
@@ -612,8 +630,15 @@ def _handle_visualize_3d(args) -> None:
         )
         sys.exit(1)
 
+    input_csv = args.input
+    if not input_csv.is_absolute() and "active_analysis_root" in cfg.get("paths", {}):
+        analysis_root = Path(cfg["paths"]["analysis_roots"][cfg["paths"]["active_analysis_root"]])
+        if not (analysis_root / input_csv).exists():
+            candidates = list(analysis_root.rglob(input_csv.name))
+            if candidates: input_csv = candidates[0]
+
     plot_3d_trajectory(
-        input_csv=args.input,
+        input_csv=input_csv,
         out_dir=args.outdir,
         trail_len=args.trail_len,
         parallel=args.parallel,

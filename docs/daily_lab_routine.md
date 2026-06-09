@@ -98,7 +98,7 @@ behavior-pipeline step triangulate
 If you don't even want to run the ingest step and just want to predict on a random folder a colleague gave you, you can bypass the config file entirely using the CLI overrides:
 
 ```bash
-behavior-pipeline step predict --data-root /path/to/colleagues_data
+behavior-pipeline step predict --analysis-root /path/to/colleagues_data
 ```
 
 This overrides the config in memory and runs the prediction directly on their folder.

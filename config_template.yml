@@ -20,6 +20,9 @@ host_routing:
 # from your centralized DeepLabCut labels pool.
 paths:
   # dlc_projects_root: "/path/to/central/dlc/projects"
+  # active_model_tag dynamically tracks the last used Lightning Pose model tag.
+  # This allows downstream commands (evaluate, render, visualize-3d) to automatically
+  # inherit the correct model without you needing to pass --model-tag again.
   active_model_tag: "default"
 
 # Discovered datasets will be dynamically injected here

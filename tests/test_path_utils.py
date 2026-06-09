@@ -1,0 +1,56 @@
+import pytest
+from pathlib import Path
+from behavior_pipeline.utils.path_utils import get_trial_dirs
+
+def test_get_trial_dirs_filtering(tmp_path: Path):
+    """
+    Test that get_trial_dirs strictly excludes metadata directories
+    and correctly includes legitimate trial directories containing videos.
+    """
+    analysis_root = tmp_path / "run_20260609_144811"
+    analysis_root.mkdir()
+    
+    # 1. Create a valid trial directory (contains mp4)
+    trial_1 = analysis_root / "12-20-00"
+    trial_1.mkdir()
+    (trial_1 / "FaceCam.mp4").touch()
+    
+    # 2. Create another valid trial directory (contains avi)
+    trial_2 = analysis_root / "13-10-00"
+    trial_2.mkdir()
+    (trial_2 / "SideCam.avi").touch()
+    
+    # 3. Create a reserved internal directory that SHOULD BE EXCLUDED (even if it has mp4s)
+    labeled_videos = analysis_root / "labeled_videos"
+    labeled_videos.mkdir()
+    (labeled_videos / "FaceCam_labeled.mp4").touch()
+    
+    # 4. Create another reserved directory
+    pose_2d = analysis_root / "pose-2d"
+    pose_2d.mkdir()
+    (pose_2d / "test.csv").touch()
+    
+    # 5. Create an empty directory (should be excluded because no video files)
+    empty_trial = analysis_root / "14-00-00"
+    empty_trial.mkdir()
+    (empty_trial / "config.txt").touch()
+    
+    # 6. Create a loose MP4 file directly in analysis root (should be ignored, not a dir)
+    (analysis_root / "loose.mp4").touch()
+    
+    # Run the function
+    valid_dirs = get_trial_dirs(analysis_root)
+    
+    # Assertions
+    assert len(valid_dirs) == 2
+    
+    # Ensure ONLY the valid ones are captured
+    names = [d.name for d in valid_dirs]
+    assert "12-20-00" in names
+    assert "13-10-00" in names
+    
+    # Ensure reserved and invalid are completely ignored
+    assert "labeled_videos" not in names
+    assert "pose-2d" not in names
+    assert "14-00-00" not in names
+    assert "loose.mp4" not in names

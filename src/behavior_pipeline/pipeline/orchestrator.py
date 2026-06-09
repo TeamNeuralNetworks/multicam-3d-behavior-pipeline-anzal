@@ -404,11 +404,12 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
     # ── preflight ─────────────────────────────────────────────────────────────
     if step == "preflight":
         from behavior_pipeline.pipeline import preflight as _pf
+        from behavior_pipeline.utils.path_utils import get_trial_dirs, find_sync_file
         errors = []
-        trial_dirs = set()
-        for mp4_file in analysis_root.rglob("*.mp4"):
-            trial_dirs.add(mp4_file.parent)
-        for trial_dir in sorted(trial_dirs):
+        trial_dirs = get_trial_dirs(analysis_root)
+        for trial_dir in trial_dirs:
+            tsv = find_sync_file(trial_dir, ref_cam) if ref_cam else None
+            # Some preflight tests might still work without a TSV, but if all TSVs are missing we could skip or error.
             tsvs = list(trial_dir.glob("*-relative times.txt"))
             if not tsvs:
                 continue
@@ -650,9 +651,8 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
         lp_pattern  = f"LP_*_{root_to_use}" if root_to_use else "LP_*"
         litpose_bin = shutil.which("litpose") or shutil.which("litpose.exe") or "litpose"
         
-        trial_dirs = set()
-        for mp4_file in analysis_root.rglob("*.mp4"):
-            trial_dirs.add(mp4_file.parent)
+        from behavior_pipeline.utils.path_utils import get_trial_dirs
+        trial_dirs = get_trial_dirs(analysis_root)
         outputs_base = projects_root.parent / "outputs"
         model_dirs = sorted(outputs_base.glob(f"{lp_pattern}/"))
         if not model_dirs and root_to_use:
@@ -757,14 +757,11 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
         from behavior_pipeline.pipeline import eks_smoother as _eks
         smooth_param = lp_cfg.get("smooth_param", 1e-2)
         active_root = cfg.get("paths", {}).get("active_analysis_root", "")
-        model_tag = cfg.get("paths", {}).get("model_tag", None)
         pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
 
-        trial_dirs = set()
-        # Find actual prediction directories, then get their trial root (two levels up: predictions/tag -> trial)
-        for csv_file in analysis_root.rglob("predictions/*/*.csv"):
-            trial_dirs.add(csv_file.parent.parent.parent)
-        for trial_dir in sorted(trial_dirs):
+        from behavior_pipeline.utils.path_utils import get_trial_dirs
+        trial_dirs = get_trial_dirs(analysis_root)
+        for trial_dir in trial_dirs:
             pred_dir = trial_dir / "predictions" / pred_dir_name
             for cam in cameras:
                 raw_csv = pred_dir / f"{cam}.csv"
@@ -782,10 +779,9 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
     # ── RAW → Anipose HDF5 ────────────────────────────────────────────────────
     if step == "eks2anipose":
         from behavior_pipeline.pipeline import format_utils as _fmt
-        trial_dirs = set()
-        for csv_file in analysis_root.rglob("predictions/*/*.csv"):
-            trial_dirs.add(csv_file.parent.parent.parent)
-        for trial_dir in sorted(trial_dirs):
+        from behavior_pipeline.utils.path_utils import get_trial_dirs
+        trial_dirs = get_trial_dirs(analysis_root)
+        for trial_dir in trial_dirs:
             logger.info("Formatting trial %s for Anipose", trial_dir.name)
             _fmt.process_trial_eks2anipose(trial_dir=trial_dir, scorer="RAW", cfg=cfg)
         return True
@@ -793,6 +789,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
     # ── Anipose calibration ────────────────────────────────────────────────────
     if step == "calibrate":
         _require_env("anipose", "calibrate", "anipose")
+        from behavior_pipeline.utils.path_utils import find_sync_file
         if (calib_root / "calibration.toml").exists():
             logger.info("calibration.toml already exists – skipping.")
             return True
@@ -839,10 +836,9 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
         model_tag = cfg.get("paths", {}).get("model_tag", None)
         pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
 
-        trial_dirs = set()
-        for mp4_file in analysis_root.rglob("*.mp4"):
-            trial_dirs.add(mp4_file.parent)
-        for trial_dir in sorted(trial_dirs):
+        from behavior_pipeline.utils.path_utils import get_trial_dirs
+        trial_dirs = get_trial_dirs(analysis_root)
+        for trial_dir in trial_dirs:
             out_dir = trial_dir / "labeled_videos"
             out_dir.mkdir(exist_ok=True)
             pred_dir = trial_dir / "predictions" / pred_dir_name

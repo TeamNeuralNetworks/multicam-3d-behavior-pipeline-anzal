@@ -38,7 +38,8 @@ def extract_diverse_outliers(
     max_frames = cfg.get("outlier_max_frames", 50)
     jump_threshold = cfg.get("outlier_jump_threshold", 50.0)
     
-    trial_dirs = set(mp4_file.parent for mp4_file in analysis_root.rglob("*.mp4"))
+    from behavior_pipeline.utils.path_utils import get_trial_dirs
+    trial_dirs = get_trial_dirs(analysis_root)
     
     for trial_dir in sorted(trial_dirs):
         logger.info("Extracting outliers from %s", trial_dir)

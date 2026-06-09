@@ -45,21 +45,21 @@ behavior-pipeline step build-secondary
 
 ### Step 3: Switch Video Sets and Train (Zero Config Edits)
 
-You can now train independent Lightning Pose models on your different video compressions without ever editing your `config.yml`. You simply use the `--data-root` CLI override!
+You can now train independent Lightning Pose models on your different video compressions without ever editing your `config.yml`. You simply use the `--analysis-root` CLI override!
 
 ```bash
 # 1. Build LP configs and train on the CRF 15 set
-behavior-pipeline step build-lp --data-root /home/user/data/cfr_15_gop_30/run_YYYYMMDD
-behavior-pipeline step train --data-root /home/user/data/cfr_15_gop_30/run_YYYYMMDD
+behavior-pipeline step build-lp --analysis-root /home/user/data/cfr_15_gop_30/run_YYYYMMDD
+behavior-pipeline step train --analysis-root /home/user/data/cfr_15_gop_30/run_YYYYMMDD
 
 # 2. Build LP configs and train on the CRF 17 set
 # (You may want to override --projects-root as well so it saves to a separate models folder)
 behavior-pipeline step build-lp \
-  --data-root /home/user/data/cfr_17_gop_30/run_YYYYMMDD \
+  --analysis-root /home/user/data/cfr_17_gop_30/run_YYYYMMDD \
   --projects-root model_weights/projects_crf17
   
 behavior-pipeline step train \
-  --data-root /home/user/data/cfr_17_gop_30/run_YYYYMMDD \
+  --analysis-root /home/user/data/cfr_17_gop_30/run_YYYYMMDD \
   --projects-root model_weights/projects_crf17
 ```
 
@@ -89,7 +89,7 @@ Because all paths are dynamically resolved, you can easily shift workloads to th
 3. **On HPC**: Use the CLI overrides to tell the pipeline where the data lives on the Linux scratch drive!
     ```bash
     behavior-pipeline step train \
-      --data-root /scratch/user/converted_videos/run_YYYYMMDD \
+      --analysis-root /scratch/user/converted_videos/run_YYYYMMDD \
       --projects-root /work/user/model_weights/projects
     ```
 
@@ -101,7 +101,7 @@ All path handling is automatic:
 - **macOS** uses `/Users/...` paths
 - **Python's pathlib** normalizes separators and case sensitivity per OS natively.
 
-You never need to edit your code; just pass the paths via `--data-root` or update them in `config.yml`.
+You never need to edit your code; just pass the paths via `--analysis-root` or update them in `config.yml`.
 
 ---
 
@@ -145,7 +145,7 @@ behavior-pipeline step predict --model-tag v2_model
 If you evaluate your models and notice that the predictions are jittery on a novel mouse strain or new camera angle, do not throw the model away! You should trigger the active learning engine to extract failure cases from your videos and add them to your training set.
 
 ```bash
-# Automatically hunt for errors across the entire data-root
+# Automatically hunt for errors across the entire analysis-root
 behavior-pipeline step extract-outliers \
   --threshold 0.6 \
   --jump-threshold 50.0 \
