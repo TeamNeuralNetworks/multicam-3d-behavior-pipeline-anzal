@@ -53,7 +53,11 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Dict
+
+import cv2
+import pandas as pd
+import numpy as np
 
 logger = logging.getLogger(__name__)
 
@@ -208,6 +212,7 @@ def convert_avi_to_mp4(
     src_avi: Path, dst_mp4: Path, crf: int, gop: int, pix_fmt: str,
     preset: str = "slow",
     end_frame: Optional[int] = None,
+    frame_mapping: Optional[List[int]] = None,
 ) -> None:
     """
     Re-encode MJPEG .avi directly to H.264 .mp4.
@@ -220,6 +225,9 @@ def convert_avi_to_mp4(
         the trial, enforcing equal-length streams for synchronised playback and
         pose estimation.  Implemented via ``-vframes N`` placed immediately
         before the output path so the source AVI is never modified.
+    frame_mapping : List[int], optional
+        If supplied, the exact frame indices to extract from the source video, 
+        used for smart TSV-based temporal synchronization. Bypasses end_frame.
 
     Notes
     -----
@@ -228,6 +236,58 @@ def convert_avi_to_mp4(
     significantly smaller than the original AVI, and is decodable by any tool
     that supports H.264.
     """
+    if frame_mapping is not None:
+        cap = cv2.VideoCapture(str(src_avi))
+        if not cap.isOpened():
+            raise RuntimeError(f"Could not open {src_avi} with OpenCV")
+        
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        
+        cmd = [
+            FFMPEG, "-y",
+            "-f", "rawvideo",
+            "-vcodec", "rawvideo",
+            "-s", f"{width}x{height}",
+            "-pix_fmt", "bgr24",
+            "-r", str(fps),
+            "-i", "-",
+            "-c:v", "libx264",
+            "-crf", str(crf),
+            "-preset", preset,
+            "-g", str(gop),
+            "-pix_fmt", pix_fmt,
+            "-an",
+            "-movflags", "+faststart",
+            str(dst_mp4)
+        ]
+        
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        
+        current_idx = -1
+        ret = True
+        frame = None
+        
+        try:
+            for target_idx in frame_mapping:
+                while current_idx < target_idx and ret:
+                    ret, frame = cap.read()
+                    current_idx += 1
+                
+                if frame is not None and proc.stdin:
+                    proc.stdin.write(frame.tobytes())
+        except BrokenPipeError:
+            pass
+        finally:
+            if proc.stdin:
+                proc.stdin.close()
+            cap.release()
+            _, stderr = proc.communicate()
+            if proc.returncode != 0:
+                raise RuntimeError(f"FFmpeg failed with code {proc.returncode}:\n{stderr.decode(errors='replace')}")
+        return
+
     cmd = [
         FFMPEG,
         "-y",
@@ -411,6 +471,7 @@ def process_one_avi(
     preset: str = "slow",
     end_frame: Optional[int] = None,
     force: bool = False,
+    frame_mapping: Optional[List[int]] = None,
 ) -> str:
     """
     Convert one source .avi to H.264 MP4.
@@ -469,7 +530,7 @@ def process_one_avi(
     logger.info("  [CV]   %s  →  %s  (H.264 CRF %d)%s …",
                 src_avi.name, dst_mp4.name, crf, crop_tag)
     try:
-        convert_avi_to_mp4(src_avi, dst_mp4, crf, gop, "yuv420p", preset, end_frame)
+        convert_avi_to_mp4(src_avi, dst_mp4, crf, gop, "yuv420p", preset, end_frame, frame_mapping=frame_mapping)
         mp4_ok = True
         logger.info("  [CV✓]  %s  done", dst_mp4.name)
     except subprocess.CalledProcessError as exc:
@@ -526,12 +587,79 @@ def process_one_avi(
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+#  SMART SYNC HELPER
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _parse_tsv(tsv_path: Path) -> pd.DataFrame:
+    df = pd.read_csv(
+        tsv_path, sep=r"\s+", header=None, names=["frame_index", "relative_time", "system_time"],
+        dtype={"frame_index": int, "relative_time": float, "system_time": str}, engine="python"
+    )
+    try:
+        df["system_time"] = df["system_time"].astype(float)
+    except (ValueError, TypeError):
+        df["system_time"] = pd.to_datetime(df["system_time"], format="%d-%m-%Y;%H:%M:%S.%f").astype("int64") / 1e9
+    return df
+
+def calculate_frame_mapping(trial_src: Path, baseline_file: Path) -> Dict[Path, List[int]]:
+    """
+    Parses hardware TSV files to produce a frame mapping for each camera, aligning them
+    to the master time axis (defined by the baseline camera).
+    Returns a dict mapping the .avi path to a list of source frame indices to extract.
+    """
+    baseline_cam = derive_camera_name(baseline_file.stem)
+    baseline_tsv = trial_src / f"{baseline_cam}-relative times.txt"
+    if not baseline_tsv.exists():
+        return {}
+
+    try:
+        base_df = _parse_tsv(baseline_tsv)
+    except Exception as exc:
+        logger.warning("Failed to parse baseline TSV %s: %s", baseline_tsv.name, exc)
+        return {}
+
+    master_times = base_df["system_time"].values
+    mappings: Dict[Path, List[int]] = {}
+
+    for avi in trial_src.glob("*.avi"):
+        if avi == baseline_file:
+            mappings[avi] = list(range(len(master_times)))
+            continue
+            
+        cam = derive_camera_name(avi.stem)
+        tsv_path = trial_src / f"{cam}-relative times.txt"
+        if not tsv_path.exists():
+            return {}
+            
+        try:
+            target_df = _parse_tsv(tsv_path)
+        except Exception as exc:
+            logger.warning("Failed to parse TSV %s: %s", tsv_path.name, exc)
+            return {}
+            
+        target_times = target_df["system_time"].values
+        
+        indices = np.searchsorted(target_times, master_times)
+        indices = np.clip(indices, 0, len(target_times) - 1)
+        
+        left_indices = np.clip(indices - 1, 0, len(target_times) - 1)
+        
+        diff_right = np.abs(target_times[indices] - master_times)
+        diff_left = np.abs(target_times[left_indices] - master_times)
+        
+        closest = np.where(diff_left < diff_right, left_indices, indices)
+        mappings[avi] = closest.tolist()
+        
+    return mappings
+
+# ══════════════════════════════════════════════════════════════════════════════
 #  TRIAL-LEVEL ORCHESTRATOR
 # ══════════════════════════════════════════════════════════════════════════════
 
 def discover_trial_tasks(
     trial_src: Path,
     trial_converted: Path,
+    smart_sync: bool = False,
 ) -> list[dict]:
     """
     Inspect one Trial folder and return a list of conversion task descriptors.
@@ -607,6 +735,15 @@ def discover_trial_tasks(
     trial_converted.mkdir(parents=True, exist_ok=True)
     mirror_aux_files(trial_src, trial_converted)
 
+    frame_mappings = {}
+    if smart_sync:
+        logger.info("  [SMART SYNC] Attempting to calculate hardware TSV frame mappings...")
+        frame_mappings = calculate_frame_mapping(trial_src, baseline_file)
+        if frame_mappings:
+            logger.info("  [SMART SYNC] Success: Mapping found. Will duplicate dropped frames via OpenCV pipe.")
+        else:
+            logger.warning("  [SMART SYNC] Failed to map TSVs (missing files or bad format). Falling back to standard tail-crop.")
+
     # Build task list — each .avi gets a dedicated MP4, with end_frame when needed
     tasks: list[dict] = []
     for avi in avi_files:
@@ -619,6 +756,7 @@ def discover_trial_tasks(
             "dst_mp4":         dst_mp4,
             "baseline_frames": baseline_frames,
             "end_frame":       min_frames if needs_crop else None,
+            "frame_mapping":   frame_mappings.get(avi),
             # Crop-tracking fields returned to the caller for the diagnostic plot
             "trial_name":      trial_src.name,
             "camera_name":     derive_camera_name(avi.stem),
@@ -667,6 +805,7 @@ def run_batch_ingestion(
     gop: int = 1,
     preset: str = "slow",
     force: bool = False,
+    smart_sync: bool = False,
 ) -> List[dict]:
     """
     Walk *source_root* and convert every .avi found under the expected
@@ -771,7 +910,7 @@ def run_batch_ingestion(
             trial_converted = analysis_root / rel_path
             try:
                 tasks = discover_trial_tasks(
-                    trial_dir, trial_converted
+                    trial_dir, trial_converted, smart_sync=smart_sync
                 )
             except Exception as exc:
                 logger.error(
@@ -801,6 +940,7 @@ def run_batch_ingestion(
                     preset=preset,
                     end_frame=task.get("end_frame"),
                     force=force,
+                    frame_mapping=task.get("frame_mapping"),
                 )
                 future_to_label[future] = task["src_avi"].name
 

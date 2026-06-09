@@ -54,10 +54,16 @@ MJPEG sources often declare `yuvj420p` (full-range YUV). OpenCV's `VideoCapture`
 
 The explicit `-pix_fmt yuv420p` flag strips the range annotation and outputs a clean limited-range signal that all downstream tools handle correctly.
 
-### The Auto-Crop Algorithm
+### The Auto-Crop Algorithm (Default)
 
 Because hardware cameras often take varying amounts of time to process a "stop recording" trigger, raw `.avi` files in the same trial frequently have slightly different frame counts (usually trailing frames at the end). 
 To prevent downstream alignment failures, `ingest` probes all cameras in a trial to find the minimum frame count, and automatically applies a tail-crop (`-vframes N`) to all H.264 outputs so they are exactly identical in length.
+
+### Smart Sync (Hardware Frame Duplication)
+
+If a camera drops a frame in the middle of a recording due to a missed hardware trigger, tail-cropping alone will not fix the misalignment.
+By running `behavior-pipeline ingest --smart-sync`, the pipeline will read the `*-relative times.txt` hardware files to establish a master timeline. 
+It uses a nearest-neighbor algorithm to perfectly map the target camera timestamps to the master timeline, physically **duplicating** frames in memory via OpenCV to seamlessly bridge the gap where a frame was dropped. The repaired, perfectly synced stream is then piped directly into FFmpeg.
 
 ---
 

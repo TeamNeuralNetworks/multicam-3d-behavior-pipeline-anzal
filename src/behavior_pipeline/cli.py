@@ -200,6 +200,7 @@ def main():
     ingest_p.add_argument("--gop", type=int, default=1, help="H.264 GOP (default: 1).")
     ingest_p.add_argument("--preset", type=str, default="slow", help="H.264 encoder preset.")
     ingest_p.add_argument("--force", action="store_true", help="Force re-encode even if MP4 exists.")
+    ingest_p.add_argument("--smart-sync", action="store_true", help="Use hardware TSVs to exactly duplicate dropped frames during ingest.")
 
 
     # ── Render ────────────────────────────────────────────────────────────────
@@ -398,7 +399,8 @@ def main():
             crf=args.crf,
             gop=args.gop,
             preset=args.preset,
-            force=args.force
+            force=args.force,
+            smart_sync=args.smart_sync
         )
         
         if crop_data:
