@@ -580,10 +580,10 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             # litpose writes outputs/train_status.json with {"status": "COMPLETED",
             # "progress": {"completed": N, "total": N}} when training finishes.
             # We read this to avoid retraining models that already ran to completion.
-            if _is_training_complete(output_dir):
+            if not force and _is_training_complete(output_dir):
                 logger.info(
                     "[SKIP] train | camera: %s | train_status.json shows COMPLETED "
-                    "(all epochs done). Delete outputs/train_status.json to force retrain.",
+                    "(all epochs done). Use --force to retrain.",
                     cam,
                 )
                 continue

@@ -107,6 +107,7 @@ behavior-pipeline step build-lp
 ```bash
 behavior-pipeline step train
 ```
+*(Tip: Use `--model-tag ""` to train a master generic model, or append `--force` to forcefully overwrite a previously completed training run).*
 
 ### Step 2 · Run Inference & Smooth (EKS)
 
