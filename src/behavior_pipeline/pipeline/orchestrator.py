@@ -761,8 +761,9 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
         pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
 
         trial_dirs = set()
-        for mp4_file in analysis_root.rglob("*.mp4"):
-            trial_dirs.add(mp4_file.parent)
+        # Find actual prediction directories, then get their trial root (two levels up: predictions/tag -> trial)
+        for csv_file in analysis_root.rglob("predictions/*/*.csv"):
+            trial_dirs.add(csv_file.parent.parent.parent)
         for trial_dir in sorted(trial_dirs):
             pred_dir = trial_dir / "predictions" / pred_dir_name
             for cam in cameras:
@@ -782,8 +783,8 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
     if step == "eks2anipose":
         from behavior_pipeline.pipeline import format_utils as _fmt
         trial_dirs = set()
-        for mp4_file in analysis_root.rglob("*.mp4"):
-            trial_dirs.add(mp4_file.parent)
+        for csv_file in analysis_root.rglob("predictions/*/*.csv"):
+            trial_dirs.add(csv_file.parent.parent.parent)
         for trial_dir in sorted(trial_dirs):
             logger.info("Formatting trial %s for Anipose", trial_dir.name)
             _fmt.process_trial_eks2anipose(trial_dir=trial_dir, scorer="RAW", cfg=cfg)
