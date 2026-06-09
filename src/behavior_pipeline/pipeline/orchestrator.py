@@ -831,18 +831,23 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
     if step == "triangulate":
         _require_env("anipose", "triangulate", "anipose")
         
-        calib_toml = calib_root / "calibration.toml"
-        if not calib_toml.exists():   # Bug B1 fixed
+        # Auto-resolve calibration paths whether user points to AniposeProject or AniposeProject/calibration
+        if (calib_root / "calibration.toml").exists():
+            calib_toml = calib_root / "calibration.toml"
+            anipose_config = calib_root.parent / "config.toml"
+        elif (calib_root / "calibration" / "calibration.toml").exists():
+            calib_toml = calib_root / "calibration" / "calibration.toml"
+            anipose_config = calib_root / "config.toml"
+        else:
             raise FileNotFoundError(
-                f"calibration.toml not found at {calib_toml}. "
+                f"calibration.toml not found in {calib_root} or {calib_root / 'calibration'}. "
                 "Run the 'calibrate' step first."
             )
             
-        anipose_config = calib_root.parent / "config.toml"
         if not anipose_config.exists():
             raise FileNotFoundError(
                 f"Anipose config.toml not found at {anipose_config}. "
-                "Ensure your calibration-dir points to the 'calibration' subfolder inside an Anipose project."
+                "Ensure your calibration-dir points to a valid Anipose project or its calibration subfolder."
             )
 
         # Synchronize Anipose project skeleton into the active analysis root
