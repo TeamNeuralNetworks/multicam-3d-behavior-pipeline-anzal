@@ -122,6 +122,22 @@ If you have trained a high-quality model on an old run and want to apply it glob
 
 Now, whenever you run `behavior-pipeline step predict --projects-root model_weights/projects`, the pipeline will safely fallback to your master generic model.
 
+### Smart Tagging with `--model-tag`
+Instead of manually renaming folders, you can use the `--model-tag` CLI override to forcibly set or strip the model suffix during any pipeline step.
+
+**To train a master generic model directly:**
+```bash
+behavior-pipeline step build-lp --model-tag ""
+behavior-pipeline step train --model-tag ""
+```
+*(Passing an empty string ensures the folders are created purely as `LP_FaceCam` with no run suffixes).*
+
+**To predict using a specific historical model:**
+If you already have a model named `LP_FaceCam_v2_model`, you can force the prediction step to find and use it natively:
+```bash
+behavior-pipeline step predict --model-tag v2_model
+```
+
 ---
 
 ## Step 5: Active Learning & Refinement

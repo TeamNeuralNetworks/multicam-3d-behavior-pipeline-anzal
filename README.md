@@ -111,6 +111,7 @@ behavior-pipeline step train
 ### Step 2 · Run Inference & Smooth (EKS)
 
 **Under the Hood:** Executes a forward pass over the full `.mp4` recordings to produce raw 2D pixel coordinates, then applies an Extended Kalman Smoother (EKS) to remove physically impossible jumps.
+*Data Provenance:* The prediction `.csv` is securely moved directly into your trial directory, alongside a `{cam}_model_provenance.txt` file logging exactly which model generated it.
 
 ```bash
 behavior-pipeline step predict
@@ -167,7 +168,7 @@ behavior-pipeline step visualize-3d
 
 If you already have a trained model and simply want to run a new batch of videos through prediction and 3D reconstruction, you can skip Phase 1 and the `train` step entirely.
 
-> **Note on Generic Base Models**: If your models were trained on a different video set, you must rename their folders to drop the run suffix (e.g. `LP_SideCam`) and pass `--projects-root` to the `predict` step. See [Predicting on Novel Runs](docs/04_active_learning_and_training.md#predicting-on-novel-runs-generic-base-models) for exact folder naming instructions.
+> **Model Selection & Fallbacks**: If your models were trained on a different video set, you can force the pipeline to use them by passing the `--model-tag` flag (e.g. `--model-tag v2_model`). To use a generic master model (e.g. `LP_SideCam`), use `--model-tag ""` to strip all suffixes. You must also pass the `--projects-root` flag pointing to where they are saved. See [Predicting on Novel Runs](docs/04_active_learning_and_training.md#smart-tagging-with---model-tag) for exact folder naming and selection instructions.
 
 Run the following commands sequentially:
 

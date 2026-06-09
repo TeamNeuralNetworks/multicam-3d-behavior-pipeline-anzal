@@ -366,6 +366,7 @@ def main():
     phase_p.add_argument("--force", action="store_true", help="Re-run steps even if done.")
     phase_p.add_argument("--data-root", type=str, default=None, help="Override config.yml data_root")
     phase_p.add_argument("--projects-root", type=str, default=None, help="Override config.yml projects_root")
+    phase_p.add_argument("--model-tag", type=str, default=None, help="Override model suffix (e.g., 'default', or '' for generic)")
 
     step_p = subparsers.add_parser("step", help="Run a single orchestrator step.")
     step_p.add_argument("step_name", choices=_orch.ALL_STEPS + ["extract-outliers"], help="Step to run.")
@@ -373,6 +374,7 @@ def main():
     step_p.add_argument("--force", action="store_true", help="Re-run even if done.")
     step_p.add_argument("--data-root", type=str, default=None, help="Override config.yml data_root")
     step_p.add_argument("--projects-root", type=str, default=None, help="Override config.yml projects_root")
+    step_p.add_argument("--model-tag", type=str, default=None, help="Override model suffix (e.g., 'default', or '' for generic)")
     step_p.add_argument("--threshold", type=float, default=0.6, help="Confidence threshold for outlier extraction (default 0.6)")
     step_p.add_argument("--max-frames", type=int, default=50, help="Max outlier frames to extract per camera (default 50)")
     step_p.add_argument("--jump-threshold", type=float, default=50.0, help="Pixel jump threshold for high-confidence errors (default 50.0)")
@@ -445,6 +447,9 @@ def main():
         if getattr(args, "projects_root", None):
             if "paths" not in cfg: cfg["paths"] = {}
             cfg["paths"]["projects_root"] = str(Path(args.projects_root).resolve())
+        if getattr(args, "model_tag", None) is not None:
+            if "paths" not in cfg: cfg["paths"] = {}
+            cfg["paths"]["active_analysis_root"] = args.model_tag
             
         paths = _orch.resolve_paths(cfg)
         paths["config_path"] = Path(args.config).resolve()
@@ -462,6 +467,9 @@ def main():
         if getattr(args, "projects_root", None):
             if "paths" not in cfg: cfg["paths"] = {}
             cfg["paths"]["projects_root"] = str(Path(args.projects_root).resolve())
+        if getattr(args, "model_tag", None) is not None:
+            if "paths" not in cfg: cfg["paths"] = {}
+            cfg["paths"]["active_analysis_root"] = args.model_tag
             
         if args.step_name == "extract-outliers":
             cfg["outlier_threshold"] = getattr(args, "threshold", 0.6)

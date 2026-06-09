@@ -536,7 +536,8 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
                 continue
             # Include analysis root in the LP project name so each quality
             # set gets its own directory (LP_FaceCam_cfr_15_GOP_30, etc.)
-            lp_out = projects_root / f"LP_{cam}_{active_root}"
+            suffix = f"_{active_root}" if active_root else ""
+            lp_out = projects_root / f"LP_{cam}{suffix}"
             logger.info("Building LP project for %s → %s", cam, lp_out)
             _lp.build_lp_from_dlc(
                 dlc_config    = dlc_cfg_path,
@@ -556,6 +557,9 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
         active_root = cfg.get("paths", {}).get("active_analysis_root", "")
         lp_pattern  = f"LP_*_{active_root}/config.yaml" if active_root else "LP_*/config.yaml"
         lp_projects = sorted(projects_root.glob(lp_pattern))
+        if not active_root:
+            lp_projects = [p for p in lp_projects if len(p.parent.name.split("_")) == 2]
+            
         if not lp_projects:
             raise FileNotFoundError(
                 f"No LP project configs found for '{active_root}'. Run build-lp first."
@@ -698,6 +702,10 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
                     dest_csv = trial_dir / f"{cam}.csv"
                     shutil.move(str(raw_csv), str(dest_csv))
                     logger.info("  -> Secured CSV into %s", dest_csv)
+                    
+                    # Save provenance for scientific reproducibility
+                    provenance_file = trial_dir / f"{cam}_model_provenance.txt"
+                    provenance_file.write_text(f"Model Directory: {outputs_root.name}\nAbsolute Path: {outputs_root.resolve()}\n")
                 else:
                     logger.error("  -> Could not find generated CSV for %s in outputs", cam)
         return True
