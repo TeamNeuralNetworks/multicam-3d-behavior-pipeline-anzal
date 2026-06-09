@@ -714,10 +714,9 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
                     header += "dummy_img.png," + ",".join(["0.0"] * len(keypoints) * 2) + "\n"
                     dummy_csv.write_text(header)
                     lp_c["data"]["csv_file"] = str(dummy_csv.resolve())
-                        
-                        # Save the patched config back
-                        with open(cfg_yaml_path, "w") as f:
-                            yaml.safe_dump(lp_c, f)
+                    # Save the patched config back
+                    with open(cfg_yaml_path, "w") as f:
+                        yaml.safe_dump(lp_c, f)
                 # --------------------------------------------------------
 
                 try:
