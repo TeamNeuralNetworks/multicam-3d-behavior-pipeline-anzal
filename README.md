@@ -195,8 +195,10 @@ behavior-pipeline step label-videos  # Optional: generate diagnostic overlays
 behavior-pipeline evaluate --metric compression --outdir comparisons/
 
 # 4. 3D Triangulation
+# Ensure your config points to a valid calibration directory.
+# You can dynamically assign and save a new calibration root using the --calibration-dir flag:
+# behavior-pipeline step triangulate --calibration-dir /path/to/your/calibration_folder
 behavior-pipeline step eks2anipose
-behavior-pipeline step calibrate
 behavior-pipeline step triangulate
 behavior-pipeline step visualize-3d
 ```

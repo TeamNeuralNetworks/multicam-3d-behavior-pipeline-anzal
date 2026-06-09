@@ -390,6 +390,7 @@ def main():
     phase_p.add_argument("--analysis-root", type=str, default=None, help="Override config.yml active_analysis_root")
     phase_p.add_argument("--projects-root", type=str, default=None, help="Override config.yml projects_root")
     phase_p.add_argument("--model-tag", type=str, default=None, help="Override model suffix (e.g., 'default', or '' for generic)")
+    phase_p.add_argument("--calibration-dir", type=str, default=None, help="Override and auto-save calibration_root in config.yml")
 
     step_p = subparsers.add_parser("step", help="Run a single orchestrator step.")
     step_p.add_argument("step_name", choices=_orch.ALL_STEPS + ["extract-outliers"], help="Step to run.")
@@ -398,6 +399,7 @@ def main():
     step_p.add_argument("--analysis-root", type=str, default=None, help="Override config.yml active_analysis_root")
     step_p.add_argument("--projects-root", type=str, default=None, help="Override config.yml projects_root")
     step_p.add_argument("--model-tag", type=str, default=None, help="Override model suffix (e.g., 'default', or '' for generic)")
+    step_p.add_argument("--calibration-dir", type=str, default=None, help="Override and auto-save calibration_root in config.yml")
     step_p.add_argument("--threshold", type=float, default=0.6, help="Confidence threshold for outlier extraction (default 0.6)")
     step_p.add_argument("--max-frames", type=int, default=50, help="Max outlier frames to extract per camera (default 50)")
     step_p.add_argument("--jump-threshold", type=float, default=50.0, help="Pixel jump threshold for high-confidence errors (default 50.0)")
@@ -519,6 +521,20 @@ def main():
             saved_tag = cfg.get("paths", {}).get("active_model_tag", "default")
             cfg["paths"]["model_tag"] = saved_tag
             logger.info("[Auto-Tag] Using active_model_tag: %s", saved_tag)
+            
+        provided_calib = getattr(args, "calibration_dir", None)
+        if provided_calib is not None:
+            cfg["paths"]["calibration_root"] = provided_calib
+            # Auto-save it to config.yml for downstream steps
+            if hasattr(args, "config") and Path(args.config).exists():
+                import yaml
+                with open(args.config, "r") as f:
+                    raw_cfg = yaml.safe_load(f) or {}
+                if "paths" not in raw_cfg: raw_cfg["paths"] = {}
+                raw_cfg["paths"]["calibration_root"] = provided_calib
+                with open(args.config, "w") as f:
+                    yaml.dump(raw_cfg, f, default_flow_style=False, sort_keys=False)
+                logger.info("Automatically updated config.yml calibration_root to -> %s", provided_calib)
             
         paths = _orch.resolve_paths(cfg)
         if hasattr(args, "config"): paths["config_path"] = Path(args.config).resolve()
