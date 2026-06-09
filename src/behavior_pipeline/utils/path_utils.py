@@ -7,6 +7,7 @@ and filtering out metadata/output folders.
 from pathlib import Path
 from typing import List
 import logging
+import os
 
 logger = logging.getLogger(__name__)
 
@@ -49,20 +50,18 @@ def get_trial_dirs(analysis_root: Path) -> List[Path]:
         logger.warning(f"Analysis root not found or not a directory: {analysis_root}")
         return []
         
-    for item in analysis_root.iterdir():
-        if not item.is_dir():
-            continue
-            
-        if item.name in RESERVED_DIRECTORIES:
-            continue
-            
-        # Verify it contains video files natively
-        videos = list(item.glob("*.mp4")) + list(item.glob("*.avi"))
-        if not videos:
-            continue
-            
-        trial_dirs.append(item)
+    # Walk the directory tree, but prune reserved directories
+    for root, dirs, files in os.walk(analysis_root):
+        root_path = Path(root)
         
+        # Modify dirs in-place to prune reserved directories
+        dirs[:] = [d for d in dirs if d not in RESERVED_DIRECTORIES]
+        
+        # Check if the current directory contains any videos natively
+        has_videos = any(f.endswith(".mp4") or f.endswith(".avi") for f in files)
+        if has_videos:
+            trial_dirs.append(root_path)
+            
     return sorted(trial_dirs)
 
 def find_sync_file(trial_dir: Path, cam_name: str) -> Path:

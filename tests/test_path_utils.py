@@ -35,19 +35,21 @@ def test_get_trial_dirs_filtering(tmp_path: Path):
     empty_trial.mkdir()
     (empty_trial / "config.txt").touch()
     
-    # 6. Create a loose MP4 file directly in analysis root (should be ignored, not a dir)
+    # 6. Create a loose MP4 file directly in analysis root (enables flat-directory mode)
     (analysis_root / "loose.mp4").touch()
     
     # Run the function
     valid_dirs = get_trial_dirs(analysis_root)
     
     # Assertions
-    assert len(valid_dirs) == 2
+    # We should have 3 valid dirs now: 12-20-00, 13-10-00, and the root itself (run_20260609_144811)
+    assert len(valid_dirs) == 3
     
     # Ensure ONLY the valid ones are captured
     names = [d.name for d in valid_dirs]
     assert "12-20-00" in names
     assert "13-10-00" in names
+    assert "run_20260609_144811" in names  # The flat analysis root
     
     # Ensure reserved and invalid are completely ignored
     assert "labeled_videos" not in names
