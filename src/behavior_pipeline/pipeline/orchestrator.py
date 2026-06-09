@@ -705,12 +705,14 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
                         if local_csv.exists():
                             lp_c["data"]["csv_file"] = str(local_csv.resolve())
                         else:
-                            # Generate a dummy CSV with the correct keypoints
+                            # Generate a dummy CSV with the correct keypoints and ONE row of float data
                             keypoints = lp_c.get("data", {}).get("keypoint_names", [])
                             dummy_csv = outputs_root / f"dummy_{cam}.csv"
                             header = "scorer," + ",".join([f"inference"]*len(keypoints)*2) + "\n"
                             header += "bodyparts," + ",".join([kp for kp in keypoints for _ in range(2)]) + "\n"
                             header += "coords," + ",".join(["x", "y"] * len(keypoints)) + "\n"
+                            # Must contain at least one row of numerical data so pandas infers float64 instead of object
+                            header += "dummy_img.png," + ",".join(["0.0"] * len(keypoints) * 2) + "\n"
                             dummy_csv.write_text(header)
                             lp_c["data"]["csv_file"] = str(dummy_csv.resolve())
                         
