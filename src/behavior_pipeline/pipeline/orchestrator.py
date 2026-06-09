@@ -645,8 +645,16 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             logger.info("No specific models found for '%s'. Falling back to generic base models.", active_root)
             project_dirs = [p for p in projects_root.glob("LP_*/") if not str(p.name).endswith(f"_{active_root}") and len(p.name.split("_")) == 2]
 
+        cameras_list = cfg.get("cameras", [])
         for lp_project in project_dirs:
-            cam = lp_project.name.replace("LP_", "").replace(f"_{active_root}", "")
+            cam = None
+            for c in cameras_list:
+                if lp_project.name.startswith(f"LP_{c}"):
+                    cam = c
+                    break
+            if not cam:
+                logger.warning("Could not extract camera name from %s – skipping.", lp_project.name)
+                continue
             
             # Decoupled output directory for this LP project
             outputs_root = projects_root.parent / "outputs" / lp_project.name
