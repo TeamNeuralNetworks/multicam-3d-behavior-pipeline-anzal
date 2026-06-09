@@ -830,11 +830,35 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
     # ── Anipose 3D triangulation ───────────────────────────────────────────────
     if step == "triangulate":
         _require_env("anipose", "triangulate", "anipose")
-        if not (calib_root / "calibration.toml").exists():   # Bug B1 fixed
+        
+        calib_toml = calib_root / "calibration.toml"
+        if not calib_toml.exists():   # Bug B1 fixed
             raise FileNotFoundError(
-                f"calibration.toml not found at {calib_root / 'calibration.toml'}. "
+                f"calibration.toml not found at {calib_toml}. "
                 "Run the 'calibrate' step first."
             )
+            
+        anipose_config = calib_root.parent / "config.toml"
+        if not anipose_config.exists():
+            raise FileNotFoundError(
+                f"Anipose config.toml not found at {anipose_config}. "
+                "Ensure your calibration-dir points to the 'calibration' subfolder inside an Anipose project."
+            )
+
+        # Synchronize Anipose project skeleton into the active analysis root
+        target_config = analysis_root / "config.toml"
+        target_calib_dir = analysis_root / "calibration"
+        target_calib_toml = target_calib_dir / "calibration.toml"
+
+        if target_config.resolve() != anipose_config.resolve():
+            if target_config.exists(): target_config.unlink()
+            shutil.copy2(anipose_config, target_config)
+            
+        target_calib_dir.mkdir(exist_ok=True)
+        if target_calib_toml.resolve() != calib_toml.resolve():
+            if target_calib_toml.exists(): target_calib_toml.unlink()
+            shutil.copy2(calib_toml, target_calib_toml)
+
         anipose_bin = shutil.which("anipose") or shutil.which("anipose.exe") or "anipose"
         subprocess.run([anipose_bin, "triangulate"], cwd=str(analysis_root), check=True)
         return True
