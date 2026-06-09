@@ -55,7 +55,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import List, Optional, Dict
 
-import cv2
 import pandas as pd
 import numpy as np
 
@@ -237,6 +236,11 @@ def convert_avi_to_mp4(
     that supports H.264.
     """
     if frame_mapping is not None:
+        try:
+            import cv2
+        except ImportError as exc:
+            raise RuntimeError("opencv-python is required for --smart-sync. Install it via `pip install opencv-python-headless`") from exc
+
         cap = cv2.VideoCapture(str(src_avi))
         if not cap.isOpened():
             raise RuntimeError(f"Could not open {src_avi} with OpenCV")
