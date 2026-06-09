@@ -391,7 +391,7 @@ def main():
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         run_output = args.output / f"run_{timestamp}"
         import behavior_pipeline.pipeline.batch_convert as _bc
-        _bc.run_batch_ingestion(
+        crop_data = _bc.run_batch_ingestion(
             source_root=args.dropzone,
             analysis_root=run_output,
             max_workers=args.workers,
@@ -400,6 +400,13 @@ def main():
             preset=args.preset,
             force=args.force
         )
+        
+        if crop_data:
+            from behavior_pipeline.analytics.metrics import plot_crop_statistics
+            summary_dir = REPO_ROOT / "outputs" / "summary"
+            summary_dir.mkdir(parents=True, exist_ok=True)
+            plot_crop_statistics(crop_data, summary_dir)
+            logger.info("Frame-loss scatter plot saved to %s", summary_dir)
         
         config_path = args.output / "config.yml"
         if not config_path.exists():
