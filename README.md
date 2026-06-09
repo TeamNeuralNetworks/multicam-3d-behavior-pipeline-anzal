@@ -152,9 +152,11 @@ behavior-pipeline step eks2anipose
 
 **Under the Hood:** Resolves intrinsic and extrinsic camera matrices via checkerboard videos, then triangulates the smoothed 2D coordinates into 3D (x,y,z) space.
 
+*(Note: If your rig is already calibrated from a previous experiment, you can skip the `calibrate` step and just pass `--calibration-dir` to `triangulate` to automatically reuse the old calibration!)*
+
 ```bash
 behavior-pipeline step calibrate
-behavior-pipeline step triangulate
+behavior-pipeline step triangulate --calibration-dir /path/to/existing/calibration  # (Optional: if reusing)
 ```
 
 ### Step 3 · Visualize 3D Trajectories

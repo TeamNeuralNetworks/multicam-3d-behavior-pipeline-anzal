@@ -399,7 +399,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
         )
         # Generate frame-loss diagnostic scatter plot if any crops occurred
         if crop_data:
-            summary_dir = repo_root / "outputs" / "summary"
+            summary_dir = analysis_root / "summary"
             summary_dir.mkdir(parents=True, exist_ok=True)
             plot_crop_statistics(crop_data, summary_dir)
             logger.info("Frame-loss scatter plot saved to %s", summary_dir)
@@ -418,7 +418,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             if not tsvs:
                 continue
             try:
-                _pf.verify_trial_sync(trial_dir=trial_dir, config_path=paths.get("config_path", repo_root / "config.yml"))
+                _pf.verify_trial_sync(trial_dir=trial_dir, config_path=paths.get("config_path", analysis_root / "config.yml"))
             except _pf.SyncError as e:
                 logger.error("[preflight] %s", e)
                 errors.append(str(e))
@@ -520,7 +520,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
         from behavior_pipeline.pipeline import dlc_builder as _dlc
         _dlc.auto_build_dlc(
             analysis_root = projects_root,
-            config_path   = paths.get("config_path", repo_root / "config.yml"),
+            config_path   = paths.get("config_path", analysis_root / "config.yml"),
             ref_camera    = ref_cam,
         )
         return True
@@ -836,7 +836,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
                 "Run the 'calibrate' step first."
             )
         anipose_bin = shutil.which("anipose") or shutil.which("anipose.exe") or "anipose"
-        subprocess.run([anipose_bin, "triangulate"], cwd=str(repo_root), check=True)
+        subprocess.run([anipose_bin, "triangulate"], cwd=str(analysis_root), check=True)
         return True
 
     if step == "label-videos":
@@ -884,7 +884,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
     if step == "visualize-3d":
         from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
 
-        pose3d_dir = repo_root / "pose-3d"
+        pose3d_dir = analysis_root / "pose-3d"
         if not pose3d_dir.exists():
             raise FileNotFoundError(
                 f"pose-3d/ directory not found at {pose3d_dir}. "
@@ -899,7 +899,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             )
 
         for csv_path in csv_candidates:
-            out_dir = repo_root / "outputs" / "3d_triangulation" / csv_path.stem
+            out_dir = analysis_root / "outputs" / "3d_triangulation" / csv_path.stem
             out_dir.mkdir(parents=True, exist_ok=True)
             logger.info(
                 "[visualize-3d] Generating 3D plots for '%s' → %s",
