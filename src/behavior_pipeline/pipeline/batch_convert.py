@@ -251,6 +251,7 @@ def convert_avi_to_mp4(
         
         cmd = [
             FFMPEG, "-y",
+            "-nostdin",
             "-loglevel", "error",
             "-f", "rawvideo",
             "-vcodec", "rawvideo",
@@ -308,6 +309,7 @@ def convert_avi_to_mp4(
     cmd = [
         FFMPEG,
         "-y",
+        "-nostdin",
         "-i", str(src_avi),
         "-c:v", "libx264",
         "-crf", str(crf),
