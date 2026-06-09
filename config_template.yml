@@ -20,6 +20,7 @@ host_routing:
 # from your centralized DeepLabCut labels pool.
 paths:
   # dlc_projects_root: "/path/to/central/dlc/projects"
+  active_model_tag: "default"
 
 # Discovered datasets will be dynamically injected here
 datasets: []

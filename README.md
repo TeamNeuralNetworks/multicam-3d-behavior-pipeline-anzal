@@ -182,15 +182,18 @@ cd <path/to/output> # (Auto-CD will detect your location from here!)
 behavior-pipeline step preflight
 
 # 2. Predict and smooth (skips training)
-behavior-pipeline step predict [--model-tag <tag>]
-behavior-pipeline step eks [--model-tag <tag>]
-behavior-pipeline step label-videos [--model-tag <tag>]  # Optional: generate diagnostic overlays
+behavior-pipeline step predict --model-tag <tag>
+
+# Smart Auto-Tagging: The pipeline dynamically remembers your last active model tag! 
+# You DO NOT need to pass `--model-tag` again for the downstream steps:
+behavior-pipeline step eks
+behavior-pipeline step label-videos  # Optional: generate diagnostic overlays
 
 # 3. Evaluate Predictions (Raincloud Plots)
 behavior-pipeline evaluate --metric compression --config config.yml --outdir comparisons/
 
 # 4. 3D Triangulation
-behavior-pipeline step eks2anipose [--model-tag <tag>]
+behavior-pipeline step eks2anipose
 behavior-pipeline step calibrate
 behavior-pipeline step triangulate
 behavior-pipeline step visualize-3d

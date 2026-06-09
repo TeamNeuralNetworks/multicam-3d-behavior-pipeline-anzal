@@ -5,12 +5,15 @@ Unit tests for behavior_pipeline.pipeline.batch_convert
 
 Covers:
     - Smart Sync Nearest-Neighbor alignment (calculate_frame_mapping)
+    - FFmpeg subprocess security (-nostdin, -loglevel error, timeout kill-switches)
 """
 import pytest
 import numpy as np
 import pandas as pd
 from pathlib import Path
-from behavior_pipeline.pipeline.batch_convert import calculate_frame_mapping
+from unittest.mock import patch, MagicMock
+import subprocess
+from behavior_pipeline.pipeline.batch_convert import calculate_frame_mapping, convert_avi_to_mp4
 
 def test_calculate_frame_mapping_nearest_neighbor(tmp_path):
     """
@@ -73,3 +76,42 @@ def test_calculate_frame_mapping_missing_tsv(tmp_path):
 
     mappings = calculate_frame_mapping(trial_dir, baseline_avi)
     assert mappings == {}
+
+@patch("subprocess.run")
+def test_ffmpeg_standard_security_flags(mock_run, tmp_path):
+    """Test that standard FFmpeg encoding uses -nostdin to prevent TTY locking."""
+    src = tmp_path / "src.avi"
+    dst = tmp_path / "dst.mp4"
+    src.touch()
+
+    convert_avi_to_mp4(src, dst, crf=15, gop=1, pix_fmt="yuv420p")
+    
+    assert mock_run.called
+    cmd = mock_run.call_args[0][0]
+    assert "-nostdin" in cmd, "Standard FFmpeg MUST use -nostdin to prevent terminal freezing."
+
+@patch("subprocess.Popen")
+@patch("cv2.VideoCapture")
+def test_ffmpeg_smartsync_security_flags(mock_cv2, mock_popen, tmp_path):
+    """Test that piped FFmpeg uses -nostdin and -loglevel error to prevent deadlocks."""
+    src = tmp_path / "src.avi"
+    dst = tmp_path / "dst.mp4"
+    src.touch()
+    
+    mock_cap = MagicMock()
+    mock_cap.isOpened.return_value = True
+    # Simulate an immediate EOF from OpenCV
+    mock_cap.read.return_value = (False, None)
+    mock_cv2.return_value = mock_cap
+    
+    mock_proc = MagicMock()
+    mock_proc.returncode = 0
+    mock_popen.return_value = mock_proc
+
+    convert_avi_to_mp4(src, dst, crf=15, gop=1, pix_fmt="yuv420p", frame_mapping=[0, 1])
+    
+    assert mock_popen.called
+    cmd = mock_popen.call_args[0][0]
+    
+    assert "-nostdin" in cmd, "Piped FFmpeg MUST use -nostdin to prevent terminal freezing."
+    assert "-loglevel" in cmd and "error" in cmd, "Piped FFmpeg MUST suppress progress bar (-loglevel error) to prevent stderr pipe deadlocks."

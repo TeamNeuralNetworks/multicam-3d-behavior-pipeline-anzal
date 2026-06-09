@@ -485,10 +485,26 @@ def main():
             if "paths" not in cfg: cfg["paths"] = {}
             cfg["paths"]["projects_root"] = str(Path(args.projects_root).resolve())
             
-        if getattr(args, "model_tag", None) is not None:
-            if "paths" not in cfg: cfg["paths"] = {}
-            cfg["paths"]["model_tag"] = args.model_tag
-
+        # --- Smart Model Tag Resolution ---
+        if "paths" not in cfg: cfg["paths"] = {}
+        
+        provided_tag = getattr(args, "model_tag", None)
+        if provided_tag is not None:
+            cfg["paths"]["model_tag"] = provided_tag
+            # Auto-save it to config.yml for downstream steps
+            import yaml
+            with open(args.config, "r") as f:
+                raw_cfg = yaml.safe_load(f)
+            if "paths" not in raw_cfg: raw_cfg["paths"] = {}
+            raw_cfg["paths"]["active_model_tag"] = provided_tag
+            with open(args.config, "w") as f:
+                yaml.dump(raw_cfg, f, default_flow_style=False, sort_keys=False)
+            logger.info("Automatically updated config.yml active_model_tag to -> %s", provided_tag)
+        else:
+            # Smartly fetch last used tag from config, fallback to 'default'
+            saved_tag = cfg.get("paths", {}).get("active_model_tag", "default")
+            cfg["paths"]["model_tag"] = saved_tag
+            logger.info("[Auto-Tag] Using active_model_tag: %s", saved_tag)
         paths = _orch.resolve_paths(cfg)
         paths["config_path"] = Path(args.config).resolve()
         state = _orch.load_state(REPO_ROOT)
