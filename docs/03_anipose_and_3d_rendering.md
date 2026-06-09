@@ -135,6 +135,21 @@ A reprojection error below 0.5 px does **not** guarantee valid boundary triangul
 
 
 
+## 1.6 Reusing Calibration Data (Inference-Only Workflow)
+
+If you are running an inference-only pipeline on new videos recorded from an already calibrated physical rig, you **do not need to re-run the `calibrate` step**.
+
+Instead, you can explicitly point the pipeline to your pre-existing calibration data using the `--calibration-dir` flag:
+```bash
+behavior-pipeline step triangulate --calibration-dir /path/to/Exp1/calibration/
+```
+The pipeline automatically saves this path to your `config.yml` so you never have to pass it again. 
+
+**File Requirements for Reuse:**
+When reusing calibration data, the target directory does **not** need to contain the heavy raw `.mp4` calibration videos or the Anipose `config.toml`. It strictly only needs to contain the final **`calibration.toml`** file (which stores the calculated K, R, and T matrices).
+
+---
+
 ## 2. Expected Directory Structure
 
 After running `behavior-pipeline step calibrate`, `behavior-pipeline step triangulate`, and `anipose run-viz`, your project directory will look like:

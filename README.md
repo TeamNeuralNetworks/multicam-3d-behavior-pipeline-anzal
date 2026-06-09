@@ -174,6 +174,8 @@ If you already have a trained model and simply want to run a new batch of videos
 > **Model Selection & Fallbacks**: If your models were trained on a different video set, you can force the pipeline to use them by passing the `--model-tag` flag (e.g. `--model-tag v2_model`). To use a generic master model (e.g. `LP_SideCam`), use `--model-tag ""` to strip all suffixes. See [Predicting on Novel Runs](docs/04_active_learning_and_training.md#smart-tagging-with---model-tag) for exact folder naming and selection instructions.
 >
 > **Inference-Only Auto-CD**: You do not need to pass rigorous `--analysis-root` paths! Simply `cd` into your trial folder (e.g. `run_20260609`) or your master `Exp1/` folder. The pipeline will intelligently Auto-Discover your `.mp4` videos and `config.yml`. Furthermore, for pure inference machines, you only need to copy the `outputs/` folder (the `projects` folder is no longer required for inference)!
+>
+> **Calibration Reuse**: You do not need to recalibrate! When triangulating, simply point the pipeline to your pre-existing calibration data using the `--calibration-dir` flag. The pipeline will auto-save this path to your config and use it seamlessly. (Note: for inference, this folder only needs to contain your final `calibration.toml`!).
 
 Run the following commands sequentially:
 
@@ -195,11 +197,9 @@ behavior-pipeline step label-videos  # Optional: generate diagnostic overlays
 behavior-pipeline evaluate --metric compression --outdir comparisons/
 
 # 4. 3D Triangulation
-# Ensure your config points to a valid calibration directory.
-# You can dynamically assign and save a new calibration root using the --calibration-dir flag:
-# behavior-pipeline step triangulate --calibration-dir /path/to/your/calibration_folder
+# (Make sure to pass --calibration-dir if you want to link a pre-existing calibration)
 behavior-pipeline step eks2anipose
-behavior-pipeline step triangulate
+behavior-pipeline step triangulate --calibration-dir /path/to/your/calibration_folder
 behavior-pipeline step visualize-3d
 ```
 
