@@ -105,6 +105,25 @@ You never need to edit your code; just pass the paths via `--data-root` or updat
 
 ---
 
+## Predicting on Novel Runs (Generic Base Models)
+
+By default, when you train a model on a specific run (e.g. `run_YYYYMMDD`), the pipeline strictly tags the project folder with that run ID (e.g., `LP_SideCam_run_YYYYMMDD`). 
+
+When you want to run predictions on a **new, unseen run**, the pipeline will:
+1. Search for a model specifically trained on that run (e.g., `LP_SideCam_run_NEW`).
+2. If it does not find one, it will log: `Falling back to generic base models.`
+3. It will then search for a folder named exactly **`LP_SideCam`** (with no `_run_` suffix).
+
+### How to use your old models on new videos
+If you have trained a high-quality model on an old run and want to apply it globally to all future videos, you must explicitly declare it as a "generic base model" by renaming its folder:
+1. Navigate to your `--projects-root` directory (e.g. `model_weights/projects/`).
+2. Rename `LP_SideCam_run_OLD` to just `LP_SideCam`.
+3. Do the exact same renaming in your `model_weights/outputs/` directory.
+
+Now, whenever you run `behavior-pipeline step predict --projects-root model_weights/projects`, the pipeline will safely fallback to your master generic model.
+
+---
+
 ## Step 5: Active Learning & Refinement
 
 If you evaluate your models and notice that the predictions are jittery on a novel mouse strain or new camera angle, do not throw the model away! You should trigger the active learning engine to extract failure cases from your videos and add them to your training set.

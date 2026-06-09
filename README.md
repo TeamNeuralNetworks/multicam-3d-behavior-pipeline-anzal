@@ -167,6 +167,8 @@ behavior-pipeline step visualize-3d
 
 If you already have a trained model and simply want to run a new batch of videos through prediction and 3D reconstruction, you can skip Phase 1 and the `train` step entirely.
 
+> **Note on Generic Base Models**: If your models were trained on a different video set, you must rename their folders to drop the run suffix (e.g. `LP_SideCam`) and pass `--projects-root` to the `predict` step. See [Predicting on Novel Runs](docs/04_active_learning_and_training.md#predicting-on-novel-runs-generic-base-models) for exact folder naming instructions.
+
 Run the following commands sequentially:
 
 ```bash
