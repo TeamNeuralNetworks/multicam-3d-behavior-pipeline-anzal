@@ -411,7 +411,7 @@ def main():
         with open(config_path, "r") as f:
             cfg_data = yaml.safe_load(f) or {}
             
-        if "paths" not in cfg_data:
+        if "paths" not in cfg_data or cfg_data["paths"] is None:
             cfg_data["paths"] = {}
             
         if "analysis_roots" not in cfg_data["paths"]:

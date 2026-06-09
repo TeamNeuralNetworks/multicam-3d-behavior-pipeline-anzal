@@ -110,7 +110,7 @@ def resolve_paths(cfg: dict) -> dict:
     raw_root, analysis_root, projects_root, calibration_root  — resolved
     labeling_trial_dir  — the specific trial used for DLC frame extraction
     """
-    p = cfg.get("paths", {})
+    p = cfg.get("paths") or {}
     raw_root         = Path(p.get("raw_root",         ".")).resolve()
     projects_root    = Path(p.get("projects_root",    ".")).resolve()
     calibration_root = Path(p.get("calibration_root", ".")).resolve()
