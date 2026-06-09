@@ -112,7 +112,7 @@ def resolve_paths(cfg: dict) -> dict:
     """
     p = cfg.get("paths") or {}
     raw_root         = Path(p.get("raw_root",         ".")).resolve()
-    projects_root    = Path(p.get("projects_root",    ".")).resolve()
+    projects_root    = Path(p.get("projects_root",    "projects")).resolve()
     calibration_root = Path(p.get("calibration_root", ".")).resolve()
 
     # Handle multi-analysis roots with active_analysis_root selector.
@@ -710,8 +710,10 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
                     header = "scorer," + ",".join([f"inference"]*len(keypoints)*2) + "\n"
                     header += "bodyparts," + ",".join([kp for kp in keypoints for _ in range(2)]) + "\n"
                     header += "coords," + ",".join(["x", "y"] * len(keypoints)) + "\n"
-                    # Must contain at least one row of numerical data so pandas infers float64 instead of object
-                    header += "dummy_img.png," + ",".join(["0.0"] * len(keypoints) * 2) + "\n"
+                    # Must contain at least TWO rows of numerical data so lightning-pose's internal
+                    # dataset train/val splitter doesn't crash with ValueError.
+                    header += "dummy_img1.png," + ",".join(["0.0"] * len(keypoints) * 2) + "\n"
+                    header += "dummy_img2.png," + ",".join(["0.0"] * len(keypoints) * 2) + "\n"
                     dummy_csv.write_text(header)
                     lp_c["data"]["csv_file"] = str(dummy_csv.resolve())
                     # Save the patched config back
