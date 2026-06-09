@@ -111,7 +111,7 @@ def _load_config(config_path: Path) -> tuple[List[str], str]:
 
     cameras: List[str] = cfg.get("cameras", [])
     ref_cam: str = cfg.get("reference_camera", "")
-    strict_sync: bool = cfg.get("strict_sync", True)
+    strict_sync: bool = cfg.get("strict_sync", False)
 
     if not cameras or not ref_cam:
         raise KeyError("cameras and reference_camera must be specified in config.")
