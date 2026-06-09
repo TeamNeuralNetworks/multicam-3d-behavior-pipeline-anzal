@@ -109,15 +109,19 @@ def _load_config(config_path: Path) -> tuple[List[str], str]:
     with config_path.open("r", encoding="utf-8") as fh:
         cfg = yaml.safe_load(fh)
 
-    cameras: List[str] = cfg["cameras"]
-    ref_cam: str = cfg["reference_camera"]
+    cameras: List[str] = cfg.get("cameras", [])
+    ref_cam: str = cfg.get("reference_camera", "")
+    strict_sync: bool = cfg.get("strict_sync", True)
+
+    if not cameras or not ref_cam:
+        raise KeyError("cameras and reference_camera must be specified in config.")
 
     if ref_cam not in cameras:
         raise ValueError(
             f"reference_camera '{ref_cam}' is not listed in the cameras list: {cameras}"
         )
 
-    return cameras, ref_cam
+    return cameras, ref_cam, strict_sync
 
 
 def _find_tsv(trial_dir: Path, camera_name: str) -> Path:
@@ -242,8 +246,8 @@ def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
     logger.info("[PREFLIGHT] Verifying sync for trial: %s", trial_dir.name)
 
     # ── Step 1: load config ───────────────────────────────────────────────────
-    cameras, ref_cam = _load_config(config_path)
-    logger.debug("  Cameras: %s  |  Reference: %s", cameras, ref_cam)
+    cameras, ref_cam, strict_sync = _load_config(config_path)
+    logger.debug("  Cameras: %s  |  Reference: %s  |  Strict: %s", cameras, ref_cam, strict_sync)
 
     # ── Step 2 & 3: locate and parse TSV files ────────────────────────────────
     data: Dict[str, pd.DataFrame] = {}
@@ -307,6 +311,7 @@ def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
     # Align DataFrames on frame_index before computing per-frame drift
     ref_times = ref_df.set_index("frame_index")["system_time"]
     drift_errors: List[str] = []
+    drift_records: List[dict] = []
 
     for cam, df in data.items():
         if cam == ref_cam:
@@ -331,6 +336,13 @@ def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
         max_drift_frame = int(drift.idxmax())
         mean_drift     = float(drift.mean())
 
+        for frame_idx, drift_val in drift.items():
+            drift_records.append({
+                "camera": cam,
+                "frame_index": frame_idx,
+                "drift_ms": float(drift_val * 1000)
+            })
+
         logger.debug(
             "  %s → max_drift=%.4f ms (frame %d)  mean_drift=%.4f ms",
             cam,
@@ -346,12 +358,22 @@ def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
                 f"(tolerance={SYNC_TOLERANCE_S * 1000:.1f} ms)"
             )
 
+    if drift_records:
+        drift_df = pd.DataFrame(drift_records)
+        report_path = trial_dir / "sync_drift_report.csv"
+        drift_df.to_csv(report_path, index=False)
+        logger.info("  [REPORT] Saved per-frame drift to %s", report_path.name)
+
     if drift_errors:
-        raise SyncError(
+        err_msg = (
             f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': temporal drift exceeds "
             f"{SYNC_TOLERANCE_S * 1000:.1f} ms tolerance vs. reference "
             f"camera '{ref_cam}':\n" + "\n".join(drift_errors)
         )
+        if strict_sync:
+            raise SyncError(err_msg)
+        else:
+            logger.warning("[PREFLIGHT OVERRIDE] 'strict_sync: false' detected. Proceeding despite drift:\n%s", err_msg)
 
     # ── All checks passed ─────────────────────────────────────────────────────
     logger.info(

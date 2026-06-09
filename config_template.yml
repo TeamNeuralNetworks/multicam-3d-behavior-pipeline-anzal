@@ -30,6 +30,7 @@ cameras:
   - MirrorSideCam
   - SideCam
 reference_camera: SideCam
+strict_sync: false
 
 # Annotation Settings
 annotation:
