@@ -283,7 +283,8 @@ def convert_avi_to_mp4(
                     proc.stdin.write(frame.tobytes())
         except Exception as e:
             # If the pipe breaks or write fails, FFmpeg likely crashed.
-            # Catch everything so we can proceed to proc.communicate() to get the actual stderr.
+            import traceback
+            logger.debug("Write loop exception: %s", traceback.format_exc())
             pass
         finally:
             if proc.stdin:
@@ -550,7 +551,8 @@ def process_one_avi(
         error_msg = "FFmpeg timed out"
         logger.error("  [CV✗]  %s: %s", label, error_msg)
     except Exception as exc:
-        error_msg = f"Unexpected error: {exc}"
+        import traceback
+        error_msg = f"Unexpected error: {exc}\n{traceback.format_exc()}"
         logger.error("  [CV✗]  %s: %s", label, error_msg)
 
     elapsed = time.perf_counter() - t_start
