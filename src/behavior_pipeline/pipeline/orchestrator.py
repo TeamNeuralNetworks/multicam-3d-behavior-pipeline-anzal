@@ -405,9 +405,10 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
     if step == "preflight":
         from behavior_pipeline.pipeline import preflight as _pf
         errors = []
-        for trial_dir in sorted(analysis_root.rglob("*-*-*")):  # HH-MM-SS dirs
-            if not trial_dir.is_dir():
-                continue
+        trial_dirs = set()
+        for mp4_file in analysis_root.rglob("*.mp4"):
+            trial_dirs.add(mp4_file.parent)
+        for trial_dir in sorted(trial_dirs):
             tsvs = list(trial_dir.glob("*-relative times.txt"))
             if not tsvs:
                 continue
