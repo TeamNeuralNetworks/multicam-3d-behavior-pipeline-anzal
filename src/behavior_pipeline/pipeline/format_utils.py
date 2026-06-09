@@ -482,11 +482,21 @@ def process_trial_eks2anipose(trial_dir: Path, scorer: str = "EKS", cfg: Optiona
 
     if not trial_dir.exists():
         raise FileNotFoundError(f"Trial directory not found: {trial_dir}")
+        
+    active_root = cfg.get("paths", {}).get("active_analysis_root", "") if cfg else ""
+    model_tag = cfg.get("paths", {}).get("model_tag", None) if cfg else None
+    pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
+    
+    pred_dir = trial_dir / "predictions" / pred_dir_name
+    search_dir = pred_dir if pred_dir.exists() else trial_dir
 
-    csv_files: List[Path] = sorted(trial_dir.glob("*.csv"))
+    # Prioritize _eks.csv if available, otherwise grab all CSVs
+    csv_files: List[Path] = sorted(search_dir.glob("*_eks.csv"))
+    if not csv_files:
+        csv_files = sorted(search_dir.glob("*.csv"))
 
     if not csv_files:
-        logger.warning("No .csv files found in trial directory: %s", trial_dir)
+        logger.warning("No .csv files found in directory: %s", search_dir)
         return []
 
     logger.info(

@@ -437,26 +437,28 @@ def main():
             
         logger.info("Automatically updated config.yml active_analysis_root to -> %s", run_name)
 
-    elif args.command == "phase":
-        cfg = _orch.load_config(args.config)
-        
-        if getattr(args, "data_root", None):
-            if "paths" not in cfg: cfg["paths"] = {}
-            cfg["paths"]["analysis_root"] = str(Path(args.data_root).resolve())
-            cfg["paths"].pop("active_analysis_root", None)
-        if getattr(args, "projects_root", None):
-            if "paths" not in cfg: cfg["paths"] = {}
-            cfg["paths"]["projects_root"] = str(Path(args.projects_root).resolve())
-        if getattr(args, "model_tag", None) is not None:
-            if "paths" not in cfg: cfg["paths"] = {}
-            cfg["paths"]["active_analysis_root"] = args.model_tag
+    elif args.command in ["phase", "step"]:
+        # --- Auto-Context Resolution ---
+        cwd = Path.cwd()
+        if args.config == Path("config.yml"):  # If user didn't explicitly override
+            # 1. Are we inside a trial folder? (contains .mp4s but no config.yml)
+            if list(cwd.glob("*.mp4")) and not (cwd / "config.yml").exists():
+                if (cwd.parent / "config.yml").exists():
+                    args.config = cwd.parent / "config.yml"
+                    args.data_root = str(cwd.parent.resolve())
+                    # Temporarily inject active_analysis_root for this session
+                    os.environ["BEHAVIOR_ACTIVE_ROOT"] = cwd.name
+                    logger.info("[Auto-CD] Detected trial directory. Scoped processing to: %s", cwd.name)
             
-        paths = _orch.resolve_paths(cfg)
-        paths["config_path"] = Path(args.config).resolve()
-        state = _orch.load_state(REPO_ROOT)
-        _orch.run_phase(args.phase, cfg, paths, state, REPO_ROOT, args.force)
+            # 2. Are we inside the data dropzone parent? (Exp1/)
+            elif not (cwd / "config.yml").exists():
+                # Try to find a config.yml one level down (e.g. in Predictions/)
+                candidates = list(cwd.glob("*/config.yml"))
+                if len(candidates) == 1:
+                    args.config = candidates[0]
+                    args.data_root = str(candidates[0].parent.resolve())
+                    logger.info("[Auto-CD] Found config at %s", candidates[0])
 
-    elif args.command == "step":
         cfg = _orch.load_config(args.config)
         
         # Apply CLI overrides if provided
@@ -464,24 +466,33 @@ def main():
             if "paths" not in cfg: cfg["paths"] = {}
             cfg["paths"]["analysis_root"] = str(Path(args.data_root).resolve())
             cfg["paths"].pop("active_analysis_root", None)
+            
+        if os.environ.get("BEHAVIOR_ACTIVE_ROOT"):
+            cfg["paths"]["active_analysis_root"] = os.environ["BEHAVIOR_ACTIVE_ROOT"]
+            
         if getattr(args, "projects_root", None):
             if "paths" not in cfg: cfg["paths"] = {}
             cfg["paths"]["projects_root"] = str(Path(args.projects_root).resolve())
+            
         if getattr(args, "model_tag", None) is not None:
             if "paths" not in cfg: cfg["paths"] = {}
-            cfg["paths"]["active_analysis_root"] = args.model_tag
-            
-        if args.step_name == "extract-outliers":
-            cfg["outlier_threshold"] = getattr(args, "threshold", 0.6)
-            cfg["outlier_max_frames"] = getattr(args, "max_frames", 50)
-            cfg["outlier_jump_threshold"] = getattr(args, "jump_threshold", 50.0)
-            
+            cfg["paths"]["model_tag"] = args.model_tag
+
         paths = _orch.resolve_paths(cfg)
         paths["config_path"] = Path(args.config).resolve()
         state = _orch.load_state(REPO_ROOT)
-        ok = _orch.run_step(args.step_name, cfg, paths, state, REPO_ROOT, args.force)
-        if not ok:
-            sys.exit(1)
+        
+        if args.command == "phase":
+            _orch.run_phase(args.phase, cfg, paths, state, REPO_ROOT, args.force)
+        else:
+            if args.step_name == "extract-outliers":
+                cfg["outlier_threshold"] = getattr(args, "threshold", 0.6)
+                cfg["outlier_max_frames"] = getattr(args, "max_frames", 50)
+                cfg["outlier_jump_threshold"] = getattr(args, "jump_threshold", 50.0)
+                
+            ok = _orch.run_step(args.step_name, cfg, paths, state, REPO_ROOT, args.force)
+            if not ok:
+                sys.exit(1)
 
     elif args.command == "status":
         state = _orch.load_state(REPO_ROOT)

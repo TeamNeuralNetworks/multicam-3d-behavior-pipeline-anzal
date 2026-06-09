@@ -525,6 +525,8 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
         trial_dir  = paths.get("labeling_trial_dir")
         dlc_root = paths.get("dlc_projects_root", projects_root)
         active_root = cfg.get("paths", {}).get("active_analysis_root", "default")
+        model_tag = cfg.get("paths", {}).get("model_tag", None)
+        root_to_use = model_tag if model_tag is not None else active_root
         for cam in cameras:
             dlc_cfg_path = next(dlc_root.glob(f"{cam}*/config.yaml"), None)
             if dlc_cfg_path is None:
@@ -536,7 +538,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
                 continue
             # Include analysis root in the LP project name so each quality
             # set gets its own directory (LP_FaceCam_cfr_15_GOP_30, etc.)
-            suffix = f"_{active_root}" if active_root else ""
+            suffix = f"_{root_to_use}" if root_to_use else ""
             lp_out = projects_root / f"LP_{cam}{suffix}"
             logger.info("Building LP project for %s → %s", cam, lp_out)
             _lp.build_lp_from_dlc(
@@ -555,9 +557,11 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
     if step == "train":
         _require_env("lightning_pose", "train", "lightning-pose")
         active_root = cfg.get("paths", {}).get("active_analysis_root", "")
-        lp_pattern  = f"LP_*_{active_root}/config.yaml" if active_root else "LP_*/config.yaml"
+        model_tag = cfg.get("paths", {}).get("model_tag", None)
+        root_to_use = model_tag if model_tag is not None else active_root
+        lp_pattern  = f"LP_*_{root_to_use}/config.yaml" if root_to_use else "LP_*/config.yaml"
         lp_projects = sorted(projects_root.glob(lp_pattern))
-        if not active_root:
+        if not root_to_use:
             lp_projects = [p for p in lp_projects if len(p.parent.name.split("_")) == 2]
             
         if not lp_projects:
@@ -639,33 +643,33 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
     if step == "predict":
         _require_env("lightning_pose", "predict", "lightning-pose")
         active_root = cfg.get("paths", {}).get("active_analysis_root", "")
-        lp_pattern  = f"LP_*_{active_root}" if active_root else "LP_*"
+        model_tag = cfg.get("paths", {}).get("model_tag", None)
+        root_to_use = model_tag if model_tag is not None else active_root
+        pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
+
+        lp_pattern  = f"LP_*_{root_to_use}" if root_to_use else "LP_*"
         litpose_bin = shutil.which("litpose") or shutil.which("litpose.exe") or "litpose"
         
         trial_dirs = set()
         for mp4_file in analysis_root.rglob("*.mp4"):
             trial_dirs.add(mp4_file.parent)
-        project_dirs = sorted(projects_root.glob(f"{lp_pattern}/"))
-        if not project_dirs and active_root:
-            logger.info("No specific models found for '%s'. Falling back to generic base models.", active_root)
-            project_dirs = [p for p in projects_root.glob("LP_*/") if not str(p.name).endswith(f"_{active_root}") and len(p.name.split("_")) == 2]
+        outputs_base = projects_root.parent / "outputs"
+        model_dirs = sorted(outputs_base.glob(f"{lp_pattern}/"))
+        if not model_dirs and root_to_use:
+            logger.info("No specific models found for '%s'. Falling back to generic base models.", root_to_use)
+            model_dirs = [p for p in outputs_base.glob("LP_*/") if not str(p.name).endswith(f"_{root_to_use}") and len(p.name.split("_")) == 2]
 
         cameras_list = cfg.get("cameras", [])
-        for lp_project in project_dirs:
+        for outputs_root in model_dirs:
             cam = None
             for c in cameras_list:
-                if lp_project.name.startswith(f"LP_{c}"):
+                if outputs_root.name.startswith(f"LP_{c}"):
                     cam = c
                     break
             if not cam:
-                logger.warning("Could not extract camera name from %s – skipping.", lp_project.name)
+                logger.warning("Could not extract camera name from %s – skipping.", outputs_root.name)
                 continue
             
-            # Decoupled output directory for this LP project
-            outputs_root = projects_root.parent / "outputs" / lp_project.name
-            if not outputs_root.exists():
-                logger.warning("No outputs/ dir for %s – skipping.", cam)
-                continue
             ckpt_files = sorted(outputs_root.rglob("*.ckpt"))
             if not ckpt_files:
                 logger.warning("No trained checkpoint for %s – skipping.", cam)
@@ -699,12 +703,14 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
                     if raw_csv is None or candidate.stat().st_mtime > raw_csv.stat().st_mtime:
                         raw_csv = candidate
                 if raw_csv is not None:
-                    dest_csv = trial_dir / f"{cam}.csv"
+                    pred_dir = trial_dir / "predictions" / pred_dir_name
+                    pred_dir.mkdir(parents=True, exist_ok=True)
+                    dest_csv = pred_dir / f"{cam}.csv"
                     shutil.move(str(raw_csv), str(dest_csv))
                     logger.info("  -> Secured CSV into %s", dest_csv)
                     
                     # Save provenance for scientific reproducibility
-                    provenance_file = trial_dir / f"{cam}_model_provenance.txt"
+                    provenance_file = pred_dir / f"{cam}_model_provenance.txt"
                     provenance_file.write_text(f"Model Directory: {outputs_root.name}\nAbsolute Path: {outputs_root.resolve()}\n")
                 else:
                     logger.error("  -> Could not find generated CSV for %s in outputs", cam)
@@ -719,15 +725,24 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
     if step == "eks":
         from behavior_pipeline.pipeline import eks_smoother as _eks
         smooth_param = lp_cfg.get("smooth_param", 1e-2)
+        active_root = cfg.get("paths", {}).get("active_analysis_root", "")
+        model_tag = cfg.get("paths", {}).get("model_tag", None)
+        pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
+
         trial_dirs = set()
         for mp4_file in analysis_root.rglob("*.mp4"):
             trial_dirs.add(mp4_file.parent)
         for trial_dir in sorted(trial_dirs):
+            pred_dir = trial_dir / "predictions" / pred_dir_name
             for cam in cameras:
-                raw_csv = trial_dir / f"{cam}.csv"
+                raw_csv = pred_dir / f"{cam}.csv"
+                # Fallback to older pipeline runs that saved directly into the trial directory
+                if not raw_csv.exists() and (trial_dir / f"{cam}.csv").exists():
+                    raw_csv = trial_dir / f"{cam}.csv"
+                
                 if not raw_csv.exists():
                     continue
-                eks_csv = trial_dir / f"{cam}_eks.csv"
+                eks_csv = raw_csv.parent / f"{cam}_eks.csv"
                 _eks.smooth_pose_csv(input_csv=raw_csv, output_csv=eks_csv, smooth_param=smooth_param)
                 logger.info("EKS written: %s", eks_csv)
         return True
@@ -786,25 +801,35 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
         subprocess.run([anipose_bin, "triangulate"], cwd=str(repo_root), check=True)
         return True
 
-    # ── Labeled video overlays (raw and EKS predictions) ─────────────
     if step == "label-videos":
         from behavior_pipeline.pipeline import postprocess as _post
+        active_root = cfg.get("paths", {}).get("active_analysis_root", "")
+        model_tag = cfg.get("paths", {}).get("model_tag", None)
+        pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
+
         trial_dirs = set()
         for mp4_file in analysis_root.rglob("*.mp4"):
             trial_dirs.add(mp4_file.parent)
         for trial_dir in sorted(trial_dirs):
             out_dir = trial_dir / "labeled_videos"
             out_dir.mkdir(exist_ok=True)
+            pred_dir = trial_dir / "predictions" / pred_dir_name
             for cam in cameras:
                 video_src = trial_dir / f"{cam}.mp4"
                 if not video_src.exists():
                     continue
-                raw_csv = trial_dir / f"{cam}.csv"
+                
+                raw_csv = pred_dir / f"{cam}.csv"
+                if not raw_csv.exists() and (trial_dir / f"{cam}.csv").exists():
+                    raw_csv = trial_dir / f"{cam}.csv"
                 if raw_csv.exists():
                     out_path_raw = out_dir / f"{cam}_raw_labeled.mp4"
                     _post.overlay_labels(video_path=video_src, csv_path=raw_csv, output_path=out_path_raw, likelihood_threshold=0.6, dot_radius=6, show_labels=True)
                     logger.info("Raw Labeled video: %s", out_path_raw)
-                eks_csv = trial_dir / f"{cam}_eks.csv"
+                    
+                eks_csv = pred_dir / f"{cam}_eks.csv"
+                if not eks_csv.exists() and (trial_dir / f"{cam}_eks.csv").exists():
+                    eks_csv = trial_dir / f"{cam}_eks.csv"
                 if eks_csv.exists():
                     out_path_eks = out_dir / f"{cam}_eks_labeled.mp4"
                     _post.overlay_labels(video_path=video_src, csv_path=eks_csv, output_path=out_path_eks, likelihood_threshold=0.6, dot_radius=6, show_labels=True)

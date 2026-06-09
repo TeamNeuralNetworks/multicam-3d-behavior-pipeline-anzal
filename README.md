@@ -112,7 +112,7 @@ behavior-pipeline step train
 ### Step 2 · Run Inference & Smooth (EKS)
 
 **Under the Hood:** Executes a forward pass over the full `.mp4` recordings to produce raw 2D pixel coordinates, then applies an Extended Kalman Smoother (EKS) to remove physically impossible jumps.
-*Data Provenance:* The prediction `.csv` is securely moved directly into your trial directory, alongside a `{cam}_model_provenance.txt` file logging exactly which model generated it.
+*Data Provenance:* To allow you to compare multiple models, the prediction `.csv` and its `{cam}_model_provenance.txt` are securely namespaced into `your_trial_dir/predictions/<model_tag>/`.
 
 ```bash
 behavior-pipeline step predict
@@ -169,26 +169,28 @@ behavior-pipeline step visualize-3d
 
 If you already have a trained model and simply want to run a new batch of videos through prediction and 3D reconstruction, you can skip Phase 1 and the `train` step entirely.
 
-> **Model Selection & Fallbacks**: If your models were trained on a different video set, you can force the pipeline to use them by passing the `--model-tag` flag (e.g. `--model-tag v2_model`). To use a generic master model (e.g. `LP_SideCam`), use `--model-tag ""` to strip all suffixes. You must also pass the `--projects-root` flag pointing to where they are saved. See [Predicting on Novel Runs](docs/04_active_learning_and_training.md#smart-tagging-with---model-tag) for exact folder naming and selection instructions.
+> **Model Selection & Fallbacks**: If your models were trained on a different video set, you can force the pipeline to use them by passing the `--model-tag` flag (e.g. `--model-tag v2_model`). To use a generic master model (e.g. `LP_SideCam`), use `--model-tag ""` to strip all suffixes. See [Predicting on Novel Runs](docs/04_active_learning_and_training.md#smart-tagging-with---model-tag) for exact folder naming and selection instructions.
+>
+> **Inference-Only Auto-CD**: You do not need to pass rigorous `--data-root` paths! Simply `cd` into your trial folder (e.g. `run_20260609`) or your master `Exp1/` folder. The pipeline will intelligently Auto-Discover your `.mp4` videos and `config.yml`. Furthermore, for pure inference machines, you only need to copy the `outputs/` folder (the `projects` folder is no longer required for inference)!
 
 Run the following commands sequentially:
 
 ```bash
 # 1. Prepare and synchronize the new data
 behavior-pipeline ingest --dropzone <path/to/raw/data> --output <path/to/output>
-cd <path/to/output>
+cd <path/to/output> # (Auto-CD will detect your location from here!)
 behavior-pipeline step preflight
 
 # 2. Predict and smooth (skips training)
-behavior-pipeline step predict
-behavior-pipeline step eks
-behavior-pipeline step label-videos  # Optional: generate diagnostic overlays
+behavior-pipeline step predict [--model-tag <tag>]
+behavior-pipeline step eks [--model-tag <tag>]
+behavior-pipeline step label-videos [--model-tag <tag>]  # Optional: generate diagnostic overlays
 
 # 3. Evaluate Predictions (Raincloud Plots)
 behavior-pipeline evaluate --metric compression --config config.yml --outdir comparisons/
 
 # 4. 3D Triangulation
-behavior-pipeline step eks2anipose
+behavior-pipeline step eks2anipose [--model-tag <tag>]
 behavior-pipeline step calibrate
 behavior-pipeline step triangulate
 behavior-pipeline step visualize-3d
