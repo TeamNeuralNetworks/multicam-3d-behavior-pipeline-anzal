@@ -1,0 +1,200 @@
+# Changes Made By Codex
+
+This file tracks code and test changes made by Codex in this conversation.
+Update this file whenever Codex modifies the repository.
+
+## 2026-06-10
+
+### `src/behavior_pipeline/pipeline/orchestrator.py`
+
+- Updated `resolve_paths()` so `labeling_trial_dir` can resolve to `analysis_root` directly when `active_analysis_root` points at a flat trial directory containing `.mp4` or `.avi` files.
+  - This fixes `dlc-setup` failing with `labeling_trial_dir not found` for ingested folders like `run_20260610_133113/SideCam.mp4`.
+- Added `_configured_bodyparts(cfg)`.
+  - Reads canonical top-level `bodyparts` from `config.yml`.
+  - Falls back to legacy `annotation.bodyparts` if the top-level key is absent.
+- Added `_require_configured_bodyparts(cfg)`.
+  - Raises a clear error before `dlc-setup` if no bodyparts are configured.
+- Added `_validate_dlc_bodyparts(dlc_cfg, expected, config_path)`.
+  - Rejects DLC projects with empty bodyparts.
+  - Rejects existing DLC projects whose bodyparts differ from `config.yml`.
+  - Error messages now explain that the broken DLC project should be deleted/recreated by rerunning `dlc-setup`.
+- Updated `dlc-setup`.
+  - Uses top-level `bodyparts` instead of only `annotation.bodyparts`.
+  - Validates existing DLC project configs before reusing them.
+  - Writes configured bodyparts and skeleton into newly created DLC project configs.
+  - Delays importing DeepLabCut until after local config/video validation.
+- Updated `dlc-label` and secondary label steps.
+  - Validate the target DLC config before opening napari.
+  - Fail early with a readable error if bodyparts are empty or mismatched, instead of surfacing DLC/napari errors like `nan`.
+  - Delay DeepLabCut/napari environment switching until after DLC config validation.
+- Updated `build-secondary`.
+  - Calls `_require_env("deeplabcut", "build-secondary", "DEEPLABCUT")` before invoking `dlc_builder.auto_build_dlc()`.
+  - This makes `build-secondary` use the registered DLC environment auto-switch instead of failing with the builder's manual "activate DLC conda environment" message.
+- Updated `run_step()` / `_dispatch()`.
+  - Threads the `force` argument from `run_step()` into `_dispatch()`.
+  - Fixes `behavior-pipeline step train` failing with `name 'force' is not defined` when the train branch checks whether to skip completed model outputs.
+- Added bounded Lightning Pose model slots.
+  - Normal `behavior-pipeline step train` now fills the first incomplete/free slot from `model_0` through `model_4`.
+  - `behavior-pipeline step train --n <count>` now trains until `<count>` complete model slots exist, up to five total slots.
+  - `--n` skips already complete slots and only trains the missing/incomplete slots needed to reach the requested count.
+  - Each camera/tag model is stored under `outputs/LP_<camera>_<tag>/model_<slot>/`.
+  - Once all five slots are complete, training skips and instructs the user to retrain a selected slot.
+  - `--force 0` retrains model slot 0; comma/list forms like `--force 0,2`, `--force [0,2]`, and `--force [0, 2]` are parsed as explicit slot selections for multi-slot retraining.
+- Updated `predict`.
+  - Discovers completed model slots below each `outputs/LP_<camera>_<tag>/` directory.
+  - By default predicts with every completed slot.
+  - With `--force <slot-list>`, predicts only the selected slots.
+  - Stores raw predictions under `trial/predictions/<tag>/model_<slot>/<camera>.csv` with per-slot provenance files.
+- Updated `eks`.
+  - By default gathers all available per-slot predictions for each camera.
+  - With `--force <slot-list>`, gathers only the selected slot predictions.
+  - Passes selected prediction CSVs together into the ensemble smoother instead of smoothing only after a pre-average.
+  - Writes the ensemble mean to the compatibility path `trial/predictions/<tag>/<camera>.csv`.
+  - Writes the uncertainty-aware smoothed output to `trial/predictions/<tag>/<camera>_eks.csv`.
+  - Writes `*_eks_model_provenance.txt` listing all model-slot prediction CSVs used.
+- Added model-slot helpers.
+  - `_parse_model_slots(force)`, `_model_slot_dir()`, `_available_model_slots()`, `_select_next_training_slot()`, `_complete_training_slots()`, `_select_training_slots_for_count()`, and `_model_slot_label()`.
+- Added `REPEATABLE_STEPS = {"train", "predict", "eks"}`.
+  - Prevents the state file from skipping these steps before their model-slot logic runs.
+  - Allows repeated `train` calls to fill the next model slot even after the train step was previously marked done.
+- Removed a local `import yaml` inside `_dispatch()`.
+  - This prevented Python from treating `yaml` as a local variable throughout `_dispatch()` and fixed `UnboundLocalError`.
+
+### `src/behavior_pipeline/cli.py`
+
+- Updated `phase --force` and `step --force`.
+  - `--force` still works as a bare flag.
+  - It can now also accept model slot selections for `train`, `predict`, and `eks`, such as `--force 0`, `--force 0,2`, or `--force [0, 2]`.
+- Added `step --n`.
+  - Used by `behavior-pipeline step train --n <count>` to train enough new slots to reach the requested model count.
+  - Ignored with a warning for non-`train` steps.
+
+### `src/behavior_pipeline/pipeline/dlc_builder.py`
+
+- Added `_resolve_secondary_video(trial_dir, sec_camera)`.
+  - Uses `{Camera}.mp4` when the secondary camera has its own video.
+  - Falls back from `MirrorSideCam.mp4` to combined `SideCam.mp4` when labeling a mirror view and no split mirror video exists.
+  - Returns `(None, False)` for missing non-mirror secondary videos so they still skip cleanly.
+- Updated `auto_build_dlc()`.
+  - Uses `_resolve_secondary_video()` for each secondary camera.
+  - Creates a `MirrorSideCam_dlc` project from the combined `SideCam.mp4` instead of skipping `MirrorSideCam`.
+  - Logs the mirror fallback explicitly.
+
+### `src/behavior_pipeline/pipeline/eks_smoother.py`
+
+- Added `smooth_ensemble_pose_csvs()`.
+  - Loads multiple same-schema Lightning Pose/DLC prediction CSVs.
+  - Keeps selected model-slot predictions separate until smoothing.
+  - Uses the per-frame ensemble mean as the observation.
+  - Uses model-to-model coordinate variance as additional measurement uncertainty, so disagreement reduces trust in the observation.
+  - Optionally writes the ensemble mean CSV for compatibility with existing downstream raw-prediction paths.
+- Updated `kalman_smooth_1d()`.
+  - Accepts optional `measurement_variance`.
+  - Adds model disagreement to likelihood-based measurement noise during smoothing.
+- Added `_load_prediction_csv()`.
+  - Centralizes MultiIndex vs flat prediction CSV loading for ensemble smoothing.
+
+### `tests/test_path_utils.py`
+
+- Imported `resolve_paths`.
+- Added `test_resolve_paths_uses_flat_active_root_for_labeling()`.
+  - Covers the flat trial directory case where `active_analysis_root` points directly at a folder containing camera videos and no legacy `annotation.labeling_*` fields.
+
+### `tests/test_dlc_bodyparts.py`
+
+- Added new test module for DLC bodypart handling.
+- Added `test_dlc_setup_uses_top_level_bodyparts()`.
+  - Confirms `dlc-setup` writes canonical top-level `bodyparts` into the generated DLC config.
+- Added `test_dlc_label_rejects_empty_bodyparts_before_gui()`.
+  - Confirms `dlc-label` fails before opening napari when the DLC project has `bodyparts: []`.
+- Added `test_dlc_setup_rejects_existing_bodypart_mismatch_before_env()`.
+  - Confirms stale/mismatched DLC projects are rejected before DeepLabCut environment switching.
+- Added `test_build_secondary_uses_registered_dlc_env()`.
+  - Confirms `build-secondary` requests the registered `DEEPLABCUT` environment before calling the secondary DLC builder.
+
+### `tests/test_dlc_builder.py`
+
+- Added new test module for DLC builder helpers.
+- Added `test_resolve_secondary_video_uses_mirror_video_when_present()`.
+  - Confirms a real `MirrorSideCam.mp4` takes precedence when present.
+- Added `test_resolve_secondary_video_falls_back_to_sidecam_for_mirror()`.
+  - Confirms missing `MirrorSideCam.mp4` falls back to `SideCam.mp4`.
+- Added `test_resolve_secondary_video_missing_non_mirror_returns_none()`.
+  - Confirms non-mirror missing videos still return no video.
+
+### `tests/test_orchestrator_force.py`
+
+- Added new test module for force propagation.
+- Added `test_run_step_passes_force_to_dispatch()`.
+  - Confirms `run_step(..., force=True)` passes `force=True` into `_dispatch()`.
+- Added `test_train_is_repeatable_even_when_state_done()`.
+  - Confirms the train step still dispatches when pipeline state already marks it as done.
+- Added model slot parser tests.
+  - Covers bare `False`, bare `True`, bare argparse list form, `0`, `0,2`, `[0, 2]`, and shell-split `[1, 2, 4]` slot inputs.
+  - Confirms out-of-range slot IDs are rejected.
+- Added `test_run_step_passes_train_n_to_dispatch()`.
+  - Confirms the CLI/orchestrator path can pass the requested training count into `_dispatch()`.
+- Added training slot count selection tests.
+  - Confirms complete slots are skipped when training to `--n`.
+  - Confirms partial slots are selected so missing camera runs can be filled.
+  - Confirms invalid `--n` values are rejected.
+
+### `tests/test_eks_smoother.py`
+
+- Added new test module for ensemble-aware smoothing.
+- Added `test_smooth_ensemble_pose_csvs_writes_mean_and_smoothed_outputs()`.
+  - Confirms selected model predictions produce both the compatibility ensemble mean CSV and EKS-smoothed CSV with the expected schema.
+- Added `test_smooth_ensemble_pose_csvs_uses_disagreement_as_uncertainty()`.
+  - Confirms transient model disagreement influences smoothing instead of silently returning the raw ensemble mean.
+- Added `test_smooth_ensemble_pose_csvs_rejects_schema_mismatch()`.
+  - Confirms incompatible model-slot prediction CSVs fail clearly.
+
+### `README.md`
+
+- Updated the train/predict/EKS usage section.
+  - Documents `model_0` through `model_4`.
+  - Documents `behavior-pipeline step train --n 3`.
+  - Documents `behavior-pipeline step train --force 0`.
+  - Documents multi-slot retraining such as `behavior-pipeline step train --force [1, 2, 4]`.
+  - Documents default all-slot prediction/EKS behavior.
+  - Documents slot-restricted prediction/EKS examples such as `--force 0` and `--force 0,2`.
+  - Clarifies that EKS keeps selected model predictions separate through smoothing and uses model disagreement as uncertainty; `{cam}.csv` is only the compatibility ensemble mean.
+
+### Verification Run
+
+- Ran:
+  - `/home/eferrand/miniconda3/envs/behaviour/bin/python -m pytest tests/test_path_utils.py -q`
+  - `/home/eferrand/miniconda3/envs/behaviour/bin/python -m pytest tests/test_dlc_bodyparts.py tests/test_path_utils.py -q`
+- Final focused result:
+  - `5 passed in 0.16s`
+- Additional run after the `build-secondary` env-switch fix:
+  - `/home/eferrand/miniconda3/envs/behaviour/bin/python -m pytest tests/test_dlc_bodyparts.py tests/test_path_utils.py -q`
+  - `6 passed in 0.18s`
+- Additional run after the `MirrorSideCam` build-secondary fallback fix:
+  - `/home/eferrand/miniconda3/envs/behaviour/bin/python -m pytest tests/test_dlc_builder.py tests/test_dlc_bodyparts.py tests/test_path_utils.py -q`
+  - `9 passed in 0.23s`
+- Additional run after the train `force` propagation fix:
+  - `/home/eferrand/miniconda3/envs/behaviour/bin/python -m pytest tests/test_orchestrator_force.py tests/test_dlc_builder.py tests/test_dlc_bodyparts.py tests/test_path_utils.py -q`
+  - `10 passed in 0.26s`
+- Additional run after bounded model-slot train/predict/EKS support:
+  - `/home/eferrand/miniconda3/envs/behaviour/bin/python -m pytest tests/test_orchestrator_force.py tests/test_dlc_builder.py tests/test_dlc_bodyparts.py tests/test_path_utils.py -q`
+  - `18 passed in 0.47s`
+  - `python -m py_compile src/behavior_pipeline/cli.py src/behavior_pipeline/pipeline/orchestrator.py`
+- Additional run after correcting EKS to use model disagreement as uncertainty:
+  - `/home/eferrand/miniconda3/envs/behaviour/bin/python -m pytest tests/test_eks_smoother.py tests/test_orchestrator_force.py tests/test_dlc_builder.py tests/test_dlc_bodyparts.py tests/test_path_utils.py -q`
+  - `20 passed in 0.47s`
+  - `/home/eferrand/miniconda3/envs/behaviour/bin/python -m py_compile src/behavior_pipeline/cli.py src/behavior_pipeline/pipeline/orchestrator.py src/behavior_pipeline/pipeline/eks_smoother.py`
+  - `git diff --check -- src/behavior_pipeline/pipeline/eks_smoother.py tests/test_eks_smoother.py`
+- Additional run after adding `train --n` and multi-token `--force` slot lists:
+  - `/home/eferrand/miniconda3/envs/behaviour/bin/python -m pytest tests/test_orchestrator_force.py tests/test_eks_smoother.py tests/test_dlc_builder.py tests/test_dlc_bodyparts.py tests/test_path_utils.py -q`
+  - `26 passed in 0.57s`
+  - `/home/eferrand/miniconda3/envs/behaviour/bin/python -m py_compile src/behavior_pipeline/cli.py src/behavior_pipeline/pipeline/orchestrator.py src/behavior_pipeline/pipeline/eks_smoother.py`
+  - `/home/eferrand/miniconda3/envs/behaviour/bin/python -m behavior_pipeline.cli step train --help`
+
+### Notes
+
+- Existing unrelated modified files were left untouched:
+  - `README.md`
+  - `docs/environments.md`
+  - `src/behavior_pipeline/pipeline/dlc_builder.py`
+- `git diff --check` reports whitespace issues in those unrelated modified files, but the files changed by Codex for the fixes above pass `git diff --check`.

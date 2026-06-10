@@ -116,16 +116,25 @@ behavior-pipeline step build-lp
 ```bash
 behavior-pipeline step train
 ```
-*(Tip: Use `--model-tag ""` to train a master generic model, or append `--force` to forcefully overwrite a previously completed training run).*
+Each call fills the next available bounded model slot (`model_0` … `model_4`) under `outputs/LP_<camera>_<tag>/`. Use `--n` to train until a target number of complete model slots exists; for example, if one slot is already complete, `--n 3` trains only the two remaining slots needed to reach three models. Once all five slots are complete, use `--force <slot-list>` to retrain specific slots:
+
+```bash
+behavior-pipeline step train --n 3
+behavior-pipeline step train --force 0
+behavior-pipeline step train --force [1, 2, 4]
+```
+*(Tip: Use `--model-tag ""` to train a master generic model.)*
 
 ### Step 2 · Run Inference & Smooth (EKS)
 
-**Under the Hood:** Executes a forward pass over the full `.mp4` recordings to produce raw 2D pixel coordinates, then applies the official Paninski Lab Ensemble Kalman Smoother (EKS) to remove physically impossible jumps.
-*Data Provenance:* To allow you to compare multiple models, the prediction `.csv` and its `{cam}_model_provenance.txt` are securely namespaced into `your_trial_dir/predictions/<model_tag>/`.
+**Under the Hood:** Executes a forward pass over the full `.mp4` recordings to produce raw 2D pixel coordinates, then applies ensemble-aware Kalman smoothing. When several model slots are available, their predictions are kept separate through smoothing so model-to-model disagreement can be used as frame-wise uncertainty.
+*Data Provenance:* Predictions are securely namespaced by model slot under `your_trial_dir/predictions/<model_tag>/model_<slot>/`. By default, `predict` runs every completed slot and `eks` ensembles all available slot predictions into `your_trial_dir/predictions/<model_tag>/{cam}.csv` and `{cam}_eks.csv`. The `{cam}.csv` file is the ensemble mean kept for compatibility; `{cam}_eks.csv` is smoothed using the selected models' disagreement as uncertainty. Use `--force` with slot IDs to restrict either step:
 
 ```bash
 behavior-pipeline step predict
 behavior-pipeline step eks
+behavior-pipeline step predict --force 0
+behavior-pipeline step eks --force 0,2
 ```
 
 ### Step 3 · Render Overlay Videos

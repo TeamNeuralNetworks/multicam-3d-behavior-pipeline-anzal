@@ -386,7 +386,12 @@ def main():
     phase_p = subparsers.add_parser("phase", help="Run an entire pipeline phase (local / hpc / 3d).")
     phase_p.add_argument("phase", choices=list(_orch.PHASE_STEPS), help="Phase to run.")
     phase_p.add_argument("--config", default="config.yml", type=Path, help="Path to config.yml")
-    phase_p.add_argument("--force", action="store_true", help="Re-run steps even if done.")
+    phase_p.add_argument(
+        "--force",
+        nargs="*",
+        default=False,
+        help="Re-run steps even if done. For train/predict/eks, optionally pass model slot(s), e.g. --force 0,2 or --force [0, 2].",
+    )
     phase_p.add_argument("--analysis-root", type=str, default=None, help="Override config.yml active_analysis_root")
     phase_p.add_argument("--projects-root", type=str, default=None, help="Override config.yml projects_root")
     phase_p.add_argument("--model-tag", type=str, default=None, help="Override model suffix (e.g., 'default', or '' for generic)")
@@ -395,11 +400,17 @@ def main():
     step_p = subparsers.add_parser("step", help="Run a single orchestrator step.")
     step_p.add_argument("step_name", choices=_orch.ALL_STEPS + ["extract-outliers"], help="Step to run.")
     step_p.add_argument("--config", default="config.yml", type=Path, help="Path to config.yml")
-    step_p.add_argument("--force", action="store_true", help="Re-run even if done.")
+    step_p.add_argument(
+        "--force",
+        nargs="*",
+        default=False,
+        help="Re-run even if done. For train/predict/eks, optionally pass model slot(s), e.g. --force 0,2 or --force [0, 2].",
+    )
     step_p.add_argument("--analysis-root", type=str, default=None, help="Override config.yml active_analysis_root")
     step_p.add_argument("--projects-root", type=str, default=None, help="Override config.yml projects_root")
     step_p.add_argument("--model-tag", type=str, default=None, help="Override model suffix (e.g., 'default', or '' for generic)")
     step_p.add_argument("--calibration-dir", type=str, default=None, help="Override and auto-save calibration_root in config.yml")
+    step_p.add_argument("--n", type=int, default=None, help="For 'step train': train until this many model slots exist, up to 5.")
     step_p.add_argument("--threshold", type=float, default=0.6, help="Confidence threshold for outlier extraction (default 0.6)")
     step_p.add_argument("--max-frames", type=int, default=50, help="Max outlier frames to extract per camera (default 50)")
     step_p.add_argument("--jump-threshold", type=float, default=50.0, help="Pixel jump threshold for high-confidence errors (default 50.0)")
@@ -542,16 +553,30 @@ def main():
         # Scope state to the specific experiment folder, not the global repo
         target_root = paths.get("analysis_root", REPO_ROOT)
         state = _orch.load_state(target_root)
+        force_arg = getattr(args, "force", False)
+        if force_arg == []:
+            force_arg = True
         
         if args.command == "phase":
-            _orch.run_phase(args.phase, cfg, paths, state, REPO_ROOT, getattr(args, "force", False))
+            _orch.run_phase(args.phase, cfg, paths, state, REPO_ROOT, force_arg)
         elif args.command == "step":
             if args.step_name == "extract-outliers":
                 cfg["outlier_threshold"] = getattr(args, "threshold", 0.6)
                 cfg["outlier_max_frames"] = getattr(args, "max_frames", 50)
                 cfg["outlier_jump_threshold"] = getattr(args, "jump_threshold", 50.0)
                 
-            ok = _orch.run_step(args.step_name, cfg, paths, state, REPO_ROOT, getattr(args, "force", False))
+            if args.step_name != "train" and getattr(args, "n", None) is not None:
+                logger.warning("--n is only used by 'behavior-pipeline step train'; ignoring it for '%s'.", args.step_name)
+
+            ok = _orch.run_step(
+                args.step_name,
+                cfg,
+                paths,
+                state,
+                REPO_ROOT,
+                force_arg,
+                train_n=getattr(args, "n", None),
+            )
             if not ok:
                 sys.exit(1)
         elif args.command == "status":
