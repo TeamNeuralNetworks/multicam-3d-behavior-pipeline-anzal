@@ -519,7 +519,8 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
     if step == "build-secondary":
         from behavior_pipeline.pipeline import dlc_builder as _dlc
         _dlc.auto_build_dlc(
-            analysis_root = projects_root,
+            analysis_root = analysis_root,
+            projects_root = projects_root,
             config_path   = paths.get("config_path", analysis_root / "config.yml"),
             ref_camera    = ref_cam,
         )
