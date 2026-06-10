@@ -31,18 +31,19 @@ When prompted, simply type `n` and the script will automatically create the isol
 >
 > | Canonical name | Actual name on hpc-glogin | Version |
 > |---|---|---|
-> | `dlc` | `DEEPLABCUT` | DLC 3.0.0rc13 |
+> | `dlc` | `bp_deeplabcut` | DLC 3.0.0rc13 |
 > | `lightning_pose_env` | `bp_lightning-pose-eks` | Lightning Pose 2.1.1 + EKS |
 
 ---
 
-### 1. `DEEPLABCUT` — DeepLabCut
+### 1. `bp_deeplabcut` — DeepLabCut
 
 ```bash
-conda create -n DEEPLABCUT python=3.9 -y
-conda activate DEEPLABCUT
-pip install deeplabcut[tf]       # GPU build; use [cpu] for CPU-only systems
-# Verify:
+# Create the environment with Python 3.10
+conda create -n bp_deeplabcut python=3.10 -y
+conda activate bp_deeplabcut
+pip install deeplabcut[gui]       # GUI build required for dlc-label step
+
 python -c "import deeplabcut; print(deeplabcut.__version__)"
 ```
 
@@ -65,15 +66,16 @@ python -c "import lightning_pose, eks; print('LP and EKS OK')"
 
 ---
 
-### 3. `anipose` — Anipose 3-D Triangulation
+### 3. `bp_anipose` — Anipose 3-D Triangulation
 
 ```bash
-conda create -n anipose python=3.8 -y
-conda activate anipose
+conda create -n bp_anipose python=3.10 -y
+conda activate bp_anipose
 pip install anipose tables
-# Some systems require:
+
+# To get the absolute newest version directly from git if pip fails:
 #   conda install -c conda-forge aniposelib
-# Verify:
+#   pip install git+https://github.com/lambdaloop/anipose.git
 anipose --version
 ```
 
@@ -87,9 +89,9 @@ stored in `06_Anipose/`.
 
 ```bash
 # Activate the environment you need:
-conda activate DEEPLABCUT               # for DLC work
+conda activate bp_deeplabcut               # for DLC work
 conda activate bp_lightning-pose-eks    # for LP training / inference & EKS smoothing
-conda activate anipose                  # for 3-D triangulation
+conda activate bp_anipose                  # for 3-D triangulation
 
 # Return to base:
 conda deactivate

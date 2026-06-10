@@ -36,7 +36,7 @@ class TestRenderCLIParsing:
                 main()
                 args = mock_h.call_args[0][0]
                 assert args.quality is None
-                assert args.mode == "single"
+                assert args.mode == "singleview"
                 assert args.filter == "both"
                 assert args.crf == 15
                 assert args.gop == 1
@@ -107,7 +107,7 @@ class TestRenderDispatch:
         from behavior_pipeline.cli import _handle_render
         args = MagicMock()
         args.quality = None
-        args.mode = "single"
+        args.mode = "singleview"
         args.filter = "both"
         args.quality_markers = False
         args.config = tmp_path / "config.yml"
@@ -148,7 +148,7 @@ class TestRenderDispatch:
         from behavior_pipeline.cli import _handle_render
         args = MagicMock()
         args.quality = None
-        args.mode = "single"
+        args.mode = "singleview"
         args.filter = "both"
         args.quality_markers = True
         args.config = tmp_path / "config.yml"

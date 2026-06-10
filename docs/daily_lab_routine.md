@@ -2,7 +2,7 @@
 
 Welcome to your fully automated daily workflow! This guide outlines exactly how a researcher will process a brand new day of data from start to finish.
 
-## Phase 1: Data Ingestion (End of the Experiment Day)
+## Phase 1: Data Ingestion & Setup (Local Workstation)
 
 At the end of your recording session, you have a massive folder of raw `.avi` videos on an external hard drive (e.g., `/media/lab/Raw_Data_Monday/`). 
 
@@ -16,20 +16,22 @@ behavior-pipeline ingest --dropzone /media/lab/Raw_Data_Monday --output /home/us
 1. It scans your dropzone for any new `.avi` files.
 2. It generates a brand new folder called `/home/user/processed_data/run_YYYYMMDD_HHMMSS` (timestamped exactly when you hit enter).
 3. It spins up parallel FFmpeg workers to compress all `.avi` files to H.264 `.mp4` and drops them perfectly into the new timestamped folder.
-4. **The Magic:** It silently opens your `config.yml` file and automatically rewrites the `data_root` variable to point to `run_YYYYMMDD_HHMMSS`. You don't have to touch anything.
+4. **The Magic:** It silently opens your `config.yml` file and automatically rewrites the `active_analysis_root` variable to point to `run_YYYYMMDD_HHMMSS`. You don't have to touch anything.
+
+You can then run `behavior-pipeline step preflight` to verify that the cameras were synchronized properly without any temporal drift.
 
 ---
 
-## Phase 2: Inference & Prediction (The Next Morning)
+## Phase 2: Inference & Prediction (HPC Cluster)
 
 Now that the data is compressed and your `config.yml` is automatically pointing to the new timestamped folder, you are ready to predict 2D keypoints using the models you trained months ago!
 
 ```bash
-# Verify the cameras were synchronized properly
-behavior-pipeline step preflight
-
 # Predict 2D coordinates
 behavior-pipeline step predict
+
+# Smooth the predictions
+behavior-pipeline step eks
 ```
 
 **What the code does under the hood:**
@@ -37,7 +39,7 @@ behavior-pipeline step predict
 2. It reads the model weights from your newly decoupled `outputs/` folder.
 3. It outputs the raw `.csv` coordinate predictions **directly into the decoupled outputs directory**, safely separate from your training data.
 
-## Phase 2.5: Active Learning (Optional)
+### Active Learning (Optional within Phase 2)
 
 If you notice the model is struggling to predict coordinates accurately on a new mouse, you should trigger the active learning engine to extract the failure cases for relabeling.
 
@@ -55,30 +57,14 @@ behavior-pipeline step extract-outliers --threshold 0.6 --max-frames 50 --jump-t
 
 ---
 
-## Phase 3: Smoothing & 3D Triangulation
+## Phase 3: 3D Kinematics (Calibration & Triangulation)
 
-Your 2D coordinates are a little jittery, so you want to smooth them and then build the 3D skeleton.
+Your 2D coordinates are smoothed, so you now want to build the 3D skeleton.
 
 ```bash
-# Smooth the predictions
-behavior-pipeline step eks
-
 # Format coordinates for Anipose
 behavior-pipeline step eks2anipose
-```
 
-**What the code does under the hood during `eks2anipose`:**
-1. It reads the `preprocess` block in your `config.yml`.
-2. It mathematically shifts the predicted coordinates from the full sensor space into the isolated mirror crop box (`[720, 0, 1440, 1080]`), mathematically flipping the mirror coordinates so they face the right way.
-3. It packages these perfectly aligned coordinates into an Anipose HDF5 file.
-
----
-
-## Phase 4: Calibration & 3D Solving
-
-Finally, it's time to build the 3D world. You copy your standard Anipose `config.toml` into the `Calibration` folder inside your new timestamped directory.
-
-```bash
 # Calibrate the 3D space
 behavior-pipeline step calibrate
 
@@ -86,10 +72,13 @@ behavior-pipeline step calibrate
 behavior-pipeline step triangulate
 ```
 
-**What the code does under the hood during `calibrate`:**
-1. **Physical Auto-Split:** It enters your `Calibration` folder and sees you only have a checkerboard `SideCam.mp4`.
-2. It automatically fires up OpenCV and uses your `config.yml` bounds to physically slice the video into two perfectly dimensioned files (`SideCam_cropped.mp4` and `MirrorSideCam.mp4`), completely hiding the mirror from the main view.
-3. It passes these cleanly separated videos into Anipose, which successfully computes the 3D matrices without ever getting confused by the mirror reflection!
+**What the code does under the hood during `eks2anipose` and `calibrate`:**
+1. It reads the `preprocess` block in your `config.yml`.
+2. It mathematically shifts the predicted coordinates from the full sensor space into the isolated mirror crop box (`[720, 0, 1440, 1080]`), mathematically flipping the mirror coordinates so they face the right way.
+3. It packages these perfectly aligned coordinates into an Anipose HDF5 file.
+4. **Physical Auto-Split:** It enters your `Calibration` folder and sees you only have a checkerboard `SideCam.mp4`.
+5. It automatically fires up OpenCV and uses your `config.yml` bounds to physically slice the video into two perfectly dimensioned files (`SideCam_cropped.mp4` and `MirrorSideCam.mp4`), completely hiding the mirror from the main view.
+6. It passes these cleanly separated videos into Anipose, which successfully computes the 3D matrices without ever getting confused by the mirror reflection!
 
 ---
 

@@ -322,6 +322,7 @@ Below is a complete glossary of all flags available in the `behavior-pipeline` t
 - `--model-ensemble-size`: Dynamically changes the target number of models in an ensemble.
 - `--model-dir`: Overrides the directory where Lightning Pose reads/writes heavy model weights. Expected to contain model folders. Saving behavior: Saves path permanently to config.
 - `--calibration-dir`: Overrides the directory where calibration outputs are stored/read from. Expected to contain `calibration.toml`. Saving behavior: Saves path permanently to config.
+- `--n`: For `step train` only. Trains until this many model slots exist (up to 5), then stops.
 
 ### Ingest Flags (`behavior-pipeline ingest`)
 - `--dropzone`: **Required.** Root folder containing the raw `.avi` recordings. Expected to contain raw data ready for transcoding.
@@ -340,21 +341,35 @@ Below is a complete glossary of all flags available in the `behavior-pipeline` t
 
 ### Render Flags (`behavior-pipeline render`)
 - `--quality`: Target quality set to render.
-- `--mode`: `single` or `multiview` model predictions to render.
+- `--mode`: `singleview` or `multiview` model predictions to render.
 - `--filter`: Render `raw`, `eks` smoothed predictions, or `both` (default).
 - `--quality-markers`: Flag to composite multi-quality validation markers instead of dots.
+- `--config`: Path to project config.yml (required for --quality-markers).
+- `--projects-root`: Override projects root directory.
+- `--model-dir`: Override and auto-save model_dir (for pre-trained models) in config.yml.
+- `--model-tag`: Override model suffix (e.g., 'default', or '' for generic).
+- `--crf`: H.264 CRF for output video encoding. Default: 15.
+- `--gop`: GOP for output video encoding. Default: 1.
 - `--output-fps`: Output framerate of the rendered video (default: 30).
 - `--likelihood-threshold`: Below this confidence, the dot is not drawn on the video (default: 0.6).
+- `--dry-run`: [For --quality-markers] Discover and print jobs without rendering.
 
 ### Evaluation Flags (`behavior-pipeline evaluate`)
 - `--metric`: The metric to plot. Options: `compression` or `gradient`.
 - `--baseline`: The raw baseline quality string to compare against (default: `test_raw`).
+- `--mode`: Model type to evaluate. `singleview` or `multiview` (default: `singleview`).
+- `--config`: Path to project config.yml.
+- `--model-dir`: Override and auto-save model_dir (for pre-trained models) in config.yml.
+- `--model-tag`: Override model suffix (e.g., 'default', or '' for generic).
+- `--input-csv`: [For --metric gradient] Pose-3D CSV path.
 - `--outdir`: The folder to save output plots (default: `outputs/evaluation`).
 - `--camera-comparison`: Generates a camera-colored summary plot.
 - `--model-comparison`: Generates a model-colored comparison plot.
 
 ### 3D Visualization Flags (`behavior-pipeline visualize-3d`)
 - `--input`: **Required.** The input pose-3d CSV file.
+- `--model-dir`: Override and auto-save model_dir (for pre-trained models) in config.yml.
+- `--model-tag`: Override model suffix (e.g., 'default', or '' for generic).
 - `--outdir`: The destination for the output videos.
 - `--parallel`: Engages multi-core multiprocessing for faster rendering.
 - `--n-workers`: How many cores to allocate if using parallel rendering.

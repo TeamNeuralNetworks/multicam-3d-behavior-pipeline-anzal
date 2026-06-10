@@ -62,7 +62,7 @@ _tkinter.TclError: no display name and no $DISPLAY environment variable
 
 ### The Solution
 
-The pipeline isolates all GUI-dependent commands under `dlc-setup` and `dlc-label`. These are the **only** two commands that call into the `deeplabcut` conda environment. All other LP/Anipose interactions work entirely headlessly via direct config file manipulation and `subprocess.Popen` calls.
+The pipeline isolates all GUI-dependent commands under `dlc-setup` and `dlc-label`. These are the **only** two commands that call into the `bp_deeplabcut` conda environment. All other LP/Anipose interactions work entirely headlessly via direct config file manipulation and `subprocess.Popen` calls.
 
 ### X11 Forwarding on HPC (When You Must Run DLC Remotely)
 

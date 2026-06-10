@@ -251,8 +251,8 @@ def main():
         ),
     )
     render_p.add_argument(
-        "--mode", choices=["single", "multiview"], default="single",
-        help="single: LP_{cam}_{quality} projects.  multiview: LP_Multiview_{quality}.",
+        "--mode", choices=["singleview", "multiview"], default="singleview",
+        help="singleview: LP_{cam}_{quality} projects.  multiview: LP_Multiview_{quality}.",
     )
     render_p.add_argument(
         "--filter", choices=["raw", "eks", "both"], default="both",
@@ -678,10 +678,10 @@ def _handle_render(args, cfg) -> None:
     if args.quality_markers:
         renderer.render_quality_markers(
             config_path=args.config,
-            mode="singleview" if args.mode == "single" else "multiview",
+            mode=args.mode,
             dry_run=args.dry_run,
         )
-    elif args.mode == "single":
+    elif args.mode == "singleview":
         renderer.render_single_view(mode=args.filter)
     else:
         renderer.render_multiview(mode=args.filter)
