@@ -189,6 +189,25 @@ def main():
     
     setup_logging()
 
+    # --- Dynamic Configuration Peek ---
+    # Pre-parse the config file so we can dynamically construct the `label-*` step choices 
+    # for the argparse menus.
+    import yaml
+    config_path = Path("config.yml")
+    if "--config" in sys.argv:
+        try:
+            idx = sys.argv.index("--config")
+            config_path = Path(sys.argv[idx + 1])
+        except IndexError:
+            pass
+            
+    if config_path.exists():
+        try:
+            with open(config_path, "r", encoding="utf-8") as f:
+                _orch.init_dynamic_steps(yaml.safe_load(f))
+        except Exception as e:
+            logger.debug("Failed to dynamically load config for CLI steps: %s", e)
+
     parser = argparse.ArgumentParser(
         description="Multicam Behavior Pipeline",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -395,6 +414,7 @@ def main():
     phase_p.add_argument("--analysis-root", type=str, default=None, help="Override config.yml active_analysis_root")
     phase_p.add_argument("--projects-root", type=str, default=None, help="Override config.yml projects_root")
     phase_p.add_argument("--model-tag", type=str, default=None, help="Override model suffix (e.g., 'default', or '' for generic)")
+    phase_p.add_argument("--model-ensemble-size", type=int, default=None, help="Override config.yml ensemble_size")
     phase_p.add_argument("--calibration-dir", type=str, default=None, help="Override and auto-save calibration_root in config.yml")
 
     step_p = subparsers.add_parser("step", help="Run a single orchestrator step.")
@@ -409,6 +429,7 @@ def main():
     step_p.add_argument("--analysis-root", type=str, default=None, help="Override config.yml active_analysis_root")
     step_p.add_argument("--projects-root", type=str, default=None, help="Override config.yml projects_root")
     step_p.add_argument("--model-tag", type=str, default=None, help="Override model suffix (e.g., 'default', or '' for generic)")
+    step_p.add_argument("--model-ensemble-size", type=int, default=None, help="Override config.yml ensemble_size")
     step_p.add_argument("--calibration-dir", type=str, default=None, help="Override and auto-save calibration_root in config.yml")
     step_p.add_argument("--n", type=int, default=None, help="For 'step train': train until this many model slots exist, up to 5.")
     step_p.add_argument("--threshold", type=float, default=0.6, help="Confidence threshold for outlier extraction (default 0.6)")
@@ -510,6 +531,9 @@ def main():
         if getattr(args, "projects_root", None):
             if "paths" not in cfg: cfg["paths"] = {}
             cfg["paths"]["projects_root"] = str(Path(args.projects_root).resolve())
+            
+        if getattr(args, "model_ensemble_size", None):
+            cfg["ensemble_size"] = int(args.model_ensemble_size)
             
         # --- Smart Model Tag Resolution ---
         if "paths" not in cfg: cfg["paths"] = {}

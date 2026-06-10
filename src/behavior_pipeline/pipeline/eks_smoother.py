@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import List, Optional
 
 import pandas as pd
+import numpy as np
 
 try:
     from eks.singlecamera_smoother import ensemble_kalman_smoother_singlecam

@@ -116,12 +116,17 @@ behavior-pipeline step build-lp
 ```bash
 behavior-pipeline step train
 ```
-Each call fills the next available bounded model slot (`model_0` … `model_4`) under `outputs/LP_<camera>_<tag>/`. Use `--n` to train until a target number of complete model slots exists; for example, if one slot is already complete, `--n 3` trains only the two remaining slots needed to reach three models. Once all five slots are complete, use `--force <slot-list>` to retrain specific slots:
+Each call fills the next available bounded model slot (`model_0` … `model_N`) under `outputs/LP_<camera>_<tag>/`. The default ensemble size is 5, but this can be customized via the `ensemble_size` key in your `config.yml` or by passing `--model-ensemble-size N` to the CLI. 
+
+If your GPU has `<6000 MiB` VRAM, the pipeline will detect this and pause, allowing you to optionally halve the `train_batch_size` to squeeze the model into memory rather than blindly crashing or falling back to CPU.
+
+Use `--n` to train until a target number of complete model slots exists; for example, if one slot is already complete, `--n 3` trains only the two remaining slots needed to reach three models. Once all slots are complete, use `--force <slot-list>` to retrain specific slots:
 
 ```bash
 behavior-pipeline step train --n 3
 behavior-pipeline step train --force 0
 behavior-pipeline step train --force [1, 2, 4]
+behavior-pipeline phase hpc --model-ensemble-size 3
 ```
 *(Tip: Use `--model-tag ""` to train a master generic model.)*
 

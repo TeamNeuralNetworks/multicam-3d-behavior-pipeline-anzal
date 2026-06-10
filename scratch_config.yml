@@ -1,0 +1,5 @@
+cameras:
+  - SideCam
+  - TopCam
+  - BottomCam
+reference_camera: SideCam

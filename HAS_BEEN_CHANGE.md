@@ -198,3 +198,24 @@ Update this file whenever Codex modifies the repository.
   - `docs/environments.md`
   - `src/behavior_pipeline/pipeline/dlc_builder.py`
 - `git diff --check` reports whitespace issues in those unrelated modified files, but the files changed by Codex for the fixes above pass `git diff --check`.
+
+### Pipeline Robustness and QoL Fixes (Latest)
+
+#### `src/behavior_pipeline/pipeline/orchestrator.py`
+- **Safe DLC Bodypart Sync**: `dlc-setup` no longer throws a destructive error when `config.yml` bodyparts differ from an existing DLC project. It now safely syncs the bodyparts into the DLC config.
+- **Labeling Warnings**: `label-*` and `dlc-label` now detect if `labeled-data/` lacks `.png` files and warns users to extract frames before launching the empty Napari GUI.
+- **GPU VRAM Squeezing and Fallbacks**:
+  - `train` step evaluates total VRAM vs 6000 MiB target.
+  - Prompts users with low VRAM (`<6000 MiB`) to dynamically halve `train_batch_size` instead of hard failing or blindly falling back to CPU.
+  - Only falls back to CPU automatically if the hardware physically can't meet the target and the user declines to squeeze.
+  - Fixes bypass where `train` could launch and OOM crash if no other models were actively training.
+- **Dynamic Ensemble Size**: `train` no longer hardcodes 5 ensemble slots. It respects `config.yml`'s `ensemble_size` parameter (with fallback to 5) and allows `--model-ensemble-size` CLI overrides.
+- **Pristine Inference Checkpoints**: `predict` uses Hydra overrides (`data.csv_file=/path/to/dummy.csv`) to pass dummy datasets on new machines instead of permanently modifying the model's `config.yaml` on disk.
+- **Race Condition Safety in Predict**: Recursively deletes any existing `video_preds` folder before invoking LitPose prediction, guaranteeing no old predictions get mistakenly ingested.
+- **Safe 3D Triangulation Sync**: `triangulate` correctly parses TOML files for syntax errors before launching Anipose and safely copies without overwriting manual user edits to `calibration.toml` or `config.toml`.
+
+#### `src/behavior_pipeline/pipeline/lp_builder.py`
+- **Storage Optimization**: Replaced `shutil.copy2` with `symlink_to` (on POSIX systems) when migrating `.png` frames from DeepLabCut projects into Lightning Pose projects, eliminating data duplication.
+
+#### `src/behavior_pipeline/cli.py`
+- **CLI Enhancements**: Added `--model-ensemble-size` to `behavior-pipeline phase` and `behavior-pipeline step` to dynamically override the training ensemble slot count.

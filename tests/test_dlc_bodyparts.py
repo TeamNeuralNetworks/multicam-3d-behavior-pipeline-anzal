@@ -76,19 +76,28 @@ def test_dlc_label_rejects_empty_bodyparts_before_gui(tmp_path: Path):
         orchestrator._dispatch("dlc-label", cfg, paths, tmp_path)
 
 
-def test_dlc_setup_rejects_existing_bodypart_mismatch_before_env(monkeypatch, tmp_path: Path):
+def test_dlc_setup_syncs_existing_bodypart_mismatch(monkeypatch, tmp_path: Path):
     paths = _paths(tmp_path)
     project_dir = paths["projects_root"] / "SideCam_DLC-unknown_scorer-2026-06-10"
     project_dir.mkdir()
-    (project_dir / "config.yaml").write_text(
+    config_path = project_dir / "config.yaml"
+    config_path.write_text(
         "bodyparts:\n- old_point\n",
         encoding="utf-8",
     )
+    
+    # We do not fail on require_env, we should expect it to pass and the env to be requested
     monkeypatch.setattr(
         orchestrator,
         "_require_env",
-        lambda *args, **kwargs: pytest.fail("_require_env should not be called"),
+        lambda *args, **kwargs: None,
     )
+    
+    # Mock extract_frames so it doesn't fail
+    fake_dlc = types.SimpleNamespace(
+        extract_frames=lambda *args, **kwargs: None,
+    )
+    monkeypatch.setitem(sys.modules, "deeplabcut", fake_dlc)
 
     cfg = {
         "bodyparts": ["head_bar", "left_paw", "right_paw"],
@@ -97,8 +106,12 @@ def test_dlc_setup_rejects_existing_bodypart_mismatch_before_env(monkeypatch, tm
         "reference_camera": "SideCam",
     }
 
-    with pytest.raises(ValueError, match="bodyparts do not match"):
-        orchestrator._dispatch("dlc-setup", cfg, paths, tmp_path)
+    # Should succeed
+    orchestrator._dispatch("dlc-setup", cfg, paths, tmp_path)
+    
+    # The config should now be synced
+    dlc_cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    assert dlc_cfg["bodyparts"] == ["head_bar", "left_paw", "right_paw"]
 
 
 def test_build_secondary_uses_registered_dlc_env(monkeypatch, tmp_path: Path):

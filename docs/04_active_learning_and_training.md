@@ -63,6 +63,15 @@ behavior-pipeline step train \
   --projects-root model_weights/projects_crf17
 ```
 
+### Step 3.5: Managing Hardware and Ensemble Sizes
+
+**Ensemble Scaling**: By default, the `train` step generates a 5-model ensemble for smoothing. You can control this count dynamically on the HPC without mutating your configs:
+```bash
+behavior-pipeline phase hpc --model-ensemble-size 3
+```
+
+**GPU VRAM Squeezing**: If you run on a GPU with `<6000 MiB` VRAM, `train` will safely pause and offer to halve your training batch size to squeeze the model into memory. If declined or impossible, it will run on CPU.
+
 ### Step 4: Compare Trajectories
 
 After training on both sets, you can evaluate the spatial differences in their predictions:

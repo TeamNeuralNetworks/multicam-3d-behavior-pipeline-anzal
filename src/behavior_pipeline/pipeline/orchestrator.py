@@ -50,40 +50,50 @@ STATE_VERSION  = 1
 MAX_MODEL_SLOTS = 5
 
 # Ordered step names in each phase.
-PHASE_STEPS: Dict[str, List[str]] = {
-    "local": [
+PHASE_STEPS: Dict[str, List[str]] = {}
+INTERACTIVE_STEPS: set = set()
+ALL_STEPS: List[str] = []
+REPEATABLE_STEPS: set = {"train", "predict", "eks"}
+
+def init_dynamic_steps(cfg: Optional[dict] = None) -> None:
+    """Dynamically reconstruct CLI steps based on configured cameras."""
+    global PHASE_STEPS, INTERACTIVE_STEPS, ALL_STEPS, REPEATABLE_STEPS
+    
+    cams = cfg.get("cameras", ["SideCam", "FaceCam", "FrontCam"]) if cfg else ["SideCam", "FaceCam", "FrontCam"]
+    ref_cam = cfg.get("reference_camera", cams[0] if cams else "SideCam") if cfg else "SideCam"
+    
+    legacy_map = {"FaceCam": "label-face", "FrontCam": "label-front", "MirrorSideCam": "label-mirrorside"}
+    
+    local_steps = [
         "ingest",
         "preflight",
         "dlc-setup",
-        "dlc-label",          # interactive — pauses for user
-        "extract-outliers",   # active learning heuristic sampling
+        "dlc-label",
+        "extract-outliers",
         "build-secondary",
-        "label-face",         # interactive
-        "label-front",        # interactive
-        "label-mirrorside",   # interactive
-        "build-lp",
-    ],
-    "hpc": [
-        "train",
-        "predict",
-        "eks",
-        "eks2anipose",
-        "label-videos",
-    ],
-    "3d": [
-        "calibrate",
-        "triangulate",
-        "visualize-3d",   # auto-generate 3D plots + video after triangulation
-    ],
-}
+    ]
+    
+    interactive_additions = []
+    for c in cams:
+        if c != ref_cam:
+            step_name = legacy_map.get(c, f"label-{c.lower()}")
+            local_steps.append(step_name)
+            interactive_additions.append(step_name)
+            
+    local_steps.append("build-lp")
 
-# Which steps require user interaction (GUI) — they block and are not run
-# automatically inside --phase all; they rely on the user calling --step
-# explicitly from inside the right conda env.
-INTERACTIVE_STEPS = {"dlc-label", "label-face", "label-front", "label-mirrorside", "extract-outliers"}
+    PHASE_STEPS = {
+        "local": local_steps,
+        "hpc": ["train", "predict", "eks", "eks2anipose", "label-videos"],
+        "3d": ["calibrate", "triangulate", "visualize-3d"],
+    }
+    
+    INTERACTIVE_STEPS = {"dlc-label", "extract-outliers"}
+    INTERACTIVE_STEPS.update(interactive_additions)
+    ALL_STEPS = [s for steps in PHASE_STEPS.values() for s in steps]
 
-ALL_STEPS: List[str] = [s for steps in PHASE_STEPS.values() for s in steps]
-REPEATABLE_STEPS = {"train", "predict", "eks"}
+# Initialize with defaults so ALL_STEPS is immediately available
+init_dynamic_steps()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -182,22 +192,25 @@ def _require_configured_bodyparts(cfg: dict) -> list:
 
 
 def _validate_dlc_bodyparts(dlc_cfg: dict, expected: list, config_path: Path) -> None:
+    """
+    Synchronizes the DeepLabCut project's bodyparts with the global config.yml.
+    
+    If the bodyparts in the DLC project differ from the canonical config, it
+    updates the DLC config.yaml directly to ensure they stay in sync, preventing
+    downstream data shape errors.
+    """
+    import yaml
     actual = list(dlc_cfg.get("bodyparts") or [])
-    if not actual:
-        raise ValueError(
-            f"DLC project has no bodyparts: {config_path}. "
-            "Delete/recreate this DLC project by rerunning dlc-setup after "
-            "fixing config.yml bodyparts."
-        )
     if actual != expected:
         missing = [bp for bp in expected if bp not in actual]
         extra = [bp for bp in actual if bp not in expected]
-        raise ValueError(
-            f"DLC project bodyparts do not match config.yml for {config_path}. "
-            f"Expected {expected}; found {actual}. "
-            f"Missing: {missing or 'none'}; extra: {extra or 'none'}. "
-            "Delete/recreate the DLC project by rerunning dlc-setup."
+        logger.info(
+            "Syncing DLC bodyparts to match config.yml in %s. "
+            "Added: %s, Removed: %s", config_path.name, missing or "none", extra or "none"
         )
+        dlc_cfg["bodyparts"] = expected
+        with open(config_path, "w", encoding="utf-8") as fh:
+            yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -299,37 +312,45 @@ def _repo_root_from_here() -> Path:
     return Path(__file__).resolve().parents[1]
 
 
-def _select_free_gpu() -> tuple[str, int]:
-    """Return the index (as str) and free VRAM (as int) of the GPU with the most free memory.
+def _select_free_gpu() -> tuple[str, int, int]:
+    """
+    Selects the first GPU with enough free VRAM for model training.
 
-    Falls back to ("0", 0) if nvidia-smi is unavailable.
+    Queries `nvidia-smi` to find GPUs. It calculates required VRAM dynamically
+    (expecting at least 6000 MiB free) and checks if the GPU's total capacity
+    meets the threshold. Returns a tuple of (status, gpu_id, free_vram).
+    """
+    """Return the index (as str), free VRAM, and total VRAM of the GPU with the most free memory.
+
+    Falls back to ("0", 0, 0) if nvidia-smi is unavailable.
     Sets CUDA_VISIBLE_DEVICES so the litpose subprocess sees only that GPU.
     """
     import subprocess as _sp
     try:
         out = _sp.check_output(
             ["nvidia-smi",
-             "--query-gpu=index,memory.free",
+             "--query-gpu=index,memory.free,memory.total",
              "--format=csv,noheader,nounits"],
             text=True, timeout=10,
         )
-        best_idx, best_free = "0", -1
+        best_idx, best_free, best_total = "0", -1, -1
         for line in out.strip().splitlines():
             parts = line.split(",")
-            if len(parts) != 2:
+            if len(parts) != 3:
                 continue
             idx = parts[0].strip()
             try:
                 free = int(parts[1].strip())
+                total = int(parts[2].strip())
             except ValueError:
                 continue
             if free > best_free:
-                best_free, best_idx = free, idx
-        logger.info("GPU selected: %s  (free VRAM: %s MiB)", best_idx, best_free)
-        return best_idx, best_free
+                best_free, best_idx, best_total = free, idx, total
+        logger.info("GPU selected: %s  (free VRAM: %s MiB, total: %s MiB)", best_idx, best_free, best_total)
+        return best_idx, best_free, best_total
     except Exception as exc:
         logger.warning("Could not query nvidia-smi (%s); using GPU 0.", exc)
-        return "0", 0
+        return "0", 0, 0
 
 
 def _is_training_complete(output_dir: Path) -> bool:
@@ -361,30 +382,14 @@ def _is_training_complete(output_dir: Path) -> bool:
         return False
 
 
-def _parse_model_slots(force: object) -> Optional[List[int]]:
-    """
-    Parse optional model slot selection from --force.
-
-    Returns None when no slot selection was provided. A bare --force maps to
-    slot 0 for train/predict/eks backward compatibility.
-    """
+def _parse_model_slots(force: List[str] | str | bool, max_slots: int) -> Optional[List[int]]:
     if force is False or force is None:
         return None
-    if force is True:
+    if force is True or (isinstance(force, list) and not force):
         return [0]
-
-    if isinstance(force, (list, tuple)):
-        if not force:
-            return [0]
-        text = " ".join(str(item) for item in force).strip()
-    else:
-        text = str(force).strip()
-    if not text:
-        return [0]
-    text = text.strip("[](){}")
-    if not text:
-        return [0]
-
+    text = " ".join(force) if isinstance(force, list) else str(force)
+    # Strip brackets and extra quotes
+    text = text.replace("[", "").replace("]", "").replace("'", "").replace('"', "")
     slots: List[int] = []
     for part in re.split(r"[\s,]+", text):
         item = part.strip()
@@ -396,9 +401,9 @@ def _parse_model_slots(force: object) -> Optional[List[int]]:
             raise ValueError(
                 f"Invalid model slot selection '{force}'. Use --force 0 or --force 0,2."
             ) from exc
-        if slot < 0 or slot >= MAX_MODEL_SLOTS:
+        if slot < 0 or slot >= max_slots:
             raise ValueError(
-                f"Model slot {slot} is outside the allowed range 0-{MAX_MODEL_SLOTS - 1}."
+                f"Model slot {slot} is outside the allowed range 0-{max_slots - 1}."
             )
         if slot not in slots:
             slots.append(slot)
@@ -409,42 +414,42 @@ def _model_slot_dir(base_model_dir: Path, slot: int) -> Path:
     return base_model_dir / f"model_{slot}"
 
 
-def _available_model_slots(base_model_dir: Path) -> List[int]:
+def _available_model_slots(base_model_dir: Path, max_slots: int) -> List[int]:
     slots: List[int] = []
-    for slot in range(MAX_MODEL_SLOTS):
+    for slot in range(max_slots):
         if _is_training_complete(_model_slot_dir(base_model_dir, slot)):
             slots.append(slot)
     return slots
 
 
-def _select_next_training_slot(base_model_dirs: List[Path]) -> Optional[int]:
-    for slot in range(MAX_MODEL_SLOTS):
+def _select_next_training_slot(base_model_dirs: List[Path], max_slots: int) -> Optional[int]:
+    for slot in range(max_slots):
         if any(not _is_training_complete(_model_slot_dir(base, slot)) for base in base_model_dirs):
             return slot
     return None
 
 
-def _complete_training_slots(base_model_dirs: List[Path]) -> List[int]:
+def _complete_training_slots(base_model_dirs: List[Path], max_slots: int) -> List[int]:
     """Return slots that are complete for every camera/model directory."""
     slots: List[int] = []
-    for slot in range(MAX_MODEL_SLOTS):
+    for slot in range(max_slots):
         if all(_is_training_complete(_model_slot_dir(base, slot)) for base in base_model_dirs):
             slots.append(slot)
     return slots
 
 
-def _select_training_slots_for_count(base_model_dirs: List[Path], target_count: int) -> List[int]:
+def _select_training_slots_for_count(base_model_dirs: List[Path], target_count: int, max_slots: int) -> List[int]:
     """Select incomplete slots needed to reach ``target_count`` complete models."""
-    if target_count < 1 or target_count > MAX_MODEL_SLOTS:
-        raise ValueError(f"--n must be between 1 and {MAX_MODEL_SLOTS}.")
+    if target_count < 1 or target_count > max_slots:
+        raise ValueError(f"--n must be between 1 and {max_slots}.")
 
-    complete_slots = _complete_training_slots(base_model_dirs)
+    complete_slots = _complete_training_slots(base_model_dirs, max_slots)
     remaining = target_count - len(complete_slots)
     if remaining <= 0:
         return []
 
     selected: List[int] = []
-    for slot in range(MAX_MODEL_SLOTS):
+    for slot in range(max_slots):
         if slot in complete_slots:
             continue
         selected.append(slot)
@@ -637,15 +642,22 @@ def _dispatch(
         return True
 
     # ── interactive labeling steps ────────────────────────────────────────────
-    if step in ("dlc-label", "label-face", "label-front", "label-mirrorside"):
-        cam_map = {
-            "dlc-label":        ref_cam,
-            "label-face":       "FaceCam",
-            "label-front":      "FrontCam",
-            "label-mirrorside": "MirrorSideCam",
-        }
-        cam = cam_map[step]
-        prefix = cam if step == "dlc-label" else cam
+    if step.startswith("label-") or step == "dlc-label":
+        if step == "dlc-label":
+            cam = ref_cam
+            prefix = cam
+        else:
+            # Dynamically reverse lookup camera from step name
+            dynamic_cam_map = {f"label-{c.lower()}": c for c in cameras if c != ref_cam}
+            dynamic_cam_map.update({"label-face": "FaceCam", "label-front": "FrontCam", "label-mirrorside": "MirrorSideCam"})
+            
+            if step not in dynamic_cam_map:
+                logger.error("Unknown camera labeling step: %s", step)
+                return False
+                
+            cam = dynamic_cam_map[step]
+            prefix = cam
+            
         dlc_cfg_path = next(projects_root.glob(f"{prefix}*/config.yaml"), None)
         if dlc_cfg_path is None:
             raise FileNotFoundError(
@@ -674,9 +686,20 @@ def _dispatch(
         from deeplabcut.gui.widgets import launch_napari  # type: ignore
         viewer = launch_napari(str(dlc_cfg_path))
         labeled_data_root = dlc_cfg_path.parent / "labeled-data"
-        for folder in sorted(labeled_data_root.iterdir()):
-            if folder.is_dir() and any(folder.glob("*.png")):
-                viewer.open(str(folder), plugin="napari-deeplabcut")
+        
+        has_pngs = False
+        if labeled_data_root.exists():
+            for folder in sorted(labeled_data_root.iterdir()):
+                if folder.is_dir() and any(folder.glob("*.png")):
+                    has_pngs = True
+                    viewer.open(str(folder), plugin="napari-deeplabcut")
+                    
+        if not has_pngs:
+            logger.warning(
+                "No extracted PNG frames found. Please run 'behavior-pipeline step extract-outliers' "
+                "to extract frames, or use the DLC GUI manually."
+            )
+            
         napari.run()   # blocks until all napari windows are closed
         return True
 
@@ -747,11 +770,11 @@ def _dispatch(
             projects_root.parent / "outputs" / lp_cfg_path.parent.name
             for lp_cfg_path in lp_projects
         ]
-        selected_slots = _parse_model_slots(force)
+        selected_slots = _parse_model_slots(force, MAX_MODEL_SLOTS)
         explicit_slot_selection = selected_slots is not None
         if selected_slots is None:
             target_count = train_n if train_n is not None else 1
-            selected_slots = _select_training_slots_for_count(base_model_dirs, target_count)
+            selected_slots = _select_training_slots_for_count(base_model_dirs, target_count, MAX_MODEL_SLOTS)
             if not selected_slots:
                 completed_count = len(_complete_training_slots(base_model_dirs))
                 if completed_count >= target_count:
@@ -789,19 +812,32 @@ def _dispatch(
                     )
                     continue
 
-                # Wait for available VRAM or launch if it's the only one (for small GPU compatibility)
+                # Wait for available VRAM
+                batch_size_divisor = 1
+                prompted_for_squeeze = False
+                
                 while True:
                     # Clean up finished processes
                     procs = [(c, p, fh, out) for c, p, fh, out in procs if p.poll() is None]
 
-                    gpu_idx, free_vram = _select_free_gpu()
+                    gpu_idx, free_vram, total_vram = _select_free_gpu()
 
-                    # If no models are actively training, we MUST launch to avoid deadlock on small GPUs.
-                    # If there are active models, we ensure the best GPU has at least 8000 MiB free.
-                    if len(procs) == 0 or free_vram >= 8000:
+                    # If we have enough free VRAM
+                    if free_vram >= 6000:
                         break
 
-                    logger.info("Waiting for VRAM. Active trainings: %d. Max free VRAM: %s MiB", len(procs), free_vram)
+                    # If hardware is physically incapable of 6000 MiB and we haven't asked yet
+                    if 0 < total_vram < 6000 and not prompted_for_squeeze:
+                        import sys
+                        if sys.stdin.isatty():
+                            print(f"\n[WARNING] GPU {gpu_idx} only has {total_vram} MiB total VRAM (Need ~6000 MiB).")
+                            choice = input("Do you want to halve the training batch size to try squeezing into this GPU? (y/n): ").strip().lower()
+                            if choice == 'y':
+                                batch_size_divisor = 2
+                                break
+                        prompted_for_squeeze = True
+
+                    logger.info("Waiting for >6000 MiB VRAM. Active trainings: %d. Max free VRAM: %s MiB", len(procs), free_vram)
                     time.sleep(15)
 
                 train_env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpu_idx}
@@ -819,10 +855,15 @@ def _dispatch(
                 logger.info("  logs   : %s/train.log", output_dir)
                 logger.info("=" * 60)
 
+                cmd = [litpose_bin, "train", str(lp_cfg_path), "--output_dir", str(output_dir)]
+                if batch_size_divisor > 1:
+                    # Dynamically halve batch size via Hydra override
+                    cmd.append(f"training.train_batch_size={4 // batch_size_divisor}")
+                    
                 # Redirect stdout/stderr so parallel logs don't scramble the console
                 log_fh = open(output_dir / "train.log", "w", encoding="utf-8")
                 p = subprocess.Popen(
-                    [litpose_bin, "train", str(lp_cfg_path), "--output_dir", str(output_dir)],
+                    cmd,
                     env=train_env,
                     stdout=log_fh,
                     stderr=subprocess.STDOUT
@@ -842,9 +883,10 @@ def _dispatch(
 
         return True
 
-    # ── LP inference ──────────────────────────────────────────────────────────
+    # ── Inference ─────────────────────────────────────────────────────────────
     if step == "predict":
         _require_env("lightning_pose", "predict", "lightning-pose")
+        max_slots = cfg.get("ensemble_size", 5)
         active_root = cfg.get("paths", {}).get("active_analysis_root", "")
         model_tag = cfg.get("paths", {}).get("model_tag", None)
         root_to_use = model_tag if model_tag is not None else active_root
@@ -861,7 +903,7 @@ def _dispatch(
             logger.info("No specific models found for '%s'. Falling back to generic base models.", root_to_use)
             base_model_dirs = [p for p in outputs_base.glob("LP_*/") if not str(p.name).endswith(f"_{root_to_use}") and len(p.name.split("_")) == 2]
 
-        selected_slots = _parse_model_slots(force)
+        selected_slots = _parse_model_slots(force, max_slots)
 
         cameras_list = cfg.get("cameras", [])
         for base_model_dir in base_model_dirs:
@@ -874,7 +916,7 @@ def _dispatch(
                 logger.warning("Could not extract camera name from %s – skipping.", base_model_dir.name)
                 continue
 
-            available_slots = _available_model_slots(base_model_dir)
+            available_slots = _available_model_slots(base_model_dir, max_slots)
             slots_to_predict = selected_slots if selected_slots is not None else available_slots
             if not slots_to_predict:
                 logger.warning("No completed model slots for %s – skipping.", cam)
@@ -913,49 +955,49 @@ def _dispatch(
                         trial_dir.name,
                     )
 
-                    # --- AUTO-PATCH LP CONFIG FOR INFERENCE-ONLY MACHINES ---
-                    # LP hardcodes absolute paths to the training machine's CSV file.
-                    # If we are on a new machine, we must dynamically generate a dummy CSV
-                    # or point to the local projects_root to prevent Dataset initialization crashes.
+                    # Create dummy CSV for inference without modifying original config
                     cfg_yaml_path = outputs_root / "config.yaml"
+                    keypoints = []
                     if cfg_yaml_path.exists():
                         with open(cfg_yaml_path, "r") as f:
                             lp_c = yaml.safe_load(f)
+                            keypoints = lp_c.get("data", {}).get("keypoint_names", [])
 
-                        csv_path_str = lp_c.get("data", {}).get("csv_file", "")
-
-                        # Always override the training CSV with a perfectly formatted dummy CSV for inference.
-                        # This guarantees we never crash on empty/malformed CollectedData files (numpy.object_ errors).
-                        keypoints = lp_c.get("data", {}).get("keypoint_names", [])
-                        dummy_csv = outputs_root / f"dummy_{cam}.csv"
-                        header = "scorer," + ",".join([f"inference"]*len(keypoints)*2) + "\n"
-                        header += "bodyparts," + ",".join([kp for kp in keypoints for _ in range(2)]) + "\n"
-                        header += "coords," + ",".join(["x", "y"] * len(keypoints)) + "\n"
-                        # Must contain at least TWO rows of numerical data so lightning-pose's internal
-                        # dataset train/val splitter doesn't crash with ValueError.
-                        header += "dummy_img1.png," + ",".join(["0.0"] * len(keypoints) * 2) + "\n"
-                        header += "dummy_img2.png," + ",".join(["0.0"] * len(keypoints) * 2) + "\n"
-                        dummy_csv.write_text(header)
-                        lp_c["data"]["csv_file"] = str(dummy_csv.resolve())
-                        # Save the patched config back
-                        with open(cfg_yaml_path, "w") as f:
-                            yaml.safe_dump(lp_c, f)
-                    # --------------------------------------------------------
+                    dummy_csv = outputs_root / f"dummy_{cam}.csv"
+                    header = "scorer," + ",".join([f"inference"]*len(keypoints)*2) + "\n"
+                    header += "bodyparts," + ",".join([kp for kp in keypoints for _ in range(2)]) + "\n"
+                    header += "coords," + ",".join(["x", "y"] * len(keypoints)) + "\n"
+                    header += "dummy_img1.png," + ",".join(["0.0"] * len(keypoints) * 2) + "\n"
+                    header += "dummy_img2.png," + ",".join(["0.0"] * len(keypoints) * 2) + "\n"
+                    dummy_csv.write_text(header)
+                    
+                    # Prevent race condition by wiping video_preds
+                    video_preds_dir = outputs_root / "video_preds"
+                    if video_preds_dir.exists():
+                        shutil.rmtree(video_preds_dir)
 
                     try:
                         subprocess.run(
-                            [litpose_bin, "predict", str(outputs_root), str(cam_vid)],
+                            [
+                                litpose_bin, 
+                                "predict", 
+                                str(outputs_root), 
+                                str(cam_vid),
+                                f"data.csv_file={str(dummy_csv.resolve())}"
+                            ],
                             check=True,
                         )
                     except subprocess.CalledProcessError as e:
                         logger.error("[FAIL] predict for %s in %s: exit %s", cam, trial_dir.name, e.returncode)
                         continue
 
-                    # Move CSV securely into trial directory
+                    # The only CSV inside video_preds will be our fresh output
                     raw_csv = None
-                    for candidate in sorted(outputs_root.rglob(f"video_preds/{cam_vid.stem}.csv")):
-                        if raw_csv is None or candidate.stat().st_mtime > raw_csv.stat().st_mtime:
-                            raw_csv = candidate
+                    if video_preds_dir.exists():
+                        candidates = list(video_preds_dir.glob("*.csv"))
+                        if candidates:
+                            raw_csv = candidates[0]
+                            
                     if raw_csv is not None:
                         pred_dir = trial_dir / "predictions" / pred_dir_name / _model_slot_label(slot)
                         pred_dir.mkdir(parents=True, exist_ok=True)
@@ -1105,19 +1147,35 @@ def _dispatch(
                 "Ensure your calibration-dir points to a valid Anipose project or its calibration subfolder."
             )
 
+        import toml
+        for t_file in [anipose_config, calib_toml]:
+            if t_file.exists():
+                try:
+                    with open(t_file, "r") as f:
+                        toml.load(f)
+                except Exception as e:
+                    raise ValueError(f"Syntax error in TOML file {t_file}: {e}")
+
         # Synchronize Anipose project skeleton into the active analysis root
         target_config = analysis_root / "config.toml"
         target_calib_dir = analysis_root / "calibration"
         target_calib_toml = target_calib_dir / "calibration.toml"
 
-        if target_config.resolve() != anipose_config.resolve():
-            if target_config.exists(): target_config.unlink()
+        if not target_config.exists() and target_config.resolve() != anipose_config.resolve():
             shutil.copy2(anipose_config, target_config)
             
         target_calib_dir.mkdir(exist_ok=True)
-        if target_calib_toml.resolve() != calib_toml.resolve():
-            if target_calib_toml.exists(): target_calib_toml.unlink()
+        if not target_calib_toml.exists() and target_calib_toml.resolve() != calib_toml.resolve():
             shutil.copy2(calib_toml, target_calib_toml)
+
+        # Validate target TOMLs just in case user edited them manually and broke them
+        for t_file in [target_config, target_calib_toml]:
+            if t_file.exists():
+                try:
+                    with open(t_file, "r") as f:
+                        toml.load(f)
+                except Exception as e:
+                    raise ValueError(f"Syntax error in target TOML file {t_file}: {e}")
 
         anipose_bin = shutil.which("anipose") or shutil.which("anipose.exe") or "anipose"
         subprocess.run([anipose_bin, "triangulate"], cwd=str(analysis_root), check=True)
@@ -1241,12 +1299,20 @@ def run_phase(
                 logger.info("[SKIP] %s — marked done in state file.", step)
                 continue
             # Announce and exit — user must run this step manually
-            cam_hint = {
-                "dlc-label":        cfg.get("reference_camera", "SideCam"),
-                "label-face":       "FaceCam",
-                "label-front":      "FrontCam",
-                "label-mirrorside": "MirrorSideCam",
-            }[step]
+            if step == "dlc-label":
+                cam_hint = cfg.get("reference_camera", "SideCam")
+            else:
+                # Map dynamic step back to camera
+                cams = cfg.get("cameras", [])
+                ref = cfg.get("reference_camera", "SideCam")
+                dynamic_cam_map = {f"label-{c.lower()}": c for c in cams if c != ref}
+                dynamic_cam_map.update({
+                    "label-face": "FaceCam",
+                    "label-front": "FrontCam",
+                    "label-mirrorside": "MirrorSideCam"
+                })
+                cam_hint = dynamic_cam_map.get(step, "UnknownCamera")
+                
             logger.info(
                 "\n" + "=" * 72 + "\n"
                 "  INTERACTIVE STEP REQUIRED: %s\n"

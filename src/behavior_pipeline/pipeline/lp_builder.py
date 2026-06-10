@@ -509,12 +509,19 @@ def build_lp_from_dlc(
     # ── Copy labeled frames into LP project ───────────────────────────────────
     already = {f.name for f in lp_labeled_dir.glob("img*.png")}
     copied = 0
+    import sys as _sys
     for src in frame_files:
         dst = lp_labeled_dir / src.name
         if src.name not in already:
-            shutil.copy2(src, dst)
+            if _sys.platform != "win32":
+                try:
+                    dst.symlink_to(src.resolve())
+                except OSError:
+                    shutil.copy2(src, dst)
+            else:
+                shutil.copy2(src, dst)
             copied += 1
-    logger.info("  Frames copied : %d (already present: %d)", copied, len(already))
+    logger.info("  Frames copied/symlinked : %d (already present: %d)", copied, len(already))
 
     # ── Convert DLC CSV → LP CSV (x+y only, no likelihood) ───────────────────
     lp_csv_name = f"CollectedData_{cam_name}.csv"

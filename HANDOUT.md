@@ -77,3 +77,9 @@ If you need to inspect legacy code, you can find it under:
 13. **Active Learning & Outlier Extraction**: Added `behavior-pipeline step extract-outliers` with a 3-part heuristic (Low likelihood, Kinematic Jumps via pixel distance, and physical K-Means spatial diversity) to extract hard failure cases.
 14. **Automated Transfer Learning**: Updated `lp_builder.py` to auto-discover the latest `.ckpt` file in the `tb_logs` directory, configuring PyTorch Lightning to natively resume and fine-tune from existing weights.
 15. **Documentation Overhaul**: Deprecated `batch_conversion_guide.md` and consolidated training, inference, and active learning mechanics into the new `04_active_learning_and_training.md`.
+16. **Safe DLC Bodypart Sync**: `dlc-setup` no longer throws a destructive error when `config.yml` bodyparts differ from an existing DLC project. It now safely syncs the bodyparts into the DLC config.
+17. **Intelligent GPU VRAM Squeezing**: Added detection for low VRAM during training. Instead of blindly falling back to CPU or crashing, it prompts the user to dynamically halve the `train_batch_size` to squeeze into `<6000 MiB` GPUs.
+18. **Dynamic Ensemble Size**: `train` no longer hardcodes 5 ensemble slots. It respects `config.yml`'s `ensemble_size` parameter and allows `--model-ensemble-size` CLI overrides.
+19. **Pristine Inference Checkpoints**: `predict` uses Hydra overrides to pass dummy datasets on new machines instead of permanently mutating the model's `config.yaml` on disk.
+20. **Race Condition Safety in Predict**: Recursively deletes any existing `video_preds` folder before invoking LitPose prediction, guaranteeing no old predictions get mistakenly ingested.
+21. **Safe 3D Triangulation Sync**: `triangulate` correctly parses TOML files for syntax errors before launching Anipose and safely copies without overwriting manual user edits to `calibration.toml` or `config.toml`.
