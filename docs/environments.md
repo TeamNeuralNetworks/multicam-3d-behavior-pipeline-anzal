@@ -2,6 +2,17 @@
 
 The tools in this pipeline have **deeply conflicting Python and CUDA dependencies**. You must use **four isolated conda environments**, one per major tool.
 
+## System Prerequisites
+
+Before configuring your Python environments, ensure that you have the **FFmpeg** binaries installed globally on your host machine. The pipeline relies heavily on `ffmpeg` for video transcoding, frame extraction, and 3D rendering.
+
+**On Ubuntu / WSL:**
+```bash
+sudo apt update && sudo apt install ffmpeg -y
+```
+
+---
+
 **The Easy Way:**
 You no longer need to build these manually! Run the following command:
 ```bash

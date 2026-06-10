@@ -12,6 +12,13 @@ For deep technical detail on the mechanics, hardware routing, and data formats, 
 
 ## Installation
 
+### System Prerequisites
+The pipeline relies heavily on the `ffmpeg` system binary for fast multi-threaded video transcoding and rendering. You must install it globally on your host OS before proceeding.
+**On Ubuntu / WSL:**
+```bash
+sudo apt update && sudo apt install ffmpeg -y
+```
+
 ### Local Workstation *(Phases 1, 2, and 4)*
 Your local machine must have a display (required for GUI annotation). Run this once per machine:
 
