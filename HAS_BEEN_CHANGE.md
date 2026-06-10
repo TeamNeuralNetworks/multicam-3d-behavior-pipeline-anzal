@@ -219,3 +219,20 @@ Update this file whenever Codex modifies the repository.
 
 #### `src/behavior_pipeline/cli.py`
 - **CLI Enhancements**: Added `--model-ensemble-size` to `behavior-pipeline phase` and `behavior-pipeline step` to dynamically override the training ensemble slot count.
+
+### Path Resolution Robustness and Output Decoupling
+
+#### `src/behavior_pipeline/utils/path_utils.py`
+- **Fuzzy Path Resolution (`robust_resolve`)**: Added a utility to handle human error when running commands one folder up or down. Resolves paths relative to current directory, config directory, or by fuzzy searching up to two levels in either direction.
+
+#### `src/behavior_pipeline/pipeline/orchestrator.py`
+- **Smart Path Defaults**: Refactored `resolve_paths()` to use `robust_resolve()`. Auto-assigns `projects_root`, `calibration_root`, and `model_dir` based on the existence of conventional folders (e.g. `analysis_root/projects`).
+- **Decoupled Inference Models**: Introduced `model_dir` to specify the location of pre-trained models independently from the local projects root. `predict` and `eks` use this path to locate models.
+- **Synced Training Output**: `train` step now saves models directly to `model_dir` (which defaults to `projects_root.parent / "outputs"`).
+
+#### `src/behavior_pipeline/cli.py`
+- **CLI Flags for Model Paths**: Added `--model-dir` to `phase`, `step`, `render`, `evaluate`, and `visualize-3d` parsers.
+- **Config Auto-Saving**: Automatically saves `--model-dir` and `--calibration-dir` to the `config.yml` if passed in by the user so the settings persist across subsequent runs.
+
+#### `tests/test_robustness_fixes.py`
+- Added comprehensive unit tests for `robust_resolve()`.

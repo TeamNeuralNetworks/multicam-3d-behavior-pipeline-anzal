@@ -83,3 +83,5 @@ If you need to inspect legacy code, you can find it under:
 19. **Pristine Inference Checkpoints**: `predict` uses Hydra overrides to pass dummy datasets on new machines instead of permanently mutating the model's `config.yaml` on disk.
 20. **Race Condition Safety in Predict**: Recursively deletes any existing `video_preds` folder before invoking LitPose prediction, guaranteeing no old predictions get mistakenly ingested.
 21. **Safe 3D Triangulation Sync**: `triangulate` correctly parses TOML files for syntax errors before launching Anipose and safely copies without overwriting manual user edits to `calibration.toml` or `config.toml`.
+22. **Fuzzy Path Resolution**: Implemented `robust_resolve()` which handles CD human-errors by searching up/down folder hierarchies to intelligently find config paths without rigid absolute links.
+23. **Decoupled Inference Models**: Separated local project dependencies from final predictions. Inference models can now be stored in centralized hubs and referenced dynamically via `--model-dir` which persistently auto-saves into the project config.

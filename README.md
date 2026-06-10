@@ -196,7 +196,7 @@ If you already have a trained model and simply want to run a new batch of videos
 
 > **Model Selection & Fallbacks**: If your models were trained on a different video set, you can force the pipeline to use them by passing the `--model-tag` flag (e.g. `--model-tag v2_model`). To use a generic master model (e.g. `LP_SideCam`), use `--model-tag ""` to strip all suffixes. See [Predicting on Novel Runs](docs/04_active_learning_and_training.md#smart-tagging-with---model-tag) for exact folder naming and selection instructions.
 >
-> **Inference-Only Auto-CD**: You do not need to pass rigorous `--analysis-root` paths! Simply `cd` into your trial folder (e.g. `run_20260609`) or your master `Exp1/` folder. The pipeline will intelligently Auto-Discover your `.mp4` videos and `config.yml`. Furthermore, for pure inference machines, you only need to copy the `outputs/` folder (the `projects` folder is no longer required for inference)!
+> **Inference-Only Auto-CD**: You do not need to pass rigorous `--analysis-root` paths! Simply `cd` into your trial folder (e.g. `run_20260609`) or your master `Exp1/` folder. The pipeline will intelligently Auto-Discover your `.mp4` videos and `config.yml`. Furthermore, for pure inference machines, you only need to copy your models! You can point the pipeline to them using the `--model-dir` flag (e.g. `--model-dir /path/to/my_inference_models`). The pipeline will automatically save this path in your `config.yml` so you don't need to specify it again!
 >
 > **Calibration Reuse**: You do not need to recalibrate! When triangulating, simply point the pipeline to your pre-existing calibration data using the `--calibration-dir` flag. The pipeline will auto-save this path to your config and use it seamlessly. (Note: for inference, this folder only needs to contain your final `calibration.toml`!).
 
@@ -209,10 +209,11 @@ cd <path/to/output> # (Auto-CD will detect your location from here!)
 behavior-pipeline step preflight
 
 # 2. Predict and smooth (skips training)
-behavior-pipeline step predict --model-tag <tag>
+# (Pass --model-dir to point to pre-trained models. Auto-saved for future steps!)
+behavior-pipeline step predict --model-tag <tag> --model-dir /path/to/inference/models
 
-# Smart Auto-Tagging: The pipeline dynamically saves your active model tag to config.yml! 
-# You DO NOT need to pass `--model-tag` again for any downstream analysis steps:
+# Smart Auto-Tagging: The pipeline dynamically saves your active model tag and model dir to config.yml! 
+# You DO NOT need to pass `--model-tag` or `--model-dir` again for any downstream analysis steps:
 behavior-pipeline step eks
 behavior-pipeline step label-videos  # Optional: generate diagnostic overlays
 

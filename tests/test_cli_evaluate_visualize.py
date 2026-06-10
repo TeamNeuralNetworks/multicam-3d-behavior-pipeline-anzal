@@ -80,7 +80,7 @@ class TestEvaluateCLI:
 
         with patch("behavior_pipeline.analytics.metrics.CompressionEvaluator") as MockEval:
             instance = MockEval.return_value
-            _handle_evaluate(args)
+            _handle_evaluate(args, cfg)
             instance.run.assert_called_once_with(
                 camera_comparison=False, model_comparison=False
             )
@@ -94,7 +94,7 @@ class TestEvaluateCLI:
         args.outdir = tmp_path / "out"
 
         with patch("behavior_pipeline.analytics.metrics.generate_static_gradient_plot") as mock_plot:
-            _handle_evaluate(args)
+            _handle_evaluate(args, {})
             mock_plot.assert_called_once_with(
                 input_csv=args.input_csv,
                 out_dir=args.outdir,
@@ -162,7 +162,7 @@ class TestVisualize3DCLI:
         args.n_workers = None
 
         with pytest.raises(SystemExit):
-            _handle_visualize_3d(args)
+            _handle_visualize_3d(args, {})
 
     def test_visualize_calls_plot_3d_trajectory(self, tmp_path):
         from behavior_pipeline.cli import _handle_visualize_3d
@@ -180,7 +180,7 @@ class TestVisualize3DCLI:
         args.anipose_dir = None
 
         with patch("behavior_pipeline.analytics.kinematics.plot_3d_trajectory") as mock_plot:
-            _handle_visualize_3d(args)
+            _handle_visualize_3d(args, {})
             mock_plot.assert_called_once_with(
                 input_csv=csv,
                 out_dir=args.outdir,

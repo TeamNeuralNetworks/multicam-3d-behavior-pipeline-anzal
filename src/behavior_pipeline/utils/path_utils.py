@@ -72,3 +72,59 @@ def find_sync_file(trial_dir: Path, cam_name: str) -> Path:
     if not candidates:
         return None
     return candidates[0]
+import os
+from pathlib import Path
+
+def robust_resolve(path_str: str, config_dir: Path = None) -> Path:
+    """
+    Resolves a path robustly, tolerating if the user cd'd up or down.
+    
+    Order of operations:
+    1. Check absolute path or exact relative to cwd
+    2. Check relative to config_dir (if provided)
+    3. Fuzzy search: if path is a single folder name, check if cwd matches it
+    4. Fuzzy search: check if it exists in cwd.parent, cwd.parent.parent
+    5. Fallback to standard relative to cwd.
+    """
+    if not path_str or path_str == ".":
+        return config_dir.resolve() if config_dir else Path(".").resolve()
+        
+    p = Path(path_str)
+    if p.is_absolute():
+        return p.resolve()
+        
+    cwd = Path.cwd()
+    
+    # 1. Check relative to cwd
+    candidate_cwd = (cwd / p).resolve()
+    if candidate_cwd.exists():
+        return candidate_cwd
+        
+    # 2. Check relative to config_dir
+    if config_dir:
+        candidate_cfg = (config_dir / p).resolve()
+        if candidate_cfg.exists():
+            return candidate_cfg
+            
+    # 3. Fuzzy search: is cwd already inside the target directory?
+    # e.g., config says "analysis_root", we are in "analysis_root/trial_1"
+    target_name = p.name
+    current = cwd
+    for _ in range(3): # Check up to 2 levels up
+        if current.name == target_name:
+            return current
+        current = current.parent
+        
+    # 4. Fuzzy search: is the target in a parent directory?
+    # e.g., config says "models", we are in "analysis_root/trial_1", maybe "models" is at repo root
+    current = cwd
+    for _ in range(3):
+        candidate = (current / p).resolve()
+        if candidate.exists():
+            return candidate
+        current = current.parent
+        
+    # Fallback to standard config_dir relative or cwd relative
+    if config_dir:
+        return (config_dir / p).resolve()
+    return candidate_cwd

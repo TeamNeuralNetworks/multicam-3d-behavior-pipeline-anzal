@@ -275,6 +275,10 @@ def main():
         help="Override projects root directory (default: read from config or ./projects).",
     )
     render_p.add_argument(
+        "--model-dir", type=str, default=None,
+        help="Override and auto-save model_dir (for pre-trained inference models) in config.yml.",
+    )
+    render_p.add_argument(
         "--model-tag", type=str, default=None,
         help="Override model suffix (e.g., 'default', or '' for generic)",
     )
@@ -320,6 +324,10 @@ def main():
     evaluate_p.add_argument(
         "--config", type=Path, default=Path("config.yml"),
         help="Path to project config.yml. Default: config.yml",
+    )
+    evaluate_p.add_argument(
+        "--model-dir", type=str, default=None,
+        help="Override and auto-save model_dir (for pre-trained inference models) in config.yml.",
     )
     evaluate_p.add_argument(
         "--model-tag", type=str, default=None,
@@ -371,6 +379,10 @@ def main():
         help="Output directory. Default: outputs/3d_triangulation.",
     )
     viz3d_p.add_argument(
+        "--model-dir", type=str, default=None,
+        help="Override and auto-save model_dir (for pre-trained inference models) in config.yml.",
+    )
+    viz3d_p.add_argument(
         "--model-tag", type=str, default=None,
         help="Override model suffix (e.g., 'default', or '' for generic)",
     )
@@ -415,6 +427,7 @@ def main():
     phase_p.add_argument("--projects-root", type=str, default=None, help="Override config.yml projects_root")
     phase_p.add_argument("--model-tag", type=str, default=None, help="Override model suffix (e.g., 'default', or '' for generic)")
     phase_p.add_argument("--model-ensemble-size", type=int, default=None, help="Override config.yml ensemble_size")
+    phase_p.add_argument("--model-dir", type=str, default=None, help="Override and auto-save model_dir (for pre-trained inference models) in config.yml")
     phase_p.add_argument("--calibration-dir", type=str, default=None, help="Override and auto-save calibration_root in config.yml")
 
     step_p = subparsers.add_parser("step", help="Run a single orchestrator step.")
@@ -430,6 +443,7 @@ def main():
     step_p.add_argument("--projects-root", type=str, default=None, help="Override config.yml projects_root")
     step_p.add_argument("--model-tag", type=str, default=None, help="Override model suffix (e.g., 'default', or '' for generic)")
     step_p.add_argument("--model-ensemble-size", type=int, default=None, help="Override config.yml ensemble_size")
+    step_p.add_argument("--model-dir", type=str, default=None, help="Override and auto-save model_dir (for pre-trained inference models) in config.yml")
     step_p.add_argument("--calibration-dir", type=str, default=None, help="Override and auto-save calibration_root in config.yml")
     step_p.add_argument("--n", type=int, default=None, help="For 'step train': train until this many model slots exist, up to 5.")
     step_p.add_argument("--threshold", type=float, default=0.6, help="Confidence threshold for outlier extraction (default 0.6)")
@@ -557,6 +571,19 @@ def main():
             cfg["paths"]["model_tag"] = saved_tag
             logger.info("[Auto-Tag] Using active_model_tag: %s", saved_tag)
             
+        provided_model = getattr(args, "model_dir", None)
+        if provided_model is not None:
+            cfg["paths"]["model_dir"] = provided_model
+            if hasattr(args, "config") and Path(args.config).exists():
+                import yaml
+                with open(args.config, "r") as f:
+                    raw_cfg = yaml.safe_load(f) or {}
+                if "paths" not in raw_cfg: raw_cfg["paths"] = {}
+                raw_cfg["paths"]["model_dir"] = provided_model
+                with open(args.config, "w") as f:
+                    yaml.dump(raw_cfg, f, default_flow_style=False, sort_keys=False)
+                logger.info("Automatically updated config.yml model_dir to -> %s", provided_model)
+                
         provided_calib = getattr(args, "calibration_dir", None)
         if provided_calib is not None:
             cfg["paths"]["calibration_root"] = provided_calib

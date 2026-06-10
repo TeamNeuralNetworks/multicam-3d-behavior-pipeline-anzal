@@ -141,10 +141,10 @@ behavior-pipeline step train --model-tag ""
 ```
 *(Passing an empty string ensures the folders are created purely as `LP_FaceCam` with no run suffixes).*
 
-**To predict using a specific historical model:**
-If you already have a model named `LP_FaceCam_v2_model`, you can force the prediction step to find and use it natively:
+**To predict using a specific historical model or decoupled model folder:**
+If you already have a model named `LP_FaceCam_v2_model`, you can force the prediction step to find and use it natively. Furthermore, if you want to pull models from a completely different directory (e.g. a centralized model server or separate outputs drive), you can use the `--model-dir` flag:
 ```bash
-behavior-pipeline step predict --model-tag v2_model
+behavior-pipeline step predict --model-tag v2_model --model-dir /path/to/my/models
 ```
 
 ---

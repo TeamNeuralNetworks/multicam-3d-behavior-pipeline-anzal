@@ -214,3 +214,45 @@ def test_triangulate_validates_toml_syntax(monkeypatch, tmp_path, caplog):
     # dispatch should fail with a ValueError due to TOML syntax error
     with pytest.raises(ValueError, match="Syntax error in TOML"):
         orchestrator._dispatch("triangulate", cfg, paths, tmp_path)
+import pytest
+from pathlib import Path
+from behavior_pipeline.utils.path_utils import robust_resolve
+
+def test_robust_resolve_absolute(tmp_path):
+    abs_path = tmp_path / "foo"
+    assert robust_resolve(str(abs_path)) == abs_path
+
+def test_robust_resolve_cwd_relative(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "bar").mkdir()
+    assert robust_resolve("bar") == tmp_path / "bar"
+
+def test_robust_resolve_config_relative(tmp_path):
+    config_dir = tmp_path / "cfg"
+    config_dir.mkdir()
+    (config_dir / "models").mkdir()
+    # It should prioritize config_dir
+    assert robust_resolve("models", config_dir) == config_dir / "models"
+
+def test_robust_resolve_fuzzy_already_inside(tmp_path, monkeypatch):
+    target = tmp_path / "analysis"
+    target.mkdir()
+    trial = target / "trial_01"
+    trial.mkdir()
+    monkeypatch.chdir(trial)
+    
+    # User asks for "analysis", but they are currently inside it!
+    assert robust_resolve("analysis") == target
+
+def test_robust_resolve_fuzzy_parent(tmp_path, monkeypatch):
+    target = tmp_path / "models"
+    target.mkdir()
+    analysis = tmp_path / "analysis"
+    analysis.mkdir()
+    trial = analysis / "trial_01"
+    trial.mkdir()
+    monkeypatch.chdir(trial)
+    
+    # User asks for "models", which is in tmp_path (2 levels up)
+    assert robust_resolve("models") == target
+
