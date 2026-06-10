@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import os
 import logging
+import re
 import shutil
 import subprocess
 import sys
@@ -46,6 +47,7 @@ logger = logging.getLogger(__name__)
 
 STATE_FILENAME = "pipeline_state.json"
 STATE_VERSION  = 1
+MAX_MODEL_SLOTS = 5
 
 # Ordered step names in each phase.
 PHASE_STEPS: Dict[str, List[str]] = {
@@ -81,6 +83,7 @@ PHASE_STEPS: Dict[str, List[str]] = {
 INTERACTIVE_STEPS = {"dlc-label", "label-face", "label-front", "label-mirrorside", "extract-outliers"}
 
 ALL_STEPS: List[str] = [s for steps in PHASE_STEPS.values() for s in steps]
+REPEATABLE_STEPS = {"train", "predict", "eks"}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -139,7 +142,14 @@ def resolve_paths(cfg: dict) -> dict:
     exp      = ann.get("labeling_experiment",  "")
     trial    = ann.get("labeling_trial",       "")
 
-    labeling_trial_dir = analysis_root / date / exp / trial if all([date, exp, trial]) else None
+    if all([date, exp, trial]):
+        labeling_trial_dir = analysis_root / date / exp / trial
+    elif analysis_root.is_dir() and any(analysis_root.glob("*.mp4")):
+        labeling_trial_dir = analysis_root
+    elif analysis_root.is_dir() and any(analysis_root.glob("*.avi")):
+        labeling_trial_dir = analysis_root
+    else:
+        labeling_trial_dir = None
 
     dlc_projects_root = Path(p.get("dlc_projects_root", projects_root)).resolve()
 
@@ -151,6 +161,43 @@ def resolve_paths(cfg: dict) -> dict:
         "calibration_root":  calibration_root,
         "labeling_trial_dir": labeling_trial_dir,
     }
+
+
+def _configured_bodyparts(cfg: dict) -> list:
+    """Return canonical bodyparts from config, with legacy annotation fallback."""
+    bodyparts = cfg.get("bodyparts")
+    if bodyparts is None:
+        bodyparts = cfg.get("annotation", {}).get("bodyparts", [])
+    return list(bodyparts or [])
+
+
+def _require_configured_bodyparts(cfg: dict) -> list:
+    bodyparts = _configured_bodyparts(cfg)
+    if not bodyparts:
+        raise ValueError(
+            "No bodyparts configured. Add the canonical top-level 'bodyparts' "
+            "list to config.yml before running dlc-setup."
+        )
+    return bodyparts
+
+
+def _validate_dlc_bodyparts(dlc_cfg: dict, expected: list, config_path: Path) -> None:
+    actual = list(dlc_cfg.get("bodyparts") or [])
+    if not actual:
+        raise ValueError(
+            f"DLC project has no bodyparts: {config_path}. "
+            "Delete/recreate this DLC project by rerunning dlc-setup after "
+            "fixing config.yml bodyparts."
+        )
+    if actual != expected:
+        missing = [bp for bp in expected if bp not in actual]
+        extra = [bp for bp in actual if bp not in expected]
+        raise ValueError(
+            f"DLC project bodyparts do not match config.yml for {config_path}. "
+            f"Expected {expected}; found {actual}. "
+            f"Missing: {missing or 'none'}; extra: {extra or 'none'}. "
+            "Delete/recreate the DLC project by rerunning dlc-setup."
+        )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -314,6 +361,102 @@ def _is_training_complete(output_dir: Path) -> bool:
         return False
 
 
+def _parse_model_slots(force: object) -> Optional[List[int]]:
+    """
+    Parse optional model slot selection from --force.
+
+    Returns None when no slot selection was provided. A bare --force maps to
+    slot 0 for train/predict/eks backward compatibility.
+    """
+    if force is False or force is None:
+        return None
+    if force is True:
+        return [0]
+
+    if isinstance(force, (list, tuple)):
+        if not force:
+            return [0]
+        text = " ".join(str(item) for item in force).strip()
+    else:
+        text = str(force).strip()
+    if not text:
+        return [0]
+    text = text.strip("[](){}")
+    if not text:
+        return [0]
+
+    slots: List[int] = []
+    for part in re.split(r"[\s,]+", text):
+        item = part.strip()
+        if not item:
+            continue
+        try:
+            slot = int(item)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid model slot selection '{force}'. Use --force 0 or --force 0,2."
+            ) from exc
+        if slot < 0 or slot >= MAX_MODEL_SLOTS:
+            raise ValueError(
+                f"Model slot {slot} is outside the allowed range 0-{MAX_MODEL_SLOTS - 1}."
+            )
+        if slot not in slots:
+            slots.append(slot)
+    return slots or [0]
+
+
+def _model_slot_dir(base_model_dir: Path, slot: int) -> Path:
+    return base_model_dir / f"model_{slot}"
+
+
+def _available_model_slots(base_model_dir: Path) -> List[int]:
+    slots: List[int] = []
+    for slot in range(MAX_MODEL_SLOTS):
+        if _is_training_complete(_model_slot_dir(base_model_dir, slot)):
+            slots.append(slot)
+    return slots
+
+
+def _select_next_training_slot(base_model_dirs: List[Path]) -> Optional[int]:
+    for slot in range(MAX_MODEL_SLOTS):
+        if any(not _is_training_complete(_model_slot_dir(base, slot)) for base in base_model_dirs):
+            return slot
+    return None
+
+
+def _complete_training_slots(base_model_dirs: List[Path]) -> List[int]:
+    """Return slots that are complete for every camera/model directory."""
+    slots: List[int] = []
+    for slot in range(MAX_MODEL_SLOTS):
+        if all(_is_training_complete(_model_slot_dir(base, slot)) for base in base_model_dirs):
+            slots.append(slot)
+    return slots
+
+
+def _select_training_slots_for_count(base_model_dirs: List[Path], target_count: int) -> List[int]:
+    """Select incomplete slots needed to reach ``target_count`` complete models."""
+    if target_count < 1 or target_count > MAX_MODEL_SLOTS:
+        raise ValueError(f"--n must be between 1 and {MAX_MODEL_SLOTS}.")
+
+    complete_slots = _complete_training_slots(base_model_dirs)
+    remaining = target_count - len(complete_slots)
+    if remaining <= 0:
+        return []
+
+    selected: List[int] = []
+    for slot in range(MAX_MODEL_SLOTS):
+        if slot in complete_slots:
+            continue
+        selected.append(slot)
+        if len(selected) >= remaining:
+            break
+    return selected
+
+
+def _model_slot_label(slot: int) -> str:
+    return f"model_{slot}"
+
+
 def run_step(
     step: str,
     cfg: dict,
@@ -321,6 +464,7 @@ def run_step(
     state: dict,
     repo_root: Path,
     force: bool = False,
+    train_n: Optional[int] = None,
 ) -> bool:
     """
     Execute a single pipeline step.  Returns True on success.
@@ -332,7 +476,7 @@ def run_step(
     Non-interactive steps import the relevant pipeline module directly and
     call its public API.
     """
-    if not force and step_done(state, step):
+    if step not in REPEATABLE_STEPS and not force and step_done(state, step):
         logger.info("[SKIP] %s — already done (use --force to re-run)", step)
         return True
 
@@ -348,7 +492,7 @@ def run_step(
     target_root = paths.get("analysis_root", repo_root)
 
     try:
-        success = _dispatch(step, cfg, paths, repo_root)
+        success = _dispatch(step, cfg, paths, repo_root, force=force, train_n=train_n)
     except SystemExit as se:
         # Interactive steps call sys.exit(0) after the GUI closes cleanly.
         # Catch it here so we can mark the step done before the process exits.
@@ -373,7 +517,14 @@ def run_step(
     return success
 
 
-def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
+def _dispatch(
+    step: str,
+    cfg: dict,
+    paths: dict,
+    repo_root: Path,
+    force: bool = False,
+    train_n: Optional[int] = None,
+) -> bool:
     """Call the correct pipeline function for *step*."""
     cameras       = cfg.get("cameras", [])
     ref_cam       = cfg.get("reference_camera", "SideCam")
@@ -433,8 +584,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             raise FileNotFoundError(
                 "labeling_trial_dir not found. Check annotation.labeling_* in config.yml."
             )
-        _require_env("deeplabcut", "dlc-setup", "DEEPLABCUT")
-        import deeplabcut, yaml as _yaml  # noqa: E401
+        bodyparts = _require_configured_bodyparts(cfg)
 
         video_path = trial_dir / f"{ref_cam}.mp4"
         if not video_path.exists():
@@ -446,8 +596,14 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
 
         existing = next(projects_root.glob(f"{ref_cam}*/config.yaml"), None)
         if existing:
+            with open(existing, "r", encoding="utf-8") as fh:
+                existing_cfg = yaml.safe_load(fh) or {}
+            _validate_dlc_bodyparts(existing_cfg, bodyparts, existing)
             logger.info("DLC project already exists: %s", existing)
             return True
+
+        _require_env("deeplabcut", "dlc-setup", "DEEPLABCUT")
+        import deeplabcut  # noqa: E401
 
         scorer = ann_cfg.get("scorer", "scorer")
         config_path = deeplabcut.create_new_project(
@@ -457,7 +613,6 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             working_directory=str(projects_root),
             copy_videos=False,
         )
-        bodyparts  = ann_cfg.get("bodyparts", [])
         num_frames = ann_cfg.get("num_frames", 250)   # blueprint: 250 frames
         if num_frames < 200:
             logger.warning(
@@ -468,7 +623,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
                 num_frames,
             )
         with open(config_path, "r", encoding="utf-8") as fh:
-            dlc_cfg = _yaml.safe_load(fh)
+            dlc_cfg = yaml.safe_load(fh) or {}
         dlc_cfg.update({
             "bodyparts":      bodyparts,
             "skeleton":       [[bodyparts[0], bodyparts[1]]] if len(bodyparts) >= 2 else [],
@@ -477,7 +632,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             "Task":           f"{ref_cam}_DLC",
         })
         with open(config_path, "w", encoding="utf-8") as fh:
-            _yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
+            yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
         deeplabcut.extract_frames(str(config_path), mode="automatic", algo="uniform", userfeedback=False)
         return True
 
@@ -490,9 +645,6 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             "label-mirrorside": "MirrorSideCam",
         }
         cam = cam_map[step]
-        _require_env("deeplabcut", step, "DEEPLABCUT")
-        import deeplabcut
-
         prefix = cam if step == "dlc-label" else cam
         dlc_cfg_path = next(projects_root.glob(f"{prefix}*/config.yaml"), None)
         if dlc_cfg_path is None:
@@ -500,7 +652,20 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
                 f"DLC project for {cam} not found under {projects_root}. "
                 "Run dlc-setup / build-secondary first."
             )
+        with open(dlc_cfg_path, "r", encoding="utf-8") as fh:
+            dlc_cfg = yaml.safe_load(fh) or {}
+        if not dlc_cfg.get("bodyparts"):
+            raise ValueError(
+                f"DLC project for {cam} has no bodyparts: {dlc_cfg_path}. "
+                "This project was likely created from an old config lookup. "
+                "Delete/recreate the DLC project by rerunning dlc-setup after "
+                "fixing config.yml bodyparts."
+            )
+        expected_bodyparts = _configured_bodyparts(cfg)
+        if expected_bodyparts:
+            _validate_dlc_bodyparts(dlc_cfg, expected_bodyparts, dlc_cfg_path)
         logger.info("Opening DLC labeling GUI for %s. Save and CLOSE when done.", cam)
+        _require_env("deeplabcut", step, "DEEPLABCUT")
         # DLC 3.x label_frames() → launch_napari(config_path) opens the config
         # which creates only the CollectedData Points layer.  Images are loaded
         # by separately opening the labeled-data sub-folder(s) — exactly what
@@ -517,6 +682,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
 
     # ── build secondary DLC projects ─────────────────────────────────────────
     if step == "build-secondary":
+        _require_env("deeplabcut", "build-secondary", "DEEPLABCUT")
         from behavior_pipeline.pipeline import dlc_builder as _dlc
         _dlc.auto_build_dlc(
             analysis_root = analysis_root,
@@ -576,64 +742,95 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             )
         # Resolve the litpose binary cross-platform (Windows .exe / Linux / macOS)
         litpose_bin = shutil.which("litpose") or shutil.which("litpose.exe") or "litpose"
-        
+
+        base_model_dirs = [
+            projects_root.parent / "outputs" / lp_cfg_path.parent.name
+            for lp_cfg_path in lp_projects
+        ]
+        selected_slots = _parse_model_slots(force)
+        explicit_slot_selection = selected_slots is not None
+        if selected_slots is None:
+            target_count = train_n if train_n is not None else 1
+            selected_slots = _select_training_slots_for_count(base_model_dirs, target_count)
+            if not selected_slots:
+                completed_count = len(_complete_training_slots(base_model_dirs))
+                if completed_count >= target_count:
+                    logger.info(
+                        "[SKIP] train — %d/%d requested model slot(s) are already complete.",
+                        completed_count,
+                        target_count,
+                    )
+                    return True
+                logger.info(
+                    "[SKIP] train — all %d model slots are complete. "
+                    "Use --force <slot-list> to retrain selected slots.",
+                    MAX_MODEL_SLOTS,
+                )
+                return True
+
         import time
         procs = []
-        for lp_cfg_path in lp_projects:
-            cam = lp_cfg_path.parent.name.replace("LP_", "").replace(f"_{active_root}", "")
-            
-            # Decoupled output directory (e.g. outputs/LP_SideCam instead of projects/LP_SideCam/outputs)
-            output_dir = projects_root.parent / "outputs" / lp_cfg_path.parent.name
-            output_dir.mkdir(parents=True, exist_ok=True)
+        for slot in selected_slots:
+            logger.info("Training model slot %s", _model_slot_label(slot))
+        for lp_cfg_path, base_model_dir in zip(lp_projects, base_model_dirs):
+            cam = lp_cfg_path.parent.name.replace("LP_", "").replace(f"_{root_to_use}", "")
+            for slot in selected_slots:
+                # Decoupled output directory with bounded repeat-training slots:
+                # outputs/LP_SideCam_default/model_0, ..., model_4
+                output_dir = _model_slot_dir(base_model_dir, slot)
+                output_dir.mkdir(parents=True, exist_ok=True)
 
-            # ── Skip cameras whose training already completed ──────────────────
-            # litpose writes outputs/train_status.json with {"status": "COMPLETED",
-            # "progress": {"completed": N, "total": N}} when training finishes.
-            # We read this to avoid retraining models that already ran to completion.
-            if not force and _is_training_complete(output_dir):
+                # ── Skip cameras whose selected slot already completed ────────
+                if not explicit_slot_selection and _is_training_complete(output_dir):
+                    logger.info(
+                        "[SKIP] train | camera: %s | %s already COMPLETED.",
+                        cam,
+                        _model_slot_label(slot),
+                    )
+                    continue
+
+                # Wait for available VRAM or launch if it's the only one (for small GPU compatibility)
+                while True:
+                    # Clean up finished processes
+                    procs = [(c, p, fh, out) for c, p, fh, out in procs if p.poll() is None]
+
+                    gpu_idx, free_vram = _select_free_gpu()
+
+                    # If no models are actively training, we MUST launch to avoid deadlock on small GPUs.
+                    # If there are active models, we ensure the best GPU has at least 8000 MiB free.
+                    if len(procs) == 0 or free_vram >= 8000:
+                        break
+
+                    logger.info("Waiting for VRAM. Active trainings: %d. Max free VRAM: %s MiB", len(procs), free_vram)
+                    time.sleep(15)
+
+                train_env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpu_idx}
+
+                logger.info("=" * 60)
                 logger.info(
-                    "[SKIP] train | camera: %s | train_status.json shows COMPLETED "
-                    "(all epochs done). Use --force to retrain.",
+                    "  Training LP  |  camera: %s  |  slot: %s  |  GPU: %s (Free VRAM: %s MiB)",
                     cam,
+                    _model_slot_label(slot),
+                    gpu_idx,
+                    free_vram,
                 )
-                continue
+                logger.info("  config : %s", lp_cfg_path)
+                logger.info("  output : %s", output_dir)
+                logger.info("  logs   : %s/train.log", output_dir)
+                logger.info("=" * 60)
 
-            # Wait for available VRAM or launch if it's the only one (for small GPU compatibility)
-            while True:
-                # Clean up finished processes
-                procs = [(c, p, fh, out) for c, p, fh, out in procs if p.poll() is None]
-                
-                gpu_idx, free_vram = _select_free_gpu()
-                
-                # If no models are actively training, we MUST launch to avoid deadlock on small GPUs.
-                # If there are active models, we ensure the best GPU has at least 8000 MiB free.
-                if len(procs) == 0 or free_vram >= 8000:
-                    break
-                    
-                logger.info("Waiting for VRAM. Active trainings: %d. Max free VRAM: %s MiB", len(procs), free_vram)
-                time.sleep(15)
+                # Redirect stdout/stderr so parallel logs don't scramble the console
+                log_fh = open(output_dir / "train.log", "w", encoding="utf-8")
+                p = subprocess.Popen(
+                    [litpose_bin, "train", str(lp_cfg_path), "--output_dir", str(output_dir)],
+                    env=train_env,
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT
+                )
+                procs.append((cam, p, log_fh, output_dir))
 
-            train_env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpu_idx}
-
-            logger.info("=" * 60)
-            logger.info("  Training LP  |  camera: %s  |  GPU: %s (Free VRAM: %s MiB)", cam, gpu_idx, free_vram)
-            logger.info("  config : %s", lp_cfg_path)
-            logger.info("  output : %s", output_dir)
-            logger.info("  logs   : %s/train.log", output_dir)
-            logger.info("=" * 60)
-            
-            # Redirect stdout/stderr so parallel logs don't scramble the console
-            log_fh = open(output_dir / "train.log", "w", encoding="utf-8")
-            p = subprocess.Popen(
-                [litpose_bin, "train", str(lp_cfg_path), "--output_dir", str(output_dir)],
-                env=train_env,
-                stdout=log_fh,
-                stderr=subprocess.STDOUT
-            )
-            procs.append((cam, p, log_fh, output_dir))
-            
-            # Sleep 10s so nvidia-smi has time to register the newly allocated VRAM
-            time.sleep(10)
+                # Sleep 10s so nvidia-smi has time to register the newly allocated VRAM
+                time.sleep(10)
 
         # Wait for all remaining processes to finish before returning
         for cam, p, log_fh, output_dir in procs:
@@ -655,102 +852,126 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
 
         lp_pattern  = f"LP_*_{root_to_use}" if root_to_use else "LP_*"
         litpose_bin = shutil.which("litpose") or shutil.which("litpose.exe") or "litpose"
-        
+
         from behavior_pipeline.utils.path_utils import get_trial_dirs
         trial_dirs = get_trial_dirs(analysis_root)
         outputs_base = projects_root.parent / "outputs"
-        model_dirs = sorted(outputs_base.glob(f"{lp_pattern}/"))
-        if not model_dirs and root_to_use:
+        base_model_dirs = sorted(outputs_base.glob(f"{lp_pattern}/"))
+        if not base_model_dirs and root_to_use:
             logger.info("No specific models found for '%s'. Falling back to generic base models.", root_to_use)
-            model_dirs = [p for p in outputs_base.glob("LP_*/") if not str(p.name).endswith(f"_{root_to_use}") and len(p.name.split("_")) == 2]
+            base_model_dirs = [p for p in outputs_base.glob("LP_*/") if not str(p.name).endswith(f"_{root_to_use}") and len(p.name.split("_")) == 2]
+
+        selected_slots = _parse_model_slots(force)
 
         cameras_list = cfg.get("cameras", [])
-        for outputs_root in model_dirs:
+        for base_model_dir in base_model_dirs:
             cam = None
             for c in cameras_list:
-                if outputs_root.name.startswith(f"LP_{c}"):
+                if base_model_dir.name.startswith(f"LP_{c}"):
                     cam = c
                     break
             if not cam:
-                logger.warning("Could not extract camera name from %s – skipping.", outputs_root.name)
-                continue
-            
-            ckpt_files = sorted(outputs_root.rglob("*.ckpt"))
-            if not ckpt_files:
-                logger.warning("No trained checkpoint for %s – skipping.", cam)
-                continue
-            if not (outputs_root / "config.yaml").exists():
-                logger.warning("No config.yaml in outputs/ for %s – skipping.", cam)
+                logger.warning("Could not extract camera name from %s – skipping.", base_model_dir.name)
                 continue
 
-            total_trials = len(trial_dirs)
-            for i, trial_dir in enumerate(sorted(trial_dirs), 1):
-                cam_vid = trial_dir / f"{cam}.mp4"
-                if not cam_vid.exists():
-                    if cam == "MirrorSideCam" and (trial_dir / "SideCam.mp4").exists():
-                        logger.info("MirrorSideCam.mp4 not found for prediction. Falling back to SideCam.mp4")
-                        cam_vid = trial_dir / "SideCam.mp4"
-                    else:
-                        continue
-                    
-                logger.info("Predicting %s on trial %d/%d: %s", cam, i, total_trials, trial_dir.name)
-                
-                # --- AUTO-PATCH LP CONFIG FOR INFERENCE-ONLY MACHINES ---
-                # LP hardcodes absolute paths to the training machine's CSV file.
-                # If we are on a new machine, we must dynamically generate a dummy CSV
-                # or point to the local projects_root to prevent Dataset initialization crashes.
-                cfg_yaml_path = outputs_root / "config.yaml"
-                if cfg_yaml_path.exists():
-                    import yaml
-                    with open(cfg_yaml_path, "r") as f:
-                        lp_c = yaml.safe_load(f)
-                    
-                    csv_path_str = lp_c.get("data", {}).get("csv_file", "")
-                    
-                    # Always override the training CSV with a perfectly formatted dummy CSV for inference.
-                    # This guarantees we never crash on empty/malformed CollectedData files (numpy.object_ errors).
-                    keypoints = lp_c.get("data", {}).get("keypoint_names", [])
-                    dummy_csv = outputs_root / f"dummy_{cam}.csv"
-                    header = "scorer," + ",".join([f"inference"]*len(keypoints)*2) + "\n"
-                    header += "bodyparts," + ",".join([kp for kp in keypoints for _ in range(2)]) + "\n"
-                    header += "coords," + ",".join(["x", "y"] * len(keypoints)) + "\n"
-                    # Must contain at least TWO rows of numerical data so lightning-pose's internal
-                    # dataset train/val splitter doesn't crash with ValueError.
-                    header += "dummy_img1.png," + ",".join(["0.0"] * len(keypoints) * 2) + "\n"
-                    header += "dummy_img2.png," + ",".join(["0.0"] * len(keypoints) * 2) + "\n"
-                    dummy_csv.write_text(header)
-                    lp_c["data"]["csv_file"] = str(dummy_csv.resolve())
-                    # Save the patched config back
-                    with open(cfg_yaml_path, "w") as f:
-                        yaml.safe_dump(lp_c, f)
-                # --------------------------------------------------------
+            available_slots = _available_model_slots(base_model_dir)
+            slots_to_predict = selected_slots if selected_slots is not None else available_slots
+            if not slots_to_predict:
+                logger.warning("No completed model slots for %s – skipping.", cam)
+                continue
 
-                try:
-                    subprocess.run(
-                        [litpose_bin, "predict", str(outputs_root), str(cam_vid)],
-                        check=True,
-                    )
-                except subprocess.CalledProcessError as e:
-                    logger.error("[FAIL] predict for %s in %s: exit %s", cam, trial_dir.name, e.returncode)
+            for slot in slots_to_predict:
+                outputs_root = _model_slot_dir(base_model_dir, slot)
+                if not _is_training_complete(outputs_root):
+                    logger.warning("Model slot %s for %s is not complete – skipping.", _model_slot_label(slot), cam)
                     continue
-                    
-                # Move CSV securely into trial directory
-                raw_csv = None
-                for candidate in sorted(outputs_root.rglob(f"video_preds/{cam_vid.stem}.csv")):
-                    if raw_csv is None or candidate.stat().st_mtime > raw_csv.stat().st_mtime:
-                        raw_csv = candidate
-                if raw_csv is not None:
-                    pred_dir = trial_dir / "predictions" / pred_dir_name
-                    pred_dir.mkdir(parents=True, exist_ok=True)
-                    dest_csv = pred_dir / f"{cam}.csv"
-                    shutil.move(str(raw_csv), str(dest_csv))
-                    logger.info("  -> Secured CSV into %s", dest_csv)
-                    
-                    # Save provenance for scientific reproducibility
-                    provenance_file = pred_dir / f"{cam}_model_provenance.txt"
-                    provenance_file.write_text(f"Model Directory: {outputs_root.name}\nAbsolute Path: {outputs_root.resolve()}\n")
-                else:
-                    logger.error("  -> Could not find generated CSV for %s in outputs", cam)
+
+                ckpt_files = sorted(outputs_root.rglob("*.ckpt"))
+                if not ckpt_files:
+                    logger.warning("No trained checkpoint for %s %s – skipping.", cam, _model_slot_label(slot))
+                    continue
+                if not (outputs_root / "config.yaml").exists():
+                    logger.warning("No config.yaml in outputs/ for %s %s – skipping.", cam, _model_slot_label(slot))
+                    continue
+
+                total_trials = len(trial_dirs)
+                for i, trial_dir in enumerate(sorted(trial_dirs), 1):
+                    cam_vid = trial_dir / f"{cam}.mp4"
+                    if not cam_vid.exists():
+                        if cam == "MirrorSideCam" and (trial_dir / "SideCam.mp4").exists():
+                            logger.info("MirrorSideCam.mp4 not found for prediction. Falling back to SideCam.mp4")
+                            cam_vid = trial_dir / "SideCam.mp4"
+                        else:
+                            continue
+
+                    logger.info(
+                        "Predicting %s %s on trial %d/%d: %s",
+                        cam,
+                        _model_slot_label(slot),
+                        i,
+                        total_trials,
+                        trial_dir.name,
+                    )
+
+                    # --- AUTO-PATCH LP CONFIG FOR INFERENCE-ONLY MACHINES ---
+                    # LP hardcodes absolute paths to the training machine's CSV file.
+                    # If we are on a new machine, we must dynamically generate a dummy CSV
+                    # or point to the local projects_root to prevent Dataset initialization crashes.
+                    cfg_yaml_path = outputs_root / "config.yaml"
+                    if cfg_yaml_path.exists():
+                        with open(cfg_yaml_path, "r") as f:
+                            lp_c = yaml.safe_load(f)
+
+                        csv_path_str = lp_c.get("data", {}).get("csv_file", "")
+
+                        # Always override the training CSV with a perfectly formatted dummy CSV for inference.
+                        # This guarantees we never crash on empty/malformed CollectedData files (numpy.object_ errors).
+                        keypoints = lp_c.get("data", {}).get("keypoint_names", [])
+                        dummy_csv = outputs_root / f"dummy_{cam}.csv"
+                        header = "scorer," + ",".join([f"inference"]*len(keypoints)*2) + "\n"
+                        header += "bodyparts," + ",".join([kp for kp in keypoints for _ in range(2)]) + "\n"
+                        header += "coords," + ",".join(["x", "y"] * len(keypoints)) + "\n"
+                        # Must contain at least TWO rows of numerical data so lightning-pose's internal
+                        # dataset train/val splitter doesn't crash with ValueError.
+                        header += "dummy_img1.png," + ",".join(["0.0"] * len(keypoints) * 2) + "\n"
+                        header += "dummy_img2.png," + ",".join(["0.0"] * len(keypoints) * 2) + "\n"
+                        dummy_csv.write_text(header)
+                        lp_c["data"]["csv_file"] = str(dummy_csv.resolve())
+                        # Save the patched config back
+                        with open(cfg_yaml_path, "w") as f:
+                            yaml.safe_dump(lp_c, f)
+                    # --------------------------------------------------------
+
+                    try:
+                        subprocess.run(
+                            [litpose_bin, "predict", str(outputs_root), str(cam_vid)],
+                            check=True,
+                        )
+                    except subprocess.CalledProcessError as e:
+                        logger.error("[FAIL] predict for %s in %s: exit %s", cam, trial_dir.name, e.returncode)
+                        continue
+
+                    # Move CSV securely into trial directory
+                    raw_csv = None
+                    for candidate in sorted(outputs_root.rglob(f"video_preds/{cam_vid.stem}.csv")):
+                        if raw_csv is None or candidate.stat().st_mtime > raw_csv.stat().st_mtime:
+                            raw_csv = candidate
+                    if raw_csv is not None:
+                        pred_dir = trial_dir / "predictions" / pred_dir_name / _model_slot_label(slot)
+                        pred_dir.mkdir(parents=True, exist_ok=True)
+                        dest_csv = pred_dir / f"{cam}.csv"
+                        shutil.move(str(raw_csv), str(dest_csv))
+                        logger.info("  -> Secured CSV into %s", dest_csv)
+
+                        # Save provenance for scientific reproducibility
+                        provenance_file = pred_dir / f"{cam}_model_provenance.txt"
+                        provenance_file.write_text(
+                            f"Model Directory: {base_model_dir.name}\n"
+                            f"Model Slot: {_model_slot_label(slot)}\n"
+                            f"Absolute Path: {outputs_root.resolve()}\n"
+                        )
+                    else:
+                        logger.error("  -> Could not find generated CSV for %s in outputs", cam)
         return True
 
     # ── Active Learning / Outlier Extraction ──────────────────────────────────
@@ -765,6 +986,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
         active_root = cfg.get("paths", {}).get("active_analysis_root", "")
         model_tag = cfg.get("paths", {}).get("model_tag", None)
         pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
+        selected_slots = _parse_model_slots(force)
 
         from behavior_pipeline.utils.path_utils import get_trial_dirs
         trial_dirs = sorted(get_trial_dirs(analysis_root))
@@ -773,16 +995,47 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
             logger.info("Smoothing trial %d/%d: %s", i, total_trials, trial_dir.name)
             pred_dir = trial_dir / "predictions" / pred_dir_name
             for cam in cameras:
-                raw_csv = pred_dir / f"{cam}.csv"
-                # Fallback to older pipeline runs that saved directly into the trial directory
-                if not raw_csv.exists() and (trial_dir / f"{cam}.csv").exists():
-                    raw_csv = trial_dir / f"{cam}.csv"
-                
-                if not raw_csv.exists():
+                slot_dirs = sorted(
+                    d for d in pred_dir.glob("model_*")
+                    if d.is_dir() and d.name.split("_")[-1].isdigit()
+                )
+                if selected_slots is not None:
+                    slot_dirs = [
+                        pred_dir / _model_slot_label(slot)
+                        for slot in selected_slots
+                    ]
+
+                raw_sources = [
+                    slot_dir / f"{cam}.csv"
+                    for slot_dir in slot_dirs
+                    if (slot_dir / f"{cam}.csv").exists()
+                ]
+
+                if not raw_sources:
+                    legacy_csv = pred_dir / f"{cam}.csv"
+                    if not legacy_csv.exists() and (trial_dir / f"{cam}.csv").exists():
+                        legacy_csv = trial_dir / f"{cam}.csv"
+                    if legacy_csv.exists():
+                        raw_sources = [legacy_csv]
+
+                if not raw_sources:
                     continue
+
+                raw_csv = pred_dir / f"{cam}.csv"
                 eks_csv = raw_csv.parent / f"{cam}_eks.csv"
-                _eks.smooth_pose_csv(input_csv=raw_csv, output_csv=eks_csv, smooth_param=smooth_param)
-                logger.info("EKS written: %s", eks_csv)
+                _eks.smooth_ensemble_pose_csvs(
+                    input_csvs=raw_sources,
+                    ensemble_raw_csv=raw_csv,
+                    output_csv=eks_csv,
+                    smooth_param=smooth_param,
+                )
+                provenance_file = raw_csv.parent / f"{cam}_eks_model_provenance.txt"
+                provenance_file.write_text(
+                    "EKS input model predictions:\n"
+                    + "\n".join(str(path.resolve()) for path in raw_sources)
+                    + "\n"
+                )
+                logger.info("EKS written: %s (%d model prediction(s))", eks_csv, len(raw_sources))
         return True
 
     # ── RAW → Anipose HDF5 ────────────────────────────────────────────────────

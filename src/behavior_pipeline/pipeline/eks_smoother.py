@@ -30,6 +30,11 @@ Public API
     Read a Lightning Pose / DLC-style MultiIndex prediction CSV, apply
     per-column RTS smoothing, and write the result to ``output_csv``.
 
+``smooth_ensemble_pose_csvs(input_csvs, output_csv, ensemble_raw_csv=None, smooth_param=1e-2)``
+    Read multiple same-schema prediction CSVs, use the ensemble mean as the
+    observation and model-to-model variance as measurement uncertainty, then
+    write an EKS-smoothed output.
+
 ``kalman_smooth_1d(measurements, likelihoods=None, smooth_param=1e-2)``
     Smooth a single 1-D array.  Exposed for testing / custom use.
 """
@@ -52,6 +57,7 @@ logger = logging.getLogger(__name__)
 def kalman_smooth_1d(
     measurements: np.ndarray,
     likelihoods: Optional[np.ndarray] = None,
+    measurement_variance: Optional[np.ndarray] = None,
     smooth_param: float = 1e-2,
 ) -> np.ndarray:
     """Apply a 1-D Rauch-Tung-Striebel Kalman smoother.
@@ -64,6 +70,9 @@ def kalman_smooth_1d(
         Confidence scores ``[0, 1]`` per frame, same shape as
         *measurements*.  High likelihood → low measurement noise →
         coordinate is trusted more.  If *None*, uniform noise is used.
+    measurement_variance:
+        Optional per-frame observation variance. When smoothing an ensemble of
+        model predictions, this is estimated from model-to-model disagreement.
     smooth_param:
         Process noise variance ``Q``.  Larger values allow faster state
         changes (less smoothing); smaller values produce smoother but
@@ -85,6 +94,9 @@ def kalman_smooth_1d(
         R = (1.0 / lk) ** 2          # variance proportional to 1/confidence²
     else:
         R = np.ones(T, dtype=float)
+    if measurement_variance is not None:
+        mv = np.nan_to_num(np.asarray(measurement_variance, dtype=float), nan=0.0, posinf=1e12)
+        R = R + np.clip(mv, 0.0, None)
 
     Q = float(smooth_param)           # process noise variance
 
@@ -218,4 +230,129 @@ def smooth_pose_csv(
 
     smoothed.to_csv(output_csv)
     logger.info("Smoothed CSV written: %s", output_csv)
+    return output_csv
+
+
+def _load_prediction_csv(input_csv: Path) -> tuple[pd.DataFrame, bool]:
+    """Load a prediction CSV and return ``(dataframe, is_multiindex)``."""
+    peek = pd.read_csv(input_csv, header=None, nrows=3, index_col=0)
+    coord_values = {"x", "y", "z", "likelihood", "error", "nll"}
+    row2_vals = {str(v).strip().lower() for v in peek.iloc[2].values}
+    is_multiindex = bool(row2_vals & coord_values) and len(row2_vals) <= len(coord_values) + 2
+    if is_multiindex:
+        return pd.read_csv(input_csv, header=[0, 1, 2], index_col=0), True
+    return pd.read_csv(input_csv, index_col=0), False
+
+
+def smooth_ensemble_pose_csvs(
+    input_csvs: List["str | Path"],
+    output_csv: "str | Path",
+    ensemble_raw_csv: Optional["str | Path"] = None,
+    smooth_param: float = 1e-2,
+    coord_suffixes: Optional[List[str]] = None,
+) -> Path:
+    """
+    Smooth an ensemble of same-schema prediction CSVs.
+
+    The model ensemble is kept intact until smoothing: the per-frame ensemble
+    mean is used as the observation and the model-to-model variance is added
+    to the Kalman measurement noise. This makes disagreement between models
+    reduce trust in the observation rather than being erased by pre-averaging.
+    """
+    if coord_suffixes is None:
+        coord_suffixes = ["x", "y"]
+    if not input_csvs:
+        raise FileNotFoundError("No prediction CSVs supplied for ensemble smoothing.")
+
+    csv_paths = [Path(path).resolve() for path in input_csvs]
+    for path in csv_paths:
+        if not path.exists():
+            raise FileNotFoundError(f"Input CSV not found: {path}")
+
+    loaded = [_load_prediction_csv(path) for path in csv_paths]
+    frames = [item[0] for item in loaded]
+    is_multiindex = loaded[0][1]
+    if any(item[1] != is_multiindex for item in loaded):
+        raise ValueError(f"Mixed prediction CSV header styles cannot be ensembled: {csv_paths}")
+
+    base = frames[0].copy()
+    for frame in frames[1:]:
+        if list(frame.columns) != list(base.columns):
+            raise ValueError(f"Prediction CSV schema mismatch while ensembling: {csv_paths}")
+        if list(frame.index) != list(base.index):
+            raise ValueError(f"Prediction CSV frame index mismatch while ensembling: {csv_paths}")
+
+    stack = np.stack([frame.astype(float).to_numpy() for frame in frames], axis=0)
+    mean_values = np.nanmean(stack, axis=0)
+    var_values = np.nanvar(stack, axis=0)
+
+    ensemble_mean = base.copy()
+    ensemble_mean.loc[:, :] = mean_values
+    smoothed = ensemble_mean.copy()
+
+    if is_multiindex:
+        body_parts = ensemble_mean.columns.get_level_values(1).unique().tolist()
+        scorers = ensemble_mean.columns.get_level_values(0).unique().tolist()
+        scorer = scorers[0] if scorers else "scorer"
+
+        for bp in body_parts:
+            lk_col = (scorer, bp, "likelihood")
+            lk = ensemble_mean[lk_col].values if lk_col in ensemble_mean.columns else None
+
+            for coord in coord_suffixes:
+                col = (scorer, bp, coord)
+                if col not in ensemble_mean.columns:
+                    continue
+                col_idx = ensemble_mean.columns.get_loc(col)
+                raw = ensemble_mean[col].values.astype(float)
+                measurement_var = var_values[:, col_idx]
+                smoothed[col] = kalman_smooth_1d(
+                    raw,
+                    likelihoods=lk,
+                    measurement_variance=measurement_var,
+                    smooth_param=smooth_param,
+                )
+                logger.debug(
+                    "  Ensemble-smoothed (%s, %s, %s) from %d model(s)",
+                    scorer,
+                    bp,
+                    coord,
+                    len(csv_paths),
+                )
+    else:
+        bp_names: List[str] = []
+        for col in ensemble_mean.columns:
+            for suf in coord_suffixes:
+                if col.endswith(f"_{suf}"):
+                    bp = col[: -(len(suf) + 1)]
+                    if bp not in bp_names:
+                        bp_names.append(bp)
+
+        for bp in bp_names:
+            lk_col = f"{bp}_likelihood"
+            lk = ensemble_mean[lk_col].values if lk_col in ensemble_mean.columns else None
+
+            for coord in coord_suffixes:
+                col = f"{bp}_{coord}"
+                if col not in ensemble_mean.columns:
+                    continue
+                col_idx = ensemble_mean.columns.get_loc(col)
+                raw = ensemble_mean[col].values.astype(float)
+                measurement_var = var_values[:, col_idx]
+                smoothed[col] = kalman_smooth_1d(
+                    raw,
+                    likelihoods=lk,
+                    measurement_variance=measurement_var,
+                    smooth_param=smooth_param,
+                )
+
+    output_csv = Path(output_csv).resolve()
+    output_csv.parent.mkdir(parents=True, exist_ok=True)
+    if ensemble_raw_csv is not None:
+        ensemble_raw_csv = Path(ensemble_raw_csv).resolve()
+        ensemble_raw_csv.parent.mkdir(parents=True, exist_ok=True)
+        ensemble_mean.to_csv(ensemble_raw_csv)
+        logger.info("Ensemble mean CSV written: %s", ensemble_raw_csv)
+    smoothed.to_csv(output_csv)
+    logger.info("Ensemble-smoothed CSV written: %s", output_csv)
     return output_csv

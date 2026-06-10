@@ -139,6 +139,25 @@ def _collect_mp4s_for_camera(analysis_root: Path, camera_name: str) -> List[Path
     return sorted(mp4s)
 
 
+def _resolve_secondary_video(trial_dir: Path, sec_camera: str) -> tuple[Optional[Path], bool]:
+    """
+    Return the video to use for a secondary camera.
+
+    MirrorSideCam can be labeled from the combined SideCam video when no
+    physically split MirrorSideCam.mp4 exists.
+    """
+    sec_video = trial_dir / f"{sec_camera}.mp4"
+    if sec_video.exists():
+        return sec_video, False
+
+    if sec_camera == "MirrorSideCam":
+        fallback = trial_dir / "SideCam.mp4"
+        if fallback.exists():
+            return fallback, True
+
+    return None, False
+
+
 def _collect_extracted_frame_dirs(
     analysis_root: Path,
     ref_camera: str,
@@ -339,14 +358,20 @@ def auto_build_dlc(
     for sec_cam in secondary_cameras:
         logger.info("\n  [BUILD-DLC] Processing secondary camera: %s", sec_cam)
 
-        # Find this camera's video in the SAME trial directory as the ref video
-        sec_video = trial_dir / f"{sec_cam}.mp4"
-        if not sec_video.exists():
+        # Find this camera's video in the SAME trial directory as the ref video.
+        # MirrorSideCam may share the combined SideCam sensor video.
+        sec_video, used_mirror_fallback = _resolve_secondary_video(trial_dir, sec_cam)
+        if sec_video is None:
             logger.warning(
                 "  Video not found for '%s' in trial dir %s — skipping.",
                 sec_cam, trial_dir,
             )
             continue
+        if used_mirror_fallback:
+            logger.info(
+                "  MirrorSideCam.mp4 not found. Falling back to combined "
+                "SideCam.mp4 for mirror labeling frames.",
+            )
 
         logger.info("  Secondary video    : %s", sec_video)
 

@@ -1,6 +1,7 @@
 import pytest
 from pathlib import Path
 from behavior_pipeline.utils.path_utils import get_trial_dirs
+from behavior_pipeline.pipeline.orchestrator import resolve_paths
 
 def test_get_trial_dirs_filtering(tmp_path: Path):
     """
@@ -56,3 +57,26 @@ def test_get_trial_dirs_filtering(tmp_path: Path):
     assert "pose-2d" not in names
     assert "14-00-00" not in names
     assert "loose.mp4" not in names
+
+
+def test_resolve_paths_uses_flat_active_root_for_labeling(tmp_path: Path):
+    """
+    If active_analysis_root already points at a trial folder, dlc-setup should
+    use it directly even when legacy annotation.labeling_* fields are absent.
+    """
+    trial_dir = tmp_path / "run_20260610_133113"
+    trial_dir.mkdir()
+    (trial_dir / "SideCam.mp4").touch()
+
+    cfg = {
+        "paths": {
+            "analysis_roots": {"run_20260610_133113": str(trial_dir)},
+            "active_analysis_root": "run_20260610_133113",
+        },
+        "annotation": {"num_frames": 250, "scorer": "unknown_scorer"},
+    }
+
+    paths = resolve_paths(cfg)
+
+    assert paths["analysis_root"] == trial_dir.resolve()
+    assert paths["labeling_trial_dir"] == trial_dir.resolve()
