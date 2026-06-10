@@ -29,7 +29,7 @@ pip install -e .[dev]
 behavior-pipeline setup-envs   # maps conda envs for DLC / Lightning Pose / Anipose
 ```
 
-> `behavior-pipeline setup-envs` is interactive. It will ask you to confirm the names of your `deeplabcut`, `lp`, and `anipose` conda environments, and it will save the absolute python paths into `env_registry.json` so you never have to manually activate environments again.
+> `behavior-pipeline setup-envs` is interactive. It will ask you to confirm the names of your `deeplabcut`, `bp_lightning-pose-eks`, and `anipose` conda environments, and it will save the absolute python paths into `env_registry.json` so you never have to manually activate environments again.
 
 ### HPC Cluster *(Phase 3 — Training only)*
 Run this on your HPC **login node** (no GPU or display required for setup):
@@ -120,7 +120,7 @@ behavior-pipeline step train
 
 ### Step 2 · Run Inference & Smooth (EKS)
 
-**Under the Hood:** Executes a forward pass over the full `.mp4` recordings to produce raw 2D pixel coordinates, then applies an Extended Kalman Smoother (EKS) to remove physically impossible jumps.
+**Under the Hood:** Executes a forward pass over the full `.mp4` recordings to produce raw 2D pixel coordinates, then applies the official Paninski Lab Ensemble Kalman Smoother (EKS) to remove physically impossible jumps.
 *Data Provenance:* To allow you to compare multiple models, the prediction `.csv` and its `{cam}_model_provenance.txt` are securely namespaced into `your_trial_dir/predictions/<model_tag>/`.
 
 ```bash

@@ -81,7 +81,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(REPO_ROOT / "src"))
 
 # ---------------------------------------------------------------------------
 # Load constants from config.yml  (falls back to safe defaults)
@@ -286,7 +286,7 @@ def step_label_front() -> None:
 
 def step_build_lp() -> None:
     """Build LP projects from all labeled DLC projects. Any env with pyyaml."""
-    from pipeline import lp_builder as _lp
+    from behavior_pipeline.pipeline import lp_builder as _lp
     for cam in CAMERAS:
         dlc_cfg = _find_dlc_config(cam)
         if dlc_cfg is None:
@@ -370,7 +370,7 @@ def step_overlay() -> None:
 
     Run in the 'lp' environment (needs opencv-python).
     """
-    from pipeline import postprocess as _post
+    from behavior_pipeline.pipeline import postprocess as _post
 
     any_done = False
     for cam in CAMERAS:
@@ -423,7 +423,7 @@ def step_eks() -> None:
     Uses the built-in pipeline.eks_smoother module (pure NumPy).
     Run in the 'lp' environment -- no separate eks conda env needed.
     """
-    from pipeline import eks_smoother as _eks
+    from behavior_pipeline.pipeline import eks_smoother as _eks
 
     any_done = False
     for cam in CAMERAS:
@@ -469,7 +469,7 @@ def step_eks_overlay() -> None:
 
     Run in the 'lp' environment (needs opencv-python).
     """
-    from pipeline import postprocess as _post
+    from behavior_pipeline.pipeline import postprocess as _post
 
     any_done = False
     for cam in CAMERAS:
@@ -523,7 +523,7 @@ def step_eks_plot() -> None:
     Run in the 'lp' environment (needs matplotlib + pandas).
     Open the PNG files directly in VS Code to inspect tracking quality.
     """
-    from pipeline import postprocess as _post
+    from behavior_pipeline.pipeline import postprocess as _post
 
     any_done = False
     for cam in CAMERAS:
@@ -573,7 +573,7 @@ def step_eks2anipose() -> None:
 
     Can be run in any env that has pandas + tables (PyTables/h5py).
     """
-    from pipeline import format_utils as _fmt
+    from behavior_pipeline.pipeline import format_utils as _fmt
 
     any_done = False
     for cam in CAMERAS:

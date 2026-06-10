@@ -32,7 +32,7 @@ When prompted, simply type `n` and the script will automatically create the isol
 > | Canonical name | Actual name on hpc-glogin | Version |
 > |---|---|---|
 > | `dlc` | `DEEPLABCUT` | DLC 3.0.0rc13 |
-> | `lightning_pose_env` | `lp` | Lightning Pose 2.1.1 |
+> | `lightning_pose_env` | `bp_lightning-pose-eks` | Lightning Pose 2.1.1 + EKS |
 
 ---
 
@@ -51,44 +51,21 @@ generate the 3-header-row output CSVs stored in `03_DLC/`.
 
 ---
 
-### 2. `lp` — Lightning Pose
+### 2. `bp_lightning-pose-eks` — Lightning Pose + Ensemble Kalman Smoother
 
 ```bash
-conda create -n lp python=3.10 -y
-conda activate lp
-pip install lightning-pose
-# Or from source for the latest multicam support:
-#   git clone https://github.com/danbider/lightning-pose.git
-#   cd lightning-pose && pip install -e ".[extra]"
+conda create -n bp_lightning-pose-eks python=3.10 -y
+conda activate bp_lightning-pose-eks
+pip install lightning-pose ensemble-kalman-smoother
 # Verify:
-python -c "import lightning_pose; print(lightning_pose.__version__)"
+python -c "import lightning_pose, eks; print('LP and EKS OK')"
 ```
 
-**Used for:** training the pose estimation network with `litpose train`,
-and running inference to generate per-camera CSVs stored in `04_LightningPose/`.
+**Used for:** training the pose estimation network with `litpose train`, running inference to generate raw CSVs, and executing the official Paninski EKS single-camera smoother to produce temporally smoothed output CSVs.
 
 ---
 
-### 3. `eks` — Ensemble Kalman Smoother
-
-```bash
-conda create -n eks python=3.10 -y
-conda activate eks
-pip install ensemble-kalman-smoother
-# Or from the official multicam repo:
-#   git clone https://github.com/paninski-lab/eks.git
-#   cd eks && pip install -e .
-# Verify:
-python -c "import eks; print('EKS OK')"
-```
-
-**Used for:** running `multicam_example.py` (or equivalent EKS script) to
-fuse per-camera LP predictions into a temporally smoothed output CSV stored
-in `05_EKS/`.
-
----
-
-### 4. `anipose` — Anipose 3-D Triangulation
+### 3. `anipose` — Anipose 3-D Triangulation
 
 ```bash
 conda create -n anipose python=3.8 -y
@@ -110,10 +87,9 @@ stored in `06_Anipose/`.
 
 ```bash
 # Activate the environment you need:
-conda activate DEEPLABCUT       # for DLC work
-conda activate lp               # for LP training / inference
-conda activate eks              # for EKS smoothing
-conda activate anipose          # for 3-D triangulation
+conda activate DEEPLABCUT               # for DLC work
+conda activate bp_lightning-pose-eks    # for LP training / inference & EKS smoothing
+conda activate anipose                  # for 3-D triangulation
 
 # Return to base:
 conda deactivate

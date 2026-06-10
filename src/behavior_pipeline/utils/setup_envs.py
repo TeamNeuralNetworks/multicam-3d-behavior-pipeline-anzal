@@ -55,8 +55,8 @@ def create_new_env(package_name):
         pip_cmd = ["conda", "run", "-n", env_name, "pip", "install"]
         if package_name.lower() == "deeplabcut":
             pip_cmd.append("deeplabcut[gui]")
-        elif package_name.lower() == "lightning-pose":
-            pip_cmd.append("lightning-pose")
+        elif package_name.lower() == "lightning-pose-eks":
+            pip_cmd.extend(["lightning-pose", "ensemble-kalman-smoother"])
         elif package_name.lower() == "anipose":
             pip_cmd.extend(["anipose", "tables"])
             
@@ -86,10 +86,10 @@ def main():
         print("Warning: Conda could not be found or returned no environments.")
         sys.exit(1)
         
-    print("\nMapping isolated environments for DeepLabCut, Lightning Pose, and Anipose.")
+    print("\nMapping isolated environments for DeepLabCut, Lightning Pose + EKS, and Anipose.")
     
     dlc_env = prompt_for_env("DeepLabCut", envs)
-    lp_env = prompt_for_env("Lightning-Pose", envs)
+    lp_env = prompt_for_env("Lightning-Pose-EKS", envs)
     anipose_env = prompt_for_env("Anipose", envs)
     
     registry = {

@@ -759,6 +759,7 @@ def _dispatch(step: str, cfg: dict, paths: dict, repo_root: Path) -> bool:
 
     # ── EKS smoothing ─────────────────────────────────────────────────────────
     if step == "eks":
+        _require_env("lightning_pose", "eks", "lightning-pose")
         from behavior_pipeline.pipeline import eks_smoother as _eks
         smooth_param = lp_cfg.get("smooth_param", 1e-2)
         active_root = cfg.get("paths", {}).get("active_analysis_root", "")
