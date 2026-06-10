@@ -165,6 +165,7 @@ def _collect_extracted_frame_dirs(
 
 def auto_build_dlc(
     analysis_root: Path,
+    projects_root: Path,
     config_path: Path,
     ref_camera: str,
 ) -> None:
@@ -221,11 +222,13 @@ def auto_build_dlc(
         ) from exc
 
     analysis_root = Path(analysis_root).resolve()
+    projects_root = Path(projects_root).resolve()
     config_path   = Path(config_path).resolve()
 
     logger.info("=" * 72)
     logger.info("  DLC Auto-Builder")
     logger.info("  analysis_root : %s", analysis_root)
+    logger.info("  projects_root : %s", projects_root)
     logger.info("  config        : %s", config_path)
     logger.info("  ref_camera    : %s", ref_camera)
     logger.info("=" * 72)
@@ -243,11 +246,11 @@ def auto_build_dlc(
     logger.info("  Secondary cameras  : %s", secondary_cameras)
 
     # ── Find the existing ref-cam DLC project ─────────────────────────────────
-    ref_dlc_config = _find_ref_dlc_project(analysis_root, ref_camera)
+    ref_dlc_config = _find_ref_dlc_project(projects_root, ref_camera)
     if ref_dlc_config is None:
         raise FileNotFoundError(
             f"No DLC project config.yaml found for reference camera '{ref_camera}' "
-            f"under: {analysis_root}\n"
+            f"under: {projects_root}\n"
             "Extract frames for the reference camera first using DLC's GUI or "
             "deeplabcut.extract_frames()."
         )
@@ -330,6 +333,7 @@ def auto_build_dlc(
 
     # Working directory for new projects = same parent as the ref project
     working_dir = ref_project_dir.parent
+    working_dir = ref_dlc_config.parent.parent
 
     # ── Create DLC projects and extract synced frames per secondary camera ────
     for sec_cam in secondary_cameras:
