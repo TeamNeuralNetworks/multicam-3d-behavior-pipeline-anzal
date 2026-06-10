@@ -4,10 +4,6 @@ This repository provides the Behavior Pipeline Multicam: a comprehensive command
 
 > **Beginner Walkthrough:** The following sections provide a step-by-step execution guide. Each step includes a brief technical rationale explaining the underlying mechanics. For a deeper dive into the scientific methodology (such as Conda environment isolation or video compression analysis), refer to the detailed guides in the `docs/` folder linked in the Reference section.
 
-Execute the following sequence of `behavior-pipeline` commands to complete a full experimental analysis.
-
-For deep technical detail on the mechanics, hardware routing, and data formats, see the [`docs/`](docs/) folder.
-
 ---
 
 ## Installation
@@ -19,8 +15,12 @@ The pipeline relies heavily on the `ffmpeg` system binary for fast multi-threade
 sudo apt update && sudo apt install ffmpeg -y
 ```
 
-### Local Workstation *(Phases 1, 2, and 4)*
-Your local machine must have a display (required for GUI annotation). Run this once per machine:
+### Installation Configuration Options
+
+You can install the entire pipeline on a single local workstation (if it has a strong GPU), or split the installation between a Local Workstation (for GUI tasks) and an HPC Cluster (for heavy GPU training).
+
+#### Option A: Single Local Workstation *(All Phases)*
+If your local machine has a dedicated NVIDIA GPU and a display, you can run the entire pipeline from start to finish on it. Run this once:
 
 ```bash
 git clone <repository_url>
@@ -28,10 +28,15 @@ cd multicam_tracking
 pip install -e .[dev]
 behavior-pipeline setup-envs   # maps conda envs for DLC / Lightning Pose / Anipose
 ```
+> `behavior-pipeline setup-envs` is interactive. It will ask you to confirm the names of your `bp_deeplabcut`, `bp_lightning-pose-eks`, and `bp_anipose` conda environments, and it will save the absolute python paths into `env_registry.json` so you never have to manually activate environments again.
 
-> `behavior-pipeline setup-envs` is interactive. It will ask you to confirm the names of your `deeplabcut`, `bp_lightning-pose-eks`, and `anipose` conda environments, and it will save the absolute python paths into `env_registry.json` so you never have to manually activate environments again.
+#### Option B: Split Local / HPC Workflow
+If you don't have a strong local GPU, you can split the workflow across two systems.
 
-### HPC Cluster *(Phase 3 — Training only)*
+**1. Local Workstation *(Phase 1 and Phase 3)*:**
+Your local machine must have a display (required for GUI annotation). Install the pipeline as shown in Option A.
+
+**2. HPC Cluster *(Phase 2 — Train & Inference)*:**
 Run this on your HPC **login node** (no GPU or display required for setup):
 
 ```bash
@@ -41,154 +46,9 @@ pip install -e .[dev]
 behavior-pipeline setup-envs
 ```
 
-> Note: Do **not** execute `behavior-pipeline step dlc-setup` or `dlc-label` on HPC nodes. These processes require an active X11 display server and will crash on headless login nodes.
-> See [`docs/01_infrastructure_and_hardware.md`](docs/01_infrastructure_and_hardware.md) for X11 constraints and Slurm job templates.
+> Note: Do **not** execute `behavior-pipeline step dlc-setup` or `dlc-label` on HPC nodes. These processes require an active X11 display server and will crash on headless login nodes. See [`docs/01_infrastructure_and_hardware.md`](docs/01_infrastructure_and_hardware.md) for X11 constraints and Slurm job templates.
 
 ---
-
-## Phase 1 — Ingestion and Setup *(Strictly Local)*
-
-*This phase requires a local workstation with an active display. Do not run on HPC.*
-
-### Step 1 · Ingest Raw Data
-
-**Under the Hood:** Converts raw MJPEG `.avi` files into H.264 `.mp4` format using an all-keyframe encoding scheme (GOP 1). Validates frame-by-frame temporal synchronization across all connected cameras and automatically crops tail frames to ensure identical length.
-
-```bash
-behavior-pipeline ingest --dropzone <path/to/raw/data> --output <path/to/output>
-cd <path/to/output>
-```
-*(You can append `--force` to aggressively re-encode existing `.mp4`s)*
-
-> **Important**: The `ingest` command creates your `config.yml` in your `<path/to/output>` directory. You must `cd` into that directory (or pass `--config`) before running any subsequent `step` commands!
->
-> **Smart Auto-Tracking**: Every time you run `ingest`, it automatically updates your `config.yml` to save the newly created folder as the `active_analysis_root`. All downstream steps (`preflight`, `dlc-setup`, `predict`) will automatically process this latest folder. You never need to manually pass `--analysis-root` unless you want to explicitly process a historical dataset!
-
-### Step 2 · Preflight Sync Check
-
-**Under the Hood:** Reads the actual hardware timestamp files (`times.txt`) and proves mathematically that temporal drift between cameras never exceeds 2 ms.
-
-```bash
-behavior-pipeline step preflight
-```
-
-### Step 3 · Scaffold and Label DeepLabCut (DLC)
-
-**Under the Hood:** Scaffolds the master DLC project for the reference camera, allows you to label frames, builds the secondary camera projects using temporally synchronized frames, and lets you label them.
-
-```bash
-behavior-pipeline step dlc-setup
-behavior-pipeline step dlc-label         # Interactive GUI
-behavior-pipeline step build-secondary
-behavior-pipeline step label-face        # Interactive GUI
-behavior-pipeline step label-front       # Interactive GUI
-behavior-pipeline step label-mirrorside  # Interactive GUI
-```
-
-### Step 3.5 · Active Learning (Outlier Extraction)
-
-**Under the Hood:** Scans initial predictions (if any exist) for physically impossible jumps or low confidence. Uses K-Means clustering to extract the most diverse failure frames and drops them into DLC for relabeling.
-
-```bash
-behavior-pipeline step extract-outliers --threshold 0.6 --max-frames 50
-```
-
-### Step 4 · Build Lightning Pose Projects
-
-**Under the Hood:** Parses the DLC HDF5 annotations and reformats them into standard CSV-based Lightning Pose datasets, configuring the required multi-view PCA losses.
-
-```bash
-behavior-pipeline step build-lp
-```
-
-*(Alternatively, run all of Phase 1 sequentially with `behavior-pipeline phase local`)*
-
----
-
-## Phase 2 — HPC (Train & Inference)
-
-*This phase runs without a display. Safe for Slurm/SGE job submission.*
-
-### Step 1 · Train Lightning Pose
-
-**Under the Hood:** Initiates the PyTorch Lightning trainer for all cameras, dynamically allocating GPUs.
-
-```bash
-behavior-pipeline step train
-```
-Each call fills the next available bounded model slot (`model_0` … `model_N`) under `outputs/LP_<camera>_<tag>/`. The default ensemble size is 5, but this can be customized via the `ensemble_size` key in your `config.yml` or by passing `--model-ensemble-size N` to the CLI. 
-
-If your GPU has `<6000 MiB` VRAM, the pipeline will detect this and pause, allowing you to optionally halve the `train_batch_size` to squeeze the model into memory rather than blindly crashing or falling back to CPU.
-
-Use `--n` to train until a target number of complete model slots exists; for example, if one slot is already complete, `--n 3` trains only the two remaining slots needed to reach three models. Once all slots are complete, use `--force <slot-list>` to retrain specific slots:
-
-```bash
-behavior-pipeline step train --n 3
-behavior-pipeline step train --force 0
-behavior-pipeline step train --force [1, 2, 4]
-behavior-pipeline phase hpc --model-ensemble-size 3
-```
-*(Tip: Use `--model-tag ""` to train a master generic model.)*
-
-### Step 2 · Run Inference & Smooth (EKS)
-
-**Under the Hood:** Executes a forward pass over the full `.mp4` recordings to produce raw 2D pixel coordinates, then applies ensemble-aware Kalman smoothing. When several model slots are available, their predictions are kept separate through smoothing so model-to-model disagreement can be used as frame-wise uncertainty.
-*Data Provenance:* Predictions are securely namespaced by model slot under `your_trial_dir/predictions/<model_tag>/model_<slot>/`. By default, `predict` runs every completed slot and `eks` ensembles all available slot predictions into `your_trial_dir/predictions/<model_tag>/{cam}.csv` and `{cam}_eks.csv`. The `{cam}.csv` file is the ensemble mean kept for compatibility; `{cam}_eks.csv` is smoothed using the selected models' disagreement as uncertainty. Use `--force` with slot IDs to restrict either step:
-
-```bash
-behavior-pipeline step predict
-behavior-pipeline step eks
-behavior-pipeline step predict --force 0
-behavior-pipeline step eks --force 0,2
-```
-
-### Step 3 · Render Overlay Videos
-
-**Under the Hood:** Draws the tracking dots onto the MP4s for visual diagnosis.
-
-```bash
-behavior-pipeline step label-videos
-```
-
-*(Alternatively, run all of Phase 2 sequentially with `behavior-pipeline phase hpc`)*
-
-### Handling Single-Sensor Mirrors
-If your rig captures two views on a single physical sensor (e.g. `SideCam` and `MirrorSideCam`), simply add the `preprocess` block to your `config.yml`. The orchestrator will automatically run prediction on the combined video and dynamically crop/shift the coordinates into the virtual mirror camera space during formatting!
-
----
-
-## Phase 3 — 3D Kinematics *(Local or HPC)*
-
-Transform 2D predictions into 3D world coordinates.
-
-### Step 1 · Format for Anipose
-
-**Under the Hood:** Converts the smoothed EKS CSV files into HDF5 format required by Anipose.
-
-```bash
-behavior-pipeline step eks2anipose
-```
-
-### Step 2 · Calibrate & Triangulate
-
-**Under the Hood:** Resolves intrinsic and extrinsic camera matrices via checkerboard videos, then triangulates the smoothed 2D coordinates into 3D (x,y,z) space.
-
-*(Note: If your rig is already calibrated from a previous experiment, you can skip the `calibrate` step and just pass `--calibration-dir` to `triangulate` to automatically reuse the old calibration!)*
-
-```bash
-behavior-pipeline step calibrate
-behavior-pipeline step triangulate --calibration-dir /path/to/existing/calibration  # (Optional: if reusing)
-```
-
-### Step 3 · Visualize 3D Trajectories
-
-**Under the Hood:** Automatically generates animated 3D scatter plots and trajectory videos.
-
-```bash
-behavior-pipeline step visualize-3d
-```
-
-*(Alternatively, run all of Phase 3 sequentially with `behavior-pipeline phase 3d`)*
 
 ## Fast Track: Inference-Only Workflow
 
@@ -231,6 +91,169 @@ behavior-pipeline step visualize-3d
 
 ---
 
+## Phase 1 — Ingestion and Setup *(Strictly Local)*
+
+*This phase requires a local workstation with an active display. Do not run on HPC.*
+
+### Step 1 · Ingest Raw Data
+
+- **Time:** Computationally heavy task
+- **Environment:** Base Python Environment
+- **Under the Hood:** Converts raw MJPEG `.avi` files into H.264 `.mp4` format using an all-keyframe encoding scheme (GOP 1). Validates frame-by-frame temporal synchronization across all connected cameras and automatically crops tail frames to ensure identical length. (See [`docs/02_data_conversions_and_mapping.md`](docs/02_data_conversions_and_mapping.md)).
+
+```bash
+behavior-pipeline ingest --dropzone <path/to/raw/data> --output <path/to/output>
+cd <path/to/output>
+```
+
+**Path Flags:**
+- `--dropzone`: The path to the folder containing your raw uncompressed `.avi` videos. Expected to contain experiment/trial subfolders.
+- `--output`: The destination path where the compressed `.mp4` files and your `config.yml` will be saved.
+
+> **Important**: The `ingest` command creates your `config.yml` in your `<path/to/output>` directory. You must `cd` into that directory (or pass `--config`) before running any subsequent `step` commands!
+>
+> **Smart Auto-Tracking**: Every time you run `ingest`, it automatically updates your `config.yml` to save the newly created folder as the `active_analysis_root`. All downstream steps (`preflight`, `dlc-setup`, `predict`) will automatically process this latest folder. You never need to manually pass `--analysis-root` unless you want to explicitly process a historical dataset!
+
+### Step 2 · Preflight Sync Check
+
+- **Time:** Not computationally heavy
+- **Environment:** Base Python Environment
+- **Under the Hood:** Reads the hardware timestamp files (`times.txt`) and handles all cases of synchronization mismatch. It checks for unequal frame counts across cameras and mathematical temporal drift. If the drift between cameras exceeds 2 ms, or frame counts don't align, it throws a warning.
+- **Troubleshooting:** If preflight fails, you can consult [`docs/01_infrastructure_and_hardware.md`](docs/01_infrastructure_and_hardware.md) for hardware trigger fixes. However, you can still choose to proceed with off-sync data through the pipeline if you deem the error acceptable.
+
+```bash
+behavior-pipeline step preflight
+```
+
+### Step 3 · Scaffold and Label DeepLabCut (DLC)
+
+- **Time:** User interactive task
+- **Environment:** Activates `bp_deeplabcut`
+- **Under the Hood:** Scaffolds the master DLC project for the reference camera, builds the secondary camera projects using temporally synchronized frames, and opens the DeepLabCut graphical interface for you to manually click and place body parts on the animal.
+
+```bash
+behavior-pipeline step dlc-setup
+behavior-pipeline step dlc-label         
+behavior-pipeline step build-secondary
+behavior-pipeline step label-face        
+behavior-pipeline step label-front       
+behavior-pipeline step label-mirrorside  
+```
+
+**Detailed Step Breakdown:**
+- `dlc-setup`: Creates the primary reference camera DeepLabCut project structure.
+- `dlc-label`: Opens the DeepLabCut GUI. You will manually draw and label keypoints on extracted frames for the reference camera to establish ground truth for the model.
+- `build-secondary`: Maps the exact frame numbers you just labeled from the primary camera to the other secondary cameras. It creates DLC project folders for every other camera, extracts the temporally corresponding frames, and copies over your body part lists. This is critical to ensure multi-view synchronization in Lightning Pose later.
+- `label-*`: Opens the DLC GUI for each secondary camera. The frames are already extracted to precisely match the timestamps of your primary camera; you just need to click the body parts to complete the 3D ground truth.
+
+### Step 3.5 · Active Learning (Outlier Extraction)
+
+- **Time:** Computationally heavy task
+- **Environment:** Activates `bp_deeplabcut`
+- **Under the Hood:** Scans initial predictions (if any exist) for physically impossible jumps or low confidence. Uses K-Means clustering to extract the most diverse failure frames and drops them into DLC for relabeling. (See [`docs/04_active_learning_and_training.md`](docs/04_active_learning_and_training.md)).
+
+```bash
+behavior-pipeline step extract-outliers --threshold 0.6 --max-frames 50
+```
+
+### Step 4 · Build Lightning Pose Projects
+
+- **Time:** Not computationally heavy
+- **Environment:** Activates `bp_lightning-pose-eks`
+- **Under the Hood:** Parses the DLC HDF5 annotations and reformats them into standard CSV-based Lightning Pose datasets, configuring the required multi-view PCA losses.
+
+```bash
+behavior-pipeline step build-lp
+```
+
+---
+
+## Phase 2 — HPC (Train & Inference)
+
+*This phase runs without a display. Safe for Slurm/SGE job submission.*
+
+### Step 1 · Train Lightning Pose
+
+- **Time:** Computationally heavy task (GPU needed)
+- **Environment:** Activates `bp_lightning-pose-eks`
+- **Under the Hood:** Initiates the PyTorch Lightning trainer for all cameras, dynamically allocating GPUs. Writes model checkpoints directly to your model directory.
+
+```bash
+behavior-pipeline step train
+```
+
+Each call fills the next available bounded model slot (`model_0` … `model_N`) under `outputs/LP_<camera>_<tag>/`. 
+
+**Path Flags:**
+- `--model-ensemble-size N`: Dynamically override the training ensemble slot count.
+- `--projects-root <path>`: Override the location where Lightning Pose stores training project files. Saves to config. Expects a directory where `projects/` will be generated.
+
+### Step 2 · Run Inference & Smooth (EKS)
+
+- **Time:** Computationally heavy task (GPU needed for predict, CPU for eks)
+- **Environment:** Activates `bp_lightning-pose-eks`
+- **Under the Hood:** Executes a forward pass over the full `.mp4` recordings to produce raw 2D pixel coordinates, then applies ensemble-aware Kalman smoothing. 
+
+```bash
+behavior-pipeline step predict --model-tag <tag> --model-dir <path>
+behavior-pipeline step eks
+```
+
+**Path Flags:**
+- `--model-dir`: The path pointing to your pre-trained model directory. The pipeline expects to find `LP_<cam>` subfolders here containing weights. The pipeline will automatically save this path to your `config.yml` so it persists for future steps.
+- `--analysis-root`: Overrides the folder of `.mp4` videos you want to predict on. Saves to config. Expected to be a run folder containing a `config.yml` and `.mp4`s.
+- `--model-tag`: Allows you to use a historical model (e.g. `v2_model`) or a master model (e.g. `""`). Saves to config.
+
+### Step 3 · Render Overlay Videos
+
+- **Time:** Computationally heavy task
+- **Environment:** Activates `bp_lightning-pose-eks`
+- **Under the Hood:** Draws the tracking dots onto the MP4s for visual diagnosis.
+
+```bash
+behavior-pipeline step label-videos
+```
+
+---
+
+## Phase 3 — 3D Kinematics *(Local or HPC)*
+
+### Step 1 · Format for Anipose
+
+- **Time:** Not computationally heavy
+- **Environment:** Activates `bp_anipose`
+- **Under the Hood:** Converts the smoothed EKS CSV files into HDF5 format required by Anipose.
+
+```bash
+behavior-pipeline step eks2anipose
+```
+
+### Step 2 · Calibrate & Triangulate
+
+- **Time:** Not computationally heavy
+- **Environment:** Activates `bp_anipose`
+- **Under the Hood:** Resolves intrinsic and extrinsic camera matrices via checkerboard videos, then triangulates the smoothed 2D coordinates into 3D (x,y,z) space.
+
+```bash
+behavior-pipeline step calibrate
+behavior-pipeline step triangulate --calibration-dir /path/to/existing/calibration
+```
+
+**Path Flags:**
+- `--calibration-dir`: Path to a folder containing an existing calibration. This is expected to hold a valid `calibration.toml` file. It skips recalibrating and instead auto-saves this path to your config, applying it to your current triangulate step seamlessly.
+
+### Step 3 · Visualize 3D Trajectories
+
+- **Time:** Not computationally heavy
+- **Environment:** Activates `bp_anipose`
+- **Under the Hood:** Automatically generates animated 3D scatter plots and trajectory videos. (See [`docs/03_anipose_and_3d_rendering.md`](docs/03_anipose_and_3d_rendering.md)).
+
+```bash
+behavior-pipeline step visualize-3d
+```
+
+---
+
 ## Output Directory Structure
 
 ```
@@ -241,19 +264,17 @@ outputs/
 │   ├── model_comparison_{mode}_error_plot.png
 │   ├── cfr17g30/                          # quality-marker overlays
 │   └── cfr15g1/
-└── 3d_triangulation/
-    ├── 3d_trajectory_static.png
-    └── 3d_trajectory.mp4
-
-pose-3d/
-└── trial_.csv                             # Anipose triangulated output
-
-outputs/
+├── 3d_triangulation/
+│   ├── 3d_trajectory_static.png
+│   └── 3d_trajectory.mp4
 ├── LP_{cam}_{quality}/
 │   ├── tb_logs/                           # TensorBoard training logs and .ckpt weights
 │   ├── video_preds/{cam}.csv              # raw predictions
 │   └── labeled_videos_custom/             # overlay renders
 └── LP_Multiview_{quality}/
+
+pose-3d/
+└── trial_.csv                             # Anipose triangulated output
 
 model_weights/
 └── projects/
@@ -285,6 +306,61 @@ Anipose's triangulation algorithm applies the calibration matrix fit to the spat
 **Consequence:** 3D coordinates in the corners and edges of the arena — and especially along the extreme vertical Z-axis (e.g. when the animal rears up on its hind legs) — will be **systematically warped**. The distortion is nonlinear and poses will appear plausible frame-to-frame while being absolutely wrong in world coordinates.
 
 **Mitigation:** Move the calibration board through the **entire physical 3D volume** of the recording arena, including all four corners, the floor, and the maximum vertical height the animal can reach. Devote specific segments of the calibration video to extreme Z positions. Verify by checking the Z-axis continuity in `behavior-pipeline visualize-3d` — Z-snapping during rearing is the primary symptom of insufficient vertical calibration coverage. See [`docs/03_anipose_and_3d_rendering.md`](docs/03_anipose_and_3d_rendering.md) for calibration quality thresholds and diagnostic procedures.
+
+---
+
+## CLI Reference Guide
+
+Below is a complete glossary of all flags available in the `behavior-pipeline` tool.
+
+### Global / Orchestrator Flags (`behavior-pipeline step` and `behavior-pipeline phase`)
+- `--config`: Path to the project configuration file (default: `config.yml`).
+- `--force`: Force re-run a completed step. For training and inference, you can specify slot numbers (e.g. `--force 0,2` or `--force [0, 2]`) to strictly target specific models.
+- `--analysis-root`: Overrides the folder containing `.mp4` videos the pipeline should analyze. Expected to be a folder of mp4s. Saving behavior: Saves path permanently to `active_analysis_root` in config.
+- `--projects-root`: Overrides the directory where Lightning Pose datasets and configs are stored. Saving behavior: Saves path permanently to config.
+- `--model-tag`: Overrides the model suffix. Use `""` to specify generic master models. Saving behavior: Saves tag permanently to config.
+- `--model-ensemble-size`: Dynamically changes the target number of models in an ensemble.
+- `--model-dir`: Overrides the directory where Lightning Pose reads/writes heavy model weights. Expected to contain model folders. Saving behavior: Saves path permanently to config.
+- `--calibration-dir`: Overrides the directory where calibration outputs are stored/read from. Expected to contain `calibration.toml`. Saving behavior: Saves path permanently to config.
+
+### Ingest Flags (`behavior-pipeline ingest`)
+- `--dropzone`: **Required.** Root folder containing the raw `.avi` recordings. Expected to contain raw data ready for transcoding.
+- `--output`: **Required.** Destination folder where processed `.mp4` videos and generated `config.yml` will be saved.
+- `--workers`: Number of concurrent FFmpeg video processors (default: 3).
+- `--crf`: The Constant Rate Factor for H.264 compression (default: 15).
+- `--gop`: The keyframe interval length (default: 1).
+- `--preset`: The FFmpeg CPU preset (default: `slow`).
+- `--force`: Force overwrite existing `.mp4` files.
+- `--smart-sync`: Explicitly duplicate missing frames dropped by hardware using exact hardware TSV timestamps.
+
+### Outlier Extraction Flags (`behavior-pipeline step extract-outliers`)
+- `--threshold`: The minimum confidence required. Predictions below this are flagged as errors (default: 0.6).
+- `--max-frames`: The number of diverse error frames to extract for re-labeling via K-Means (default: 50).
+- `--jump-threshold`: The pixel distance a keypoint must jump in a single frame to be physically flagged as a high-confidence error (default: 50.0).
+
+### Render Flags (`behavior-pipeline render`)
+- `--quality`: Target quality set to render.
+- `--mode`: `single` or `multiview` model predictions to render.
+- `--filter`: Render `raw`, `eks` smoothed predictions, or `both` (default).
+- `--quality-markers`: Flag to composite multi-quality validation markers instead of dots.
+- `--output-fps`: Output framerate of the rendered video (default: 30).
+- `--likelihood-threshold`: Below this confidence, the dot is not drawn on the video (default: 0.6).
+
+### Evaluation Flags (`behavior-pipeline evaluate`)
+- `--metric`: The metric to plot. Options: `compression` or `gradient`.
+- `--baseline`: The raw baseline quality string to compare against (default: `test_raw`).
+- `--outdir`: The folder to save output plots (default: `outputs/evaluation`).
+- `--camera-comparison`: Generates a camera-colored summary plot.
+- `--model-comparison`: Generates a model-colored comparison plot.
+
+### 3D Visualization Flags (`behavior-pipeline visualize-3d`)
+- `--input`: **Required.** The input pose-3d CSV file.
+- `--outdir`: The destination for the output videos.
+- `--parallel`: Engages multi-core multiprocessing for faster rendering.
+- `--n-workers`: How many cores to allocate if using parallel rendering.
+- `--trail-len`: How many historical frames to draw as a line tail behind the dots (default: 230).
+- `--anipose-viz`: Delegates the rendering directly to Anipose's native renderer.
+- `--anipose-dir`: Specifies the path to the Anipose project to use context from.
 
 ---
 
