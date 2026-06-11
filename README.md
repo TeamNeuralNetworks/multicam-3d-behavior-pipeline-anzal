@@ -215,8 +215,12 @@ Each call fills the next available bounded model slot (`model_0` … `model_4`) 
 behavior-pipeline step train --n 3
 behavior-pipeline step train --force 0
 behavior-pipeline step train --force [1, 2, 4]
+behavior-pipeline step train --training-mode serial-slots
 ```
 *(Tip: Use `--model-tag ""` to train a master generic model.)*
+
+**Training Flags:**
+- `--training-mode`: Controls ensemble scheduling. `parallel` (default) aggressively queues all models for all cameras concurrently across available VRAM. `serial-slots` enforces a hard barrier, guaranteeing `model_0` completely finishes for all cameras before starting `model_1` (useful for debugging early epochs without exhausting VRAM across ensemble layers).
 
 **Path Flags:**
 - `--model-ensemble-size N`: Dynamically override the training ensemble slot count.
@@ -362,6 +366,7 @@ Below is a complete glossary of all flags available in the `behavior-pipeline` t
 - `--model-dir`: Overrides the directory where Lightning Pose reads/writes heavy model weights. Expected to contain model folders. Saving behavior: Saves path permanently to config.
 - `--calibration-dir`: Overrides the directory where calibration outputs are stored/read from. Expected to contain `calibration.toml`. Saving behavior: Saves path permanently to config.
 - `--n`: For `step train` only. Trains until this many model slots exist (up to 5), then stops.
+- `--training-mode`: For `step train` only. `parallel` (default) aggressively trains all queued models concurrently. `serial-slots` trains sequentially by slot, waiting for all cameras in `model_0` to finish before queuing `model_1`.
 
 ### Ingest Flags (`behavior-pipeline ingest`)
 - `--dropzone`: **Required.** Root folder containing the raw `.avi` recordings. Expected to contain raw data ready for transcoding.

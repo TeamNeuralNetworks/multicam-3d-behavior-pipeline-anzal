@@ -585,6 +585,7 @@ def run_step(
     train_n: Optional[int] = None,
     frame_selection: Optional[str] = None,
     add_frames: int = 0,
+    training_mode: str = "parallel",
 ) -> bool:
     """
     Execute a single pipeline step.  Returns True on success.
@@ -941,13 +942,39 @@ def _dispatch(
         procs = []
         for slot in selected_slots:
             logger.info("Training model slot %s", _model_slot_label(slot))
-        for lp_cfg_path, base_model_dir in zip(lp_projects, base_model_dirs):
-            cam = base_model_dir[1]
+
+        tasks = []
+        if training_mode == "serial-slots":
             for slot in selected_slots:
-                # Decoupled output directory with bounded repeat-training slots:
-                # outputs/LP_SideCam_default/model_0, ..., model_4
-                output_dir = _model_slot_dir(base_model_dir, slot)
-                output_dir.mkdir(parents=True, exist_ok=True)
+                for lp_cfg_path, base_model_dir in zip(lp_projects, base_model_dirs):
+                    tasks.append((slot, lp_cfg_path, base_model_dir))
+        else:
+            for lp_cfg_path, base_model_dir in zip(lp_projects, base_model_dirs):
+                for slot in selected_slots:
+                    tasks.append((slot, lp_cfg_path, base_model_dir))
+
+        current_slot_for_barrier = None
+
+        for slot, lp_cfg_path, base_model_dir in tasks:
+            cam = base_model_dir[1]
+            
+            if training_mode == "serial-slots":
+                if current_slot_for_barrier is not None and slot != current_slot_for_barrier:
+                    # Enforce hard barrier: wait for all cameras in the previous slot to finish
+                    logger.info("--- Waiting for all %s models to finish before starting %s ---", _model_slot_label(current_slot_for_barrier), _model_slot_label(slot))
+                    for c, p, log_fh, out_dir in procs:
+                        p.wait()
+                        log_fh.close()
+                        if p.returncode != 0:
+                            logger.error("Training failed for %s. Check %s/train.log", c, out_dir)
+                            raise subprocess.CalledProcessError(p.returncode, p.args)
+                    procs = []
+                current_slot_for_barrier = slot
+
+            # Decoupled output directory with bounded repeat-training slots:
+            # outputs/LP_SideCam_default/model_0, ..., model_4
+            output_dir = _model_slot_dir(base_model_dir, slot)
+            output_dir.mkdir(parents=True, exist_ok=True)
 
                 # ── Skip cameras whose selected slot already completed ────────
                 if not explicit_slot_selection and _is_training_complete(output_dir):
@@ -963,8 +990,17 @@ def _dispatch(
                 prompted_for_squeeze = False
                 
                 while True:
-                    # Clean up finished processes
-                    procs = [(c, p, fh, out) for c, p, fh, out in procs if p.poll() is None]
+                    # Clean up finished processes and check for silent failures!
+                    active_procs = []
+                    for c, p, fh, out in procs:
+                        if p.poll() is None:
+                            active_procs.append((c, p, fh, out))
+                        else:
+                            fh.close()
+                            if p.returncode != 0:
+                                logger.error("Training failed for %s. Check %s/train.log", c, out)
+                                raise subprocess.CalledProcessError(p.returncode, p.args)
+                    procs = active_procs
 
                     gpu_idx, free_vram, total_vram = _select_free_gpu()
 

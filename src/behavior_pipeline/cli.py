@@ -447,6 +447,12 @@ def main():
     step_p.add_argument("--calibration-dir", type=str, default=None, help="Override and auto-save calibration_root in config.yml")
     step_p.add_argument("--n", type=int, default=None, help="For 'step train': train until this many model slots exist, up to 5.")
     step_p.add_argument(
+        "--training-mode",
+        choices=["parallel", "serial-slots"],
+        default="parallel",
+        help="For 'step train': 'parallel' (default) queues all models across all cameras concurrently. 'serial-slots' enforces a hard wait after each slot.",
+    )
+    step_p.add_argument(
         "--frame-selection",
         dest="frame_selection",
         choices=["uniform", "kmean", "mixed"],
@@ -638,10 +644,11 @@ def main():
                 paths,
                 state,
                 REPO_ROOT,
-                force_arg,
+                force=force_arg,
                 train_n=getattr(args, "n", None),
                 frame_selection=getattr(args, "frame_selection", None),
                 add_frames=getattr(args, "add_frames", 0),
+                training_mode=getattr(args, "training_mode", "parallel"),
             )
             if not ok:
                 sys.exit(1)

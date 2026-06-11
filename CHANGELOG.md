@@ -3,6 +3,20 @@
 This file tracks code and test changes made by Codex in this conversation.
 Update this file whenever Codex modifies the repository.
 
+## 2026-06-11
+
+### `src/behavior_pipeline/pipeline/dlc_builder.py`
+- Fixed a bug where `_prune_unlabeled_frames` silently crashed on Pandas MultiIndex tuples. Unlabeled raw frames are now correctly deleted from the reference camera.
+- Added auto-wipe logic to `build-secondary`: any orphaned frames that were deleted from the reference camera are now automatically wiped from secondary projects before syncing, removing the need to manually delete the `projects` folder.
+
+### `src/behavior_pipeline/pipeline/orchestrator.py`
+- Fixed a bug where DeepLabCut's Napari GUI spawned duplicate labeling layers (one from config, one from image folder). The script now clears empty points layers before loading images to preserve manual blocking without duplication.
+- Fixed a silent failure bug in the training orchestrator. If a Lightning Pose model crashed due to CUDA OOM or empty datasets while waiting in the background queue, it was previously ignored. The `procs` poll loop now strictly validates exit codes and explicitly crashes the pipeline if any background model fails.
+- Added `--training-mode serial-slots` scheduling support. Allows models to be trained strictly slot-by-slot with hard barriers across all cameras.
+
+### `src/behavior_pipeline/cli.py`
+- Added `--training-mode` flag for the `train` step to toggle between `parallel` (aggressive) and `serial-slots` (safe, sequential execution).
+
 ## 2026-06-10
 
 ### `src/behavior_pipeline/pipeline/orchestrator.py`
