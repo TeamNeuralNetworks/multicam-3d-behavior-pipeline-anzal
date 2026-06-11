@@ -578,6 +578,7 @@ def run_step(
     force: bool = False,
     train_n: Optional[int] = None,
     frame_selection: Optional[str] = None,
+    add_frames: int = 0,
 ) -> bool:
     """
     Execute a single pipeline step.  Returns True on success.
@@ -613,6 +614,7 @@ def run_step(
             force=force,
             train_n=train_n,
             frame_selection=frame_selection,
+            add_frames=add_frames,
         )
     except SystemExit as se:
         # Interactive steps call sys.exit(0) after the GUI closes cleanly.
@@ -646,6 +648,7 @@ def _dispatch(
     force: bool = False,
     train_n: Optional[int] = None,
     frame_selection: Optional[str] = None,
+    add_frames: int = 0,
 ) -> bool:
     """Call the correct pipeline function for *step*."""
     cameras       = cfg.get("cameras", [])
@@ -721,7 +724,19 @@ def _dispatch(
             with open(existing, "r", encoding="utf-8") as fh:
                 existing_cfg = yaml.safe_load(fh) or {}
             _validate_dlc_bodyparts(existing_cfg, bodyparts, existing)
-            logger.info("DLC project already exists: %s", existing)
+            
+            if add_frames > 0:
+                logger.info("Adding %d frames to existing DLC project: %s", add_frames, existing)
+                _require_env("deeplabcut", "dlc-setup", "DEEPLABCUT")
+                import deeplabcut  # noqa: E401
+                _extract_dlc_frames(
+                    deeplabcut_module=deeplabcut,
+                    config_path=Path(existing),
+                    num_frames=add_frames,
+                    frame_selection=frame_selection,
+                )
+            else:
+                logger.info("DLC project already exists: %s", existing)
             return True
 
         _require_env("deeplabcut", "dlc-setup", "DEEPLABCUT")

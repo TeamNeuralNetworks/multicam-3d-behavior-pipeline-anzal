@@ -453,6 +453,7 @@ def main():
         default=None,
         help="For 'step dlc-setup': select initial frames with uniform, kmean, or mixed sampling.",
     )
+    step_p.add_argument("--add-frames", type=int, default=0, help="Add N additional frames to an existing DLC project.")
     step_p.add_argument("--threshold", type=float, default=0.6, help="Confidence threshold for outlier extraction (default 0.6)")
     step_p.add_argument("--max-frames", type=int, default=50, help="Max outlier frames to extract per camera (default 50)")
     step_p.add_argument("--jump-threshold", type=float, default=50.0, help="Pixel jump threshold for high-confidence errors (default 50.0)")
@@ -640,6 +641,7 @@ def main():
                 force_arg,
                 train_n=getattr(args, "n", None),
                 frame_selection=getattr(args, "frame_selection", None),
+                add_frames=getattr(args, "add_frames", 0),
             )
             if not ok:
                 sys.exit(1)

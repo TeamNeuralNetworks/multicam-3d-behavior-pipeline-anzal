@@ -18,7 +18,7 @@ def _patch_step_runtime(monkeypatch, seen: dict) -> None:
         repo_root,
         force=False,
         train_n=None,
-        frame_selection=None,
+        frame_selection=None, add_frames=0,
     ):
         seen["step"] = step
         seen["frame_selection"] = frame_selection
