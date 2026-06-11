@@ -821,29 +821,12 @@ def _dispatch(
             _validate_dlc_bodyparts(dlc_cfg, expected_bodyparts, dlc_cfg_path)
         logger.info("Opening DLC labeling GUI for %s. Save and CLOSE when done.", cam)
         _require_env("deeplabcut", step, "DEEPLABCUT")
-        # DLC 3.x label_frames() → launch_napari(config_path) opens the config
-        # which creates only the CollectedData Points layer.  Images are loaded
-        # by separately opening the labeled-data sub-folder(s) — exactly what
-        # a user would do manually via File > Open Folder.
-        import napari
-        from deeplabcut.gui.widgets import launch_napari  # type: ignore
-        viewer = launch_napari(str(dlc_cfg_path))
-        labeled_data_root = dlc_cfg_path.parent / "labeled-data"
-        
-        has_pngs = False
-        if labeled_data_root.exists():
-            for folder in sorted(labeled_data_root.iterdir()):
-                if folder.is_dir() and any(folder.glob("*.png")):
-                    has_pngs = True
-                    viewer.open(str(folder), plugin="napari-deeplabcut")
-                    
-        if not has_pngs:
-            logger.warning(
-                "No extracted PNG frames found. Please run 'behavior-pipeline step extract-outliers' "
-                "to extract frames, or use the DLC GUI manually."
-            )
+        try:
+            import deeplabcut  # type: ignore
+        except ImportError:
+            raise RuntimeError("deeplabcut not installed. Run setup-envs.")
             
-        napari.run()   # blocks until all napari windows are closed
+        deeplabcut.label_frames(str(dlc_cfg_path))
         return True
 
     # ── build secondary DLC projects ─────────────────────────────────────────
