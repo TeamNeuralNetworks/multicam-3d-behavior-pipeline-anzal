@@ -275,3 +275,16 @@ Update this file whenever Codex modifies the repository.
 
 #### `tests/test_robustness_fixes.py`
 - Added comprehensive unit tests for `robust_resolve()`.
+
+### Incremental Outlier Extraction
+- **Incremental Frame Selection (`--add-frames`)**: Added support for the `--add-frames N` flag in `dlc-setup` and `build-secondary`. This safely appends `N` frames to an existing DeepLabCut project without overwriting the original labeled dataset, making the outlier-extraction K-Means feedback loop fully incremental.
+
+### Hierarchical Model Outputs
+- **Nested Tuple Hierarchy**: Re-architected model slot output paths. The orchestrator now saves checkpoints and tensorboard logs to `outputs/{tag}/single/model_{slot}/{cam}` instead of the legacy flat structure (`outputs/LP_{cam}_{tag}/model_{slot}`).
+- **Ensemble-Aware Prediction**: Updated `predict` and `eks` commands to recursively discover and traverse the new `single/model_*` slots. EKS now seamlessly calculates cross-model prediction variance by pulling from all 5 parallel slot directories.
+- **Documentation Overhaul**: Completely updated `README.md` and `docs/04_active_learning_and_training.md` to reflect the new nested directory hierarchy.
+- **Fast Track Run Definition**: Added a clear definition of the "Run" (analysis root) structure in the README Fast Track guide.
+
+### Environment & Testing Fixes
+- **Base Conda Env Instructions**: Added explicit instructions to the `README.md` Installation section outlining how to create and activate the base `behavior-pipeline` Python 3.10 Conda environment before pip installation.
+- **Test Suite Robustness (`test_batch_convert.py`)**: Fixed an issue where the OpenCV mock decorator would fail module discovery if `cv2` wasn't installed globally. Refactored the test to use `monkeypatch` and `sys.modules` to safely mock OpenCV and guarantee test isolation.

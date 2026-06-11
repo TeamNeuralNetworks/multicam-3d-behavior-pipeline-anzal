@@ -15,6 +15,16 @@ The pipeline relies heavily on the `ffmpeg` system binary for fast multi-threade
 sudo apt update && sudo apt install ffmpeg -y
 ```
 
+### Base Conda Environment (Required)
+The pipeline acts as a master "Orchestrator." It must be installed in a clean, isolated Conda environment to prevent its dependencies from colliding with the heavy, highly-specific requirements of DeepLabCut, Lightning Pose, and Anipose (which all get their own sub-environments later).
+
+We strongly recommend Python 3.10, as it is the most stable version for modern machine learning libraries.
+
+```bash
+conda create -n behavior-pipeline python=3.10 -y
+conda activate behavior-pipeline
+```
+
 ### Installation Configuration Options
 
 You can install the entire pipeline on a single local workstation (if it has a strong GPU), or split the installation between a Local Workstation (for GUI tasks) and an HPC Cluster (for heavy GPU training).
@@ -42,6 +52,7 @@ Run this on your HPC **login node** (no GPU or display required for setup):
 ```bash
 git clone <repository_url>
 cd multicam_tracking
+# (Make sure your behavior-pipeline conda environment is activated!)
 pip install -e .[dev]
 behavior-pipeline setup-envs
 ```
