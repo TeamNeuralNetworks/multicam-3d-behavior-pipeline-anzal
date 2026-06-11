@@ -50,7 +50,11 @@ def extract_diverse_outliers(
             csv_path = trial_dir / f"{cam}.csv"
             if not csv_path.exists():
                 continue
-            df = pd.read_csv(csv_path, header=[0, 1, 2], index_col=0)
+            try:
+                df = pd.read_csv(csv_path, header=[0, 1, 2], index_col=0)
+            except pd.errors.EmptyDataError:
+                logger.warning("  Skipping empty CSV: %s", csv_path)
+                continue
             if "likelihood" not in df.columns.get_level_values(2):
                 continue
                 
@@ -84,7 +88,11 @@ def extract_diverse_outliers(
         # Diversity sampling using reference camera coordinates
         ref_csv = trial_dir / f"{cfg.get('reference_camera', cameras[0])}.csv"
         if ref_csv.exists() and len(bad_frames) > max_frames:
-            df = pd.read_csv(ref_csv, header=[0, 1, 2], index_col=0)
+            try:
+                df = pd.read_csv(ref_csv, header=[0, 1, 2], index_col=0)
+            except pd.errors.EmptyDataError:
+                logger.warning("  Reference CSV %s is empty. Falling back to simple truncation.", ref_csv)
+                df = pd.DataFrame()
             # Make sure we don't try to access bad_frames that don't exist in the CSV index
             valid_bad_frames = [f for f in bad_frames if f in df.index]
             

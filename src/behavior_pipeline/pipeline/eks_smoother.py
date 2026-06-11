@@ -54,6 +54,8 @@ try:
 except ImportError:
     EKS_AVAILABLE = False
 
+from behavior_pipeline.utils.log_utils import run_summary
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -180,10 +182,17 @@ def smooth_pose_csv(
         raise FileNotFoundError(f"Input CSV not found: {input_csv}")
 
     # ── Detect header style ───────────────────────────────────────────────
-    peek = pd.read_csv(input_csv, header=None, nrows=3, index_col=0)
+    try:
+        peek = pd.read_csv(input_csv, header=None, nrows=3, index_col=0)
+    except pd.errors.EmptyDataError as exc:
+        raise ValueError(f"Input CSV is completely empty: {input_csv}") from exc
+        
     _COORD_VALUES = {"x", "y", "z", "likelihood", "error", "nll"}
-    row2_vals = {str(v).strip().lower() for v in peek.iloc[2].values}
-    is_multiindex = bool(row2_vals & _COORD_VALUES) and len(row2_vals) <= len(_COORD_VALUES) + 2
+    if len(peek) < 3:
+        is_multiindex = False
+    else:
+        row2_vals = {str(v).strip().lower() for v in peek.iloc[2].values}
+        is_multiindex = bool(row2_vals & _COORD_VALUES) and len(row2_vals) <= len(_COORD_VALUES) + 2
 
     if not is_multiindex:
         raise ValueError("The official EKS package requires DLC-style 3-row MultiIndex CSVs.")
@@ -210,10 +219,18 @@ def smooth_pose_csv(
 
 def _load_prediction_csv(input_csv: Path) -> tuple[pd.DataFrame, bool]:
     """Load a prediction CSV and return ``(dataframe, is_multiindex)``."""
-    peek = pd.read_csv(input_csv, header=None, nrows=3, index_col=0)
+    try:
+        peek = pd.read_csv(input_csv, header=None, nrows=3, index_col=0)
+    except pd.errors.EmptyDataError as exc:
+        raise ValueError(f"Input CSV is completely empty: {input_csv}") from exc
+        
     coord_values = {"x", "y", "z", "likelihood", "error", "nll"}
-    row2_vals = {str(v).strip().lower() for v in peek.iloc[2].values}
-    is_multiindex = bool(row2_vals & coord_values) and len(row2_vals) <= len(coord_values) + 2
+    if len(peek) < 3:
+        is_multiindex = False
+    else:
+        row2_vals = {str(v).strip().lower() for v in peek.iloc[2].values}
+        is_multiindex = bool(row2_vals & coord_values) and len(row2_vals) <= len(coord_values) + 2
+        
     if is_multiindex:
         return pd.read_csv(input_csv, header=[0, 1, 2], index_col=0), True
     return pd.read_csv(input_csv, index_col=0), False
@@ -244,7 +261,20 @@ def smooth_ensemble_pose_csvs(
         if not path.exists():
             raise FileNotFoundError(f"Input CSV not found: {path}")
 
-    loaded = [_load_prediction_csv(path) for path in csv_paths]
+    loaded = []
+    valid_csv_paths = []
+    for path in csv_paths:
+        try:
+            loaded.append(_load_prediction_csv(path))
+            valid_csv_paths.append(path)
+        except Exception as exc:
+            logger.warning("Dropping corrupted model prediction from ensemble: %s (%s)", path.name, exc)
+            run_summary.add_corrupted_file(path.name, f"EKS smooth load failed: {exc}")
+            
+    if not loaded:
+        raise ValueError("All supplied prediction CSVs were empty or corrupted. Cannot ensemble.")
+        
+    csv_paths = valid_csv_paths
     frames = [item[0] for item in loaded]
     is_multiindex = loaded[0][1]
     if any(item[1] != is_multiindex for item in loaded):

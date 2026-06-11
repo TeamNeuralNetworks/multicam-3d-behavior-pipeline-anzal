@@ -33,11 +33,13 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 
 import yaml
+from behavior_pipeline.utils.log_utils import run_summary
 
 logger = logging.getLogger(__name__)
 
@@ -919,6 +921,16 @@ def _dispatch(
         for lp_cfg_path in lp_projects:
             cam = lp_cfg_path.parent.name.replace("LP_", "").replace(f"_{root_to_use}", "").rstrip("_")
             base_model_dirs.append((model_root, cam))
+            run_summary.cameras.add(cam)
+            if run_summary.epochs == 0:
+                try:
+                    with open(lp_cfg_path, 'r') as f:
+                        run_summary.epochs = yaml.safe_load(f).get("training", {}).get("max_epochs", 0)
+                except Exception:
+                    pass
+
+        run_summary.tags_used.add(root_to_use)
+        
         selected_slots = _parse_model_slots(force, MAX_MODEL_SLOTS)
         explicit_slot_selection = selected_slots is not None
         if selected_slots is None:
@@ -944,6 +956,8 @@ def _dispatch(
         procs = []
         for slot in selected_slots:
             logger.info("Training model slot %s", _model_slot_label(slot))
+        
+        run_summary.models_used = len(selected_slots)
 
         tasks = []
         if training_mode == "serial-slots":
@@ -1065,6 +1079,21 @@ def _dispatch(
                 if p.returncode != 0:
                     logger.error("Training failed for %s. Check %s/train.log", cam, output_dir)
                     raise subprocess.CalledProcessError(p.returncode, p.args)
+                    
+            import json
+            for slot, lp_cfg_path, base_model_dir in tasks:
+                output_dir = _model_slot_dir(base_model_dir, slot)
+                cam = base_model_dir[1]
+                label = f"{cam} ({_model_slot_label(slot)})"
+                status_file = output_dir / "train_status.json"
+                if status_file.exists():
+                    try:
+                        with status_file.open("r", encoding="utf-8") as fh:
+                            data = json.load(fh)
+                            completed = data.get("progress", {}).get("completed", 0)
+                            run_summary.model_epochs_completed[label] = completed
+                    except Exception:
+                        pass
 
         finally:
             # Prevent zombie PyTorch processes! If the orchestrator crashes (e.g. from a CalledProcessError),
@@ -1642,8 +1671,11 @@ def _require_env(module_name: str, step: str, env_pkg_name: str) -> None:
         if not registry_path.exists():
             raise RuntimeError(f"Cannot run '{step}'. The environment registry is missing.\nRun 'behavior-pipeline setup-envs' first.")
             
-        with open(registry_path, 'r') as f:
-            registry = json.load(f)
+        try:
+            with open(registry_path, 'r') as f:
+                registry = json.load(f)
+        except json.JSONDecodeError:
+            raise RuntimeError(f"Environment registry is corrupted. Run 'behavior-pipeline setup-envs' to rebuild registry.")
             
         env_data = registry.get(env_pkg_name)
         if not env_data or "path" not in env_data:

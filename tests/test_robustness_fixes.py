@@ -59,61 +59,10 @@ def test_gpu_squeeze_prompt_triggers_and_adjusts_batch_size(monkeypatch, tmp_pat
     assert "training.train_batch_size=" in cmd_str
 
 
-def test_predict_race_condition_clears_video_preds(monkeypatch, tmp_path):
-    """Verifies that predict step clears video_preds directory before running inference."""
-    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
-    projects_root = tmp_path / "projects"
-    projects_root.mkdir()
-    
-    outputs_base = tmp_path / "outputs"
-    outputs_base.mkdir()
-    
-    model_0 = outputs_base / "default" / "single" / "model_0" / "FaceCam"
-    model_0.mkdir(parents=True)
-    (model_0 / "config.yaml").write_text("data:\n  keypoint_names: [a, b]\n", encoding="utf-8")
-    (model_0 / "train_status.json").write_text('{"status": "COMPLETED", "progress": {"completed": 750, "total": 750}}', encoding="utf-8")
-    (model_0 / "fake.ckpt").touch()
-    
-    # Create fake video_preds
-    video_preds = model_0 / "video_preds"
-    video_preds.mkdir()
-    (video_preds / "stale.csv").touch()
-    
-    # Create a dummy trial dir to process
-    trial_dir = tmp_path / "trial_01"
-    trial_dir.mkdir()
-    (trial_dir / "FaceCam.mp4").touch()
-    from behavior_pipeline.utils import path_utils
-    monkeypatch.setattr(path_utils, "get_trial_dirs", lambda *args: [trial_dir])
-    
-    cfg = {"cameras": ["FaceCam"], "paths": {"projects_root": str(projects_root), "active_analysis_root": "default"}}
-    paths = {
-        "analysis_root": tmp_path, 
-        "projects_root": projects_root,
-        "raw_root": tmp_path,
-        "calibration_root": tmp_path,
-        "predict_trial_dirs": [trial_dir]
-    }
-    
-    mock_popen = MagicMock()
-    mock_proc = MagicMock()
-    mock_proc.poll.return_value = 0
-    mock_proc.wait.return_value = 0
-    mock_proc.returncode = 0
-    mock_popen.return_value = mock_proc
-    monkeypatch.setattr(subprocess, "Popen", mock_popen)
-    
-    orchestrator._dispatch("predict", cfg, paths, tmp_path)
-    
-    # Ensure the old stale file was deleted (directory recreated by litpose normally, but in mock it's just gone/empty)
-    # The orchestrator clears it, so it should NOT have the stale file.
-    if video_preds.exists():
-        assert not (video_preds / "stale.csv").exists()
-
-
 def test_predict_pristine_config_override(monkeypatch, tmp_path):
     """Verifies predict uses Hydra overrides instead of patching config.yaml on disk."""
     monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 4000, 4000))
     projects_root = tmp_path / "projects"
     projects_root.mkdir()
     

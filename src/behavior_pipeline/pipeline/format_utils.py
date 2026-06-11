@@ -36,6 +36,8 @@ from typing import List, Optional
 import numpy as np
 import pandas as pd
 
+from behavior_pipeline.utils.log_utils import run_summary
+
 logger = logging.getLogger(__name__)
 
 
@@ -78,6 +80,8 @@ def _read_dlc_csv(csv_path: Path) -> pd.DataFrame:
     """
     try:
         df = pd.read_csv(csv_path, header=[0, 1, 2], index_col=[0, 1, 2])
+    except pd.errors.EmptyDataError as exc:
+        raise DataIntegrityError(f"File is completely empty: {csv_path}") from exc
     except (KeyError, IndexError, ValueError) as exc:
         raise DataIntegrityError(
             "MultiIndex header corrupted. This usually happens if the CSV was "
@@ -261,10 +265,17 @@ def eks_to_anipose_h5(
     _ensure_parent(output_h5)
     logger.info("Converting EKS CSV → Anipose H5:  %s → %s", input_csv.name, output_h5.name)
 
-    raw = pd.read_csv(input_csv, index_col=0, header=None, nrows=3)
+    try:
+        raw = pd.read_csv(input_csv, index_col=0, header=None, nrows=3)
+    except pd.errors.EmptyDataError as exc:
+        raise DataIntegrityError(f"Prediction CSV is completely empty: {input_csv}") from exc
+
     _COORD_VALUES = {"x", "y", "z", "likelihood", "zscore", "error", "nll"}
-    row2_vals = set(str(v).strip().lower() for v in raw.iloc[2].values)
-    is_multiindex = bool(row2_vals & _COORD_VALUES) and len(row2_vals) <= len(_COORD_VALUES) + 2
+    if len(raw) < 3:
+        is_multiindex = False
+    else:
+        row2_vals = set(str(v).strip().lower() for v in raw.iloc[2].values)
+        is_multiindex = bool(row2_vals & _COORD_VALUES) and len(row2_vals) <= len(_COORD_VALUES) + 2
 
     if is_multiindex:
         logger.debug("Detected MultiIndex header in '%s'.", input_csv.name)
@@ -425,7 +436,13 @@ def align_csv_dimensions(csv_file_paths: List[str | Path]) -> int:
             rp.name, n_extra, n_rows, min_rows,
         )
 
-        df = pd.read_csv(rp, index_col=0)
+        try:
+            df = pd.read_csv(rp, index_col=0)
+        except pd.errors.EmptyDataError:
+            logger.error("Skipping alignment for completely empty file: %s", rp.name)
+            run_summary.add_corrupted_file(rp.name, "Completely empty file (EmptyDataError)")
+            continue
+            
         df_trimmed = df.iloc[:min_rows]
         df_trimmed.to_csv(str(rp))
         logger.info("  Trimmed and saved: %s", rp.name)
@@ -520,11 +537,11 @@ def process_trial_eks2anipose(trial_dir: Path, scorer: str = "EKS", cfg: Optiona
     # Convert each CSV → HDF5
     output_paths: List[Path] = []
     for csv_path in csv_files:
-        h5_path = pose2d_dir / csv_path.with_suffix(".h5").name
+        out_h5 = pose2d_dir / f"{csv_path.stem}.h5"
         try:
             result = eks_to_anipose_h5(
                 input_csv=csv_path,
-                output_h5=h5_path,
+                output_h5=out_h5,
                 scorer=scorer,
                 cfg=cfg,
             )
@@ -532,8 +549,10 @@ def process_trial_eks2anipose(trial_dir: Path, scorer: str = "EKS", cfg: Optiona
             logger.info("  Converted: %s  →  %s", csv_path.name, result.name)
         except Exception as exc:
             logger.error(
-                "  Failed to convert %s: %s", csv_path.name, exc
+                "Failed to convert '%s' to Anipose H5. The file may be corrupted or empty: %s", 
+                csv_path.name, exc
             )
+            run_summary.add_corrupted_file(csv_path.name, f"EKS parsing failed: {exc}", trial_dir.name)
 
     logger.info(
         "[TRIAL eks2anipose] Complete.  %d / %d files converted.",

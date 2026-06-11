@@ -95,7 +95,11 @@ _FFMPEG_ENCODE_ARGS: List[str] = [
 
 def _load_coords(input_csv: Path, bodyparts: List[str]) -> Tuple[Dict[str, np.ndarray], int]:
     """Load and forward-fill pose-3d CSV; return coords dict and frame count."""
-    df = pd.read_csv(input_csv).ffill().bfill()
+    try:
+        df = pd.read_csv(input_csv)
+    except pd.errors.EmptyDataError:
+        raise ValueError(f"Input CSV is empty: {input_csv}")
+    df = df.ffill().bfill()
     num_frames = len(df)
     coords: Dict[str, np.ndarray] = {}
     for bp in bodyparts:

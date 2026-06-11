@@ -33,6 +33,8 @@ from typing import Dict, List, Optional, Tuple
 # inside the functions that need them so this module can be imported in any
 # conda environment without requiring those packages at import time.
 
+from behavior_pipeline.utils.log_utils import run_summary
+
 logger = logging.getLogger(__name__)
 
 
@@ -147,10 +149,18 @@ def plot_eks_smoothing(
     # identically regardless of the source CSV format.
     # ------------------------------------------------------------------
     def _load_flat(path: Path) -> "pd.DataFrame":
-        peek = pd.read_csv(path, header=None, nrows=3, index_col=0)
+        try:
+            peek = pd.read_csv(path, header=None, nrows=3, index_col=0)
+        except pd.errors.EmptyDataError as exc:
+            raise ValueError(f"Input CSV is completely empty: {path}") from exc
+            
         _COORD_VALUES = {"x", "y", "z", "likelihood", "error", "nll"}
-        row2_vals = {str(v).strip().lower() for v in peek.iloc[2].values}
-        is_mi = bool(row2_vals & _COORD_VALUES) and len(row2_vals) <= len(_COORD_VALUES) + 2
+        if len(peek) < 3:
+            is_mi = False
+        else:
+            row2_vals = {str(v).strip().lower() for v in peek.iloc[2].values}
+            is_mi = bool(row2_vals & _COORD_VALUES) and len(row2_vals) <= len(_COORD_VALUES) + 2
+            
         if is_mi:
             df_mi = pd.read_csv(path, header=[0, 1, 2], index_col=0)
             df_mi.columns = [f"{bp}_{coord}" for _sc, bp, coord in df_mi.columns]
@@ -341,13 +351,17 @@ def overlay_labels(
 
     def _load_pose_csv(path: Path) -> "pd.DataFrame":
         """Return a flat-column DataFrame regardless of CSV header style."""
-        # Peek at the first 3 rows to detect MultiIndex
-        peek = pd.read_csv(path, header=None, nrows=3, index_col=0)
-        # Row 2 (0-indexed) is the coords row in a MultiIndex CSV.
-        # It contains values like "x", "y", "likelihood" (and nothing else).
+        try:
+            peek = pd.read_csv(path, header=None, nrows=3, index_col=0)
+        except pd.errors.EmptyDataError as exc:
+            raise ValueError(f"Input CSV is completely empty: {path}") from exc
+            
         _COORD_VALUES = {"x", "y", "z", "likelihood", "error", "nll"}
-        row2_vals = set(str(v).strip().lower() for v in peek.iloc[2].values)
-        is_multiindex = bool(row2_vals & _COORD_VALUES) and len(row2_vals) <= len(_COORD_VALUES) + 2
+        if len(peek) < 3:
+            is_multiindex = False
+        else:
+            row2_vals = set(str(v).strip().lower() for v in peek.iloc[2].values)
+            is_multiindex = bool(row2_vals & _COORD_VALUES) and len(row2_vals) <= len(_COORD_VALUES) + 2
 
         if is_multiindex:
             logger.debug("Detected DLC/LP MultiIndex header in '%s' — flattening.", path.name)
@@ -598,6 +612,7 @@ def process_trial_overlays(
             logger.error(
                 "  Failed to overlay '%s': %s", mp4_path.name, exc
             )
+            run_summary.add_corrupted_file(mp4_path.name, f"Overlay failed: {exc}", trial_dir.name)
 
     logger.info(
         "[TRIAL overlay] Complete.  %d / %d video(s) annotated.",

@@ -61,7 +61,7 @@ def _parse_lp_csv(csv_path: Path) -> Optional[pd.DataFrame]:
     """Parse a DeepLabCut/LightningPose style multi-index CSV."""
     try:
         return pd.read_csv(csv_path, header=[0, 1, 2], index_col=0)
-    except FileNotFoundError:
+    except (FileNotFoundError, pd.errors.EmptyDataError):
         return None
 
 
@@ -630,7 +630,11 @@ def generate_static_gradient_plot(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    df         = pd.read_csv(input_csv)
+    try:
+        df         = pd.read_csv(input_csv)
+    except pd.errors.EmptyDataError:
+        print(f"Warning: Input CSV is empty: {input_csv}")
+        return
     df         = df.ffill().bfill()
     num_frames = len(df)
 

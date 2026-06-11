@@ -20,7 +20,7 @@ import logging
 from behavior_pipeline.pipeline import batch_convert as _bc
 from behavior_pipeline.utils import setup_envs as _se
 from behavior_pipeline.pipeline import orchestrator as _orch
-
+from behavior_pipeline.utils.log_utils import run_summary
 
 logger = logging.getLogger(__name__)
 
@@ -623,7 +623,11 @@ def main():
             force_arg = True
         
         if args.command == "phase":
-            _orch.run_phase(args.phase, cfg, paths, state, REPO_ROOT, force_arg)
+            try:
+                run_summary.step_name = f"phase: {args.phase}"
+                _orch.run_phase(args.phase, cfg, paths, state, REPO_ROOT, force_arg)
+            finally:
+                run_summary.print_summary()
         elif args.command == "step":
             if args.step_name == "extract-outliers":
                 cfg["outlier_threshold"] = getattr(args, "threshold", 0.6)
@@ -638,18 +642,22 @@ def main():
                     args.step_name,
                 )
 
-            ok = _orch.run_step(
-                args.step_name,
-                cfg,
-                paths,
-                state,
-                REPO_ROOT,
-                force=force_arg,
-                train_n=getattr(args, "n", None),
-                frame_selection=getattr(args, "frame_selection", None),
-                add_frames=getattr(args, "add_frames", 0),
-                training_mode=getattr(args, "training_mode", "parallel"),
-            )
+            try:
+                run_summary.step_name = f"step: {args.step_name}"
+                ok = _orch.run_step(
+                    args.step_name,
+                    cfg,
+                    paths,
+                    state,
+                    REPO_ROOT,
+                    force=force_arg,
+                    train_n=getattr(args, "n", None),
+                    frame_selection=getattr(args, "frame_selection", None),
+                    add_frames=getattr(args, "add_frames", 0),
+                    training_mode=getattr(args, "training_mode", "parallel"),
+                )
+            finally:
+                run_summary.print_summary()
             if not ok:
                 sys.exit(1)
         elif args.command == "status":
