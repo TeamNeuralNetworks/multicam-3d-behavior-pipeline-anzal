@@ -178,6 +178,71 @@ def _collect_extracted_frame_dirs(
     return frame_dirs
 
 
+def _prune_unlabeled_frames(ref_frame_dir: Path) -> None:
+    """
+    Search `ref_frame_dir` for DLC CollectedData CSV/H5 datasets,
+    find rows where all coordinates are NaN (unlabeled), and safely delete 
+    the corresponding imgXXX.png files from disk. Also resave the cleaned
+    CSV/H5 to prevent DLC from processing the missing data downstream.
+    """
+    try:
+        import pandas as pd
+    except ImportError:
+        logger.warning("  pandas not installed, skipping frame pruning.")
+        return
+
+    csv_files = list(ref_frame_dir.glob("CollectedData_*.csv"))
+    h5_files = list(ref_frame_dir.glob("CollectedData_*.h5"))
+    
+    if not csv_files and not h5_files:
+        return
+
+    # Use H5 if available, else CSV
+    data_file = h5_files[0] if h5_files else csv_files[0]
+    
+    try:
+        if data_file.suffix == '.h5':
+            df = pd.read_hdf(data_file)
+        else:
+            # DLC csv has 3 headers: scorer, bodyparts, coords
+            df = pd.read_csv(data_file, header=[0, 1, 2], index_col=0)
+            
+        # Check if the dataframe has any numeric data (coordinates)
+        if df.empty:
+            return
+
+        # Labeled rows have at least one non-NaN value
+        labeled_mask = df.notna().any(axis=1)
+        unlabeled_rows = df[~labeled_mask].index.tolist()
+        
+        if not unlabeled_rows:
+            return
+            
+        logger.info("  Pruning %d completely unlabeled frames out of %d.", len(unlabeled_rows), len(df))
+        
+        # 1. Delete physical image files
+        for row_idx in unlabeled_rows:
+            img_basename = Path(row_idx).name
+            img_path = ref_frame_dir / img_basename
+            if img_path.exists():
+                img_path.unlink()
+                
+        # 2. Drop unlabeled rows and rewrite dataset
+        df_cleaned = df.loc[labeled_mask]
+        
+        if data_file.suffix == '.h5':
+            df_cleaned.to_hdf(data_file, key='df_with_missing', format='table', mode='w')
+            if csv_files:
+                df_cleaned.to_csv(csv_files[0])
+        else:
+            df_cleaned.to_csv(data_file)
+            if h5_files:
+                df_cleaned.to_hdf(h5_files[0], key='df_with_missing', format='table', mode='w')
+                
+    except Exception as e:
+        logger.warning("  Failed to prune unlabeled frames: %s", e)
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 #  PUBLIC API
 # ══════════════════════════════════════════════════════════════════════════════
@@ -337,6 +402,10 @@ def auto_build_dlc(
         )
 
     ref_frame_dir = ref_frame_dirs[0]
+    
+    # NEW: Prune frames the user chose not to label before we sync!
+    _prune_unlabeled_frames(ref_frame_dir)
+
     frame_files   = sorted(ref_frame_dir.glob("img*.png"))
     frame_names   = [f.name for f in frame_files]
     frame_numbers = []
