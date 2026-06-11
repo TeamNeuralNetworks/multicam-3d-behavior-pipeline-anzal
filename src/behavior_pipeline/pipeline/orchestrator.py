@@ -821,12 +821,31 @@ def _dispatch(
             _validate_dlc_bodyparts(dlc_cfg, expected_bodyparts, dlc_cfg_path)
         logger.info("Opening DLC labeling GUI for %s. Save and CLOSE when done.", cam)
         _require_env("deeplabcut", step, "DEEPLABCUT")
-        try:
-            import deeplabcut  # type: ignore
-        except ImportError:
-            raise RuntimeError("deeplabcut not installed. Run setup-envs.")
+        # DLC 3.x launch_napari opens the config and natively sets up the GUI.
+        import napari
+        from deeplabcut.gui.widgets import launch_napari  # type: ignore
+        viewer = launch_napari(str(dlc_cfg_path))
+        
+        # FIX: launch_napari creates an empty "Points" layer. When we manually load 
+        # the folder below, the plugin loads the actual saved H5 Points layer, causing 
+        # a duplicate! We must delete the empty layer first.
+        for layer in list(viewer.layers):
+            if isinstance(layer, napari.layers.Points):
+                viewer.layers.remove(layer)
+
+        labeled_data_root = dlc_cfg_path.parent / "labeled-data"
+        
+        has_pngs = False
+        if labeled_data_root.exists():
+            for folder in sorted(labeled_data_root.iterdir()):
+                if folder.is_dir() and any(folder.glob("*.png")):
+                    has_pngs = True
+                    viewer.open(str(folder), plugin="napari-deeplabcut")
+                    
+        if not has_pngs:
+            logger.warning("No extracted PNG frames found...")
             
-        deeplabcut.label_frames(str(dlc_cfg_path))
+        napari.run()   # blocks until all napari windows are closed
         return True
 
     # ── build secondary DLC projects ─────────────────────────────────────────
