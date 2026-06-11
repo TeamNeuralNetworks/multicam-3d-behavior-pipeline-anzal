@@ -11,6 +11,7 @@ import pytest
 import numpy as np
 import pandas as pd
 from pathlib import Path
+import sys
 from unittest.mock import patch, MagicMock
 import subprocess
 from behavior_pipeline.pipeline.batch_convert import calculate_frame_mapping, convert_avi_to_mp4
@@ -91,9 +92,10 @@ def test_ffmpeg_standard_security_flags(mock_run, tmp_path):
     assert "-nostdin" in cmd, "Standard FFmpeg MUST use -nostdin to prevent terminal freezing."
 
 @patch("subprocess.Popen")
-@patch("cv2.VideoCapture")
-def test_ffmpeg_smartsync_security_flags(mock_cv2, mock_popen, tmp_path):
+def test_ffmpeg_smartsync_security_flags(mock_popen, tmp_path, monkeypatch):
     """Test that piped FFmpeg uses -nostdin and -loglevel error to prevent deadlocks."""
+    mock_cv2 = MagicMock()
+    monkeypatch.setitem(sys.modules, "cv2", mock_cv2)
     src = tmp_path / "src.avi"
     dst = tmp_path / "dst.mp4"
     src.touch()
