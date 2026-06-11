@@ -213,17 +213,19 @@ def _prune_unlabeled_frames(ref_frame_dir: Path) -> None:
 
         # Labeled rows have at least one non-NaN value
         labeled_mask = df.notna().any(axis=1)
-        unlabeled_rows = df[~labeled_mask].index.tolist()
+        labeled_rows = df[labeled_mask].index.tolist()
+        labeled_basenames = {Path(r).name for r in labeled_rows}
         
-        if not unlabeled_rows:
+        all_images = list(ref_frame_dir.glob("img*.png")) + list(ref_frame_dir.glob("img*.jpg"))
+        unlabeled_images = [img for img in all_images if img.name not in labeled_basenames]
+        
+        if not unlabeled_images:
             return
             
-        logger.info("  Pruning %d completely unlabeled frames out of %d.", len(unlabeled_rows), len(df))
+        logger.info("  Pruning %d completely unlabeled frames out of %d total extracted.", len(unlabeled_images), len(all_images))
         
-        # 1. Delete physical image files
-        for row_idx in unlabeled_rows:
-            img_basename = Path(row_idx).name
-            img_path = ref_frame_dir / img_basename
+        # 1. Delete physical image files that aren't labeled
+        for img_path in unlabeled_images:
             if img_path.exists():
                 img_path.unlink()
                 
