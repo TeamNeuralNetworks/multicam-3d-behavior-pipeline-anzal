@@ -54,7 +54,9 @@ behavior-pipeline setup-envs
 
 If you already have a trained model and simply want to run a new batch of videos through prediction and 3D reconstruction, you can skip Phase 1 and the `train` step entirely.
 
-> **Model Selection & Fallbacks**: If your models were trained on a different video set, you can force the pipeline to use them by passing the `--model-tag` flag (e.g. `--model-tag v2_model`). To use a generic master model (e.g. `LP_SideCam`), use `--model-tag ""` to strip all suffixes. See [Predicting on Novel Runs](docs/04_active_learning_and_training.md#smart-tagging-with---model-tag) for exact folder naming and selection instructions.
+> **What is a "Run"?** A "Run" (or Analysis Root) is simply a dedicated folder containing the synchronized outputs of a single `ingest` batch (e.g. `run_20260609`). The pipeline isolates configurations, predictions, and state logic within each run so different experiments never cross-contaminate.
+
+> **Model Selection & Fallbacks**: If your models were trained on a different video set, you can force the pipeline to use them by passing the `--model-tag` flag (e.g. `--model-tag v2_model`). To use the generic master models from `outputs/default/single/`, use `--model-tag ""` to strip all suffixes. See [Predicting on Novel Runs](docs/04_active_learning_and_training.md#smart-tagging-with---model-tag) for exact folder naming and selection instructions.
 >
 > **Inference-Only Auto-CD**: You do not need to pass rigorous `--analysis-root` paths! Simply `cd` into your trial folder (e.g. `run_20260609`) or your master `Exp1/` folder. The pipeline will intelligently Auto-Discover your `.mp4` videos and `config.yml`. Furthermore, for pure inference machines, you only need to copy your models! You can point the pipeline to them using the `--model-dir` flag (e.g. `--model-dir /path/to/my_inference_models`). The pipeline will automatically save this path in your `config.yml` so you don't need to specify it again!
 >
@@ -154,6 +156,12 @@ behavior-pipeline step dlc-setup --frame-selection mixed
 
 `mixed` uses a 50/50 split between temporal uniform sampling and DLC kmeans diversity sampling. Secondary camera projects still reuse the selected reference frame numbers so views stay synchronized.
 
+> **Incremental Frame Extraction:** If you have already labeled your initial frames and want to append *more* frames to your dataset (e.g. adding 10 more K-Means frames after a pilot run), use the `--add-frames N` flag. It safely appends new frames to your existing DeepLabCut projects without overwriting anything:
+> ```bash
+> behavior-pipeline step dlc-setup --add-frames 10 --frame-selection kmean
+> behavior-pipeline step build-secondary --add-frames 10
+> ```
+
 ### Step 3.5 · Active Learning (Outlier Extraction)
 
 - **Time:** Computationally heavy task
@@ -190,7 +198,7 @@ behavior-pipeline step build-lp
 behavior-pipeline step train
 ```
 
-Each call fills the next available bounded model slot (`model_0` … `model_4`) under `outputs/LP_<camera>_<tag>/`. Use `--n` to train until a target number of complete model slots exists; for example, if one slot is already complete, `--n 3` trains only the two remaining slots needed to reach three models. Once all five slots are complete, use `--force <slot-list>` to retrain specific slots:
+Each call fills the next available bounded model slot (`model_0` … `model_4`) under `outputs/<tag>/single/model_<slot>/<camera>/`. Use `--n` to train until a target number of complete model slots exists; for example, if one slot is already complete, `--n 3` trains only the two remaining slots needed to reach three models. Once all five slots are complete, use `--force <slot-list>` to retrain specific slots:
 
 ```bash
 behavior-pipeline step train --n 3
@@ -276,20 +284,22 @@ behavior-pipeline step visualize-3d
 
 ```
 outputs/
+├── <tag>/                                 # Your active model tag or run name
+│   └── single/
+│       ├── model_0/                       # Ensemble slot 0
+│       │   ├── FaceCam/
+│       │   │   ├── tb_logs/               # TensorBoard training logs and .ckpt weights
+│       │   │   ├── metrics.csv            # Training state tracking
+│       │   │   └── config.yaml
+│       │   └── SideCam/
+│       └── model_1/
 ├── evaluation/
 │   ├── {cam}_{mode}_error_plot.png        # per-camera raincloud
 │   ├── summary_{mode}_error_plot.png      # camera-comparison summary
-│   ├── model_comparison_{mode}_error_plot.png
-│   ├── cfr17g30/                          # quality-marker overlays
-│   └── cfr15g1/
-├── 3d_triangulation/
-│   ├── 3d_trajectory_static.png
-│   └── 3d_trajectory.mp4
-├── LP_{cam}_{quality}/
-│   ├── tb_logs/                           # TensorBoard training logs and .ckpt weights
-│   ├── video_preds/{cam}.csv              # raw predictions
-│   └── labeled_videos_custom/             # overlay renders
-└── LP_Multiview_{quality}/
+│   └── model_comparison_{mode}_error_plot.png
+└── 3d_triangulation/
+    ├── 3d_trajectory_static.png
+    └── 3d_trajectory.mp4
 
 pose-3d/
 └── trial_.csv                             # Anipose triangulated output

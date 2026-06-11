@@ -252,7 +252,7 @@ Anipose automatically rejects points with score above the `threshold` set in `co
 **Purpose:** Visually compare how different video encoding qualities affect keypoint localization accuracy by overlaying predictions from all quality sets simultaneously.
 
 **Algorithm:**
-1. Discovers all quality sets present in `projects/LP_{cam}_{quality}/outputs/video_preds/`
+1. Discovers all quality sets present in `outputs/<tag>/single/model_0/<camera>/`
 2. For each quality, loads the full prediction CSV and extracts `(x, y, likelihood)` arrays
 3. Assigns each quality a **fixed draw order** (raw → cfr15g1 → cfr15g30 → cfr17g30) with decreasing alpha: 1.0 → 0.80 → 0.60 → 0.40
 4. For each frame, uses an OpenCV → ffmpeg rawvideo pipe:

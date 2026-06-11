@@ -439,6 +439,11 @@ def _parse_model_slots(force: List[str] | str | bool, max_slots: int) -> Optiona
 
 
 def _model_slot_dir(base_model_dir: tuple[Path, str], slot: int) -> Path:
+    """
+    Returns the absolute path to a specific model slot's directory.
+    Constructs the path using the new `{tag}/single/model_{slot}/{cam}` hierarchy
+    where base_model_dir is a tuple of (model_root_path, camera_name).
+    """
     model_root, cam = base_model_dir
     return model_root / f"model_{slot}" / cam
 

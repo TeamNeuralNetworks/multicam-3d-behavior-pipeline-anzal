@@ -116,30 +116,22 @@ You never need to edit your code; just pass the paths via `--analysis-root` or u
 
 ## Predicting on Novel Runs (Generic Base Models)
 
-By default, when you train a model on a specific run (e.g. `run_YYYYMMDD`), the pipeline strictly tags the project folder with that run ID (e.g., `LP_SideCam_run_YYYYMMDD`). 
+By default, when you train a model on a specific run (e.g. `run_YYYYMMDD`), the pipeline saves the heavy network checkpoints under that specific tag: `outputs/run_YYYYMMDD/single/model_0/FaceCam`.
 
 When you want to run predictions on a **new, unseen run**, the pipeline will:
-1. Search for a model specifically trained on that run (e.g., `LP_SideCam_run_NEW`).
-2. If it does not find one, it will log: `Falling back to generic base models.`
-3. It will then search for a folder named exactly **`LP_SideCam`** (with no `_run_` suffix).
-
-### How to use your old models on new videos
-If you have trained a high-quality model on an old run and want to apply it globally to all future videos, you must explicitly declare it as a "generic base model" by renaming its folder:
-1. Navigate to your `--projects-root` directory (e.g. `model_weights/projects/`).
-2. Rename `LP_SideCam_run_OLD` to just `LP_SideCam`.
-3. Do the exact same renaming in your `model_weights/outputs/` directory.
-
-Now, whenever you run `behavior-pipeline step predict --projects-root model_weights/projects`, the pipeline will safely fallback to your master generic model.
+1. Search for a model specifically trained on that run (e.g., `outputs/run_NEW/single/model_0/FaceCam`).
+2. If it does not find one, it will log: `Falling back to default generic models.`
+3. It will then search for models inside `outputs/default/single/`.
 
 ### Smart Tagging with `--model-tag`
-Instead of manually renaming folders, you can use the `--model-tag` CLI override to forcibly set or strip the model suffix during any pipeline step.
+Instead of manually renaming folders to set defaults, you can use the `--model-tag` CLI override to forcibly set or strip the model suffix during any pipeline step.
 
 **To train a master generic model directly:**
 ```bash
 behavior-pipeline step build-lp --model-tag ""
 behavior-pipeline step train --model-tag ""
 ```
-*(Passing an empty string ensures the folders are created purely as `LP_FaceCam` with no run suffixes).*
+*(Passing an empty string defaults the model generation to the `default` tag).*
 
 **To predict using a specific historical model or decoupled model folder:**
 If you already have a model named `LP_FaceCam_v2_model`, you can force the prediction step to find and use it natively. Furthermore, if you want to pull models from a completely different directory (e.g. a centralized model server or separate outputs drive), you can use the `--model-dir` flag:
@@ -176,6 +168,6 @@ behavior-pipeline step train
 
 *Note: The `build-lp` step will automatically scan your `outputs/` directory for the latest `.ckpt` file and configure PyTorch Lightning to resume training from those weights instead of starting from scratch!*
 
-**Data Decoupling**: All Lightning Pose model weights, tensorboard logs (`tb_logs`), and predicted CSVs are entirely separated from your training dataset configurations. The pipeline automatically splits them into two sibling directories to keep your repository clean:
-- `model_weights/projects/LP_SideCam`: Contains ONLY the raw training images, `CollectedData.csv`, and your configuration files.
-- `model_weights/outputs/LP_SideCam`: Contains your heavy `.ckpt` weights, training logs, and inference outputs. You never have to manually move or sort these.
+**Data Decoupling**: Lightning Pose requires two different directories. The orchestrator cleanly separates them:
+- `model_weights/projects/LP_SideCam_default`: Contains ONLY the raw training images, `CollectedData.csv`, and your configuration files.
+- `model_weights/outputs/default/single/model_0/SideCam`: Contains your heavy `.ckpt` weights, training logs, and metrics tracking. You never have to manually sort these.
