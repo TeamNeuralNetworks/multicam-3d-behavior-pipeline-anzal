@@ -68,11 +68,7 @@ def test_predict_race_condition_clears_video_preds(monkeypatch, tmp_path):
     outputs_base = tmp_path / "outputs"
     outputs_base.mkdir()
     
-    face_lp = outputs_base / "LP_FaceCam_default"
-    face_lp.mkdir()
-    (face_lp / "config.yaml").touch()
-    
-    model_0 = face_lp / "model_0"
+    model_0 = outputs_base / "default" / "single" / "model_0" / "FaceCam"
     model_0.mkdir(parents=True)
     (model_0 / "config.yaml").write_text("data:\n  keypoint_names: [a, b]\n", encoding="utf-8")
     (model_0 / "train_status.json").write_text('{"status": "COMPLETED", "progress": {"completed": 750, "total": 750}}', encoding="utf-8")
@@ -120,11 +116,7 @@ def test_predict_pristine_config_override(monkeypatch, tmp_path):
     outputs_base = tmp_path / "outputs"
     outputs_base.mkdir()
     
-    face_lp = outputs_base / "LP_FaceCam_default"
-    face_lp.mkdir()
-    (face_lp / "config.yaml").touch()
-    
-    model_0 = face_lp / "model_0"
+    model_0 = outputs_base / "default" / "single" / "model_0" / "FaceCam"
     model_0.mkdir(parents=True)
     (model_0 / "config.yaml").write_text("data:\n  keypoint_names: [a, b]\n", encoding="utf-8")
     (model_0 / "train_status.json").write_text('{"status": "COMPLETED", "progress": {"completed": 750, "total": 750}}', encoding="utf-8")

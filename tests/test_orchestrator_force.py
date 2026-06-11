@@ -107,10 +107,10 @@ def test_run_step_passes_frame_selection_to_dispatch(monkeypatch, tmp_path: Path
 
 
 def test_select_training_slots_for_count_skips_complete_slots(monkeypatch, tmp_path: Path):
-    bases = [tmp_path / "outputs" / "LP_FaceCam_default", tmp_path / "outputs" / "LP_SideCam_default"]
+    bases = [(tmp_path / "outputs" / "default" / "single", "FaceCam"), (tmp_path / "outputs" / "default" / "single", "SideCam")]
 
     def fake_complete(path: Path) -> bool:
-        return path.name == "model_0"
+        return path.parent.name == "model_0"
 
     monkeypatch.setattr(orchestrator, "_is_training_complete", fake_complete)
 
@@ -118,11 +118,12 @@ def test_select_training_slots_for_count_skips_complete_slots(monkeypatch, tmp_p
 
 
 def test_select_training_slots_for_count_fills_partial_slots(monkeypatch, tmp_path: Path):
-    face = tmp_path / "outputs" / "LP_FaceCam_default"
-    side = tmp_path / "outputs" / "LP_SideCam_default"
+    model_root = tmp_path / "outputs" / "default" / "single"
+    face = (model_root, "FaceCam")
+    side = (model_root, "SideCam")
 
     def fake_complete(path: Path) -> bool:
-        return path.parent == face and path.name == "model_0"
+        return path.name == "FaceCam" and path.parent.name == "model_0"
 
     monkeypatch.setattr(orchestrator, "_is_training_complete", fake_complete)
 
@@ -132,4 +133,3 @@ def test_select_training_slots_for_count_fills_partial_slots(monkeypatch, tmp_pa
 def test_select_training_slots_for_count_rejects_out_of_range(tmp_path: Path):
     with pytest.raises(ValueError, match="--n must be between"):
         orchestrator._select_training_slots_for_count([tmp_path / "LP_FaceCam_default"], 6, 5)
-

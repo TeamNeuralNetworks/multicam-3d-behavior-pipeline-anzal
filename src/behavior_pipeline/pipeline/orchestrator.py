@@ -438,11 +438,12 @@ def _parse_model_slots(force: List[str] | str | bool, max_slots: int) -> Optiona
     return slots or [0]
 
 
-def _model_slot_dir(base_model_dir: Path, slot: int) -> Path:
-    return base_model_dir / f"model_{slot}"
+def _model_slot_dir(base_model_dir: tuple[Path, str], slot: int) -> Path:
+    model_root, cam = base_model_dir
+    return model_root / f"model_{slot}" / cam
 
 
-def _available_model_slots(base_model_dir: Path, max_slots: int) -> List[int]:
+def _available_model_slots(base_model_dir: tuple[Path, str], max_slots: int) -> List[int]:
     slots: List[int] = []
     for slot in range(max_slots):
         if _is_training_complete(_model_slot_dir(base_model_dir, slot)):
@@ -450,14 +451,14 @@ def _available_model_slots(base_model_dir: Path, max_slots: int) -> List[int]:
     return slots
 
 
-def _select_next_training_slot(base_model_dirs: List[Path], max_slots: int) -> Optional[int]:
+def _select_next_training_slot(base_model_dirs: List[tuple[Path, str]], max_slots: int) -> Optional[int]:
     for slot in range(max_slots):
         if any(not _is_training_complete(_model_slot_dir(base, slot)) for base in base_model_dirs):
             return slot
     return None
 
 
-def _complete_training_slots(base_model_dirs: List[Path], max_slots: int) -> List[int]:
+def _complete_training_slots(base_model_dirs: List[tuple[Path, str]], max_slots: int) -> List[int]:
     """Return slots that are complete for every camera/model directory."""
     slots: List[int] = []
     for slot in range(max_slots):
@@ -466,7 +467,7 @@ def _complete_training_slots(base_model_dirs: List[Path], max_slots: int) -> Lis
     return slots
 
 
-def _select_training_slots_for_count(base_model_dirs: List[Path], target_count: int, max_slots: int) -> List[int]:
+def _select_training_slots_for_count(base_model_dirs: List[tuple[Path, str]], target_count: int, max_slots: int) -> List[int]:
     """Select incomplete slots needed to reach ``target_count`` complete models."""
     if target_count < 1 or target_count > max_slots:
         raise ValueError(f"--n must be between 1 and {max_slots}.")
@@ -903,10 +904,11 @@ def _dispatch(
         # Resolve the litpose binary cross-platform (Windows .exe / Linux / macOS)
         litpose_bin = shutil.which("litpose") or shutil.which("litpose.exe") or "litpose"
 
-        base_model_dirs = [
-            paths.get("model_dir", projects_root.parent / "outputs") / lp_cfg_path.parent.name
-            for lp_cfg_path in lp_projects
-        ]
+        model_root = paths.get("model_dir", projects_root.parent / "outputs") / (root_to_use if root_to_use else "default") / "single"
+        base_model_dirs = []
+        for lp_cfg_path in lp_projects:
+            cam = lp_cfg_path.parent.name.replace("LP_", "").replace(f"_{root_to_use}", "").rstrip("_")
+            base_model_dirs.append((model_root, cam))
         selected_slots = _parse_model_slots(force, MAX_MODEL_SLOTS)
         explicit_slot_selection = selected_slots is not None
         if selected_slots is None:
@@ -933,7 +935,7 @@ def _dispatch(
         for slot in selected_slots:
             logger.info("Training model slot %s", _model_slot_label(slot))
         for lp_cfg_path, base_model_dir in zip(lp_projects, base_model_dirs):
-            cam = lp_cfg_path.parent.name.replace("LP_", "").replace(f"_{root_to_use}", "")
+            cam = base_model_dir[1]
             for slot in selected_slots:
                 # Decoupled output directory with bounded repeat-training slots:
                 # outputs/LP_SideCam_default/model_0, ..., model_4
@@ -1029,29 +1031,28 @@ def _dispatch(
         root_to_use = model_tag if model_tag is not None else active_root
         pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
 
-        lp_pattern  = f"LP_*_{root_to_use}" if root_to_use else "LP_*"
+        outputs_base = paths.get("model_dir", projects_root.parent / "outputs")
+        tag = root_to_use if root_to_use else "default"
+        model_root = outputs_base / tag / "single"
+
         litpose_bin = shutil.which("litpose") or shutil.which("litpose.exe") or "litpose"
 
         from behavior_pipeline.utils.path_utils import get_trial_dirs
         trial_dirs = get_trial_dirs(analysis_root)
-        outputs_base = paths.get("model_dir", projects_root.parent / "outputs")
-        base_model_dirs = sorted(outputs_base.glob(f"{lp_pattern}/"))
-        if not base_model_dirs and root_to_use:
-            logger.info("No specific models found for '%s'. Falling back to generic base models.", root_to_use)
-            base_model_dirs = [p for p in outputs_base.glob("LP_*/") if not str(p.name).endswith(f"_{root_to_use}") and len(p.name.split("_")) == 2]
+
+        if not model_root.exists() and root_to_use:
+            logger.info("No specific models found for '%s'. Falling back to default generic models.", root_to_use)
+            model_root = outputs_base / "default" / "single"
+
+        base_model_dirs = []
+        cameras_list = cfg.get("cameras", [])
+        for cam in cameras_list:
+            base_model_dirs.append((model_root, cam))
 
         selected_slots = _parse_model_slots(force, max_slots)
 
-        cameras_list = cfg.get("cameras", [])
         for base_model_dir in base_model_dirs:
-            cam = None
-            for c in cameras_list:
-                if base_model_dir.name.startswith(f"LP_{c}"):
-                    cam = c
-                    break
-            if not cam:
-                logger.warning("Could not extract camera name from %s – skipping.", base_model_dir.name)
-                continue
+            cam = base_model_dir[1]
 
             available_slots = _available_model_slots(base_model_dir, max_slots)
             slots_to_predict = selected_slots if selected_slots is not None else available_slots
