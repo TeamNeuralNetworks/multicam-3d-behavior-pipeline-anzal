@@ -11,7 +11,7 @@ def test_run_step_passes_force_to_dispatch(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(orchestrator, "step_done", lambda state, step: False)
     monkeypatch.setattr(orchestrator, "_sentinel_exists", lambda step, paths, cfg: False)
 
-    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None, frame_selection=None, add_frames=0):
+    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None, frame_selection=None, add_frames=0, training_mode="parallel"):
         seen["force"] = force
         seen["train_n"] = train_n
         seen["frame_selection"] = frame_selection
@@ -34,7 +34,7 @@ def test_train_is_repeatable_even_when_state_done(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(orchestrator, "step_done", lambda state, step: True)
     monkeypatch.setattr(orchestrator, "_sentinel_exists", lambda step, paths, cfg: False)
 
-    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None, frame_selection=None, add_frames=0):
+    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None, frame_selection=None, add_frames=0, training_mode="parallel"):
         seen["called"] = True
         return True
 
@@ -74,7 +74,7 @@ def test_run_step_passes_train_n_to_dispatch(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(orchestrator, "step_done", lambda state, step: False)
     monkeypatch.setattr(orchestrator, "_sentinel_exists", lambda step, paths, cfg: False)
 
-    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None, frame_selection=None, add_frames=0):
+    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None, frame_selection=None, add_frames=0, training_mode="parallel"):
         seen["train_n"] = train_n
         return True
 
@@ -93,7 +93,7 @@ def test_run_step_passes_frame_selection_to_dispatch(monkeypatch, tmp_path: Path
     monkeypatch.setattr(orchestrator, "step_done", lambda state, step: False)
     monkeypatch.setattr(orchestrator, "_sentinel_exists", lambda step, paths, cfg: False)
 
-    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None, frame_selection=None, add_frames=0):
+    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None, frame_selection=None, add_frames=0, training_mode="parallel"):
         seen["frame_selection"] = frame_selection
         return True
 

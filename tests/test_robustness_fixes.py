@@ -95,9 +95,13 @@ def test_predict_race_condition_clears_video_preds(monkeypatch, tmp_path):
         "predict_trial_dirs": [trial_dir]
     }
     
-    mock_run = MagicMock()
-    mock_run.return_value.returncode = 0
-    monkeypatch.setattr(subprocess, "run", mock_run)
+    mock_popen = MagicMock()
+    mock_proc = MagicMock()
+    mock_proc.poll.return_value = 0
+    mock_proc.wait.return_value = 0
+    mock_proc.returncode = 0
+    mock_popen.return_value = mock_proc
+    monkeypatch.setattr(subprocess, "Popen", mock_popen)
     
     orchestrator._dispatch("predict", cfg, paths, tmp_path)
     
@@ -138,15 +142,19 @@ def test_predict_pristine_config_override(monkeypatch, tmp_path):
         "predict_trial_dirs": [trial_dir]
     }
     
-    mock_run = MagicMock()
-    mock_run.return_value.returncode = 0
-    monkeypatch.setattr(subprocess, "run", mock_run)
+    mock_popen = MagicMock()
+    mock_proc = MagicMock()
+    mock_proc.poll.return_value = 0
+    mock_proc.wait.return_value = 0
+    mock_proc.returncode = 0
+    mock_popen.return_value = mock_proc
+    monkeypatch.setattr(subprocess, "Popen", mock_popen)
     
     orchestrator._dispatch("predict", cfg, paths, tmp_path)
     
-    # Ensure subprocess.run was called with data.csv_file override
-    assert mock_run.called
-    cmd_args = mock_run.call_args[0][0]
+    # Ensure subprocess.Popen was called with data.csv_file override
+    assert mock_popen.called
+    cmd_args = mock_popen.call_args[0][0]
     cmd_str = " ".join(cmd_args)
     assert "data.csv_file=" in cmd_str
 

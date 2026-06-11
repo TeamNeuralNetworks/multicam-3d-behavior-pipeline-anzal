@@ -622,6 +622,7 @@ def run_step(
             train_n=train_n,
             frame_selection=frame_selection,
             add_frames=add_frames,
+            training_mode=training_mode,
         )
     except SystemExit as se:
         # Interactive steps call sys.exit(0) after the GUI closes cleanly.
@@ -656,6 +657,7 @@ def _dispatch(
     train_n: Optional[int] = None,
     frame_selection: Optional[str] = None,
     add_frames: int = 0,
+    training_mode: str = "parallel",
 ) -> bool:
     """Call the correct pipeline function for *step*."""
     cameras       = cfg.get("cameras", [])
@@ -1105,6 +1107,7 @@ def _dispatch(
 
         selected_slots = _parse_model_slots(force, max_slots)
 
+        tasks = []
         for base_model_dir in base_model_dirs:
             cam = base_model_dir[1]
 
@@ -1138,50 +1141,147 @@ def _dispatch(
                         else:
                             continue
 
-                    logger.info(
-                        "Predicting %s %s on trial %d/%d: %s",
-                        cam,
-                        _model_slot_label(slot),
-                        i,
-                        total_trials,
-                        trial_dir.name,
+                    tasks.append((cam, slot, i, total_trials, trial_dir, cam_vid, outputs_root))
+
+        import time
+        procs = []
+        try:
+            for cam, slot, i, total_trials, trial_dir, cam_vid, outputs_root in tasks:
+                logger.info(
+                    "Predicting %s %s on trial %d/%d: %s",
+                    cam,
+                    _model_slot_label(slot),
+                    i,
+                    total_trials,
+                    trial_dir.name,
+                )
+
+                # Create dummy CSV for inference without modifying original config
+                cfg_yaml_path = outputs_root / "config.yaml"
+                keypoints = []
+                if cfg_yaml_path.exists():
+                    with open(cfg_yaml_path, "r") as f:
+                        lp_c = yaml.safe_load(f)
+                        keypoints = lp_c.get("data", {}).get("keypoint_names", [])
+
+                dummy_csv = outputs_root / f"dummy_{cam}.csv"
+                header = "scorer," + ",".join([f"inference"]*len(keypoints)*2) + "\n"
+                header += "bodyparts," + ",".join([kp for kp in keypoints for _ in range(2)]) + "\n"
+                header += "coords," + ",".join(["x", "y"] * len(keypoints)) + "\n"
+                header += "dummy_img1.png," + ",".join(["0.0"] * len(keypoints) * 2) + "\n"
+                header += "dummy_img2.png," + ",".join(["0.0"] * len(keypoints) * 2) + "\n"
+                dummy_csv.write_text(header)
+                
+                # Prevent race condition by wiping video_preds
+                video_preds_dir = outputs_root / "video_preds"
+                if video_preds_dir.exists():
+                    shutil.rmtree(video_preds_dir)
+
+                while True:
+                    # Clean up finished processes and check for silent failures!
+                    active_procs = []
+                    for c, p, out_dir, t_dir in procs:
+                        if p.poll() is None:
+                            active_procs.append((c, p, out_dir, t_dir))
+                        else:
+                            if p.returncode != 0:
+                                logger.error("[FAIL] predict for %s in %s: exit %s", c, t_dir.name, p.returncode)
+                                raise subprocess.CalledProcessError(p.returncode, p.args)
+                            
+                            # On success, handle CSV outputs
+                            raw_csv = None
+                            vid_preds = out_dir / "video_preds"
+                            if vid_preds.exists():
+                                candidates = list(vid_preds.glob("*.csv"))
+                                if candidates:
+                                    raw_csv = candidates[0]
+                                    
+                            if raw_csv is not None:
+                                pred_dir = t_dir / "predictions" / pred_dir_name / _model_slot_label(slot)
+                                pred_dir.mkdir(parents=True, exist_ok=True)
+                                dest_csv = pred_dir / f"{c}.csv"
+                                shutil.move(str(raw_csv), str(dest_csv))
+                                logger.info("  -> Secured CSV into %s", dest_csv)
+
+                                provenance_file = pred_dir / f"{c}_model_provenance.txt"
+                                provenance_file.write_text(
+                                    f"Model Directory: {cam}\n"
+                                    f"Model Slot: {_model_slot_label(slot)}\n"
+                                    f"Absolute Path: {out_dir.resolve()}\n"
+                                )
+                            else:
+                                logger.error("  -> Could not find generated CSV for %s in outputs", c)
+
+                    procs = active_procs
+
+                    gpu_idx, free_vram, total_vram = _select_free_gpu()
+
+                    # Inference uses less VRAM (~2-3 GB). Threshold is 3000 MiB.
+                    if free_vram >= 3000:
+                        break
+
+                    logger.info("Waiting for >3000 MiB VRAM. Active predictions: %d. Max free VRAM: %s MiB", len(procs), free_vram)
+                    time.sleep(15)
+
+                pred_env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpu_idx}
+
+                cmd = [
+                    litpose_bin, 
+                    "predict", 
+                    str(outputs_root), 
+                    str(cam_vid),
+                    f"data.csv_file={str(dummy_csv.resolve())}"
+                ]
+                
+                # We do not redirect stdout for predict since it's cleaner, just let it output or silence it.
+                # It doesn't write to train.log.
+                p = subprocess.Popen(
+                    cmd,
+                    env=pred_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.STDOUT
+                )
+                procs.append((cam, p, outputs_root, trial_dir))
+
+                # Sleep slightly so VRAM allocation registers
+                time.sleep(5)
+
+            # Final wait for all remaining processes
+            for cam, p, outputs_root, trial_dir in procs:
+                p.wait()
+                if p.returncode != 0:
+                    logger.error("[FAIL] predict for %s in %s: exit %s", cam, trial_dir.name, p.returncode)
+                    raise subprocess.CalledProcessError(p.returncode, p.args)
+                
+                # Process CSVs for the trailing jobs
+                raw_csv = None
+                vid_preds = outputs_root / "video_preds"
+                if vid_preds.exists():
+                    candidates = list(vid_preds.glob("*.csv"))
+                    if candidates:
+                        raw_csv = candidates[0]
+                        
+                if raw_csv is not None:
+                    pred_dir = trial_dir / "predictions" / pred_dir_name / _model_slot_label(slot)
+                    pred_dir.mkdir(parents=True, exist_ok=True)
+                    dest_csv = pred_dir / f"{cam}.csv"
+                    shutil.move(str(raw_csv), str(dest_csv))
+                    logger.info("  -> Secured CSV into %s", dest_csv)
+
+                    provenance_file = pred_dir / f"{cam}_model_provenance.txt"
+                    provenance_file.write_text(
+                        f"Model Directory: {cam}\n"
+                        f"Model Slot: {_model_slot_label(slot)}\n"
+                        f"Absolute Path: {outputs_root.resolve()}\n"
                     )
+                else:
+                    logger.error("  -> Could not find generated CSV for %s in outputs", cam)
 
-                    # Create dummy CSV for inference without modifying original config
-                    cfg_yaml_path = outputs_root / "config.yaml"
-                    keypoints = []
-                    if cfg_yaml_path.exists():
-                        with open(cfg_yaml_path, "r") as f:
-                            lp_c = yaml.safe_load(f)
-                            keypoints = lp_c.get("data", {}).get("keypoint_names", [])
-
-                    dummy_csv = outputs_root / f"dummy_{cam}.csv"
-                    header = "scorer," + ",".join([f"inference"]*len(keypoints)*2) + "\n"
-                    header += "bodyparts," + ",".join([kp for kp in keypoints for _ in range(2)]) + "\n"
-                    header += "coords," + ",".join(["x", "y"] * len(keypoints)) + "\n"
-                    header += "dummy_img1.png," + ",".join(["0.0"] * len(keypoints) * 2) + "\n"
-                    header += "dummy_img2.png," + ",".join(["0.0"] * len(keypoints) * 2) + "\n"
-                    dummy_csv.write_text(header)
-                    
-                    # Prevent race condition by wiping video_preds
-                    video_preds_dir = outputs_root / "video_preds"
-                    if video_preds_dir.exists():
-                        shutil.rmtree(video_preds_dir)
-
-                    try:
-                        subprocess.run(
-                            [
-                                litpose_bin, 
-                                "predict", 
-                                str(outputs_root), 
-                                str(cam_vid),
-                                f"data.csv_file={str(dummy_csv.resolve())}"
-                            ],
-                            check=True,
-                        )
-                    except subprocess.CalledProcessError as e:
-                        logger.error("[FAIL] predict for %s in %s: exit %s", cam, trial_dir.name, e.returncode)
-                        continue
+        finally:
+            for c, p, out_dir, t_dir in procs:
+                if p.poll() is None:
+                    logger.warning("Forcefully terminating background inference process for %s to prevent VRAM leak.", c)
+                    p.terminate()
 
                     # The only CSV inside video_preds will be our fresh output
                     raw_csv = None
