@@ -310,7 +310,7 @@ def _sentinel_exists(step: str, paths: dict, cfg: dict) -> bool:
     ref_cam  = cfg.get("reference_camera", cameras[0] if cameras else "SideCam")
 
     sentinels: Dict[str, Path | None] = {
-        "ingest":          analysis / "conversion_ledger.csv",
+        "ingest":          analysis / "outputs" / "hardware_analysis" / "conversion_ledger.csv",
         "preflight":       None,          # no output file; re-run is cheap
         "dlc-setup":       next(projects.glob(f"{ref_cam}*/config.yaml"), None)
                            if projects.exists() else None,
@@ -686,7 +686,7 @@ def _dispatch(
         )
         # Generate frame-loss diagnostic scatter plot if any crops occurred
         if crop_data:
-            summary_dir = analysis_root / "summary"
+            summary_dir = analysis_root / "outputs" / "hardware_analysis"
             summary_dir.mkdir(parents=True, exist_ok=True)
             plot_crop_statistics(crop_data, summary_dir)
             logger.info("Frame-loss scatter plot saved to %s", summary_dir)

@@ -419,6 +419,7 @@ class OverlayRenderer:
     def __init__(
         self,
         projects_root: Path,
+        analysis_root: Path,
         quality_set: Optional[str] = None,
         likelihood_threshold: float = 0.6,
         smooth_param: float = 1.0,
@@ -427,6 +428,7 @@ class OverlayRenderer:
         gop: int = 1,
     ) -> None:
         self.projects_root       = Path(projects_root)
+        self.analysis_root       = Path(analysis_root)
         self.likelihood_threshold = likelihood_threshold
         self.smooth_param        = smooth_param
         self.output_fps          = output_fps
@@ -456,23 +458,21 @@ class OverlayRenderer:
 
     def _discover_quality_sets(self) -> List[str]:
         """
-        Scan projects_root for LP_{cam}_{quality} directories and return a
-        sorted-unique list of quality keys present on disk.
-
-        Sorting follows QUALITY_DRAW_ORDER then alphabetically.
+        Scan analysis_root's trial_dir/predictions for available tags.
         """
+        from behavior_pipeline.utils.path_utils import get_trial_dirs
         found: set = set()
-        if not self.projects_root.is_dir():
+        if not self.analysis_root.is_dir():
             return []
-        for d in self.projects_root.iterdir():
-            if not d.is_dir():
-                continue
-            name = d.name
-            if not name.startswith("LP_"):
-                continue
-            parts = name.split("_", 2)   # ["LP", "{cam}", "{quality…}"]
-            if len(parts) >= 3:
-                found.add(parts[2])
+        trial_dirs = get_trial_dirs(self.analysis_root)
+        if not trial_dirs:
+            return []
+        
+        preds_dir = trial_dirs[0] / "predictions"
+        if preds_dir.exists():
+            for d in preds_dir.iterdir():
+                if d.is_dir():
+                    found.add(d.name)
 
         def _sort_key(q: str) -> Tuple[int, str]:
             try:
@@ -485,28 +485,26 @@ class OverlayRenderer:
     def _iter_completed_single_view(self, quality: str):
         """
         Yield (proj_dir, cam, quality, raw_csv, video_src) for every
-        completed LP_{cam}_{quality} project.
+        completed camera in the trials.
+        Uses projects_root to store labeled videos output.
         """
-        for cam in self.CAMERAS:
-            proj_name  = f"LP_{cam}_{quality}"
-            proj_dir   = self.projects_root / proj_name
-            status_file = proj_dir / "outputs" / "train_status.json"
+        from behavior_pipeline.utils.path_utils import get_trial_dirs
+        trial_dirs = get_trial_dirs(self.analysis_root)
+        
+        for trial_dir in trial_dirs:
+            for cam in self.CAMERAS:
+                proj_name  = f"LP_{cam}_{quality}"
+                proj_dir   = self.projects_root / proj_name
 
-            if not _is_training_completed(status_file):
-                continue
+                raw_csv   = trial_dir / "predictions" / quality / f"{cam}.csv"
+                video_src = trial_dir / f"{cam}.mp4"
 
-            preds_dir = proj_dir / "outputs" / "video_preds"
-            raw_csv   = preds_dir / f"{cam}.csv"
-            video_src = proj_dir / "videos" / f"{cam}.mp4"
+                if not raw_csv.exists():
+                    continue
+                if not video_src.exists():
+                    continue
 
-            if not raw_csv.exists():
-                print(f"  [skip] {proj_name}: no raw CSV at {raw_csv}")
-                continue
-            if not video_src.exists():
-                print(f"  [skip] {proj_name}: no video at {video_src}")
-                continue
-
-            yield proj_dir, cam, quality, raw_csv, video_src
+                yield proj_dir, cam, quality, raw_csv, video_src
 
     def _iter_completed_multiview(self, quality: str):
         """

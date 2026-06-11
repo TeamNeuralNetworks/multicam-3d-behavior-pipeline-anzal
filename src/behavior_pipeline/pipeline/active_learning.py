@@ -41,15 +41,23 @@ def extract_diverse_outliers(
     from behavior_pipeline.utils.path_utils import get_trial_dirs
     trial_dirs = get_trial_dirs(analysis_root)
     
+    active_root = cfg.get("paths", {}).get("active_analysis_root", "")
+    model_tag = cfg.get("paths", {}).get("model_tag", None)
+    pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
+
     for trial_dir in sorted(trial_dirs):
         logger.info("Extracting outliers from %s", trial_dir)
         bad_frames = set()
         
         # Find low likelihood frames and high-confidence kinematic jumps
         for cam in cameras:
-            csv_path = trial_dir / f"{cam}.csv"
+            csv_path = trial_dir / "predictions" / pred_dir_name / f"{cam}.csv"
             if not csv_path.exists():
-                continue
+                legacy_csv = trial_dir / f"{cam}.csv"
+                if legacy_csv.exists():
+                    csv_path = legacy_csv
+                else:
+                    continue
             try:
                 df = pd.read_csv(csv_path, header=[0, 1, 2], index_col=0)
             except pd.errors.EmptyDataError:

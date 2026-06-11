@@ -901,7 +901,9 @@ def run_batch_ingestion(
     _check_fftools()
 
     analysis_root.mkdir(parents=True, exist_ok=True)
-    ledger_path = analysis_root / LEDGER_FILENAME
+    ledger_dir = analysis_root / "outputs" / "hardware_analysis"
+    ledger_dir.mkdir(parents=True, exist_ok=True)
+    ledger_path = ledger_dir / LEDGER_FILENAME
 
     ledger = LedgerWriter(ledger_path)
     ledger.start()

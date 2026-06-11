@@ -116,10 +116,11 @@ class TestRenderDispatch:
         args.gop = 1
         args.output_fps = 30
         args.likelihood_threshold = 0.6
+        cfg = {"paths": {"active_analysis_root": "default", "analysis_roots": {"default": str(tmp_path)}}}
 
         with patch("behavior_pipeline.render.overlays.OverlayRenderer") as MockRenderer:
             instance = MockRenderer.return_value
-            _handle_render(args, {})
+            _handle_render(args, cfg)
             instance.render_single_view.assert_called_once_with(mode="both")
             instance.render_multiview.assert_not_called()
 
@@ -137,10 +138,11 @@ class TestRenderDispatch:
         args.gop = 1
         args.output_fps = 30
         args.likelihood_threshold = 0.6
+        cfg = {"paths": {"active_analysis_root": "default", "analysis_roots": {"default": str(tmp_path)}}}
 
         with patch("behavior_pipeline.render.overlays.OverlayRenderer") as MockRenderer:
             instance = MockRenderer.return_value
-            _handle_render(args, {})
+            _handle_render(args, cfg)
             instance.render_multiview.assert_called_once_with(mode="eks")
 
     def test_quality_markers_called(self, tmp_path):
@@ -158,8 +160,9 @@ class TestRenderDispatch:
         args.output_fps = 30
         args.likelihood_threshold = 0.6
         args.dry_run = False
+        cfg = {"paths": {"active_analysis_root": "default", "analysis_roots": {"default": str(tmp_path)}}}
 
         with patch("behavior_pipeline.render.overlays.OverlayRenderer") as MockRenderer:
             instance = MockRenderer.return_value
-            _handle_render(args, {})
+            _handle_render(args, cfg)
             instance.render_quality_markers.assert_called_once()

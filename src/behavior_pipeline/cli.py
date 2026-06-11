@@ -695,9 +695,15 @@ def _handle_render(args, cfg) -> None:
     from behavior_pipeline.render.overlays import OverlayRenderer
 
     projects_root = _resolve_projects_root(args)
+    
+    active_root_name = cfg.get("paths", {}).get("active_analysis_root")
+    if not active_root_name:
+        raise ValueError("No active_analysis_root set in config.")
+    analysis_root = Path(cfg["paths"]["analysis_roots"][active_root_name])
 
     renderer = OverlayRenderer(
         projects_root=projects_root,
+        analysis_root=analysis_root,
         quality_set=args.quality,
         likelihood_threshold=args.likelihood_threshold,
         output_fps=args.output_fps,

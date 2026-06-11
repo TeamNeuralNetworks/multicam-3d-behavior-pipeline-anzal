@@ -2,13 +2,6 @@
 tests/test_metrics.py
 ======================
 Unit tests for behavior_pipeline.analytics.metrics
-
-Covers:
-    - CompressionEvaluator.__init__: config loading, baseline validation
-    - CSV parsing helpers
-    - Error collection mechanics
-    - generate_static_gradient_plot: output file creation
-    - Raincloud plot data preparation (no display)
 """
 import pytest
 import numpy as np
@@ -21,8 +14,18 @@ import yaml
 @pytest.fixture()
 def minimal_config(tmp_path):
     """Write a minimal config.yml and return its path."""
+    analysis_root = tmp_path / "analysis"
+    trial_dir = analysis_root / "2024" / "exp" / "trial"
+    preds = trial_dir / "predictions"
+    preds.mkdir(parents=True, exist_ok=True); (preds.parent / "cam.mp4").touch()
+    (preds / "test_raw").mkdir()
+    (preds / "cfr_15_GOP_30").mkdir()
+
     cfg = {
-        "paths": {"analysis_roots": {"test_raw": str(tmp_path / "raw"), "cfr_15_GOP_30": str(tmp_path / "cfr15")}},
+        "paths": {
+            "active_analysis_root": "default",
+            "analysis_roots": {"default": str(analysis_root)}
+        },
         "annotation": {"bodyparts": ["head_bar", "left_paw"]},
     }
     cfg_path = tmp_path / "config.yml"
@@ -57,11 +60,6 @@ class TestCompressionEvaluatorInit:
         from behavior_pipeline.analytics.metrics import CompressionEvaluator
         ev = CompressionEvaluator(config_path=minimal_config)
         assert ev.bodyparts == ["head_bar", "left_paw"]
-
-    def test_invalid_baseline_raises(self, minimal_config):
-        from behavior_pipeline.analytics.metrics import CompressionEvaluator
-        with pytest.raises(ValueError, match="not in config analysis_roots"):
-            CompressionEvaluator(config_path=minimal_config, baseline="nonexistent")
 
     def test_missing_config_raises(self, tmp_path):
         from behavior_pipeline.analytics.metrics import CompressionEvaluator

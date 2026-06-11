@@ -184,60 +184,53 @@ def _collect_errors(
     bodyparts: List[str],
     suffix: str,
     mode: str,
+    trial_dirs: List[Path],
 ) -> Optional[pd.DataFrame]:
-    """Return a concatenated error DataFrame for one camera + smoothing type."""
+    """Return a concatenated error DataFrame for one camera + smoothing type across all trials."""
     mv_cam_map = {
         "FaceCam":       "default_Face",
         "FrontCam":      "default_Front",
         "SideCam":       "default_Side",
         "MirrorSideCam": "default_Mirror",
     }
-
-    def _csv_path(q: str, suf: str) -> Path:
-        if mode == "multiview":
-            mc = mv_cam_map.get(cam, cam)
-            return Path(
-                f"outputs/LP_Multiview_{q}/video_preds/{mc}{suf}.csv"
-            )
-        return Path(f"outputs/LP_{cam}_{q}/video_preds/{cam}{suf}.csv")
-
-    df_base = _parse_lp_csv(_csv_path(baseline, suffix))
-    if df_base is None:
-        return None
+    file_cam = mv_cam_map.get(cam, cam) if mode == "multiview" else cam
 
     all_errors: List[pd.DataFrame] = []
-    num_frames = len(df_base)
 
-    # Baseline = 0 error by definition
-    for bp in bodyparts:
-        all_errors.append(
-            pd.DataFrame({"Quality": baseline, "BodyPart": bp, "Error": np.zeros(num_frames)})
-        )
-
-    for q in qualities:
-        df_q = _parse_lp_csv(_csv_path(q, suffix))
-        if df_q is None:
-            print(f"  Warning: CSV missing for {cam} {q}")
+    for trial_dir in trial_dirs:
+        base_csv = trial_dir / "predictions" / baseline / f"{file_cam}{suffix}.csv"
+        df_base = _parse_lp_csv(base_csv)
+        if df_base is None:
             continue
 
-        min_len = min(len(df_q), num_frames)
-        if len(df_q) != num_frames:
-            print(f"  Warning: frame count mismatch {cam} {q} ({len(df_q)} vs {num_frames})")
-        db = df_base.iloc[:min_len]
-        dq = df_q.iloc[:min_len]
-
+        num_frames = len(df_base)
         for bp in bodyparts:
-            try:
-                xb, yb, lb = _get_bodypart_coords(db, bp)
-                xq, yq, lq = _get_bodypart_coords(dq, bp)
-            except ValueError as exc:
-                print(f"  Warning: {exc}")
+            all_errors.append(
+                pd.DataFrame({"Quality": baseline, "BodyPart": bp, "Error": np.zeros(num_frames)})
+            )
+
+        for q in qualities:
+            q_csv = trial_dir / "predictions" / q / f"{file_cam}{suffix}.csv"
+            df_q = _parse_lp_csv(q_csv)
+            if df_q is None:
                 continue
-            mask = (lb > 0.6) & (lq > 0.6)
-            err  = np.sqrt((xb[mask] - xq[mask]) ** 2 + (yb[mask] - yq[mask]) ** 2)
-            all_errors.append(pd.DataFrame({"Quality": q, "BodyPart": bp, "Error": err}))
+
+            min_len = min(len(df_q), num_frames)
+            db = df_base.iloc[:min_len]
+            dq = df_q.iloc[:min_len]
+
+            for bp in bodyparts:
+                try:
+                    xb, yb, lb = _get_bodypart_coords(db, bp)
+                    xq, yq, lq = _get_bodypart_coords(dq, bp)
+                except ValueError:
+                    continue
+                mask = (lb > 0.6) & (lq > 0.6)
+                err  = np.sqrt((xb[mask] - xq[mask]) ** 2 + (yb[mask] - yq[mask]) ** 2)
+                all_errors.append(pd.DataFrame({"Quality": q, "BodyPart": bp, "Error": err}))
 
     return pd.concat(all_errors, ignore_index=True) if all_errors else None
+
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -297,14 +290,27 @@ class CompressionEvaluator:
         self.analysis_roots  = self._cfg.get("paths", {}).get("analysis_roots", {})
         self.bodyparts       = self._cfg.get("annotation", {}).get("bodyparts", [])
 
-        all_root_keys = list(self.analysis_roots.keys())
-        if self.baseline not in all_root_keys:
-            raise ValueError(
-                f"Baseline '{self.baseline}' not in config analysis_roots. "
-                f"Available: {all_root_keys}"
-            )
+        from behavior_pipeline.utils.path_utils import get_trial_dirs
+        
+        active_root_name = self._cfg.get("paths", {}).get("active_analysis_root")
+        if not active_root_name:
+            raise ValueError("No active_analysis_root set in config.")
+        
+        self.analysis_root = Path(self.analysis_roots[active_root_name])
+        self.trial_dirs = get_trial_dirs(self.analysis_root)
 
-        self.qualities   = [q for q in all_root_keys if q != self.baseline]
+        available_tags = []
+        if self.trial_dirs:
+            preds_dir = self.trial_dirs[0] / "predictions"
+            if preds_dir.exists():
+                available_tags = [d.name for d in preds_dir.iterdir() if d.is_dir()]
+        
+        # Determine tags to compare (exclude baseline)
+        self.qualities = [q for q in available_tags if q != self.baseline]
+        if not self.qualities:
+            # Fallback if no specific tags found
+            self.qualities = ["default"]
+
         self.plot_labels = [self.baseline] + self.qualities
 
         self.outdir.mkdir(parents=True, exist_ok=True)
@@ -348,10 +354,10 @@ class CompressionEvaluator:
 
     def _plot_per_camera(self, cam: str) -> None:
         error_raw      = _collect_errors(
-            cam, self.qualities, self.baseline, self.bodyparts, suffix="", mode=self.mode
+            cam, self.qualities, self.baseline, self.bodyparts, "", self.mode, self.trial_dirs
         )
         error_smoothed = _collect_errors(
-            cam, self.qualities, self.baseline, self.bodyparts, suffix="_eks", mode=self.mode
+            cam, self.qualities, self.baseline, self.bodyparts, "_eks", self.mode, self.trial_dirs
         )
 
         if error_raw is None and error_smoothed is None:
