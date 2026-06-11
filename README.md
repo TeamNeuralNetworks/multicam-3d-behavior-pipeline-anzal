@@ -78,6 +78,14 @@ behavior-pipeline step label-front       # Interactive GUI
 behavior-pipeline step label-mirrorside  # Interactive GUI
 ```
 
+Frame extraction defaults to DLC uniform sampling. To change the initial reference-camera frame selection, pass `--frame-selection uniform`, `--frame-selection kmean`, or `--frame-selection mixed`:
+
+```bash
+behavior-pipeline step dlc-setup --frame-selection mixed
+```
+
+`mixed` uses a 50/50 split between temporal uniform sampling and DLC kmeans diversity sampling. Secondary camera projects still reuse the selected reference frame numbers so views stay synchronized.
+
 ### Step 3.5 · Active Learning (Outlier Extraction)
 
 **Under the Hood:** Scans initial predictions (if any exist) for physically impossible jumps or low confidence. Uses K-Means clustering to extract the most diverse failure frames and drops them into DLC for relabeling.

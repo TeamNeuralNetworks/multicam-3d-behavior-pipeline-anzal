@@ -457,6 +457,85 @@ def _model_slot_label(slot: int) -> str:
     return f"model_{slot}"
 
 
+def _normalize_frame_selection(frame_selection: Optional[str]) -> str:
+    selection = (frame_selection or "uniform").strip().lower().replace("-", "_")
+    aliases = {
+        "uniform": "uniform",
+        "kmean": "kmeans",
+        "kmeans": "kmeans",
+        "mixed": "mixed",
+    }
+    if selection not in aliases:
+        raise ValueError(
+            "Invalid frame selection mode "
+            f"'{frame_selection}'. Use one of: uniform, kmean, mixed."
+        )
+    return aliases[selection]
+
+
+def _set_dlc_numframes(config_path: Path, num_frames: int) -> None:
+    with config_path.open("r", encoding="utf-8") as fh:
+        dlc_cfg = yaml.safe_load(fh) or {}
+    dlc_cfg["numframes2pick"] = int(num_frames)
+    with config_path.open("w", encoding="utf-8") as fh:
+        yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
+
+
+def _dlc_frame_files(config_path: Path) -> List[Path]:
+    labeled_root = config_path.parent / "labeled-data"
+    if not labeled_root.exists():
+        return []
+    return sorted(path for path in labeled_root.glob("*/img*.png") if path.is_file())
+
+
+def _extract_dlc_frames(
+    deeplabcut_module: object,
+    config_path: Path,
+    num_frames: int,
+    frame_selection: Optional[str] = None,
+) -> None:
+    """Extract reference DLC frames using uniform, kmeans, or a 50/50 mix."""
+    selection = _normalize_frame_selection(frame_selection)
+    config_path = Path(config_path)
+
+    def _extract(count: int, algo: str) -> None:
+        if count <= 0:
+            return
+        _set_dlc_numframes(config_path, count)
+        deeplabcut_module.extract_frames(
+            str(config_path),
+            mode="automatic",
+            algo=algo,
+            userfeedback=False,
+        )
+
+    try:
+        if selection in {"uniform", "kmeans"}:
+            _extract(num_frames, selection)
+            return
+
+        uniform_count = num_frames // 2
+        kmeans_count = num_frames - uniform_count
+
+        _extract(uniform_count, "uniform")
+        uniform_frames = _dlc_frame_files(config_path)
+        uniform_names = {path.name for path in uniform_frames}
+
+        _extract(kmeans_count, "kmeans")
+
+        kept_names = set(uniform_names)
+        for frame_path in _dlc_frame_files(config_path):
+            if len(kept_names) >= num_frames:
+                break
+            kept_names.add(frame_path.name)
+
+        for frame_path in _dlc_frame_files(config_path):
+            if frame_path.name not in kept_names:
+                frame_path.unlink()
+    finally:
+        _set_dlc_numframes(config_path, num_frames)
+
+
 def run_step(
     step: str,
     cfg: dict,
@@ -465,6 +544,7 @@ def run_step(
     repo_root: Path,
     force: bool = False,
     train_n: Optional[int] = None,
+    frame_selection: Optional[str] = None,
 ) -> bool:
     """
     Execute a single pipeline step.  Returns True on success.
@@ -492,7 +572,15 @@ def run_step(
     target_root = paths.get("analysis_root", repo_root)
 
     try:
-        success = _dispatch(step, cfg, paths, repo_root, force=force, train_n=train_n)
+        success = _dispatch(
+            step,
+            cfg,
+            paths,
+            repo_root,
+            force=force,
+            train_n=train_n,
+            frame_selection=frame_selection,
+        )
     except SystemExit as se:
         # Interactive steps call sys.exit(0) after the GUI closes cleanly.
         # Catch it here so we can mark the step done before the process exits.
@@ -524,6 +612,7 @@ def _dispatch(
     repo_root: Path,
     force: bool = False,
     train_n: Optional[int] = None,
+    frame_selection: Optional[str] = None,
 ) -> bool:
     """Call the correct pipeline function for *step*."""
     cameras       = cfg.get("cameras", [])
@@ -633,7 +722,12 @@ def _dispatch(
         })
         with open(config_path, "w", encoding="utf-8") as fh:
             yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
-        deeplabcut.extract_frames(str(config_path), mode="automatic", algo="uniform", userfeedback=False)
+        _extract_dlc_frames(
+            deeplabcut_module=deeplabcut,
+            config_path=Path(config_path),
+            num_frames=num_frames,
+            frame_selection=frame_selection,
+        )
         return True
 
     # ── interactive labeling steps ────────────────────────────────────────────

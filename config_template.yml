@@ -39,6 +39,8 @@ strict_sync: false
 # Annotation Settings
 annotation:
   num_frames: 250          # number of frames to extract per camera for labeling
+  # Initial frame selection defaults to DLC's uniform sampler.
+  # Override per run with: behavior-pipeline step dlc-setup --frame-selection uniform|kmean|mixed
   scorer: unknown_scorer   # set to your lab member name before running dlc-setup
 
 # Conversion Settings

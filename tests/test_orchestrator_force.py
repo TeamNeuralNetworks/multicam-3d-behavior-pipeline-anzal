@@ -11,9 +11,10 @@ def test_run_step_passes_force_to_dispatch(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(orchestrator, "step_done", lambda state, step: False)
     monkeypatch.setattr(orchestrator, "_sentinel_exists", lambda step, paths, cfg: False)
 
-    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None):
+    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None, frame_selection=None):
         seen["force"] = force
         seen["train_n"] = train_n
+        seen["frame_selection"] = frame_selection
         return True
 
     monkeypatch.setattr(orchestrator, "_dispatch", fake_dispatch)
@@ -24,6 +25,7 @@ def test_run_step_passes_force_to_dispatch(monkeypatch, tmp_path: Path):
     assert orchestrator.run_step("train", {}, paths, state, tmp_path, force=True) is True
     assert seen["force"] is True
     assert seen["train_n"] is None
+    assert seen["frame_selection"] is None
 
 
 def test_train_is_repeatable_even_when_state_done(monkeypatch, tmp_path: Path):
@@ -32,7 +34,7 @@ def test_train_is_repeatable_even_when_state_done(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(orchestrator, "step_done", lambda state, step: True)
     monkeypatch.setattr(orchestrator, "_sentinel_exists", lambda step, paths, cfg: False)
 
-    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None):
+    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None, frame_selection=None):
         seen["called"] = True
         return True
 
@@ -72,7 +74,7 @@ def test_run_step_passes_train_n_to_dispatch(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(orchestrator, "step_done", lambda state, step: False)
     monkeypatch.setattr(orchestrator, "_sentinel_exists", lambda step, paths, cfg: False)
 
-    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None):
+    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None, frame_selection=None):
         seen["train_n"] = train_n
         return True
 
@@ -83,6 +85,25 @@ def test_run_step_passes_train_n_to_dispatch(monkeypatch, tmp_path: Path):
 
     assert orchestrator.run_step("train", {}, paths, state, tmp_path, train_n=3) is True
     assert seen["train_n"] == 3
+
+
+def test_run_step_passes_frame_selection_to_dispatch(monkeypatch, tmp_path: Path):
+    seen = {}
+
+    monkeypatch.setattr(orchestrator, "step_done", lambda state, step: False)
+    monkeypatch.setattr(orchestrator, "_sentinel_exists", lambda step, paths, cfg: False)
+
+    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None, frame_selection=None):
+        seen["frame_selection"] = frame_selection
+        return True
+
+    monkeypatch.setattr(orchestrator, "_dispatch", fake_dispatch)
+
+    state = {"steps": {}}
+    paths = {"analysis_root": tmp_path}
+
+    assert orchestrator.run_step("dlc-setup", {}, paths, state, tmp_path, frame_selection="mixed") is True
+    assert seen["frame_selection"] == "mixed"
 
 
 def test_select_training_slots_for_count_skips_complete_slots(monkeypatch, tmp_path: Path):

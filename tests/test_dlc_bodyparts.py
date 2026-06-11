@@ -29,6 +29,7 @@ def _paths(tmp_path: Path) -> dict:
 
 def test_dlc_setup_uses_top_level_bodyparts(monkeypatch, tmp_path: Path):
     paths = _paths(tmp_path)
+    extract_calls = []
 
     def create_new_project(project, experimenter, videos, working_directory, copy_videos):
         project_dir = Path(working_directory) / f"{project}-{experimenter}-2026-06-10"
@@ -39,7 +40,7 @@ def test_dlc_setup_uses_top_level_bodyparts(monkeypatch, tmp_path: Path):
 
     fake_dlc = types.SimpleNamespace(
         create_new_project=create_new_project,
-        extract_frames=lambda *args, **kwargs: None,
+        extract_frames=lambda *args, **kwargs: extract_calls.append((args, kwargs)),
     )
     monkeypatch.setitem(sys.modules, "deeplabcut", fake_dlc)
     monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
@@ -58,6 +59,75 @@ def test_dlc_setup_uses_top_level_bodyparts(monkeypatch, tmp_path: Path):
 
     assert dlc_cfg["bodyparts"] == ["head_bar", "left_paw", "right_paw"]
     assert dlc_cfg["skeleton"] == [["head_bar", "left_paw"]]
+    assert extract_calls[0][1]["algo"] == "uniform"
+
+
+def test_dlc_setup_frame_selection_kmean_maps_to_dlc_kmeans(monkeypatch, tmp_path: Path):
+    paths = _paths(tmp_path)
+    extract_calls = []
+
+    def create_new_project(project, experimenter, videos, working_directory, copy_videos):
+        project_dir = Path(working_directory) / f"{project}-{experimenter}-2026-06-10"
+        project_dir.mkdir()
+        config_path = project_dir / "config.yaml"
+        config_path.write_text("bodyparts: []\nskeleton: []\n", encoding="utf-8")
+        return str(config_path)
+
+    fake_dlc = types.SimpleNamespace(
+        create_new_project=create_new_project,
+        extract_frames=lambda *args, **kwargs: extract_calls.append((args, kwargs)),
+    )
+    monkeypatch.setitem(sys.modules, "deeplabcut", fake_dlc)
+    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+
+    cfg = {
+        "bodyparts": ["head_bar", "left_paw", "right_paw"],
+        "annotation": {"num_frames": 250, "scorer": "unknown_scorer"},
+        "cameras": ["SideCam"],
+        "reference_camera": "SideCam",
+    }
+
+    assert orchestrator._dispatch("dlc-setup", cfg, paths, tmp_path, frame_selection="kmean") is True
+
+    assert extract_calls[0][1]["algo"] == "kmeans"
+
+
+def test_extract_dlc_frames_mixed_splits_and_deduplicates(tmp_path: Path):
+    project_dir = tmp_path / "SideCam_DLC-unknown_scorer-2026-06-10"
+    config_path = project_dir / "config.yaml"
+    frame_dir = project_dir / "labeled-data" / "SideCam"
+    frame_dir.mkdir(parents=True)
+    config_path.write_text("numframes2pick: 4\n", encoding="utf-8")
+    calls = []
+
+    def extract_frames(config, mode, algo, userfeedback):
+        with config_path.open(encoding="utf-8") as fh:
+            numframes = yaml.safe_load(fh)["numframes2pick"]
+        calls.append((algo, numframes))
+        if algo == "uniform":
+            for frame_name in ("img00000.png", "img00010.png"):
+                (frame_dir / frame_name).write_text("uniform", encoding="utf-8")
+        elif algo == "kmeans":
+            for frame_name in ("img00010.png", "img00020.png", "img00030.png"):
+                (frame_dir / frame_name).write_text("kmeans", encoding="utf-8")
+
+    fake_dlc = types.SimpleNamespace(extract_frames=extract_frames)
+
+    orchestrator._extract_dlc_frames(
+        deeplabcut_module=fake_dlc,
+        config_path=config_path,
+        num_frames=4,
+        frame_selection="mixed",
+    )
+
+    assert calls == [("uniform", 2), ("kmeans", 2)]
+    assert sorted(path.name for path in frame_dir.glob("img*.png")) == [
+        "img00000.png",
+        "img00010.png",
+        "img00020.png",
+        "img00030.png",
+    ]
+    assert yaml.safe_load(config_path.read_text(encoding="utf-8"))["numframes2pick"] == 4
 
 
 def test_dlc_label_rejects_empty_bodyparts_before_gui(tmp_path: Path):
