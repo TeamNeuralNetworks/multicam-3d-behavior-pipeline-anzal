@@ -214,8 +214,13 @@ def _prune_unlabeled_frames(ref_frame_dir: Path) -> None:
         # Labeled rows have at least one non-NaN value
         labeled_mask = df.notna().any(axis=1)
         labeled_rows = df[labeled_mask].index.tolist()
-        labeled_basenames = {Path(r).name for r in labeled_rows}
         
+        labeled_basenames = set()
+        for r in labeled_rows:
+            if isinstance(r, tuple):
+                r = r[-1]  # Take the last element if it's a tuple
+            labeled_basenames.add(Path(str(r)).name)
+            
         all_images = list(ref_frame_dir.glob("img*.png")) + list(ref_frame_dir.glob("img*.jpg"))
         unlabeled_images = [img for img in all_images if img.name not in labeled_basenames]
         
@@ -242,7 +247,9 @@ def _prune_unlabeled_frames(ref_frame_dir: Path) -> None:
                 df_cleaned.to_hdf(h5_files[0], key='df_with_missing', format='table', mode='w')
                 
     except Exception as e:
-        logger.warning("  Failed to prune unlabeled frames: %s", e)
+        import traceback
+        logger.warning("  Failed to prune unlabeled frames. Error: %s", e)
+        logger.warning("  Traceback:\n%s", traceback.format_exc())
 
 
 # ══════════════════════════════════════════════════════════════════════════════
