@@ -955,26 +955,27 @@ def _dispatch(
 
         current_slot_for_barrier = None
 
-        for slot, lp_cfg_path, base_model_dir in tasks:
-            cam = base_model_dir[1]
-            
-            if training_mode == "serial-slots":
-                if current_slot_for_barrier is not None and slot != current_slot_for_barrier:
-                    # Enforce hard barrier: wait for all cameras in the previous slot to finish
-                    logger.info("--- Waiting for all %s models to finish before starting %s ---", _model_slot_label(current_slot_for_barrier), _model_slot_label(slot))
-                    for c, p, log_fh, out_dir in procs:
-                        p.wait()
-                        log_fh.close()
-                        if p.returncode != 0:
-                            logger.error("Training failed for %s. Check %s/train.log", c, out_dir)
-                            raise subprocess.CalledProcessError(p.returncode, p.args)
-                    procs = []
-                current_slot_for_barrier = slot
+        try:
+            for slot, lp_cfg_path, base_model_dir in tasks:
+                cam = base_model_dir[1]
+                
+                if training_mode == "serial-slots":
+                    if current_slot_for_barrier is not None and slot != current_slot_for_barrier:
+                        # Enforce hard barrier: wait for all cameras in the previous slot to finish
+                        logger.info("--- Waiting for all %s models to finish before starting %s ---", _model_slot_label(current_slot_for_barrier), _model_slot_label(slot))
+                        for c, p, log_fh, out_dir in procs:
+                            p.wait()
+                            log_fh.close()
+                            if p.returncode != 0:
+                                logger.error("Training failed for %s. Check %s/train.log", c, out_dir)
+                                raise subprocess.CalledProcessError(p.returncode, p.args)
+                        procs = []
+                    current_slot_for_barrier = slot
 
-            # Decoupled output directory with bounded repeat-training slots:
-            # outputs/LP_SideCam_default/model_0, ..., model_4
-            output_dir = _model_slot_dir(base_model_dir, slot)
-            output_dir.mkdir(parents=True, exist_ok=True)
+                # Decoupled output directory with bounded repeat-training slots:
+                # outputs/LP_SideCam_default/model_0, ..., model_4
+                output_dir = _model_slot_dir(base_model_dir, slot)
+                output_dir.mkdir(parents=True, exist_ok=True)
 
                 # ── Skip cameras whose selected slot already completed ────────
                 if not explicit_slot_selection and _is_training_complete(output_dir):
@@ -1055,13 +1056,23 @@ def _dispatch(
                 # Sleep 10s so nvidia-smi has time to register the newly allocated VRAM
                 time.sleep(10)
 
-        # Wait for all remaining processes to finish before returning
-        for cam, p, log_fh, output_dir in procs:
-            p.wait()
-            log_fh.close()
-            if p.returncode != 0:
-                logger.error("Training failed for %s. Check %s/train.log", cam, output_dir)
-                raise subprocess.CalledProcessError(p.returncode, p.args)
+            # Wait for all remaining processes to finish before returning
+            for cam, p, log_fh, output_dir in procs:
+                p.wait()
+                log_fh.close()
+                if p.returncode != 0:
+                    logger.error("Training failed for %s. Check %s/train.log", cam, output_dir)
+                    raise subprocess.CalledProcessError(p.returncode, p.args)
+
+        finally:
+            # Prevent zombie PyTorch processes! If the orchestrator crashes (e.g. from a CalledProcessError),
+            # forcefully terminate any background models that are still running.
+            for c, p, log_fh, out in procs:
+                if p.poll() is None:
+                    logger.warning("Forcefully terminating background PyTorch process for %s to prevent VRAM leak.", c)
+                    p.terminate()
+                if not log_fh.closed:
+                    log_fh.close()
 
         return True
 
