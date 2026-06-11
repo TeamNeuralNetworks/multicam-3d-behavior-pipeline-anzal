@@ -146,6 +146,14 @@ behavior-pipeline step label-mirrorside
 - `build-secondary`: Maps the exact frame numbers you just labeled from the primary camera to the other secondary cameras. It creates DLC project folders for every other camera, extracts the temporally corresponding frames, and copies over your body part lists. This is critical to ensure multi-view synchronization in Lightning Pose later.
 - `label-*`: Opens the DLC GUI for each secondary camera. The frames are already extracted to precisely match the timestamps of your primary camera; you just need to click the body parts to complete the 3D ground truth.
 
+Frame extraction defaults to DLC uniform sampling. To change the initial reference-camera frame selection, pass `--frame-selection uniform`, `--frame-selection kmean`, or `--frame-selection mixed`:
+
+```bash
+behavior-pipeline step dlc-setup --frame-selection mixed
+```
+
+`mixed` uses a 50/50 split between temporal uniform sampling and DLC kmeans diversity sampling. Secondary camera projects still reuse the selected reference frame numbers so views stay synchronized.
+
 ### Step 3.5 · Active Learning (Outlier Extraction)
 
 - **Time:** Computationally heavy task
@@ -182,7 +190,14 @@ behavior-pipeline step build-lp
 behavior-pipeline step train
 ```
 
-Each call fills the next available bounded model slot (`model_0` … `model_N`) under `outputs/LP_<camera>_<tag>/`. 
+Each call fills the next available bounded model slot (`model_0` … `model_4`) under `outputs/LP_<camera>_<tag>/`. Use `--n` to train until a target number of complete model slots exists; for example, if one slot is already complete, `--n 3` trains only the two remaining slots needed to reach three models. Once all five slots are complete, use `--force <slot-list>` to retrain specific slots:
+
+```bash
+behavior-pipeline step train --n 3
+behavior-pipeline step train --force 0
+behavior-pipeline step train --force [1, 2, 4]
+```
+*(Tip: Use `--model-tag ""` to train a master generic model.)*
 
 **Path Flags:**
 - `--model-ensemble-size N`: Dynamically override the training ensemble slot count.
@@ -192,11 +207,14 @@ Each call fills the next available bounded model slot (`model_0` … `model_N`) 
 
 - **Time:** Computationally heavy task (GPU needed for predict, CPU for eks)
 - **Environment:** Activates `bp_lightning-pose-eks`
-- **Under the Hood:** Executes a forward pass over the full `.mp4` recordings to produce raw 2D pixel coordinates, then applies ensemble-aware Kalman smoothing. 
+- **Under the Hood:** Executes a forward pass over the full `.mp4` recordings to produce raw 2D pixel coordinates, then applies ensemble-aware Kalman smoothing. When several model slots are available, their predictions are kept separate through smoothing so model-to-model disagreement can be used as frame-wise uncertainty.
+*Data Provenance:* Predictions are securely namespaced by model slot under `your_trial_dir/predictions/<model_tag>/model_<slot>/`. By default, `predict` runs every completed slot and `eks` ensembles all available slot predictions into `your_trial_dir/predictions/<model_tag>/{cam}.csv` and `{cam}_eks.csv`. The `{cam}.csv` file is the ensemble mean kept for compatibility; `{cam}_eks.csv` is smoothed using the selected models' disagreement as uncertainty. Use `--force` with slot IDs to restrict either step:
 
 ```bash
 behavior-pipeline step predict --model-tag <tag> --model-dir <path>
 behavior-pipeline step eks
+behavior-pipeline step predict --force 0
+behavior-pipeline step eks --force 0,2
 ```
 
 **Path Flags:**

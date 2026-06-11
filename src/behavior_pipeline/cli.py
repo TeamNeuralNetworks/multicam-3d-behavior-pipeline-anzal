@@ -446,6 +446,13 @@ def main():
     step_p.add_argument("--model-dir", type=str, default=None, help="Override and auto-save model_dir (for pre-trained inference models) in config.yml")
     step_p.add_argument("--calibration-dir", type=str, default=None, help="Override and auto-save calibration_root in config.yml")
     step_p.add_argument("--n", type=int, default=None, help="For 'step train': train until this many model slots exist, up to 5.")
+    step_p.add_argument(
+        "--frame-selection",
+        dest="frame_selection",
+        choices=["uniform", "kmean", "mixed"],
+        default=None,
+        help="For 'step dlc-setup': select initial frames with uniform, kmean, or mixed sampling.",
+    )
     step_p.add_argument("--threshold", type=float, default=0.6, help="Confidence threshold for outlier extraction (default 0.6)")
     step_p.add_argument("--max-frames", type=int, default=50, help="Max outlier frames to extract per camera (default 50)")
     step_p.add_argument("--jump-threshold", type=float, default=50.0, help="Pixel jump threshold for high-confidence errors (default 50.0)")
@@ -618,6 +625,11 @@ def main():
                 
             if args.step_name != "train" and getattr(args, "n", None) is not None:
                 logger.warning("--n is only used by 'behavior-pipeline step train'; ignoring it for '%s'.", args.step_name)
+            if args.step_name != "dlc-setup" and getattr(args, "frame_selection", None) is not None:
+                logger.warning(
+                    "--frame-selection is only used by 'behavior-pipeline step dlc-setup'; ignoring it for '%s'.",
+                    args.step_name,
+                )
 
             ok = _orch.run_step(
                 args.step_name,
@@ -627,6 +639,7 @@ def main():
                 REPO_ROOT,
                 force_arg,
                 train_n=getattr(args, "n", None),
+                frame_selection=getattr(args, "frame_selection", None),
             )
             if not ok:
                 sys.exit(1)

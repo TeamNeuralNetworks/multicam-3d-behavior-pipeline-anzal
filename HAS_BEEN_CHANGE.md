@@ -59,6 +59,11 @@ Update this file whenever Codex modifies the repository.
   - Allows repeated `train` calls to fill the next model slot even after the train step was previously marked done.
 - Removed a local `import yaml` inside `_dispatch()`.
   - This prevented Python from treating `yaml` as a local variable throughout `_dispatch()` and fixed `UnboundLocalError`.
+- Added configurable DLC frame selection for `dlc-setup`.
+  - `frame_selection=None` keeps the previous DLC uniform extraction behavior.
+  - `frame_selection="kmean"` maps to DeepLabCut's `algo="kmeans"`.
+  - `frame_selection="mixed"` extracts a 50/50 uniform/kmeans mix, deduplicates frame filenames, caps the final frame set at `annotation.num_frames`, and restores `numframes2pick` afterward.
+  - Secondary camera extraction remains synchronized because `build-secondary` still reuses the reference project frame numbers.
 
 ### `src/behavior_pipeline/cli.py`
 
@@ -68,6 +73,11 @@ Update this file whenever Codex modifies the repository.
 - Added `step --n`.
   - Used by `behavior-pipeline step train --n <count>` to train enough new slots to reach the requested model count.
   - Ignored with a warning for non-`train` steps.
+- Added `step --frame-selection`.
+  - Used by `behavior-pipeline step dlc-setup` to choose `uniform`, `kmean`, or `mixed` initial frame extraction.
+  - Ignored with a warning for non-`dlc-setup` steps.
+- Removed the public `--frame_selection` alias.
+  - Keeps the CLI style consistent with the rest of the command options.
 
 ### `src/behavior_pipeline/pipeline/dlc_builder.py`
 
@@ -111,6 +121,16 @@ Update this file whenever Codex modifies the repository.
   - Confirms stale/mismatched DLC projects are rejected before DeepLabCut environment switching.
 - Added `test_build_secondary_uses_registered_dlc_env()`.
   - Confirms `build-secondary` requests the registered `DEEPLABCUT` environment before calling the secondary DLC builder.
+- Added DLC frame-selection tests.
+  - Confirms default `dlc-setup` extraction remains uniform.
+  - Confirms `frame_selection="kmean"` calls DLC with `algo="kmeans"`.
+  - Confirms mixed extraction uses a 50/50 split, deduplicates frames, caps frame count, and restores `numframes2pick`.
+
+### `tests/test_cli_frame_selection.py`
+
+- Added new CLI parsing test module.
+- Added tests for `--frame-selection`.
+  - Confirms the dashed option passes the selected mode into `orchestrator.run_step()`.
 
 ### `tests/test_dlc_builder.py`
 
@@ -159,6 +179,15 @@ Update this file whenever Codex modifies the repository.
   - Documents default all-slot prediction/EKS behavior.
   - Documents slot-restricted prediction/EKS examples such as `--force 0` and `--force 0,2`.
   - Clarifies that EKS keeps selected model predictions separate through smoothing and uses model disagreement as uncertainty; `{cam}.csv` is only the compatibility ensemble mean.
+- Updated the DLC setup section.
+  - Documents `--frame-selection uniform`, `--frame-selection kmean`, and `--frame-selection mixed`.
+  - Explains that `mixed` is 50/50 uniform plus kmeans and that secondary cameras remain frame-synchronized.
+
+### `config_template.yml`
+
+- Added comments under `annotation`.
+  - Documents that initial frame selection defaults to uniform.
+  - Points users to `behavior-pipeline step dlc-setup --frame-selection uniform|kmean|mixed`.
 
 ### Verification Run
 
@@ -190,6 +219,16 @@ Update this file whenever Codex modifies the repository.
   - `26 passed in 0.57s`
   - `/home/eferrand/miniconda3/envs/behaviour/bin/python -m py_compile src/behavior_pipeline/cli.py src/behavior_pipeline/pipeline/orchestrator.py src/behavior_pipeline/pipeline/eks_smoother.py`
   - `/home/eferrand/miniconda3/envs/behaviour/bin/python -m behavior_pipeline.cli step train --help`
+- Additional run after adding configurable DLC frame selection:
+  - `/home/eferrand/miniconda3/envs/behaviour/bin/python -m pytest tests/test_cli_frame_selection.py tests/test_dlc_bodyparts.py tests/test_orchestrator_force.py tests/test_eks_smoother.py tests/test_dlc_builder.py tests/test_path_utils.py -q`
+  - `31 passed in 0.68s`
+  - `/home/eferrand/miniconda3/envs/behaviour/bin/python -m py_compile src/behavior_pipeline/cli.py src/behavior_pipeline/pipeline/orchestrator.py`
+  - `/home/eferrand/miniconda3/envs/behaviour/bin/python -m behavior_pipeline.cli step dlc-setup --help`
+- Additional run after removing the public `--frame_selection` alias:
+  - `/home/eferrand/miniconda3/envs/behaviour/bin/python -m pytest tests/test_cli_frame_selection.py tests/test_dlc_bodyparts.py tests/test_orchestrator_force.py -q`
+  - `23 passed in 0.52s`
+  - `/home/eferrand/miniconda3/envs/behaviour/bin/python -m py_compile src/behavior_pipeline/cli.py src/behavior_pipeline/pipeline/orchestrator.py`
+  - `/home/eferrand/miniconda3/envs/behaviour/bin/python -m behavior_pipeline.cli step dlc-setup --help`
 
 ### Notes
 
