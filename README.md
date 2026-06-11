@@ -38,7 +38,7 @@ cd multicam_tracking
 pip install -e .[dev]
 behavior-pipeline setup-envs   # maps conda envs for DLC / Lightning Pose / Anipose
 ```
-> `behavior-pipeline setup-envs` is interactive. It will ask you to confirm the names of your `bp_deeplabcut`, `bp_lightning-pose-eks`, and `bp_anipose` conda environments, and it will save the absolute python paths into `env_registry.json` so you never have to manually activate environments again.
+> `behavior-pipeline setup-envs` is an interactive script. If you haven't built your sub-environments yet, simply type `n` when prompted and it will automatically create and install isolated Conda environments for DeepLabCut, Lightning Pose, and Anipose. It then maps their python paths into an internal registry so the pipeline can switch between them automatically behind the scenes. For detailed specifications, see [environments.md](file:///home2020/home/inci/akannamk/multicam_tracking/docs/environments.md).
 
 #### Option B: Split Local / HPC Workflow
 If you don't have a strong local GPU, you can split the workflow across two systems.

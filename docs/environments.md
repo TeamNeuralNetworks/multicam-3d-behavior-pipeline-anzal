@@ -18,7 +18,14 @@ You no longer need to build these manually! Run the following command:
 ```bash
 behavior-pipeline setup-envs
 ```
-When prompted, simply type `n` and the script will automatically create the isolated Conda environments and securely install `deeplabcut`, `lightning-pose`, and `anipose` for you via pip.
+
+The script will list all Conda environments currently on your system. 
+
+- **If you already ran this setup before**: Find the number next to your existing environments (e.g., `bp_deeplabcut`) and type that number. This instantly maps your existing environment without reinstalling anything.
+- **If this is your first time**: Type `n`. The script will automatically create the isolated Conda environments and securely install the backend ML packages for you via pip. 
+
+> [!WARNING]
+> If you type `n` but an environment with that name *already exists*, modern Conda will intercept the command and forcefully **update and reinstall** the Python binaries and pip dependencies over your existing environment. Only use `n` if you genuinely want to create a fresh environment or completely re-provision an old one.
 
 ---
 
