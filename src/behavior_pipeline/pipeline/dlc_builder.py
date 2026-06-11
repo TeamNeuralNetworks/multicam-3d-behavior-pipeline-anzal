@@ -499,6 +499,16 @@ def auto_build_dlc(
         sec_labeled_dir.mkdir(parents=True, exist_ok=True)
 
         already = {f.name for f in sec_labeled_dir.glob("img*.png")}
+        expected = set(frame_names)
+        
+        # 1. Prune orphaned frames in the secondary camera that were deleted from the ref camera
+        orphans = already - expected
+        if orphans:
+            logger.info("  Pruning %d orphaned frames from %s...", len(orphans), sec_labeled_dir.name)
+            for old_img in orphans:
+                (sec_labeled_dir / old_img).unlink()
+
+        # 2. Extract any missing frames
         to_extract = [
             (num, name)
             for num, name in zip(frame_numbers, frame_names)
