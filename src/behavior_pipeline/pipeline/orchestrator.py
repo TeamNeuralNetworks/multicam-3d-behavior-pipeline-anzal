@@ -1509,6 +1509,12 @@ def _require_env(module_name: str, step: str, env_pkg_name: str) -> None:
             
         python_bin = env_data["path"]
         
+        # Prevent infinite loops if the target environment is broken/missing dependencies
+        if Path(sys.executable).resolve() == Path(python_bin).resolve():
+            logger.error(f"Failed to import '{module_name}' even after switching to the correct environment.")
+            logger.error(f"Your '{env_pkg_name}' environment appears to be broken or missing dependencies (Underlying error: {e}).")
+            sys.exit(1)
+        
         # Inject LD_LIBRARY_PATH
         env = os.environ.copy()
         env_root = Path(python_bin).parent.parent

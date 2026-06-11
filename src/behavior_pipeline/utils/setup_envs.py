@@ -54,11 +54,11 @@ def create_new_env(package_name):
         
         pip_cmd = ["conda", "run", "-n", env_name, "pip", "install"]
         if package_name.lower() == "deeplabcut":
-            pip_cmd.append("deeplabcut[gui]")
+            pip_cmd.extend(["deeplabcut[gui]", "tensorflow", "numpy<2.0.0"])
         elif package_name.lower() == "lightning-pose-eks":
-            pip_cmd.extend(["lightning-pose", "ensemble-kalman-smoother"])
+            pip_cmd.extend(["lightning-pose", "ensemble-kalman-smoother", "numpy<2.0.0"])
         elif package_name.lower() == "anipose":
-            pip_cmd.extend(["anipose", "tables"])
+            pip_cmd.extend(["anipose", "tables", "numpy<2.0.0"])
             
         subprocess.run(pip_cmd, check=True)
         print(f"\nSuccessfully created and provisioned {env_name}.")
