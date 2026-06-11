@@ -1164,7 +1164,8 @@ def _dispatch(
                         lp_c = yaml.safe_load(f)
                         keypoints = lp_c.get("data", {}).get("keypoint_names", [])
 
-                dummy_csv = outputs_root / f"dummy_{cam}.csv"
+                # FIX: Dummy CSV must be unique per-trial to prevent concurrent overwrites
+                dummy_csv = outputs_root / f"dummy_{cam}_{trial_dir.name}.csv"
                 header = "scorer," + ",".join([f"inference"]*len(keypoints)*2) + "\n"
                 header += "bodyparts," + ",".join([kp for kp in keypoints for _ in range(2)]) + "\n"
                 header += "coords," + ",".join(["x", "y"] * len(keypoints)) + "\n"
@@ -1172,27 +1173,25 @@ def _dispatch(
                 header += "dummy_img2.png," + ",".join(["0.0"] * len(keypoints) * 2) + "\n"
                 dummy_csv.write_text(header)
                 
-                # Prevent race condition by wiping video_preds
-                video_preds_dir = outputs_root / "video_preds"
-                if video_preds_dir.exists():
-                    shutil.rmtree(video_preds_dir)
+                # FIX: Use unique video_preds directory per-trial to prevent CSV swapping
+                unique_vid_preds = f"video_preds_{trial_dir.name}"
 
                 while True:
                     # Clean up finished processes and check for silent failures!
                     active_procs = []
-                    for c, p, out_dir, t_dir in procs:
+                    for c, p, out_dir, t_dir, v_preds in procs:
                         if p.poll() is None:
-                            active_procs.append((c, p, out_dir, t_dir))
+                            active_procs.append((c, p, out_dir, t_dir, v_preds))
                         else:
                             if p.returncode != 0:
                                 logger.error("[FAIL] predict for %s in %s: exit %s", c, t_dir.name, p.returncode)
                                 raise subprocess.CalledProcessError(p.returncode, p.args)
                             
-                            # On success, handle CSV outputs
+                            # On success, handle CSV outputs from the unique dir
                             raw_csv = None
-                            vid_preds = out_dir / "video_preds"
-                            if vid_preds.exists():
-                                candidates = list(vid_preds.glob("*.csv"))
+                            vid_preds_dir = out_dir / v_preds
+                            if vid_preds_dir.exists():
+                                candidates = list(vid_preds_dir.glob("*.csv"))
                                 if candidates:
                                     raw_csv = candidates[0]
                                     
@@ -1209,8 +1208,16 @@ def _dispatch(
                                     f"Model Slot: {_model_slot_label(slot)}\n"
                                     f"Absolute Path: {out_dir.resolve()}\n"
                                 )
+                                
+                                # Clean up unique temp directory
+                                shutil.rmtree(vid_preds_dir)
                             else:
                                 logger.error("  -> Could not find generated CSV for %s in outputs", c)
+                                
+                            # Clean up dummy csv
+                            task_dummy = out_dir / f"dummy_{c}_{t_dir.name}.csv"
+                            if task_dummy.exists():
+                                task_dummy.unlink()
 
                     procs = active_procs
 
@@ -1230,7 +1237,8 @@ def _dispatch(
                     "predict", 
                     str(outputs_root), 
                     str(cam_vid),
-                    f"data.csv_file={str(dummy_csv.resolve())}"
+                    f"data.csv_file={str(dummy_csv.resolve())}",
+                    f"eval.predict_vids_dir={unique_vid_preds}"
                 ]
                 
                 # We do not redirect stdout for predict since it's cleaner, just let it output or silence it.
@@ -1241,23 +1249,23 @@ def _dispatch(
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.STDOUT
                 )
-                procs.append((cam, p, outputs_root, trial_dir))
+                procs.append((cam, p, outputs_root, trial_dir, unique_vid_preds))
 
                 # Sleep slightly so VRAM allocation registers
                 time.sleep(5)
 
             # Final wait for all remaining processes
-            for cam, p, outputs_root, trial_dir in procs:
+            for cam, p, outputs_root, trial_dir, v_preds in procs:
                 p.wait()
                 if p.returncode != 0:
                     logger.error("[FAIL] predict for %s in %s: exit %s", cam, trial_dir.name, p.returncode)
                     raise subprocess.CalledProcessError(p.returncode, p.args)
                 
-                # Process CSVs for the trailing jobs
+                # Process CSVs for the trailing jobs from unique directories
                 raw_csv = None
-                vid_preds = outputs_root / "video_preds"
-                if vid_preds.exists():
-                    candidates = list(vid_preds.glob("*.csv"))
+                vid_preds_dir = outputs_root / v_preds
+                if vid_preds_dir.exists():
+                    candidates = list(vid_preds_dir.glob("*.csv"))
                     if candidates:
                         raw_csv = candidates[0]
                         
@@ -1274,38 +1282,23 @@ def _dispatch(
                         f"Model Slot: {_model_slot_label(slot)}\n"
                         f"Absolute Path: {outputs_root.resolve()}\n"
                     )
+                    
+                    # Clean up unique temp directory
+                    shutil.rmtree(vid_preds_dir)
                 else:
                     logger.error("  -> Could not find generated CSV for %s in outputs", cam)
 
+                # Clean up dummy csv
+                task_dummy = outputs_root / f"dummy_{cam}_{trial_dir.name}.csv"
+                if task_dummy.exists():
+                    task_dummy.unlink()
+
         finally:
-            for c, p, out_dir, t_dir in procs:
+            for c, p, out_dir, t_dir, v_preds in procs:
                 if p.poll() is None:
                     logger.warning("Forcefully terminating background inference process for %s to prevent VRAM leak.", c)
                     p.terminate()
 
-                    # The only CSV inside video_preds will be our fresh output
-                    raw_csv = None
-                    if video_preds_dir.exists():
-                        candidates = list(video_preds_dir.glob("*.csv"))
-                        if candidates:
-                            raw_csv = candidates[0]
-                            
-                    if raw_csv is not None:
-                        pred_dir = trial_dir / "predictions" / pred_dir_name / _model_slot_label(slot)
-                        pred_dir.mkdir(parents=True, exist_ok=True)
-                        dest_csv = pred_dir / f"{cam}.csv"
-                        shutil.move(str(raw_csv), str(dest_csv))
-                        logger.info("  -> Secured CSV into %s", dest_csv)
-
-                        # Save provenance for scientific reproducibility
-                        provenance_file = pred_dir / f"{cam}_model_provenance.txt"
-                        provenance_file.write_text(
-                            f"Model Directory: {base_model_dir.name}\n"
-                            f"Model Slot: {_model_slot_label(slot)}\n"
-                            f"Absolute Path: {outputs_root.resolve()}\n"
-                        )
-                    else:
-                        logger.error("  -> Could not find generated CSV for %s in outputs", cam)
         return True
 
     # ── Active Learning / Outlier Extraction ──────────────────────────────────
