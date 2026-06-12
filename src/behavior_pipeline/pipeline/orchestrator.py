@@ -792,22 +792,27 @@ def _dispatch(
         # Monkeypatch realpath/resolve so DeepLabCut does not resolve our uniquely
         # named symlinks back to 'SideCam.mp4' and crash on multi-video projects.
         import os
-        from pathlib import Path as _Path
+        import pathlib
         original_realpath = os.path.realpath
-        original_resolve = _Path.resolve
+        original_posix_resolve = pathlib.PosixPath.resolve
+        original_windows_resolve = pathlib.WindowsPath.resolve
+        
         os.path.realpath = os.path.abspath
-        _Path.resolve = _Path.absolute
+        pathlib.PosixPath.resolve = pathlib.PosixPath.absolute
+        pathlib.WindowsPath.resolve = pathlib.WindowsPath.absolute
+        
         try:
             config_path = deeplabcut.create_new_project(
                 project=f"{ref_cam}_DLC",
                 experimenter=scorer,
-                videos=symlinks,
+                videos=videos,
                 working_directory=str(projects_root),
                 copy_videos=False,
             )
         finally:
             os.path.realpath = original_realpath
-            _Path.resolve = original_resolve
+            pathlib.PosixPath.resolve = original_posix_resolve
+            pathlib.WindowsPath.resolve = original_windows_resolve
         
         num_frames = ann_cfg.get("num_frames", 250)   # blueprint: 250 frames
         n_videos = len(videos)

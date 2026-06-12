@@ -483,24 +483,29 @@ def auto_build_dlc(
             logger.info("  DLC project already exists: %s", new_dlc_config)
         else:
             import os
-            from pathlib import Path as _Path
+            import pathlib
             original_realpath = os.path.realpath
-            original_resolve = _Path.resolve
+            original_posix_resolve = pathlib.PosixPath.resolve
+            original_windows_resolve = pathlib.WindowsPath.resolve
+            
             os.path.realpath = os.path.abspath
-            _Path.resolve = _Path.absolute
+            pathlib.PosixPath.resolve = pathlib.PosixPath.absolute
+            pathlib.WindowsPath.resolve = pathlib.WindowsPath.absolute
+            
             try:
                 new_dlc_config = Path(
                     deeplabcut.create_new_project(
                         project=project_name,
                         experimenter=experimenter,
-                        videos=symlinks,
+                        videos=sec_videos_to_symlink,
                         working_directory=str(working_dir),
                         copy_videos=False,
                     )
                 )
             finally:
                 os.path.realpath = original_realpath
-                _Path.resolve = original_resolve
+                pathlib.PosixPath.resolve = original_posix_resolve
+                pathlib.WindowsPath.resolve = original_windows_resolve
             logger.info("  Created DLC project: %s", new_dlc_config)
 
         # ── Copy bodyparts config from ref project ────────────────────────────
