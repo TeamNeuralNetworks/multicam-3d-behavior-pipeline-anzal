@@ -181,14 +181,22 @@ def resolve_paths(cfg: dict) -> dict:
     exp      = ann.get("labeling_experiment",  "")
     trial    = ann.get("labeling_trial",       "")
 
-    if all([date, exp, trial]):
-        labeling_trial_dir = analysis_root / date / exp / trial
+    labeling_trial_dir = None
+    if trial:
+        from behavior_pipeline.utils.path_utils import get_trial_dirs
+        all_trials = get_trial_dirs(analysis_root)
+        for tdir in all_trials:
+            if tdir.name == trial:
+                labeling_trial_dir = tdir
+                break
+        
+        # Fallback to the old logic if not found dynamically
+        if labeling_trial_dir is None and all([date, exp, trial]):
+            labeling_trial_dir = analysis_root / date / exp / trial
     elif analysis_root.is_dir() and any(analysis_root.glob("*.mp4")):
         labeling_trial_dir = analysis_root
     elif analysis_root.is_dir() and any(analysis_root.glob("*.avi")):
         labeling_trial_dir = analysis_root
-    else:
-        labeling_trial_dir = None
 
     dlc_projects_root = Path(p.get("dlc_projects_root", projects_root)).resolve()
 
