@@ -759,6 +759,13 @@ def _dispatch(
         if not videos:
             raise FileNotFoundError(f"No videos found for camera {ref_cam} across {len(trial_dirs)} trials.")
 
+        # Auto-clean any broken/corrupted project directories from previous crashes
+        broken_dirs = [d for d in projects_root.glob(f"{ref_cam}*") if d.is_dir() and not (d / "config.yaml").exists()]
+        for d in broken_dirs:
+            import shutil
+            logger.warning("Removing corrupted DLC directory (missing config.yaml): %s", d)
+            shutil.rmtree(d)
+
         existing = next(projects_root.glob(f"{ref_cam}*/config.yaml"), None)
         if existing:
             with open(existing, "r", encoding="utf-8") as fh:

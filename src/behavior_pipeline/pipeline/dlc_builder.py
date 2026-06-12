@@ -469,6 +469,13 @@ def auto_build_dlc(
         project_name  = f"{sec_cam}_dlc"
         experimenter  = "auto_builder"
         project_glob  = f"{project_name}-{experimenter}-*/config.yaml"
+        # Auto-clean any broken/corrupted project directories from previous crashes
+        broken_dirs = [d for d in working_dir.glob(f"{project_name}-*") if d.is_dir() and not (d / "config.yaml").exists()]
+        for d in broken_dirs:
+            import shutil
+            logger.warning("Removing corrupted DLC directory (missing config.yaml): %s", d)
+            shutil.rmtree(d)
+
         existing      = sorted(working_dir.glob(project_glob))
 
         if existing:
