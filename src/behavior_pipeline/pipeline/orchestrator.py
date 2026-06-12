@@ -931,7 +931,7 @@ def _dispatch(
             for folder in sorted(labeled_data_root.iterdir()):
                 if folder.is_dir() and any(folder.glob("*.png")):
                     has_pngs = True
-                    viewer.open(str(folder), plugin="napari-deeplabcut")
+                    break
                     
         if not has_pngs:
             logger.warning("No extracted PNG frames found...")
