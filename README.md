@@ -120,8 +120,16 @@ cd <path/to/output>
 ```
 
 **Path Flags:**
-- `--dropzone`: The path to the folder containing your raw uncompressed `.avi` videos. Expected to contain experiment/trial subfolders.
+- `--dropzone`: One or more folders containing raw uncompressed `.avi` videos. Expected to contain experiment/trial subfolders.
 - `--output`: The destination path where the compressed `.mp4` files and your `config.yml` will be saved.
+
+To gather videos from several raw folders into the same timestamped training/prediction run, list all folders after `--dropzone`:
+
+```bash
+behavior-pipeline ingest --dropzone /data/day_1 /data/day_2 /data/day_3 --output <path/to/output>
+```
+
+When multiple dropzones are supplied, each source folder is mirrored under the new `run_...` folder using its dropzone folder name, so same-named trials from different folders do not overwrite each other.
 
 > **Important**: The `ingest` command creates your `config.yml` in your `<path/to/output>` directory. You must `cd` into that directory (or pass `--config`) before running any subsequent `step` commands!
 >
@@ -369,7 +377,7 @@ Below is a complete glossary of all flags available in the `behavior-pipeline` t
 - `--training-mode`: For `step train` only. `parallel` (default) aggressively trains all queued models concurrently. `serial-slots` trains sequentially by slot, waiting for all cameras in `model_0` to finish before queuing `model_1`.
 
 ### Ingest Flags (`behavior-pipeline ingest`)
-- `--dropzone`: **Required.** Root folder containing the raw `.avi` recordings. Expected to contain raw data ready for transcoding.
+- `--dropzone`: **Required.** One or more root folders containing raw `.avi` recordings. Expected to contain raw data ready for transcoding.
 - `--output`: **Required.** Destination folder where processed `.mp4` videos and generated `config.yml` will be saved.
 - `--workers`: Number of concurrent FFmpeg video processors (default: 3).
 - `--crf`: The Constant Rate Factor for H.264 compression (default: 15).

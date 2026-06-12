@@ -54,3 +54,39 @@ def test_step_accepts_frame_selection_kmean(monkeypatch):
     cli.main()
 
     assert seen == {"step": "dlc-setup", "frame_selection": "kmean"}
+
+
+def test_ingest_accepts_multiple_dropzones(monkeypatch, tmp_path: Path):
+    seen = {}
+    source_a = tmp_path / "raw_a"
+    source_b = tmp_path / "raw_b"
+    output = tmp_path / "processed"
+    source_a.mkdir()
+    source_b.mkdir()
+
+    monkeypatch.setattr(cli, "setup_logging", lambda: None)
+
+    def fake_run_batch_ingestion(source_root, analysis_root, **kwargs):
+        seen["source_root"] = source_root
+        seen["analysis_root"] = analysis_root
+        return []
+
+    monkeypatch.setattr(cli._bc, "run_batch_ingestion", fake_run_batch_ingestion)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "behavior-pipeline",
+            "ingest",
+            "--dropzone",
+            str(source_a),
+            str(source_b),
+            "--output",
+            str(output),
+        ],
+    )
+
+    cli.main()
+
+    assert seen["source_root"] == [source_a, source_b]
+    assert seen["analysis_root"].parent == output

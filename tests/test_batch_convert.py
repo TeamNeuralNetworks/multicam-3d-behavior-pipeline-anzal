@@ -14,6 +14,7 @@ from pathlib import Path
 import sys
 from unittest.mock import patch, MagicMock
 import subprocess
+from behavior_pipeline.pipeline import batch_convert
 from behavior_pipeline.pipeline.batch_convert import calculate_frame_mapping, convert_avi_to_mp4
 
 def test_calculate_frame_mapping_nearest_neighbor(tmp_path):
@@ -77,6 +78,63 @@ def test_calculate_frame_mapping_missing_tsv(tmp_path):
 
     mappings = calculate_frame_mapping(trial_dir, baseline_avi)
     assert mappings == {}
+
+
+def test_run_batch_ingestion_keeps_single_dropzone_layout(monkeypatch, tmp_path):
+    source = tmp_path / "raw"
+    trial = source / "date_a" / "experiment_a" / "trial_a"
+    trial.mkdir(parents=True)
+    (trial / "SideCam.avi").touch()
+    analysis = tmp_path / "analysis"
+    seen = []
+
+    monkeypatch.setattr(batch_convert, "_check_fftools", lambda: None)
+
+    def fake_discover(trial_dir, trial_converted, smart_sync=False):
+        seen.append((trial_dir, trial_converted))
+        return []
+
+    monkeypatch.setattr(batch_convert, "discover_trial_tasks", fake_discover)
+
+    batch_convert.run_batch_ingestion(
+        source_root=source,
+        analysis_root=analysis,
+        max_workers=1,
+    )
+
+    assert seen == [(trial, analysis / "date_a" / "experiment_a" / "trial_a")]
+
+
+def test_run_batch_ingestion_namespaces_multiple_dropzones(monkeypatch, tmp_path):
+    source_a = tmp_path / "day_a"
+    source_b = tmp_path / "day_b"
+    trial_a = source_a / "experiment" / "trial_1"
+    trial_b = source_b / "experiment" / "trial_1"
+    trial_a.mkdir(parents=True)
+    trial_b.mkdir(parents=True)
+    (trial_a / "SideCam.avi").touch()
+    (trial_b / "SideCam.avi").touch()
+    analysis = tmp_path / "analysis"
+    seen = []
+
+    monkeypatch.setattr(batch_convert, "_check_fftools", lambda: None)
+
+    def fake_discover(trial_dir, trial_converted, smart_sync=False):
+        seen.append((trial_dir, trial_converted))
+        return []
+
+    monkeypatch.setattr(batch_convert, "discover_trial_tasks", fake_discover)
+
+    batch_convert.run_batch_ingestion(
+        source_root=[source_a, source_b],
+        analysis_root=analysis,
+        max_workers=1,
+    )
+
+    assert seen == [
+        (trial_a, analysis / "day_a" / "experiment" / "trial_1"),
+        (trial_b, analysis / "day_b" / "experiment" / "trial_1"),
+    ]
 
 @patch("subprocess.run")
 def test_ffmpeg_standard_security_flags(mock_run, tmp_path):

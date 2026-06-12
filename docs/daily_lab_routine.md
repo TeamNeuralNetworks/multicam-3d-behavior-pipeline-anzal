@@ -12,8 +12,14 @@ You sit down at your workstation and run a single command:
 behavior-pipeline ingest --dropzone /media/lab/Raw_Data_Monday --output /home/user/processed_data
 ```
 
+You can also gather several raw folders into one processed run:
+
+```bash
+behavior-pipeline ingest --dropzone /media/lab/Raw_Data_Monday /media/lab/Raw_Data_Tuesday --output /home/user/processed_data
+```
+
 **What the code does under the hood:**
-1. It scans your dropzone for any new `.avi` files.
+1. It scans your dropzone folder, or all supplied dropzone folders, for any new `.avi` files.
 2. It generates a brand new folder called `/home/user/processed_data/run_YYYYMMDD_HHMMSS` (timestamped exactly when you hit enter).
 3. It spins up parallel FFmpeg workers to compress all `.avi` files to H.264 `.mp4` and drops them perfectly into the new timestamped folder.
 4. **The Magic:** It silently opens your `config.yml` file and automatically rewrites the `active_analysis_root` variable to point to `run_YYYYMMDD_HHMMSS`. You don't have to touch anything.

@@ -53,7 +53,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import List, Optional, Dict
+from typing import List, Optional, Dict, Sequence, Union
 
 import pandas as pd
 import numpy as np
@@ -822,8 +822,26 @@ def _check_fftools() -> None:
 #  PUBLIC API  –  callable by run_pipeline.py
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _resolve_source_roots(source_root: Union[Path, Sequence[Path]]) -> List[Path]:
+    if isinstance(source_root, (str, Path)):
+        roots = [Path(source_root).resolve()]
+    else:
+        roots = [Path(root).resolve() for root in source_root]
+    if not roots:
+        logger.critical("No source roots supplied.")
+        sys.exit(1)
+    return roots
+
+
+def _source_namespace(root: Path, used_names: Dict[str, int]) -> str:
+    base = root.name or "dropzone"
+    count = used_names.get(base, 0)
+    used_names[base] = count + 1
+    return base if count == 0 else f"{base}_{count + 1}"
+
+
 def run_batch_ingestion(
-    source_root: Path,
+    source_root: Union[Path, Sequence[Path]],
     analysis_root: Path,
     max_workers: int,
     crf: int = 15,
@@ -839,8 +857,12 @@ def run_batch_ingestion(
     Parameters
     ----------
     source_root:
-        Root directory containing the raw .avi recordings.
+        Root directory, or sequence of root directories, containing raw .avi recordings.
         Must follow: ``source_root / YYYY-MM-DD / Experiment_Name / Trial_Name / *.avi``
+        When multiple roots are supplied, each root is mirrored below
+        ``analysis_root / <dropzone_folder_name>`` so files from different
+        folders can be gathered into one training/prediction run without
+        overwriting each other.
     analysis_root:
         Root directory for converted H.264 MP4 files.
         The source hierarchy is mirrored exactly under this root.
@@ -878,14 +900,20 @@ def run_batch_ingestion(
     match ``^\\d{4}-\\d{2}-\\d{2}$`` produce a ``WARNING`` log entry and are
     skipped entirely.  This prevents silent processing of misorganised data.
     """
-    source_root   = Path(source_root).resolve()
+    source_roots  = _resolve_source_roots(source_root)
     analysis_root = Path(analysis_root).resolve()
+    multi_source  = len(source_roots) > 1
 
     logger.info("=" * 72)
     logger.info("  Parallel Video Conversion Pipeline")
     logger.info("  AVI (MJPEG)  ->  MP4 (H.264 CRF %d / preset %s)", crf, preset)
     logger.info("=" * 72)
-    logger.info("  source_root   : %s", source_root)
+    if multi_source:
+        logger.info("  source_roots  : %d", len(source_roots))
+        for root in source_roots:
+            logger.info("    - %s", root)
+    else:
+        logger.info("  source_root   : %s", source_roots[0])
     logger.info("  analysis_root : %s", analysis_root)
     logger.info("  max_workers   : %d", max_workers)
     logger.info("  crf           : %d", crf)
@@ -894,9 +922,10 @@ def run_batch_ingestion(
     logger.info("  pix_fmt       : yuv420p (fixed)")
     logger.info("=" * 72)
 
-    if not source_root.exists():
-        logger.critical("source_root does not exist: %s", source_root)
-        sys.exit(1)
+    for root in source_roots:
+        if not root.exists():
+            logger.critical("source_root does not exist: %s", root)
+            sys.exit(1)
 
     _check_fftools()
 
@@ -927,49 +956,56 @@ def run_batch_ingestion(
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
 
         # ── Phase 1: Walk + submit ────────────────────────────────────────────
-        # Dynamically discover any directory containing .avi files
-        trial_dirs = set()
-        for avi_file in source_root.rglob("*.avi"):
-            trial_dirs.add(avi_file.parent)
+        # Dynamically discover any directory containing .avi files.
+        used_names: Dict[str, int] = {}
+        for root in source_roots:
+            namespace = _source_namespace(root, used_names)
+            trial_dirs = set()
+            for avi_file in root.rglob("*.avi"):
+                trial_dirs.add(avi_file.parent)
 
-        for trial_dir in sorted(trial_dirs):
-            rel_path        = trial_dir.relative_to(source_root)
-            trial_converted = analysis_root / rel_path
-            try:
-                tasks = discover_trial_tasks(
-                    trial_dir, trial_converted, smart_sync=smart_sync
+            for trial_dir in sorted(trial_dirs):
+                rel_path = trial_dir.relative_to(root)
+                trial_converted = (
+                    analysis_root / namespace / rel_path
+                    if multi_source
+                    else analysis_root / rel_path
                 )
-            except Exception as exc:
-                logger.error(
-                    "Failed to scan trial %s: %s", trial_dir, exc
-                )
-                continue
+                try:
+                    tasks = discover_trial_tasks(
+                        trial_dir, trial_converted, smart_sync=smart_sync
+                    )
+                except Exception as exc:
+                    logger.error(
+                        "Failed to scan trial %s: %s", trial_dir, exc
+                    )
+                    continue
 
-            # Collect crop records for the diagnostic plot
-            for task in tasks:
-                if task.get("lost_frames", 0) > 0:
-                    all_crop_data.append({
-                        "trial_name":  task["trial_name"],
-                        "camera_name": task["camera_name"],
-                        "lost_frames": task["lost_frames"],
-                    })
+                # Collect crop records for the diagnostic plot
+                for task in tasks:
+                    if task.get("lost_frames", 0) > 0:
+                        all_crop_data.append({
+                            "trial_name":  task["trial_name"],
+                            "camera_name": task["camera_name"],
+                            "lost_frames": task["lost_frames"],
+                        })
 
-            # Submit immediately — workers start while scan continues
-            for task in tasks:
-                future = pool.submit(
-                    process_one_avi,
-                    task["src_avi"],
-                    task["dst_mp4"],
-                    task["baseline_frames"],
-                    ledger,
-                    crf=crf,
-                    gop=gop,
-                    preset=preset,
-                    end_frame=task.get("end_frame"),
-                    force=force,
-                    frame_mapping=task.get("frame_mapping"),
-                )
-                future_to_label[future] = task["src_avi"].name
+                # Submit immediately — workers start while scan continues
+                for task in tasks:
+                    future = pool.submit(
+                        process_one_avi,
+                        task["src_avi"],
+                        task["dst_mp4"],
+                        task["baseline_frames"],
+                        ledger,
+                        crf=crf,
+                        gop=gop,
+                        preset=preset,
+                        end_frame=task.get("end_frame"),
+                        force=force,
+                        frame_mapping=task.get("frame_mapping"),
+                    )
+                    future_to_label[future] = task["src_avi"].name
 
         total = len(future_to_label)
         logger.info("All trials scanned. Total conversion tasks: %d", total)

@@ -3,6 +3,52 @@
 This file tracks code and test changes made by Codex in this conversation.
 Update this file whenever Codex modifies the repository.
 
+## 2026-06-12
+
+### `src/behavior_pipeline/cli.py`
+
+- Updated `behavior-pipeline ingest --dropzone`.
+  - It now accepts one or more raw-data folders after a single `--dropzone`.
+  - The parsed dropzone list is passed through to batch ingestion unchanged.
+- Ensures the ingest output root exists before bootstrapping `config.yml`.
+
+### `src/behavior_pipeline/pipeline/batch_convert.py`
+
+- Updated `run_batch_ingestion()`.
+  - Accepts either one source root or a sequence of source roots.
+  - Preserves the previous mirrored output layout when only one dropzone is supplied.
+  - Namespaces each source under `analysis_root / <dropzone_folder_name>` when multiple dropzones are supplied, preventing same-named trials from different folders overwriting each other.
+  - Handles duplicate dropzone folder names by suffixing later namespaces.
+
+### `tests/test_batch_convert.py`
+
+- Added tests for single-root and multi-root ingest layout.
+  - Confirms single-dropzone output paths are unchanged.
+  - Confirms multiple dropzones are gathered into one analysis root with per-dropzone namespaces.
+
+### `tests/test_cli_frame_selection.py`
+
+- Added `test_ingest_accepts_multiple_dropzones()`.
+  - Confirms CLI parsing passes multiple `--dropzone` paths into ingestion.
+
+### `README.md`
+
+- Updated ingest documentation.
+  - Documents listing several folders after `--dropzone`.
+  - Explains that multi-dropzone ingest gathers all sources into one timestamped `run_...` folder and namespaces each source by dropzone folder name.
+
+### `docs/daily_lab_routine.md`
+
+- Added a daily workflow example for multi-dropzone ingest.
+
+### Verification Run
+
+- Ran:
+  - `/home/eferrand/miniconda3/envs/behaviour/bin/python -m pytest tests/test_batch_convert.py tests/test_cli_frame_selection.py -q`
+  - `9 passed in 0.48s`
+  - `/home/eferrand/miniconda3/envs/behaviour/bin/python -m py_compile src/behavior_pipeline/cli.py src/behavior_pipeline/pipeline/batch_convert.py`
+  - `/home/eferrand/miniconda3/envs/behaviour/bin/python -m behavior_pipeline.cli ingest --help`
+
 ## 2026-06-11
 
 ### `src/behavior_pipeline/pipeline/dlc_builder.py`

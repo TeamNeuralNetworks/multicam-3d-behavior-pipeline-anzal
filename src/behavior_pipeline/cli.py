@@ -219,11 +219,11 @@ def main():
         "ingest",
         help="Convert raw AVIs -> analysis-root/ (H.264 MP4) via FFmpeg.",
         description=(
-            "Walks --dropzone / YYYY-MM-DD / Experiment / Trial / *.avi\n"
+            "Walks one or more --dropzone roots for *.avi files\n"
             "and converts every .avi directly to H.264 MP4 (CRF 15, GOP 1).\n"
         )
     )
-    ingest_p.add_argument("--dropzone", required=True, type=Path, help="Root directory of raw .avi recordings.")
+    ingest_p.add_argument("--dropzone", required=True, type=Path, nargs="+", help="One or more root directories of raw .avi recordings.")
     ingest_p.add_argument("--output", required=True, type=Path, help="Output root for converted MP4s.")
     ingest_p.add_argument("--workers", type=int, default=3, help="Concurrent FFmpeg workers (default: 3).")
     ingest_p.add_argument("--crf", type=int, default=15, help="H.264 CRF (default: 15).")
@@ -476,6 +476,7 @@ def main():
     elif args.command == "ingest":
         import datetime
         import re
+        args.output.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         run_output = args.output / f"run_{timestamp}"
         import behavior_pipeline.pipeline.batch_convert as _bc
