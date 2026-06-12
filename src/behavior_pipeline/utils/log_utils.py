@@ -16,7 +16,23 @@ def setup_logging(log_file: Path = Path("pipeline_run.log")):
     console_handler.setFormatter(console_formatter)
     
     # File Handler (DEBUG)
-    file_handler = logging.FileHandler(log_file, mode='a')
+    try:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass  
+
+    try:
+        file_handler = logging.FileHandler(log_file, mode='a')
+    except FileNotFoundError as e:
+        import sys
+        print("\n" + "="*80)
+        print("CRITICAL ERROR: Could not create the log file in the current directory.")
+        print(f"Error details: {e}")
+        print("\nThis usually happens in WSL if your terminal is stuck in a 'ghost directory'")
+        print("that was deleted, moved, or synced from the Windows side.")
+        print("\nFIX: You must completely close and restart your terminal!")
+        print("="*80 + "\n")
+        sys.exit(1)
     file_handler.setLevel(logging.DEBUG)
     file_formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
     file_handler.setFormatter(file_formatter)

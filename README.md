@@ -360,6 +360,15 @@ Anipose's triangulation algorithm applies the calibration matrix fit to the spat
 
 ---
 
+## Known Issues
+
+For a comprehensive list of known edge cases, hardware quirks, and mathematical limitations (e.g. K-Means clustering constraints, WSL ghost directories), please refer to the dedicated **[Known Issues Documentation](docs/known_issues.md)**.
+
+> **⚠️ Quick Warning for WSL Users:** 
+> If you encounter a `FileNotFoundError` immediately upon executing a command, your WSL terminal is stuck in a "ghost directory". **You must completely close and restart your terminal** to clear the cache.
+
+---
+
 ## CLI Reference Guide
 
 Below is a complete glossary of all flags available in the `behavior-pipeline` tool.
