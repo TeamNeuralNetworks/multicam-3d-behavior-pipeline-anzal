@@ -330,8 +330,7 @@ def _sentinel_exists(step: str, paths: dict, cfg: dict) -> bool:
     sentinels: Dict[str, Path | None] = {
         "ingest":          analysis / "outputs" / "hardware_analysis" / "conversion_ledger.csv",
         "preflight":       None,          # no output file; re-run is cheap
-        "dlc-setup":       next(projects.glob(f"{ref_cam}*/config.yaml"), None)
-                           if projects.exists() else None,
+        "dlc-setup":       None,          # designed to safely append frames to existing global projects
         "dlc-label":       None,          # interactive; state file governs
         "extract-outliers":None,
         "build-secondary": None,          # presence of secondary projects
