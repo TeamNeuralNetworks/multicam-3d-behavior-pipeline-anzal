@@ -870,7 +870,7 @@ def _dispatch(
         _extract_dlc_frames(
             deeplabcut_module=deeplabcut,
             config_path=Path(config_path),
-            num_frames=num_frames,
+            num_frames=frames_per_video,
             frame_selection=frame_selection,
         )
         return True
