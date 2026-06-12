@@ -931,6 +931,8 @@ def _dispatch(
             for folder in sorted(labeled_data_root.iterdir()):
                 if folder.is_dir() and any(folder.glob("*.png")):
                     has_pngs = True
+                    # Open ONLY the first folder to initialize the GUI and the dropdown!
+                    viewer.open(str(folder), plugin="napari-deeplabcut")
                     break
                     
         if not has_pngs:
