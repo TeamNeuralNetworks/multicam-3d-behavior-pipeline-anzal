@@ -787,13 +787,26 @@ def _dispatch(
         import deeplabcut  # noqa: E401
 
         scorer = ann_cfg.get("scorer", "scorer")
-        config_path = deeplabcut.create_new_project(
-            project=f"{ref_cam}_DLC",
-            experimenter=scorer,
-            videos=videos,
-            working_directory=str(projects_root),
-            copy_videos=False,
-        )
+
+        # Monkeypatch realpath/resolve so DeepLabCut does not resolve our uniquely
+        # named symlinks back to 'SideCam.mp4' and crash on multi-video projects.
+        import os
+        from pathlib import Path as _Path
+        original_realpath = os.path.realpath
+        original_resolve = _Path.resolve
+        os.path.realpath = os.path.abspath
+        _Path.resolve = _Path.absolute
+        try:
+            config_path = deeplabcut.create_new_project(
+                project=f"{ref_cam}_DLC",
+                experimenter=scorer,
+                videos=videos,
+                working_directory=str(projects_root),
+                copy_videos=False,
+            )
+        finally:
+            os.path.realpath = original_realpath
+            _Path.resolve = original_resolve
         
         num_frames = ann_cfg.get("num_frames", 250)   # blueprint: 250 frames
         n_videos = len(videos)
@@ -1773,14 +1786,12 @@ def _require_env(module_name: str, step: str, env_pkg_name: str) -> None:
         current_pythonpath = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{current_pythonpath}" if current_pythonpath else src_dir
         
-        logger.warning(f"\n--- Auto-Switching Environment ---")
-        logger.warning(f"Missing module '{module_name}'. Rebooting into '{env_pkg_name}' environment...")
-        logger.warning(f"Using python: {python_bin}\n")
-        
+        # We use a clean info log so the user doesn't think it's a crash.
+        logger.info(f"Loading isolated '{env_pkg_name}' environment for this step...")
         args = sys.argv[1:]
         cmd = [python_bin, "-m", "behavior_pipeline.cli"] + args
         
-        try:
-            sys.exit(subprocess.run(cmd, env=env, check=True).returncode)
-        except subprocess.CalledProcessError as e:
-            sys.exit(e.returncode)
+        # Completely replace the current process with the new environment process.
+        # This prevents the parent process from running its own `atexit` handlers 
+        # (which caused the duplicate PIPELINE RUN SUMMARY logs).
+        os.execve(python_bin, cmd, env)
