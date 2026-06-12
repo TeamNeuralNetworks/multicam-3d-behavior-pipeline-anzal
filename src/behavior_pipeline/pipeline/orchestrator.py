@@ -803,6 +803,16 @@ def _dispatch(
         
         if frames_per_video < 1:
             frames_per_video = 1
+            
+        if frames_per_video < 2 and frame_selection.lower() == "kmean":
+            raise ValueError(
+                f"[dlc-setup] K-Means clustering requires at least 2 frames per video to form meaningful clusters. "
+                f"You requested {num_frames} total frames across {n_videos} trials, which evaluates to {frames_per_video} frames per video. "
+                f"Please update 'annotation.num_frames' in config.yml to a higher number (at least {n_videos * 2}), "
+                f"or switch to '--frame-selection uniform' in the CLI."
+            )
+            
+        if frames_per_video == 1:
             logger.warning("[dlc-setup] Forcing 1 frame per video because requested frames is less than number of trials.")
         elif remainder != 0:
             actual_total = frames_per_video * n_videos
