@@ -493,7 +493,7 @@ def auto_build_dlc(
                     deeplabcut.create_new_project(
                         project=project_name,
                         experimenter=experimenter,
-                        videos=sec_videos_to_symlink,
+                        videos=symlinks,
                         working_directory=str(working_dir),
                         copy_videos=False,
                     )

@@ -198,11 +198,6 @@ def resolve_paths(cfg: dict) -> dict:
         all_trials = get_trial_dirs(analysis_root)
         if all_trials:
             labeling_trial_dir = all_trials[0]
-            logger.warning(
-                "No annotation.labeling_trial specified in config. "
-                "Automatically selecting the first available trial for dlc-setup: %s", 
-                labeling_trial_dir.name
-            )
         elif analysis_root.is_dir() and any(analysis_root.glob("*.mp4")):
             labeling_trial_dir = analysis_root
         elif analysis_root.is_dir() and any(analysis_root.glob("*.avi")):
@@ -806,7 +801,7 @@ def _dispatch(
             config_path = deeplabcut.create_new_project(
                 project=f"{ref_cam}_DLC",
                 experimenter=scorer,
-                videos=videos,
+                videos=symlinks,
                 working_directory=str(projects_root),
                 copy_videos=False,
             )
