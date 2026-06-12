@@ -734,11 +734,15 @@ def _dispatch(
     # ── DLC project setup (ref camera) ───────────────────────────────────────
     if step == "dlc-setup":
         from behavior_pipeline.utils.path_utils import get_trial_dirs
+
         trial_dirs = get_trial_dirs(analysis_root)
         if not trial_dirs:
             raise FileNotFoundError("No trials found in analysis_root for dlc-setup.")
             
         bodyparts = _require_configured_bodyparts(cfg)
+        
+        dlc_source_videos = projects_root / "dlc_source_videos"
+        dlc_source_videos.mkdir(parents=True, exist_ok=True)
         
         videos = []
         for tdir in trial_dirs:
@@ -746,7 +750,12 @@ def _dispatch(
             if not vpath.exists() and ref_cam == "MirrorSideCam":
                 vpath = tdir / "SideCam.mp4"
             if vpath.exists():
-                videos.append(str(vpath))
+                unique_name = f"{tdir.name}_{vpath.name}"
+                symlink_path = dlc_source_videos / unique_name
+                if symlink_path.exists() or symlink_path.is_symlink():
+                    symlink_path.unlink()
+                symlink_path.symlink_to(vpath.resolve())
+                videos.append(str(symlink_path))
                 
         if not videos:
             raise FileNotFoundError(f"No videos found for camera {ref_cam} across {len(trial_dirs)} trials.")
@@ -759,6 +768,8 @@ def _dispatch(
             
             if add_frames > 0:
                 logger.info("Adding %d frames to existing DLC project: %s", add_frames, existing)
+                run_summary.add_custom_metric("Action", f"Added {add_frames} extra frames")
+                run_summary.add_custom_metric("Project", str(existing.parent.name))
                 _require_env("deeplabcut", "dlc-setup", "DEEPLABCUT")
                 import deeplabcut  # noqa: E401
                 _extract_dlc_frames(
@@ -769,6 +780,7 @@ def _dispatch(
                 )
             else:
                 logger.info("DLC project already exists: %s", existing)
+                run_summary.add_custom_metric("Status", "Project already existed")
             return True
 
         _require_env("deeplabcut", "dlc-setup", "DEEPLABCUT")
@@ -802,6 +814,9 @@ def _dispatch(
             )
         else:
             logger.info("[dlc-setup] Extracting %d frames per video across %d trials.", frames_per_video, n_videos)
+            
+        run_summary.add_custom_metric("Trials Used", str(n_videos))
+        run_summary.add_custom_metric("Frames Target", f"{frames_per_video * n_videos} ({frames_per_video} per video)")
             
         if num_frames < 200:
             logger.warning(

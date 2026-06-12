@@ -37,6 +37,10 @@ class RunSummary:
         self.failed_trials = set()
         self.step_name = ""
         self.model_epochs_completed = {}
+        self.custom_metrics = []
+
+    def add_custom_metric(self, name: str, value: str):
+        self.custom_metrics.append((name, value))
 
     def add_corrupted_file(self, filename: str, reason: str, trial_name: str = ""):
         self.corrupted_files_skipped.append((filename, reason, trial_name))
@@ -53,6 +57,9 @@ class RunSummary:
         print(f"Cameras:       {', '.join(self.cameras) if self.cameras else 'None'}")
         if self.epochs > 0:
             print(f"Max Epochs:    {self.epochs}")
+            
+        for name, val in self.custom_metrics:
+            print(f"{name+':':<14} {val}")
             
         if self.model_epochs_completed:
             print("\n  Epochs Completed Per Model:")
