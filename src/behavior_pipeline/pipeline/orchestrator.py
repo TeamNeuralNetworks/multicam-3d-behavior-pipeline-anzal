@@ -186,17 +186,27 @@ def resolve_paths(cfg: dict) -> dict:
         from behavior_pipeline.utils.path_utils import get_trial_dirs
         all_trials = get_trial_dirs(analysis_root)
         for tdir in all_trials:
-            if tdir.name == trial:
+            if tdir.name == str(trial):
                 labeling_trial_dir = tdir
                 break
         
         # Fallback to the old logic if not found dynamically
         if labeling_trial_dir is None and all([date, exp, trial]):
             labeling_trial_dir = analysis_root / date / exp / trial
-    elif analysis_root.is_dir() and any(analysis_root.glob("*.mp4")):
-        labeling_trial_dir = analysis_root
-    elif analysis_root.is_dir() and any(analysis_root.glob("*.avi")):
-        labeling_trial_dir = analysis_root
+    else:
+        from behavior_pipeline.utils.path_utils import get_trial_dirs
+        all_trials = get_trial_dirs(analysis_root)
+        if all_trials:
+            labeling_trial_dir = all_trials[0]
+            logger.warning(
+                "No annotation.labeling_trial specified in config. "
+                "Automatically selecting the first available trial for dlc-setup: %s", 
+                labeling_trial_dir.name
+            )
+        elif analysis_root.is_dir() and any(analysis_root.glob("*.mp4")):
+            labeling_trial_dir = analysis_root
+        elif analysis_root.is_dir() and any(analysis_root.glob("*.avi")):
+            labeling_trial_dir = analysis_root
 
     dlc_projects_root = Path(p.get("dlc_projects_root", projects_root)).resolve()
 
@@ -723,20 +733,23 @@ def _dispatch(
 
     # ── DLC project setup (ref camera) ───────────────────────────────────────
     if step == "dlc-setup":
-        trial_dir = paths.get("labeling_trial_dir")
-        if trial_dir is None or not trial_dir.exists():
-            raise FileNotFoundError(
-                "labeling_trial_dir not found. Check annotation.labeling_* in config.yml."
-            )
+        from behavior_pipeline.utils.path_utils import get_trial_dirs
+        trial_dirs = get_trial_dirs(analysis_root)
+        if not trial_dirs:
+            raise FileNotFoundError("No trials found in analysis_root for dlc-setup.")
+            
         bodyparts = _require_configured_bodyparts(cfg)
-
-        video_path = trial_dir / f"{ref_cam}.mp4"
-        if not video_path.exists():
-            if ref_cam == "MirrorSideCam" and (trial_dir / "SideCam.mp4").exists():
-                logger.info("MirrorSideCam.mp4 not found for dlc-setup. Falling back to SideCam.mp4")
-                video_path = trial_dir / "SideCam.mp4"
-            else:
-                raise FileNotFoundError(f"Reference video not found: {video_path}")
+        
+        videos = []
+        for tdir in trial_dirs:
+            vpath = tdir / f"{ref_cam}.mp4"
+            if not vpath.exists() and ref_cam == "MirrorSideCam":
+                vpath = tdir / "SideCam.mp4"
+            if vpath.exists():
+                videos.append(str(vpath))
+                
+        if not videos:
+            raise FileNotFoundError(f"No videos found for camera {ref_cam} across {len(trial_dirs)} trials.")
 
         existing = next(projects_root.glob(f"{ref_cam}*/config.yaml"), None)
         if existing:
@@ -765,11 +778,31 @@ def _dispatch(
         config_path = deeplabcut.create_new_project(
             project=f"{ref_cam}_DLC",
             experimenter=scorer,
-            videos=[str(video_path)],
+            videos=videos,
             working_directory=str(projects_root),
             copy_videos=False,
         )
+        
         num_frames = ann_cfg.get("num_frames", 250)   # blueprint: 250 frames
+        n_videos = len(videos)
+        
+        frames_per_video = num_frames // n_videos
+        remainder = num_frames % n_videos
+        
+        if frames_per_video < 1:
+            frames_per_video = 1
+            logger.warning("[dlc-setup] Forcing 1 frame per video because requested frames is less than number of trials.")
+        elif remainder != 0:
+            actual_total = frames_per_video * n_videos
+            logger.warning(
+                "[dlc-setup] You selected %d trials and wanted %d frames. "
+                "It's not evenly divisible, so falling back to %d frames total "
+                "(%d frames per video).",
+                n_videos, num_frames, actual_total, frames_per_video
+            )
+        else:
+            logger.info("[dlc-setup] Extracting %d frames per video across %d trials.", frames_per_video, n_videos)
+            
         if num_frames < 200:
             logger.warning(
                 "[dlc-setup] annotation.num_frames=%d is below 200. "
@@ -778,12 +811,13 @@ def _dispatch(
                 "Set annotation.num_frames >= 250 in config.yml.",
                 num_frames,
             )
+            
         with open(config_path, "r", encoding="utf-8") as fh:
             dlc_cfg = yaml.safe_load(fh) or {}
         dlc_cfg.update({
             "bodyparts":      bodyparts,
             "skeleton":       [[bodyparts[0], bodyparts[1]]] if len(bodyparts) >= 2 else [],
-            "numframes2pick": num_frames,
+            "numframes2pick": frames_per_video,
             "dotsize":        8,
             "Task":           f"{ref_cam}_DLC",
         })
