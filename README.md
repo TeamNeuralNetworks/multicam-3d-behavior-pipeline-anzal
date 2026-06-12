@@ -350,15 +350,7 @@ Uniform temporal frame sampling (e.g. "every 100th frame") will systematically o
 
 ---
 
-### Physical Calibration Spatial Coverage — Arena Boundary Distortion
 
-Anipose's triangulation algorithm applies the calibration matrix fit to the spatial distribution of ChArUco/checkerboard detections. If the calibration video only covers the **center** of the enclosure, the algorithm has no constraints from the boundary regions and will extrapolate the distortion model beyond its valid domain.
-
-**Consequence:** 3D coordinates in the corners and edges of the arena — and especially along the extreme vertical Z-axis (e.g. when the animal rears up on its hind legs) — will be **systematically warped**. The distortion is nonlinear and poses will appear plausible frame-to-frame while being absolutely wrong in world coordinates.
-
-**Mitigation:** Move the calibration board through the **entire physical 3D volume** of the recording arena, including all four corners, the floor, and the maximum vertical height the animal can reach. Devote specific segments of the calibration video to extreme Z positions. Verify by checking the Z-axis continuity in `behavior-pipeline visualize-3d` — Z-snapping during rearing is the primary symptom of insufficient vertical calibration coverage. See [`docs/03_anipose_and_3d_rendering.md`](docs/03_anipose_and_3d_rendering.md) for calibration quality thresholds and diagnostic procedures.
-
----
 
 ## Known Issues
 

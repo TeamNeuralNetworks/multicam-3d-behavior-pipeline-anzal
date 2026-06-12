@@ -56,3 +56,16 @@ The `add-frames` flag triggers DeepLabCut's internal frame extraction engine, wh
 
 **Fix:**  
 Currently, new videos cannot be automatically retrofitted into an existing DLC project via the CLI. You must either create a new pipeline run, or manually inject the new videos into the DLC project using `deeplabcut.add_new_videos()` in a Python terminal before extracting frames.
+
+---
+
+## 5. Physical Calibration Spatial Coverage — Arena Boundary Distortion
+
+**Symptom:**  
+3D coordinates in the corners and edges of the arena — and especially along the extreme vertical Z-axis (e.g. when the animal rears up on its hind legs) — will be systematically warped or "snap" violently.
+
+**Cause:**  
+Anipose's triangulation algorithm applies the calibration matrix fit to the spatial distribution of ChArUco/checkerboard detections. If the calibration video only covers the center of the enclosure, the algorithm has no constraints from the boundary regions and will extrapolate the distortion model beyond its valid domain. The distortion is nonlinear, so poses will appear plausible frame-to-frame in 2D while being absolutely wrong in world coordinates.
+
+**Fix:**  
+You must move the calibration board through the entire physical 3D volume of the recording arena during recording, including all four corners, the floor, and the maximum vertical height the animal can reach. See `docs/03_anipose_and_3d_rendering.md` for calibration diagnostic procedures.
