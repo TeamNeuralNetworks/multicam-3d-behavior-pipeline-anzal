@@ -398,7 +398,6 @@ def auto_build_dlc(
     ref_project_dir  = ref_dlc_config.parent
     ref_labeled_root = ref_project_dir / "labeled-data"
 
-    # DLC creates labeled-data/{video_stem}/ — find that subdir
     ref_frame_dirs = [
         d for d in ref_labeled_root.iterdir()
         if d.is_dir() and any(d.glob("img*.png"))
@@ -410,50 +409,63 @@ def auto_build_dlc(
             "Run deeplabcut.extract_frames() on the reference camera project first."
         )
 
-    ref_frame_dir = ref_frame_dirs[0]
-    
-    # NEW: Prune frames the user chose not to label before we sync!
-    _prune_unlabeled_frames(ref_frame_dir)
-
-    frame_files   = sorted(ref_frame_dir.glob("img*.png"))
-    frame_names   = [f.name for f in frame_files]
-    frame_numbers = []
-    for fn in frame_names:
-        m = _re.search(r"img(\d+)\.png", fn, _re.IGNORECASE)
-        if m:
-            frame_numbers.append(int(m.group(1)))
-
-    logger.info(
-        "  Reference frames   : %d frames from '%s'",
-        len(frame_numbers), ref_frame_dir.name,
-    )
+    # Prune unlabeled frames for ALL videos
+    for d in ref_frame_dirs:
+        _prune_unlabeled_frames(d)
 
     # Working directory for new projects = same parent as the ref project
     working_dir = ref_project_dir.parent
-    working_dir = ref_dlc_config.parent.parent
 
     # ── Create DLC projects and extract synced frames per secondary camera ────
+    from behavior_pipeline.utils.path_utils import get_trial_dirs
+    all_trial_dirs = get_trial_dirs(analysis_root)
+
     for sec_cam in secondary_cameras:
         logger.info("\n  [BUILD-DLC] Processing secondary camera: %s", sec_cam)
 
-        # Find this camera's video in the SAME trial directory as the ref video.
-        # MirrorSideCam may share the combined SideCam sensor video.
-        sec_video, used_mirror_fallback = _resolve_secondary_video(trial_dir, sec_cam)
-        if sec_video is None:
-            logger.warning(
-                "  Video not found for '%s' in trial dir %s — skipping.",
-                sec_cam, trial_dir,
-            )
+        # 1. Gather all videos to scaffold
+        # The secondary projects must also use uniquely named symlinks in dlc_source_videos
+        dlc_source_videos = projects_root / "dlc_source_videos"
+        dlc_source_videos.mkdir(parents=True, exist_ok=True)
+        
+        sec_videos_to_symlink = []
+        # We only scaffold videos that were actually extracted in the primary project
+        # We match ref_frame_dir.name (e.g. 11-14-48_SideCam.mp4 or 11-14-48) to the trial
+        valid_trials_for_sec = {}
+        for rfd in ref_frame_dirs:
+            # e.g., rfd.name might be "11-14-48_SideCam" or "SideCam" (if old style)
+            # Find the matching trial_dir
+            match_tdir = None
+            for td in all_trial_dirs:
+                if td.name in rfd.name:
+                    match_tdir = td
+                    break
+            
+            if not match_tdir:
+                logger.warning("Could not resolve trial dir for labeled folder: %s", rfd.name)
+                continue
+                
+            sec_video, used_mirror_fallback = _resolve_secondary_video(match_tdir, sec_cam)
+            if sec_video is None:
+                logger.warning("Video not found for '%s' in trial dir %s", sec_cam, match_tdir)
+                continue
+                
+            unique_name = f"{match_tdir.name}_{sec_video.name}"
+            symlink_path = dlc_source_videos / unique_name
+            if symlink_path.exists() or symlink_path.is_symlink():
+                symlink_path.unlink()
+            symlink_path.symlink_to(sec_video.resolve())
+            sec_videos_to_symlink.append(str(symlink_path))
+            
+            # Map the reference folder to the unique symlink base name 
+            # so we know where to extract frames to
+            valid_trials_for_sec[rfd] = (match_tdir, sec_video, symlink_path.stem)
+
+        if not sec_videos_to_symlink:
+            logger.warning("No secondary videos found for %s across any extracted trials.", sec_cam)
             continue
-        if used_mirror_fallback:
-            logger.info(
-                "  MirrorSideCam.mp4 not found. Falling back to combined "
-                "SideCam.mp4 for mirror labeling frames.",
-            )
 
-        logger.info("  Secondary video    : %s", sec_video)
-
-        # ── Create new DLC project (one video, no filename collision) ─────────
+        # 2. Create new DLC project (multi-video, no filename collision) 
         project_name  = f"{sec_cam}_dlc"
         experimenter  = "auto_builder"
         project_glob  = f"{project_name}-{experimenter}-*/config.yaml"
@@ -467,7 +479,7 @@ def auto_build_dlc(
                 deeplabcut.create_new_project(
                     project=project_name,
                     experimenter=experimenter,
-                    videos=[str(sec_video)],
+                    videos=sec_videos_to_symlink,
                     working_directory=str(working_dir),
                     copy_videos=False,
                 )
@@ -475,14 +487,11 @@ def auto_build_dlc(
             logger.info("  Created DLC project: %s", new_dlc_config)
 
         # ── Copy bodyparts config from ref project ────────────────────────────
-        # Patch the new project's config with the same bodyparts and skeleton
         with new_dlc_config.open("r", encoding="utf-8") as fh:
             sec_cfg = yaml.safe_load(fh)
-        sec_cfg["bodyparts"] = ref_dlc_cfg.get("bodyparts", sec_cfg["bodyparts"])
+        sec_cfg["bodyparts"] = ref_dlc_cfg.get("bodyparts", sec_cfg.get("bodyparts", []))
         sec_cfg["skeleton"]  = ref_dlc_cfg.get("skeleton",  sec_cfg.get("skeleton", []))
-        # Normalize video_sets values: DLC writes them with ?-key YAML syntax
-        # which makes the crop value a plain string instead of a dict, crashing
-        # label_frames.  Re-parse here so the written config is always correct.
+        
         for _vk, _vv in list(sec_cfg.get("video_sets", {}).items()):
             if isinstance(_vv, str):
                 _parts = _vv.split(":", 1)
@@ -494,52 +503,52 @@ def auto_build_dlc(
             yaml.dump(sec_cfg, fh, default_flow_style=False, allow_unicode=True)
         logger.info("  Patched bodyparts  : %s", sec_cfg["bodyparts"])
 
-        # ── Extract frames at the same frame numbers as the reference ─────────
-        sec_labeled_dir = new_dlc_config.parent / "labeled-data" / sec_cam
-        sec_labeled_dir.mkdir(parents=True, exist_ok=True)
+        # 3. Extract frames for EACH valid trial
+        for rfd, (tdir, sec_vid_real, target_folder_name) in valid_trials_for_sec.items():
+            frame_files   = sorted(rfd.glob("img*.png"))
+            frame_names   = [f.name for f in frame_files]
+            frame_numbers = []
+            import re as _re
+            for fn in frame_names:
+                m = _re.search(r"img(\d+)\.png", fn, _re.IGNORECASE)
+                if m:
+                    frame_numbers.append(int(m.group(1)))
 
-        already = {f.name for f in sec_labeled_dir.glob("img*.png")}
-        expected = set(frame_names)
-        
-        # 1. Prune orphaned frames in the secondary camera that were deleted from the ref camera
-        orphans = already - expected
-        if orphans:
-            logger.info("  Pruning %d orphaned frames from %s...", len(orphans), sec_labeled_dir.name)
-            for old_img in orphans:
-                (sec_labeled_dir / old_img).unlink()
+            sec_labeled_dir = new_dlc_config.parent / "labeled-data" / target_folder_name
+            sec_labeled_dir.mkdir(parents=True, exist_ok=True)
 
-        # 2. Extract any missing frames
-        to_extract = [
-            (num, name)
-            for num, name in zip(frame_numbers, frame_names)
-            if name not in already
-        ]
+            already = {f.name for f in sec_labeled_dir.glob("img*.png")}
+            expected = set(frame_names)
+            
+            # Prune orphaned frames
+            orphans = already - expected
+            if orphans:
+                for old_img in orphans:
+                    (sec_labeled_dir / old_img).unlink()
 
-        if not to_extract:
-            logger.info("  All %d frames already extracted.", len(frame_names))
-        else:
-            try:
-                import cv2  # type: ignore
-            except ImportError as exc:
-                raise ImportError(
-                    "opencv-python is required for frame extraction.\n"
-                    "Run: pip install opencv-python"
-                ) from exc
+            to_extract = [
+                (num, name) for num, name in zip(frame_numbers, frame_names) if name not in already
+            ]
 
-            cap = cv2.VideoCapture(str(sec_video))
-            extracted = 0
-            for frame_num, frame_name in to_extract:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, float(frame_num))
-                ret, frame = cap.read()
-                if ret:
-                    cv2.imwrite(str(sec_labeled_dir / frame_name), frame)
-                    extracted += 1
-                else:
-                    logger.warning(
-                        "  Could not read frame %d from %s", frame_num, sec_video.name
-                    )
-            cap.release()
-            logger.info("  Extracted %d / %d frames → %s",
-                        extracted, len(to_extract), sec_labeled_dir)
+            if not to_extract:
+                logger.info("  %s: All %d frames already extracted.", target_folder_name, len(frame_names))
+            else:
+                try:
+                    import cv2  # type: ignore
+                except ImportError as exc:
+                    raise ImportError("opencv-python is required. pip install opencv-python") from exc
+
+                cap = cv2.VideoCapture(str(sec_vid_real))
+                extracted = 0
+                for frame_num, frame_name in to_extract:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, float(frame_num))
+                    ret, frame = cap.read()
+                    if ret:
+                        cv2.imwrite(str(sec_labeled_dir / frame_name), frame)
+                        extracted += 1
+                    else:
+                        logger.warning("  Could not read frame %d from %s", frame_num, sec_vid_real.name)
+                cap.release()
+                logger.info("  %s: Extracted %d synced frames.", target_folder_name, extracted)
 
     logger.info("\n[BUILD-DLC] Complete.")
