@@ -781,6 +781,7 @@ def _dispatch(
             crf           = conv.get("archive_crf", 15),   # blueprint mandates CRF 15
             gop           = conv.get("archive_gop", 1),
             preset        = conv.get("archive_preset", "slow"),
+            smart_sync    = conv.get("smart_sync", True),
         )
         # Generate frame-loss diagnostic scatter plot if any crops occurred
         if crop_data:
