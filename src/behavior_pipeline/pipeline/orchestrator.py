@@ -1018,32 +1018,46 @@ def _dispatch(
             logger.warning("No directories found inside labeled-data.")
             return True
             
-        logger.info("Starting Multi-Session Sandbox loop (hiding folders) for %d trials...", len(all_folders))
+        # Map physical folders back to their original video paths in the config
+        videos = list(original_video_sets.keys())
+        stems_seen = {}
+        folder_to_vid = {}
+        for vid in videos:
+            stem = Path(vid).stem
+            count = stems_seen.get(stem, 0)
+            folder_name = stem if count == 0 else f"{stem}{count}"
+            stems_seen[stem] = count + 1
+            folder_to_vid[folder_name] = vid
+
+        logger.info("Starting Multi-Session Sandbox loop for %d trials...", len(all_folders))
         
         script = textwrap.dedent(f"""\
             import sys
-            import napari
-            from pathlib import Path
-            from deeplabcut.gui.widgets import launch_napari
+            import deeplabcut
             
             cfg_path = r"{dlc_cfg_path}"
-            viewer = launch_napari(cfg_path)
-            
-            labeled_data_root = Path(cfg_path).parent / "labeled-data"
-            if labeled_data_root.exists():
-                for folder in sorted(labeled_data_root.iterdir()):
-                    if folder.is_dir() and not folder.name.startswith(".hidden_") and any(folder.glob("*.png")):
-                        viewer.open(str(folder), plugin="napari-deeplabcut")
-                        break
-            
-            napari.run()
+            deeplabcut.label_frames(cfg_path)
         """)
         
         try:
             for active_folder in sorted(all_folders):
+                # Skip if already fully labeled or if user wants to review? 
+                # Actually, let's just open it. If they close it immediately, we move to the next.
+                # The user just wants it isolated.
+                
+                vid_path = folder_to_vid.get(active_folder.name)
+                if not vid_path:
+                    logger.warning("Could not find config video for folder %s", active_folder.name)
+                    continue
+                    
                 logger.info("Opening labeling GUI for isolated trial folder: %s", active_folder.name)
                 
-                # Hide all other folders
+                # Rewrite config to ONLY contain this video
+                dlc_cfg["video_sets"] = {vid_path: original_video_sets[vid_path]}
+                with open(dlc_cfg_path, "w", encoding="utf-8") as fh:
+                    yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
+                
+                # Hide all other folders so DeepLabCut doesn't scan them
                 hidden_paths = []
                 for other in all_folders:
                     if other != active_folder:
@@ -1076,7 +1090,7 @@ def _dispatch(
                     if not orig_path.exists():
                         potential_hidden.rename(orig_path)
                         
-            # Just in case we still want config integrity
+            # Restore master config
             dlc_cfg["video_sets"] = original_video_sets
             with open(dlc_cfg_path, "w", encoding="utf-8") as fh:
                 yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)

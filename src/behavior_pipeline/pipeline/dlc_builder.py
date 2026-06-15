@@ -774,8 +774,22 @@ def auto_build_dlc(
         for rfd, (tdir, sec_vid_real, target_folder_name) in valid_trials_for_sec.items():
             frame_files   = sorted(rfd.glob("img*.png"))
             frame_names   = [f.name for f in frame_files]
+            
+            # Auto-Trim Enforcement: skip trial unless all frames are labeled
+            labeled_frame_names = _labeled_frame_names_from_dir(rfd)
+            if not labeled_frame_names:
+                logger.warning("  Skipping %s: No labels found.", target_folder_name)
+                continue
+            if frame_names and len(labeled_frame_names) < len(frame_names):
+                logger.warning(
+                    "  Skipping %s: Labeling incomplete (%d/%d frames labeled). "
+                    "Finish all labels for this trial before secondary extraction kicks in.",
+                    target_folder_name, len(labeled_frame_names), len(frame_names)
+                )
+                continue
+            
             if not frame_names:
-                frame_names = _labeled_frame_names_from_dir(rfd)
+                frame_names = labeled_frame_names
                 if frame_names:
                     logger.warning(
                         "  Reference PNGs missing in %s; using %d frame names "
@@ -783,10 +797,12 @@ def auto_build_dlc(
                         rfd,
                         len(frame_names),
                     )
+            
             if frame_names:
                 ref_video_for_trial, _ = _resolve_secondary_video(tdir, ref_camera)
                 if ref_video_for_trial is not None:
                     _restore_missing_frame_images(rfd, ref_video_for_trial, frame_names)
+                    
             frame_numbers = []
             import re as _re
             for fn in frame_names:
@@ -821,14 +837,25 @@ def auto_build_dlc(
 
                 cap = cv2.VideoCapture(str(sec_vid_real))
                 extracted = 0
+                
+                # Use mathematically precise sequential reading to bypass VFR/PTS drift
+                to_extract.sort(key=lambda x: x[0])
+                current_frame_idx = -1
+                
                 for frame_num, frame_name in to_extract:
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, float(frame_num))
-                    ret, frame = cap.read()
-                    if ret:
+                    while current_frame_idx < frame_num:
+                        ret, frame = cap.read()
+                        current_frame_idx += 1
+                        if not ret:
+                            break
+                            
+                    if ret and frame is not None:
                         cv2.imwrite(str(sec_labeled_dir / frame_name), frame)
                         extracted += 1
                     else:
                         logger.warning("  Could not read frame %d from %s", frame_num, sec_vid_real.name)
+                        break
+                        
                 cap.release()
                 logger.info("  %s: Extracted %d synced frames.", target_folder_name, extracted)
                 if extracted > 0 or any((sec_labeled_dir / name).exists() for name in frame_names):
