@@ -96,9 +96,9 @@ max_workers = min(os.cpu_count(), len(video_files))
 
 On a 32-core workstation with 8 camera files, this launches 8 parallel ffmpeg processes. Each ffmpeg process is pinned to software decoding for MJPEG inputs (see NVDEC section below) to avoid GPU saturation.
 
-### Parallel 3D Rendering (`visualize-3d --parallel`)
+### Parallel 3D Rendering (Default for `visualize-3d`)
 
-The `plot_3d_trajectory` parallel path uses `multiprocessing.Pool` with:
+The `plot_3d_trajectory` parallel path (which is the default mode) uses `multiprocessing.Pool` with:
 
 ```python
 n_workers = n_workers or max(1, cpu_count() - 2)   # reserve 2 cores for OS

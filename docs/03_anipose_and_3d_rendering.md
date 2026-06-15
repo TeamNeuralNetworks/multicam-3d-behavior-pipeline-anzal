@@ -302,8 +302,8 @@ Computed only for frames where both `likelihood_baseline > 0.6` AND `likelihood_
 
 | Mode | When to use | Speed |
 |---|---|---|
-| Serial (default) | Short recordings (< 5000 frames), interactive inspection | 1× |
-| `--parallel` | Long recordings (> 10000 frames), batch processing | 4–8× (CPU bound) |
+| Parallel (default) | Standard operation, long recordings, batch processing | 4–8× (CPU bound) |
+| `--no-parallel` | Short recordings (< 5000 frames), interactive inspection, debugging | 1× |
 | `--anipose-viz` | Multi-view side-by-side + 3D panel; uses calibration context | Fastest end-to-end |
 
 **`--anipose-viz` vs. custom matplotlib:**

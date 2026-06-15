@@ -376,6 +376,9 @@ Below is a complete glossary of all flags available in the `behavior-pipeline` t
 - `--calibration-dir`: Overrides the directory where calibration outputs are stored/read from. Expected to contain `calibration.toml`. Saving behavior: Saves path permanently to config.
 - `--n`: For `step train` only. Trains until this many model slots exist (up to 5), then stops.
 - `--training-mode`: For `step train` only. `parallel` (default) aggressively trains all queued models concurrently. `serial-slots` trains sequentially by slot, waiting for all cameras in `model_0` to finish before queuing `model_1`.
+- `--parallel` / `--no-parallel`: For `phase 3d` and `step visualize-3d` only. Enables/disables parallel rendering.
+- `--n-workers`: For `phase 3d` and `step visualize-3d` only. Sets the number of multiprocessing workers.
+- `--trail-len`: For `phase 3d` and `step visualize-3d` only. Sets the paw trajectory tail length.
 
 ### Ingest Flags (`behavior-pipeline ingest`)
 - `--dropzone`: **Required.** One or more root folders containing raw `.avi` recordings. Expected to contain raw data ready for transcoding.
@@ -424,7 +427,8 @@ Below is a complete glossary of all flags available in the `behavior-pipeline` t
 - `--model-dir`: Override and auto-save model_dir (for pre-trained models) in config.yml.
 - `--model-tag`: Override model suffix (e.g., 'default', or '' for generic).
 - `--outdir`: The destination for the output videos.
-- `--parallel`: Engages multi-core multiprocessing for faster rendering.
+- `--parallel`: Engages multi-core multiprocessing for faster rendering (default behavior).
+- `--no-parallel`: Disables parallel rendering, using the serial fallback.
 - `--n-workers`: How many cores to allocate if using parallel rendering.
 - `--trail-len`: How many historical frames to draw as a line tail behind the dots (default: 230).
 - `--anipose-viz`: Delegates the rendering directly to Anipose's native renderer.
