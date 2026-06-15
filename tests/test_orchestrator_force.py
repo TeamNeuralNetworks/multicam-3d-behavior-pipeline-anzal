@@ -650,6 +650,7 @@ def test_label_videos_dispatches_to_overlay_renderer(monkeypatch, tmp_path: Path
     pred_dir.mkdir(parents=True)
     (trial_dir / "FaceCam.mp4").touch()
     (pred_dir / "FaceCam.csv").write_text("predictions\n", encoding="utf-8")
+    (pred_dir / "FaceCam_eks.csv").write_text("eks\n", encoding="utf-8")
 
     from behavior_pipeline.pipeline import postprocess
 
@@ -674,10 +675,13 @@ def test_label_videos_dispatches_to_overlay_renderer(monkeypatch, tmp_path: Path
     }
 
     assert orchestrator._dispatch("label-videos", cfg, paths, tmp_path, force=True) is True
-    assert len(calls) == 1
+    assert len(calls) == 2
     assert calls[0]["video_path"] == trial_dir / "FaceCam.mp4"
     assert calls[0]["csv_path"] == pred_dir / "FaceCam.csv"
     assert calls[0]["output_path"] == trial_dir / "labeled_videos" / "FaceCam_raw_labeled.mp4"
+    assert calls[1]["video_path"] == trial_dir / "FaceCam.mp4"
+    assert calls[1]["csv_path"] == pred_dir / "FaceCam_eks.csv"
+    assert calls[1]["output_path"] == trial_dir / "labeled_videos" / "FaceCam_eks_labeled.mp4"
 
 
 def test_label_videos_fails_when_no_top_level_predictions(monkeypatch, tmp_path: Path):
@@ -835,3 +839,178 @@ def test_eks_succeeds_when_one_camera_smooths_and_another_skips(monkeypatch, tmp
     assert orchestrator._dispatch("eks", cfg, paths, tmp_path, force=True) is True
     assert (pred_dir / "FaceCam_eks.csv").exists()
     assert not (pred_dir / "FrontCam_eks.csv").exists()
+
+
+def _make_anipose_project(root: Path) -> Path:
+    project_root = root / "AniposeProject"
+    calibration_dir = project_root / "calibration"
+    calibration_dir.mkdir(parents=True)
+    (project_root / "config.toml").write_text(
+        'project_name = "mouse_trial"\n'
+        "nesting = 0\n\n"
+        "[pipeline]\n"
+        'videos = "videos"\n\n'
+        "[triangulation]\n"
+        'cam_regex = "(FaceCam|FrontCam|SideCam|MirrorSideCam)"\n'
+        "score_threshold = 0.6\n",
+        encoding="utf-8",
+    )
+    (calibration_dir / "calibration.toml").write_text(
+        '[cam_0]\nname = "FaceCam"\n',
+        encoding="utf-8",
+    )
+    return project_root
+
+
+def _triangulate_cfg_and_paths(tmp_path: Path, calibration_root: Path) -> tuple[dict, dict]:
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir(exist_ok=True)
+    cfg = {
+        "paths": {"active_analysis_root": "default"},
+        "cameras": ["FaceCam"],
+        "reference_camera": "SideCam",
+    }
+    paths = {
+        "analysis_root": tmp_path / "run",
+        "projects_root": projects_root,
+        "model_dir": tmp_path / "outputs",
+        "raw_root": tmp_path,
+        "calibration_root": calibration_root,
+    }
+    return cfg, paths
+
+
+def test_triangulate_patches_config_and_accepts_per_trial_pose3d(monkeypatch, tmp_path: Path):
+    anipose_project = _make_anipose_project(tmp_path)
+    trial_dir = tmp_path / "run" / "trial_01"
+    pose2d_dir = trial_dir / "pose-2d"
+    pose2d_dir.mkdir(parents=True)
+    (trial_dir / "FaceCam.mp4").touch()
+    (pose2d_dir / "FaceCam_eks.h5").touch()
+
+    def fake_run(cmd, cwd, check):
+        assert cmd[-1] == "triangulate"
+        pose3d_dir = Path(cwd) / "trial_01" / "pose-3d"
+        pose3d_dir.mkdir(parents=True)
+        (pose3d_dir / "trial_01.csv").write_text("x,y,z\n1,2,3\n", encoding="utf-8")
+
+    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orchestrator.subprocess, "run", fake_run)
+
+    cfg, paths = _triangulate_cfg_and_paths(tmp_path, anipose_project)
+
+    assert orchestrator._dispatch("triangulate", cfg, paths, tmp_path, force=True) is True
+
+    target_config = orchestrator._load_toml_file(paths["analysis_root"] / "config.toml")
+    assert target_config["nesting"] == 1
+    assert target_config["pipeline"]["pose_2d"] == "pose-2d"
+    assert target_config["pipeline"]["pose_3d"] == "pose-3d"
+    assert target_config["pipeline"]["calibration_results"] == "calibration"
+    assert target_config["pipeline"]["videos_raw"] == "."
+    assert target_config["triangulation"]["cam_regex"] == "(FaceCam|FrontCam|SideCam|MirrorSideCam)"
+    assert (paths["analysis_root"] / "calibration" / "calibration.toml").exists()
+
+
+def test_triangulate_fails_without_per_trial_pose2d(monkeypatch, tmp_path: Path):
+    anipose_project = _make_anipose_project(tmp_path)
+    trial_dir = tmp_path / "run" / "trial_01"
+    trial_dir.mkdir(parents=True)
+    (trial_dir / "FaceCam.mp4").touch()
+
+    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+
+    cfg, paths = _triangulate_cfg_and_paths(tmp_path, anipose_project)
+
+    with pytest.raises(RuntimeError, match="Run `behavior-pipeline step eks2anipose`"):
+        orchestrator._dispatch("triangulate", cfg, paths, tmp_path, force=True)
+
+
+def test_triangulate_fails_when_anipose_writes_no_pose3d(monkeypatch, tmp_path: Path):
+    anipose_project = _make_anipose_project(tmp_path)
+    trial_dir = tmp_path / "run" / "trial_01"
+    pose2d_dir = trial_dir / "pose-2d"
+    pose2d_dir.mkdir(parents=True)
+    (trial_dir / "FaceCam.mp4").touch()
+    (pose2d_dir / "FaceCam_eks.h5").touch()
+
+    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orchestrator.subprocess, "run", lambda cmd, cwd, check: None)
+
+    cfg, paths = _triangulate_cfg_and_paths(tmp_path, anipose_project)
+
+    with pytest.raises(RuntimeError, match="produced no per-trial pose-3d CSV"):
+        orchestrator._dispatch("triangulate", cfg, paths, tmp_path, force=True)
+
+
+def test_visualize_3d_discovers_per_trial_pose3d(monkeypatch, tmp_path: Path):
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+    trial_dir = tmp_path / "run" / "trial_01"
+    pose3d_dir = trial_dir / "pose-3d"
+    pose3d_dir.mkdir(parents=True)
+    (trial_dir / "FaceCam.mp4").touch()
+    csv_path = pose3d_dir / "trial_01.csv"
+    csv_path.write_text("x,y,z\n1,2,3\n", encoding="utf-8")
+
+    from behavior_pipeline.analytics import kinematics
+
+    calls = []
+
+    def fake_plot_3d_trajectory(input_csv, out_dir, parallel):
+        calls.append((Path(input_csv), Path(out_dir), parallel))
+
+    monkeypatch.setattr(kinematics, "plot_3d_trajectory", fake_plot_3d_trajectory)
+
+    cfg = {"paths": {"active_analysis_root": "default"}, "cameras": ["FaceCam"]}
+    paths = {
+        "analysis_root": tmp_path / "run",
+        "projects_root": projects_root,
+        "model_dir": tmp_path / "outputs",
+        "raw_root": tmp_path,
+        "calibration_root": tmp_path,
+    }
+
+    assert orchestrator._dispatch("visualize-3d", cfg, paths, tmp_path, force=True) is True
+    assert calls == [
+        (
+            csv_path,
+            trial_dir / "outputs" / "3d_triangulation" / "trial_01",
+            False,
+        )
+    ]
+
+
+def test_visualize_3d_keeps_legacy_root_pose3d(monkeypatch, tmp_path: Path):
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+    pose3d_dir = tmp_path / "run" / "pose-3d"
+    pose3d_dir.mkdir(parents=True)
+    csv_path = pose3d_dir / "legacy.csv"
+    csv_path.write_text("x,y,z\n1,2,3\n", encoding="utf-8")
+
+    from behavior_pipeline.analytics import kinematics
+
+    calls = []
+    monkeypatch.setattr(
+        kinematics,
+        "plot_3d_trajectory",
+        lambda input_csv, out_dir, parallel: calls.append((Path(input_csv), Path(out_dir), parallel)),
+    )
+
+    cfg = {"paths": {"active_analysis_root": "default"}, "cameras": ["FaceCam"]}
+    paths = {
+        "analysis_root": tmp_path / "run",
+        "projects_root": projects_root,
+        "model_dir": tmp_path / "outputs",
+        "raw_root": tmp_path,
+        "calibration_root": tmp_path,
+    }
+
+    assert orchestrator._dispatch("visualize-3d", cfg, paths, tmp_path, force=True) is True
+    assert calls == [
+        (
+            csv_path,
+            tmp_path / "run" / "outputs" / "3d_triangulation" / "legacy",
+            False,
+        )
+    ]

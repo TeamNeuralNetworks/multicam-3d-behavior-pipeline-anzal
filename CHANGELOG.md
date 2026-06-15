@@ -24,6 +24,14 @@ Update this file whenever Codex modifies the repository.
   - Prediction temporary folders now include a deterministic relative trial-path slug, preventing collisions when different nested trials share the same folder name.
   - Prediction now defaults to one active subprocess at a time while retaining the existing VRAM check, reducing accidental GPU oversubscription.
   - `eks` now raises a clear error when no smoothed outputs are produced, preventing false `[PASS] eks` runs.
+- Fixed `label-videos` for Paninski EKS CSVs.
+  - Overlay rendering now detects DLC/Lightning Pose/Paninski MultiIndex CSV headers.
+  - Paninski diagnostic columns are ignored for body-part discovery while canonical `x`, `y`, and `likelihood` columns are rendered normally.
+  - The failure message is clearer when a prediction CSV contains no usable pose `x/y` pairs.
+- Fixed trial-aware Anipose triangulation.
+  - `triangulate` now writes an active Anipose config that matches per-trial `pose-2d` / `pose-3d` folders.
+  - `triangulate` now fails loudly if Anipose exits successfully without producing per-trial `pose-3d` CSVs.
+  - `visualize-3d` now discovers per-trial `pose-3d` outputs while preserving legacy root-level `pose-3d` support.
 
 ### `src/behavior_pipeline/pipeline/eks_smoother.py`
 

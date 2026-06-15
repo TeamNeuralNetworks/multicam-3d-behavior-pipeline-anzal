@@ -68,6 +68,34 @@ def _ensure_parent(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
 
 
+def _load_pose_csv_flat(path: Path):
+    """Return a flat-column pose DataFrame for flat or DLC/Paninski CSV headers."""
+    import pandas as pd  # type: ignore
+
+    try:
+        peek = pd.read_csv(path, header=None, nrows=3, index_col=0)
+    except pd.errors.EmptyDataError as exc:
+        raise ValueError(f"Input CSV is completely empty: {path}") from exc
+
+    if len(peek) < 3:
+        is_multiindex = False
+    else:
+        row2_vals = {str(v).strip().lower() for v in peek.iloc[2].values}
+        is_multiindex = bool(row2_vals & {"x", "y", "likelihood"})
+
+    if is_multiindex:
+        logger.debug("Detected DLC/LP/Paninski MultiIndex header in '%s' - flattening.", path.name)
+        df_mi = pd.read_csv(path, header=[0, 1, 2], index_col=0)
+        df_mi.columns = [
+            f"{str(bp).strip()}_{str(coord).strip().lower()}"
+            for _scorer, bp, coord in df_mi.columns
+        ]
+        df_mi.index = range(len(df_mi))
+        return df_mi
+
+    return pd.read_csv(path, index_col=0)
+
+
 # ---------------------------------------------------------------------------
 # EKS smoothing diagnostic plot
 # ---------------------------------------------------------------------------
@@ -142,40 +170,14 @@ def plot_eks_smoothing(
         output_plot_path = output_plot_path.with_suffix(".png")
     _ensure_parent(output_plot_path)
 
-    # ------------------------------------------------------------------
-    # Shared loader: handles both 3-row MultiIndex (DLC/LP/EKS) CSVs and
-    # plain flat-column CSVs.  Flattens (scorer, bodypart, coord) tuples
-    # into "bodypart_coord" column names so the rest of the function works
-    # identically regardless of the source CSV format.
-    # ------------------------------------------------------------------
-    def _load_flat(path: Path) -> "pd.DataFrame":
-        try:
-            peek = pd.read_csv(path, header=None, nrows=3, index_col=0)
-        except pd.errors.EmptyDataError as exc:
-            raise ValueError(f"Input CSV is completely empty: {path}") from exc
-            
-        _COORD_VALUES = {"x", "y", "z", "likelihood", "error", "nll"}
-        if len(peek) < 3:
-            is_mi = False
-        else:
-            row2_vals = {str(v).strip().lower() for v in peek.iloc[2].values}
-            is_mi = bool(row2_vals & _COORD_VALUES) and len(row2_vals) <= len(_COORD_VALUES) + 2
-            
-        if is_mi:
-            df_mi = pd.read_csv(path, header=[0, 1, 2], index_col=0)
-            df_mi.columns = [f"{bp}_{coord}" for _sc, bp, coord in df_mi.columns]
-            df_mi.index = range(len(df_mi))
-            return df_mi
-        return pd.read_csv(path, index_col=0)
-
-    eks_df = _load_flat(eks_csv_path)
+    eks_df = _load_pose_csv_flat(eks_csv_path)
 
     raw_df: Optional[pd.DataFrame] = None
     if raw_csv_path is not None:
         raw_csv_path = Path(raw_csv_path).resolve()
         if not raw_csv_path.exists():
             raise FileNotFoundError(f"Raw CSV not found: {raw_csv_path}")
-        raw_df = _load_flat(raw_csv_path)
+        raw_df = _load_pose_csv_flat(raw_csv_path)
 
 
     # Parse column names into (bodypart, coord) pairs.
@@ -315,7 +317,7 @@ def overlay_labels(
     RuntimeError
         If the video cannot be opened or written.
     ValueError
-        If no ``<bodypart>_x`` / ``<bodypart>_y`` column pairs are found in
+        If no flat or MultiIndex pose ``x`` / ``y`` column pairs are found in
         the CSV.
     """
     try:
@@ -325,7 +327,6 @@ def overlay_labels(
             "opencv-python is not installed.  Run: pip install opencv-python"
         ) from exc
     import numpy as np  # type: ignore
-    import pandas as pd  # type: ignore
 
     video_path = Path(video_path).resolve()
     csv_path = Path(csv_path).resolve()
@@ -338,45 +339,7 @@ def overlay_labels(
 
     _ensure_parent(output_path)
 
-    # ------------------------------------------------------------------
-    # Load coordinate data — handle both flat-column CSVs and the
-    # 3-row MultiIndex format written by DLC / Lightning Pose eval-model:
-    #   row 0 → scorer      (e.g. "heatmap_tracker")
-    #   row 1 → bodyparts   (e.g. "left_paw")
-    #   row 2 → coords      (e.g. "x" / "y" / "likelihood")
-    # We detect the MultiIndex by checking whether the second header row
-    # contains known body-part coordinate labels.
-    # ------------------------------------------------------------------
-    import pandas as pd  # already imported above; kept for clarity
-
-    def _load_pose_csv(path: Path) -> "pd.DataFrame":
-        """Return a flat-column DataFrame regardless of CSV header style."""
-        try:
-            peek = pd.read_csv(path, header=None, nrows=3, index_col=0)
-        except pd.errors.EmptyDataError as exc:
-            raise ValueError(f"Input CSV is completely empty: {path}") from exc
-            
-        _COORD_VALUES = {"x", "y", "z", "likelihood", "error", "nll"}
-        if len(peek) < 3:
-            is_multiindex = False
-        else:
-            row2_vals = set(str(v).strip().lower() for v in peek.iloc[2].values)
-            is_multiindex = bool(row2_vals & _COORD_VALUES) and len(row2_vals) <= len(_COORD_VALUES) + 2
-
-        if is_multiindex:
-            logger.debug("Detected DLC/LP MultiIndex header in '%s' — flattening.", path.name)
-            df_mi = pd.read_csv(path, header=[0, 1, 2], index_col=0)
-            # Flatten (scorer, bodypart, coord) → "bodypart_coord"
-            df_mi.columns = [
-                f"{bp}_{coord}" for _scorer, bp, coord in df_mi.columns
-            ]
-            # The index is currently 0,1,2,… (frame numbers) after read
-            df_mi.index = range(len(df_mi))
-            return df_mi
-        else:
-            return pd.read_csv(path, index_col=0)
-
-    df = _load_pose_csv(csv_path)
+    df = _load_pose_csv_flat(csv_path)
 
     # Discover body parts that have both _x and _y columns.
     body_parts: List[str] = []
@@ -388,7 +351,9 @@ def overlay_labels(
 
     if not body_parts:
         raise ValueError(
-            f"No <bodypart>_x / <bodypart>_y column pairs found in '{csv_path}'. "
+            f"No pose x/y column pairs found in '{csv_path}'. Expected flat "
+            "<bodypart>_x / <bodypart>_y columns or a DLC/Paninski MultiIndex "
+            "CSV with coord levels named x and y. "
             f"Available columns: {list(df.columns)}"
         )
 

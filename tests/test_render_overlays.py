@@ -5,6 +5,7 @@ Unit tests for behavior_pipeline.render.overlays.OverlayRenderer
 """
 import json
 import pytest
+import pandas as pd
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -132,3 +133,56 @@ class TestOutputPathNaming:
             "status": "COMPLETED", "progress": {"completed": 30, "total": 100}
         }))
         assert _is_training_completed(f) is False
+
+
+class TestPoseCsvLoading:
+    def test_flat_pose_csv_still_loads(self, tmp_path):
+        from behavior_pipeline.pipeline.postprocess import _load_pose_csv_flat
+
+        csv_path = tmp_path / "FaceCam.csv"
+        pd.DataFrame(
+            {
+                "paw_x": [1.0],
+                "paw_y": [2.0],
+                "paw_likelihood": [0.9],
+            }
+        ).to_csv(csv_path)
+
+        loaded = _load_pose_csv_flat(csv_path)
+
+        assert list(loaded.columns) == ["paw_x", "paw_y", "paw_likelihood"]
+
+    def test_paninski_multiindex_pose_csv_flattens_and_keeps_diagnostics(self, tmp_path):
+        from behavior_pipeline.pipeline.postprocess import _load_pose_csv_flat
+
+        columns = pd.MultiIndex.from_tuples(
+            [
+                ("ensemble-kalman_tracker", "paw", "x"),
+                ("ensemble-kalman_tracker", "paw", "y"),
+                ("ensemble-kalman_tracker", "paw", "likelihood"),
+                ("ensemble-kalman_tracker", "paw", "x_posterior_var"),
+                ("ensemble-kalman_tracker", "paw", "y_ens_var"),
+            ],
+            names=["scorer", "bodyparts", "coords"],
+        )
+        csv_path = tmp_path / "FaceCam_eks.csv"
+        pd.DataFrame([[1.0, 2.0, 0.9, 0.1, 0.2]], columns=columns).to_csv(csv_path)
+
+        loaded = _load_pose_csv_flat(csv_path)
+
+        assert "paw_x" in loaded.columns
+        assert "paw_y" in loaded.columns
+        assert "paw_likelihood" in loaded.columns
+        assert "paw_x_posterior_var" in loaded.columns
+        assert "paw_y_ens_var" in loaded.columns
+
+    def test_pose_csv_without_xy_pairs_fails_clearly(self, tmp_path, monkeypatch):
+        from behavior_pipeline.pipeline import postprocess
+
+        csv_path = tmp_path / "bad.csv"
+        pd.DataFrame({"paw_likelihood": [0.9]}).to_csv(csv_path)
+        video_path = tmp_path / "FaceCam.mp4"
+        video_path.touch()
+
+        with pytest.raises(ValueError, match="No pose x/y column pairs found"):
+            postprocess.overlay_labels(video_path, csv_path, tmp_path / "out.mp4")

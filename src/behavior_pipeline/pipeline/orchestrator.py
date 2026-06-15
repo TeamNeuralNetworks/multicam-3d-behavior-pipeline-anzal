@@ -527,6 +527,72 @@ def _relative_path_slug(path: Path, root: Path) -> str:
     return f"{slug or resolved_path.name}_{digest}"
 
 
+def _load_toml_file(path: Path) -> dict:
+    """Load TOML with either stdlib/tomli readers or the legacy toml package."""
+    try:
+        import tomllib  # type: ignore
+        with Path(path).open("rb") as fh:
+            return tomllib.load(fh)
+    except ModuleNotFoundError:
+        try:
+            import tomli  # type: ignore
+            with Path(path).open("rb") as fh:
+                return tomli.load(fh)
+        except ModuleNotFoundError:
+            import toml  # type: ignore
+            return toml.load(path)
+
+
+def _format_toml_value(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_format_toml_value(item) for item in value) + "]"
+    if value is None:
+        return '""'
+    return _format_toml_value(str(value))
+
+
+def _write_toml_file(data: dict, path: Path) -> None:
+    """Write simple Anipose config TOML without requiring a specific TOML writer."""
+    try:
+        import toml  # type: ignore
+    except ModuleNotFoundError:
+        toml = None
+
+    with Path(path).open("w", encoding="utf-8") as fh:
+        if toml is not None:
+            toml.dump(data, fh)
+            return
+
+        scalar_items = [(key, value) for key, value in data.items() if not isinstance(value, dict)]
+        section_items = [(key, value) for key, value in data.items() if isinstance(value, dict)]
+
+        for key, value in scalar_items:
+            fh.write(f"{key} = {_format_toml_value(value)}\n")
+        if scalar_items and section_items:
+            fh.write("\n")
+
+        def write_section(prefix: tuple[str, ...], section: dict) -> None:
+            fh.write(f"[{'.'.join(prefix)}]\n")
+            nested = []
+            for key, value in section.items():
+                if isinstance(value, dict):
+                    nested.append((key, value))
+                else:
+                    fh.write(f"{key} = {_format_toml_value(value)}\n")
+            fh.write("\n")
+            for key, value in nested:
+                write_section(prefix + (key,), value)
+
+        for key, value in section_items:
+            write_section((key,), value)
+
+
 def _normalize_frame_selection(frame_selection: Optional[str]) -> str:
     selection = (frame_selection or "uniform").strip().lower().replace("-", "_")
     aliases = {
@@ -1598,6 +1664,7 @@ def _dispatch(
     # ── Anipose 3D triangulation ───────────────────────────────────────────────
     if step == "triangulate":
         _require_env("anipose", "triangulate", "anipose")
+        from behavior_pipeline.utils.path_utils import get_trial_dirs
         
         # Auto-resolve calibration paths whether user points to AniposeProject or AniposeProject/calibration
         if (calib_root / "calibration.toml").exists():
@@ -1618,38 +1685,84 @@ def _dispatch(
                 "Ensure your calibration-dir points to a valid Anipose project or its calibration subfolder."
             )
 
-        import toml
         for t_file in [anipose_config, calib_toml]:
             if t_file.exists():
                 try:
-                    with open(t_file, "r") as f:
-                        toml.load(f)
+                    _load_toml_file(t_file)
                 except Exception as e:
                     raise ValueError(f"Syntax error in TOML file {t_file}: {e}")
+
+        trial_dirs = sorted(get_trial_dirs(analysis_root))
+        pose2d_dirs = [trial_dir / "pose-2d" for trial_dir in trial_dirs]
+        pose2d_inputs = [
+            pose_file
+            for pose_dir in pose2d_dirs
+            for pose_file in pose_dir.glob("*.h5")
+        ]
+        if not pose2d_inputs:
+            expected = "\n".join(f"  - {pose_dir}" for pose_dir in pose2d_dirs) or f"  - {analysis_root}/<trial>/pose-2d"
+            raise RuntimeError(
+                "No per-trial Anipose pose-2d HDF5 files were found. "
+                "Run `behavior-pipeline step eks2anipose` before `triangulate`.\n"
+                f"Expected pose-2d folders:\n{expected}"
+            )
+        pose3d_before = {
+            csv_file.resolve(): csv_file.stat().st_mtime_ns
+            for trial_dir in trial_dirs
+            for csv_file in (trial_dir / "pose-3d").glob("*.csv")
+        }
 
         # Synchronize Anipose project skeleton into the active analysis root
         target_config = analysis_root / "config.toml"
         target_calib_dir = analysis_root / "calibration"
         target_calib_toml = target_calib_dir / "calibration.toml"
 
-        if not target_config.exists() and target_config.resolve() != anipose_config.resolve():
-            shutil.copy2(anipose_config, target_config)
+        anipose_config_data = _load_toml_file(anipose_config)
+        anipose_config_data["nesting"] = 1
+        pipeline_cfg = anipose_config_data.setdefault("pipeline", {})
+        pipeline_cfg["pose_2d"] = "pose-2d"
+        pipeline_cfg["pose_3d"] = "pose-3d"
+        pipeline_cfg["calibration_results"] = "calibration"
+        pipeline_cfg["videos_raw"] = "."
+        _write_toml_file(anipose_config_data, target_config)
             
         target_calib_dir.mkdir(exist_ok=True)
-        if not target_calib_toml.exists() and target_calib_toml.resolve() != calib_toml.resolve():
+        if target_calib_toml.resolve() != calib_toml.resolve():
             shutil.copy2(calib_toml, target_calib_toml)
 
         # Validate target TOMLs just in case user edited them manually and broke them
         for t_file in [target_config, target_calib_toml]:
             if t_file.exists():
                 try:
-                    with open(t_file, "r") as f:
-                        toml.load(f)
+                    _load_toml_file(t_file)
                 except Exception as e:
                     raise ValueError(f"Syntax error in target TOML file {t_file}: {e}")
 
         anipose_bin = shutil.which("anipose") or shutil.which("anipose.exe") or "anipose"
         subprocess.run([anipose_bin, "triangulate"], cwd=str(analysis_root), check=True)
+        pose3d_outputs = [
+            csv_file
+            for trial_dir in trial_dirs
+            for csv_file in (trial_dir / "pose-3d").glob("*.csv")
+        ]
+        if not pose3d_outputs:
+            expected = "\n".join(f"  - {trial_dir / 'pose-3d'}" for trial_dir in trial_dirs)
+            raise RuntimeError(
+                "Anipose triangulate exited successfully but produced no per-trial "
+                "pose-3d CSV files. Check the active Anipose config.toml and camera "
+                "names, then rerun `behavior-pipeline step triangulate --force`.\n"
+                f"Expected pose-3d folders:\n{expected}"
+            )
+        changed_outputs = [
+            csv_file
+            for csv_file in pose3d_outputs
+            if pose3d_before.get(csv_file.resolve()) != csv_file.stat().st_mtime_ns
+        ]
+        logger.info(
+            "Triangulation found %d pose-3d CSV file(s); %d new or updated in this run.",
+            len(pose3d_outputs),
+            len(changed_outputs),
+        )
         return True
 
     if step == "label-videos":
@@ -1705,23 +1818,26 @@ def _dispatch(
     # ── Auto 3D visualisation (runs after every triangulate) ──────────────────
     if step == "visualize-3d":
         from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
+        from behavior_pipeline.utils.path_utils import get_trial_dirs
 
-        pose3d_dir = analysis_root / "pose-3d"
-        if not pose3d_dir.exists():
+        root_pose3d_dir = analysis_root / "pose-3d"
+        csv_jobs = [
+            (csv_path, analysis_root / "outputs" / "3d_triangulation" / csv_path.stem)
+            for csv_path in sorted(root_pose3d_dir.glob("*.csv"))
+        ]
+        for trial_dir in sorted(get_trial_dirs(analysis_root)):
+            csv_jobs.extend(
+                (csv_path, trial_dir / "outputs" / "3d_triangulation" / csv_path.stem)
+                for csv_path in sorted((trial_dir / "pose-3d").glob("*.csv"))
+            )
+
+        if not csv_jobs:
             raise FileNotFoundError(
-                f"pose-3d/ directory not found at {pose3d_dir}. "
+                f"No pose-3d CSVs found under {analysis_root} or its trial folders. "
                 "Run the 'triangulate' step first."
             )
 
-        csv_candidates = sorted(pose3d_dir.glob("*.csv"))
-        if not csv_candidates:
-            raise FileNotFoundError(
-                f"No pose-3d CSVs found under {pose3d_dir}. "
-                "Run the 'triangulate' step first."
-            )
-
-        for csv_path in csv_candidates:
-            out_dir = analysis_root / "outputs" / "3d_triangulation" / csv_path.stem
+        for csv_path, out_dir in csv_jobs:
             out_dir.mkdir(parents=True, exist_ok=True)
             logger.info(
                 "[visualize-3d] Generating 3D plots for '%s' → %s",
