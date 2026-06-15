@@ -1007,7 +1007,18 @@ def _dispatch(
             logger.warning("No video_sets found in DLC config. Cannot launch labeling GUI.")
             return True
             
-        logger.info("Starting Multi-Session Sandbox loop for %d trials...", len(original_video_sets))
+        labeled_data_root = Path(dlc_cfg_path).parent / "labeled-data"
+        if not labeled_data_root.exists():
+            logger.warning("No labeled-data folder found.")
+            return True
+
+        # Get all valid frame directories (ignoring already hidden ones)
+        all_folders = [f for f in labeled_data_root.iterdir() if f.is_dir() and not f.name.startswith(".hidden_")]
+        if not all_folders:
+            logger.warning("No directories found inside labeled-data.")
+            return True
+            
+        logger.info("Starting Multi-Session Sandbox loop (hiding folders) for %d trials...", len(all_folders))
         
         script = textwrap.dedent(f"""\
             import sys
@@ -1021,7 +1032,7 @@ def _dispatch(
             labeled_data_root = Path(cfg_path).parent / "labeled-data"
             if labeled_data_root.exists():
                 for folder in sorted(labeled_data_root.iterdir()):
-                    if folder.is_dir() and any(folder.glob("*.png")):
+                    if folder.is_dir() and not folder.name.startswith(".hidden_") and any(folder.glob("*.png")):
                         viewer.open(str(folder), plugin="napari-deeplabcut")
                         break
             
@@ -1029,24 +1040,47 @@ def _dispatch(
         """)
         
         try:
-            for video_path, video_info in original_video_sets.items():
-                logger.info("Opening labeling GUI for trial: %s", Path(video_path).name)
-                dlc_cfg["video_sets"] = {video_path: video_info}
-                with open(dlc_cfg_path, "w", encoding="utf-8") as fh:
-                    yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
+            for active_folder in sorted(all_folders):
+                logger.info("Opening labeling GUI for isolated trial folder: %s", active_folder.name)
+                
+                # Hide all other folders
+                hidden_paths = []
+                for other in all_folders:
+                    if other != active_folder:
+                        hidden = other.parent / f".hidden_{other.name}"
+                        other.rename(hidden)
+                        hidden_paths.append((hidden, other))
                 
                 try:
                     subprocess.run([sys.executable, "-c", script], check=True)
                 except subprocess.CalledProcessError as e:
                     logger.error("Napari GUI exited with error code %d", e.returncode)
+                    # Restore and break immediately
+                    for hidden, orig in hidden_paths:
+                        if hidden.exists(): hidden.rename(orig)
                     break
+                    
+                # Restore hidden folders for next iteration
+                for hidden, orig in hidden_paths:
+                    if hidden.exists():
+                        hidden.rename(orig)
+                        
         except KeyboardInterrupt:
             logger.warning("Labeling aborted by user (Ctrl+C).")
         finally:
+            # Absolute safety net: ensure nothing remains hidden if something crashes
+            for potential_hidden in labeled_data_root.glob(".hidden_*"):
+                if potential_hidden.is_dir():
+                    orig_name = potential_hidden.name.replace(".hidden_", "", 1)
+                    orig_path = potential_hidden.parent / orig_name
+                    if not orig_path.exists():
+                        potential_hidden.rename(orig_path)
+                        
+            # Just in case we still want config integrity
             dlc_cfg["video_sets"] = original_video_sets
             with open(dlc_cfg_path, "w", encoding="utf-8") as fh:
                 yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
-            logger.info("Restored master config with %d trials.", len(original_video_sets))
+            logger.info("Restored master config and folders.")
         return True
 
     # ── build secondary DLC projects ─────────────────────────────────────────

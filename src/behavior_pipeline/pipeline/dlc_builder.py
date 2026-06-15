@@ -162,15 +162,32 @@ def _resolve_ref_frame_trial(
     ref_frame_dir: Path,
     all_trial_dirs: List[Path],
     fallback_trial_dir: Path,
+    dlc_cfg_path: Optional[Path] = None,
 ) -> Path:
     """
     Map a reference DLC labeled-data folder back to its source trial.
-
-    Newer scaffolded projects use unique folder names containing the trial
-    name.  Single-video DLC projects may still use a generic camera folder
-    such as ``SideCam``; in that case the reference DLC config's resolved
-    video path supplies the trial directory.
+    If dlc_cfg_path is provided, it reconstructs DeepLabCut's exact ordered
+    folder collision naming scheme (SideCam, SideCam1, SideCam2) to 
+    guarantee 100% accurate trial mapping even with identically named videos.
     """
+    if dlc_cfg_path and dlc_cfg_path.exists():
+        import yaml
+        with open(dlc_cfg_path, 'r') as f:
+            cfg = yaml.safe_load(f)
+        videos = list(cfg.get("video_sets", {}).keys())
+        stems_seen = {}
+        for vid in videos:
+            stem = Path(vid).stem
+            count = stems_seen.get(stem, 0)
+            folder_name = stem if count == 0 else f"{stem}{count}"
+            stems_seen[stem] = count + 1
+            if folder_name == ref_frame_dir.name:
+                parent_dir = Path(vid).parent.resolve()
+                for td in all_trial_dirs:
+                    if td.resolve() == parent_dir:
+                        return td
+
+    # Fallback to loose name matching if dlc_cfg_path is not provided
     for trial_dir in all_trial_dirs:
         if trial_dir.name in ref_frame_dir.name:
             return trial_dir
@@ -669,6 +686,7 @@ def auto_build_dlc(
                 ref_frame_dir=rfd,
                 all_trial_dirs=all_trial_dirs,
                 fallback_trial_dir=trial_dir,
+                dlc_cfg_path=ref_dlc_config,
             )
                 
             sec_video, used_mirror_fallback = _resolve_secondary_video(match_tdir, sec_cam)

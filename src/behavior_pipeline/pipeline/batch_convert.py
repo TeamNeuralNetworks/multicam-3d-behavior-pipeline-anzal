@@ -212,6 +212,7 @@ def convert_avi_to_mp4(
     preset: str = "slow",
     end_frame: Optional[int] = None,
     frame_mapping: Optional[List[int]] = None,
+    target_fps: Optional[float] = None,
 ) -> None:
     """
     Re-encode MJPEG .avi directly to H.264 .mp4.
@@ -227,6 +228,10 @@ def convert_avi_to_mp4(
     frame_mapping : List[int], optional
         If supplied, the exact frame indices to extract from the source video, 
         used for smart TSV-based temporal synchronization. Bypasses end_frame.
+    target_fps : float, optional
+        If supplied, forcefully sets the output container framerate. This ensures
+        all cameras in a trial play back at identical speeds regardless of their
+        hardware source variance.
 
     Notes
     -----
@@ -247,7 +252,7 @@ def convert_avi_to_mp4(
         
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        fps = target_fps if target_fps is not None else (cap.get(cv2.CAP_PROP_FPS) or 30.0)
         
         cmd = [
             FFMPEG, "-y",
@@ -496,6 +501,7 @@ def process_one_avi(
     end_frame: Optional[int] = None,
     force: bool = False,
     frame_mapping: Optional[List[int]] = None,
+    target_fps: Optional[float] = None,
 ) -> str:
     """
     Convert one source .avi to H.264 MP4.
@@ -510,6 +516,7 @@ def process_one_avi(
     gop             : H.264 GOP; 1 = all-keyframe (no B-frame temporal smearing)
     preset          : H.264 preset; "slow" = better compression at cost of CPU time
     end_frame       : if set, encode only this many frames (auto-crop for sync)
+    target_fps      : if set, forcefully override output FPS
 
     Returns
     -------
@@ -554,7 +561,7 @@ def process_one_avi(
     logger.info("  [CV]   %s  →  %s  (H.264 CRF %d)%s …",
                 src_avi.name, dst_mp4.name, crf, crop_tag)
     try:
-        convert_avi_to_mp4(src_avi, dst_mp4, crf, gop, "yuv420p", preset, end_frame, frame_mapping=frame_mapping)
+        convert_avi_to_mp4(src_avi, dst_mp4, crf, gop, "yuv420p", preset, end_frame, frame_mapping=frame_mapping, target_fps=target_fps)
         mp4_ok = True
         logger.info("  [CV✓]  %s  done", dst_mp4.name)
     except subprocess.CalledProcessError as exc:
@@ -761,11 +768,19 @@ def discover_trial_tasks(
     mirror_aux_files(trial_src, trial_converted)
 
     frame_mappings = {}
+    master_fps = None
     if smart_sync:
         logger.info("  [SMART SYNC] Attempting to calculate hardware TSV frame mappings...")
         frame_mappings = calculate_frame_mapping(trial_src, baseline_file)
         if frame_mappings:
             logger.info("  [SMART SYNC] Success: Mapping found. Will duplicate dropped frames via OpenCV pipe.")
+            import cv2
+            cap = cv2.VideoCapture(str(baseline_file))
+            if cap.isOpened():
+                master_fps = cap.get(cv2.CAP_PROP_FPS)
+            cap.release()
+            if master_fps:
+                logger.info("  [SMART SYNC] Forcing container FPS to baseline master FPS: %.2f", master_fps)
         else:
             logger.warning("  [SMART SYNC] Failed to map TSVs (missing files or bad format). Falling back to standard tail-crop.")
 
@@ -782,6 +797,7 @@ def discover_trial_tasks(
             "baseline_frames": baseline_frames,
             "end_frame":       min_frames if needs_crop else None,
             "frame_mapping":   frame_mappings.get(avi),
+            "target_fps":      master_fps,
             # Crop-tracking fields returned to the caller for the diagnostic plot
             "trial_name":      trial_src.name,
             "camera_name":     derive_camera_name(avi.stem),
@@ -1004,6 +1020,7 @@ def run_batch_ingestion(
                         end_frame=task.get("end_frame"),
                         force=force,
                         frame_mapping=task.get("frame_mapping"),
+                        target_fps=task.get("target_fps"),
                     )
                     future_to_label[future] = task["src_avi"].name
 
