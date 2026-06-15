@@ -482,3 +482,73 @@ def test_label_videos_fails_when_no_top_level_predictions(monkeypatch, tmp_path:
 
     with pytest.raises(FileNotFoundError, match="Run `behavior-pipeline step eks` first"):
         orchestrator._dispatch("label-videos", cfg, paths, tmp_path, force=True)
+
+
+def test_eks_selected_slots_writes_sidecars_and_resolved_provenance(monkeypatch, tmp_path: Path):
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+    trial_dir = tmp_path / "run" / "trial_01"
+    pred_dir = trial_dir / "predictions" / "default"
+    trial_dir.mkdir(parents=True)
+    (trial_dir / "FaceCam.mp4").touch()
+
+    for slot in (0, 1, 2):
+        slot_dir = pred_dir / f"model_{slot}"
+        slot_dir.mkdir(parents=True)
+        (slot_dir / "FaceCam.csv").write_text(f"slot-{slot}\n", encoding="utf-8")
+
+    calls = {}
+
+    def fake_smooth_ensemble_pose_csvs(input_csvs, ensemble_raw_csv, output_csv, smooth_param):
+        calls["input_csvs"] = [Path(path) for path in input_csvs]
+        calls["ensemble_raw_csv"] = Path(ensemble_raw_csv)
+        calls["output_csv"] = Path(output_csv)
+        calls["smooth_param"] = smooth_param
+        Path(ensemble_raw_csv).write_text("ensemble\n", encoding="utf-8")
+        Path(output_csv).write_text("eks\n", encoding="utf-8")
+
+    from behavior_pipeline.pipeline import eks_smoother
+
+    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(eks_smoother, "smooth_ensemble_pose_csvs", fake_smooth_ensemble_pose_csvs)
+    monkeypatch.setattr(eks_smoother, "PANINSKI_EKS_FUNCTION", "eks.singlecam_smoother.ensemble_kalman_smoother_singlecam")
+
+    cfg = {
+        "paths": {"active_analysis_root": "default"},
+        "cameras": ["FaceCam"],
+        "reference_camera": "SideCam",
+        "lightning_pose": {"smooth_param": 0.25},
+    }
+    paths = {
+        "analysis_root": tmp_path / "run",
+        "projects_root": projects_root,
+        "model_dir": tmp_path / "outputs",
+        "raw_root": tmp_path,
+        "calibration_root": tmp_path,
+    }
+
+    assert orchestrator._dispatch("eks", cfg, paths, tmp_path, force="0,2") is True
+
+    assert calls["input_csvs"] == [
+        pred_dir / "model_0" / "FaceCam.csv",
+        pred_dir / "model_2" / "FaceCam.csv",
+    ]
+    assert calls["ensemble_raw_csv"] == pred_dir / "FaceCam.csv"
+    assert calls["output_csv"] == pred_dir / "FaceCam_eks.csv"
+    assert calls["smooth_param"] == 0.25
+    assert (pred_dir / "model_0" / "FaceCam_eks_input.csv").read_text(encoding="utf-8") == "slot-0\n"
+    assert not (pred_dir / "model_1" / "FaceCam_eks_input.csv").exists()
+    assert (pred_dir / "model_2" / "FaceCam_eks_input.csv").read_text(encoding="utf-8") == "slot-2\n"
+
+    provenance = (pred_dir / "FaceCam_eks_model_provenance.txt").read_text(encoding="utf-8")
+    assert f"Trial: {trial_dir.resolve()}" in provenance
+    assert "Model Tag: default" in provenance
+    assert "Camera: FaceCam" in provenance
+    assert "Selected Slots: model_0, model_2" in provenance
+    assert "Slots Used: model_0, model_2" in provenance
+    assert "Official EKS Function: eks.singlecam_smoother.ensemble_kalman_smoother_singlecam" in provenance
+    assert "Smooth Param: 0.25" in provenance
+    assert str((pred_dir / "model_0" / "FaceCam.csv").resolve()) in provenance
+    assert str((pred_dir / "model_0" / "FaceCam_eks_input.csv").resolve()) in provenance
+    assert str((pred_dir / "model_2" / "FaceCam.csv").resolve()) in provenance
+    assert str((pred_dir / "model_2" / "FaceCam_eks_input.csv").resolve()) in provenance

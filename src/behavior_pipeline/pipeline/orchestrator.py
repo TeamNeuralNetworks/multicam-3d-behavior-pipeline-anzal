@@ -1448,6 +1448,21 @@ def _dispatch(
 
                 raw_csv = pred_dir / f"{cam}.csv"
                 eks_csv = raw_csv.parent / f"{cam}_eks.csv"
+                source_records = []
+                for raw_source in raw_sources:
+                    slot_label = raw_source.parent.name if raw_source.parent.name.startswith("model_") else "legacy"
+                    sidecar_path = None
+                    if slot_label.startswith("model_"):
+                        sidecar_path = raw_source.with_name(f"{cam}_eks_input.csv")
+                        shutil.copy2(raw_source, sidecar_path)
+                    source_records.append(
+                        {
+                            "slot": slot_label,
+                            "source": raw_source.resolve(),
+                            "sidecar": sidecar_path.resolve() if sidecar_path is not None else None,
+                        }
+                    )
+
                 _eks.smooth_ensemble_pose_csvs(
                     input_csvs=raw_sources,
                     ensemble_raw_csv=raw_csv,
@@ -1455,10 +1470,28 @@ def _dispatch(
                     smooth_param=smooth_param,
                 )
                 provenance_file = raw_csv.parent / f"{cam}_eks_model_provenance.txt"
+                selected_slot_text = (
+                    ", ".join(_model_slot_label(slot) for slot in selected_slots)
+                    if selected_slots is not None
+                    else "all discovered model slots"
+                )
+                slots_used = ", ".join(record["slot"] for record in source_records)
+                source_lines = "\n".join(
+                    f"  - Slot: {record['slot']}\n"
+                    f"    Source CSV: {record['source']}\n"
+                    f"    EKS input sidecar: {record['sidecar'] if record['sidecar'] is not None else 'n/a'}"
+                    for record in source_records
+                )
                 provenance_file.write_text(
+                    f"Trial: {trial_dir.resolve()}\n"
+                    f"Model Tag: {pred_dir_name}\n"
+                    f"Camera: {cam}\n"
+                    f"Selected Slots: {selected_slot_text}\n"
+                    f"Slots Used: {slots_used}\n"
+                    f"Official EKS Function: {_eks.PANINSKI_EKS_FUNCTION}\n"
+                    f"Smooth Param: {smooth_param}\n"
                     "EKS input model predictions:\n"
-                    + "\n".join(str(path.resolve()) for path in raw_sources)
-                    + "\n"
+                    f"{source_lines}\n"
                 )
                 logger.info("EKS written: %s (%d model prediction(s))", eks_csv, len(raw_sources))
         return True

@@ -12,8 +12,8 @@ preprocess     : Video standardization, concatenation, and mirror-crop splitting
                  software-level multi-camera frame alignment.
 format_utils   : CSV/H5 format conversion bridging DLC → LP → EKS → Anipose.
 postprocess    : Visualization helpers (EKS smoothing plots, label overlays).
-eks_smoother   : Native RTS Kalman smoother (NumPy only) — drop-in replacement
-                 for the external ``eks`` conda package.  Runs in the lp env.
+eks_smoother   : Paninski Lab ensemble-kalman-smoother integration for LP
+                 prediction CSVs.  Runs in the lp/EKS env.
 batch_convert  : Two-stage AVI → MKV (FFV1 archive) / MP4 (H.264 analysis)
                  batch conversion pipeline with split-root routing.
 preflight      : Pre-flight TSV synchronisation checker — validates temporal

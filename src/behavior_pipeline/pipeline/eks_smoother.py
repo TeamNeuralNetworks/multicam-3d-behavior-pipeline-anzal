@@ -1,220 +1,46 @@
 """
-eks_smoother.py
-===============
-Wrapper around the official Paninski Lab Ensemble Kalman Smoother (EKS).
+Paninski Lab Ensemble Kalman Smoother integration.
 
-Provides a drop-in replacement for the ``eks`` conda package so that
-smoothing can be run inside the standard ``lp`` environment without any
-additional dependencies.
-
-Algorithm
----------
-A 1-D **Rauch-Tung-Striebel (RTS)** smoother is applied independently to
-every coordinate column (x, y, ...) of every body part:
-
-1. **Forward pass** — standard discrete Kalman filter.
-   * State model: constant-velocity random walk (x_t = x_{t-1} + noise).
-   * Measurement noise is *scaled by the inverse likelihood* so that
-     low-confidence detections are trusted less.
-
-2. **Backward pass** — RTS smoother equations propagate information from
-   future frames back to each time step, eliminating the one-sided lag
-   that the forward filter produces.
-
-The likelihood column is preserved from the raw predictions unchanged
-(smoothing modifies coordinates only, not confidence scores).
-
-Public API
-----------
-``smooth_pose_csv(input_csv, output_csv, smooth_param=1e-2)``
-    Read a Lightning Pose / DLC-style MultiIndex prediction CSV, apply
-    per-column RTS smoothing, and write the result to ``output_csv``.
-
-``smooth_ensemble_pose_csvs(input_csvs, output_csv, ensemble_raw_csv=None, smooth_param=1e-2)``
-    Read multiple same-schema prediction CSVs, use the ensemble mean as the
-    observation and model-to-model variance as measurement uncertainty, then
-    write an EKS-smoothed output.
-
-``kalman_smooth_1d(measurements, likelihoods=None, smooth_param=1e-2)``
-    Smooth a single 1-D array.  Exposed for testing / custom use.
+Production smoothing in the behavior pipeline uses the official
+``ensemble-kalman-smoother`` package.  This module only handles repository
+CSV I/O and conversion into the package's ``MarkerArray`` representation.
 """
 
 from __future__ import annotations
 
+import importlib
 import logging
 from pathlib import Path
 from typing import List, Optional
 
-import pandas as pd
 import numpy as np
-
-try:
-    from eks.singlecamera_smoother import ensemble_kalman_smoother_singlecam
-    EKS_AVAILABLE = True
-except ImportError:
-    EKS_AVAILABLE = False
+import pandas as pd
 
 from behavior_pipeline.utils.log_utils import run_summary
 
 logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Core smoother
-# ---------------------------------------------------------------------------
-
-def kalman_smooth_1d(
-    measurements: np.ndarray,
-    likelihoods: Optional[np.ndarray] = None,
-    measurement_variance: Optional[np.ndarray] = None,
-    smooth_param: float = 1e-2,
-) -> np.ndarray:
-    """Apply a 1-D Rauch-Tung-Striebel Kalman smoother.
-
-    Parameters
-    ----------
-    measurements:
-        Raw coordinate values over time, shape ``(T,)``.
-    likelihoods:
-        Confidence scores ``[0, 1]`` per frame, same shape as
-        *measurements*.  High likelihood → low measurement noise →
-        coordinate is trusted more.  If *None*, uniform noise is used.
-    measurement_variance:
-        Optional per-frame observation variance. When smoothing an ensemble of
-        model predictions, this is estimated from model-to-model disagreement.
-    smooth_param:
-        Process noise variance ``Q``.  Larger values allow faster state
-        changes (less smoothing); smaller values produce smoother but
-        more lagged output.  Typical range: ``1e-4`` – ``1.0``.
-
-    Returns
-    -------
-    np.ndarray
-        Smoothed coordinate values, same shape as *measurements*.
-    """
-    meas = np.asarray(measurements, dtype=float)
-    T = len(meas)
-    if T == 0:
-        return meas.copy()
-
-    # Measurement noise: R_t = 1 / likelihood_t  (clipped to avoid /0)
-    if likelihoods is not None:
-        lk = np.clip(np.asarray(likelihoods, dtype=float), 1e-6, 1.0)
-        R = (1.0 / lk) ** 2          # variance proportional to 1/confidence²
-    else:
-        R = np.ones(T, dtype=float)
-    if measurement_variance is not None:
-        mv = np.nan_to_num(np.asarray(measurement_variance, dtype=float), nan=0.0, posinf=1e12)
-        R = R + np.clip(mv, 0.0, None)
-
-    Q = float(smooth_param)           # process noise variance
-
-    # ── Forward Kalman filter ──────────────────────────────────────────────
-    x = np.empty(T, dtype=float)
-    P = np.empty(T, dtype=float)
-
-    x[0] = meas[0]
-    P[0] = R[0]
-
-    for t in range(1, T):
-        # Predict
-        x_pred = x[t - 1]
-        P_pred = P[t - 1] + Q
-        # Update
-        K      = P_pred / (P_pred + R[t])
-        x[t]   = x_pred + K * (meas[t] - x_pred)
-        P[t]   = (1.0 - K) * P_pred
-
-    # ── Backward RTS smoother ──────────────────────────────────────────────
-    xs = x.copy()
-    Ps = P.copy()
-
-    for t in range(T - 2, -1, -1):
-        P_pred = P[t] + Q
-        G      = P[t] / P_pred        # smoother gain
-        xs[t]  = x[t]  + G * (xs[t + 1] - x[t])
-        Ps[t]  = P[t]  + G ** 2 * (Ps[t + 1] - P_pred)
-
-    return xs
+PANINSKI_EKS_FUNCTION = "eks.singlecam_smoother.ensemble_kalman_smoother_singlecam"
 
 
-# ---------------------------------------------------------------------------
-# CSV-level entry point
-# ---------------------------------------------------------------------------
-
-def smooth_pose_csv(
-    input_csv: "str | Path",
-    output_csv: "str | Path",
-    smooth_param: float = 1e-2,
-    coord_suffixes: Optional[List[str]] = None,
-) -> Path:
-    """Smooth a Lightning Pose / DLC prediction CSV and write the result.
-
-    Uses the official paninski-lab/eks package.
-
-    Parameters
-    ----------
-    input_csv:
-        Path to the raw prediction CSV.
-    output_csv:
-        Destination path for the smoothed CSV (created / overwritten).
-    smooth_param:
-        Process noise passed to `ensemble_kalman_smoother_singlecam`. Default
-        `1e-2`.
-    coord_suffixes:
-        Ignored for the official EKS.
-
-    Returns
-    -------
-    Path
-        Resolved path of the written output CSV.
-    """
-    if not EKS_AVAILABLE:
-        raise ImportError(
-            "The official 'ensemble-kalman-smoother' package is not installed.\n"
-            "Please ensure you are running in the 'bp_lightning-pose-eks' environment."
-        )
-
-    input_csv  = Path(input_csv).resolve()
-    output_csv = Path(output_csv).resolve()
-    output_csv.parent.mkdir(parents=True, exist_ok=True)
-
-    if not input_csv.exists():
-        raise FileNotFoundError(f"Input CSV not found: {input_csv}")
-
-    # ── Detect header style ───────────────────────────────────────────────
+def _load_paninski_modules():
+    """Return official Paninski EKS entry points or raise an actionable error."""
     try:
-        peek = pd.read_csv(input_csv, header=None, nrows=3, index_col=0)
-    except pd.errors.EmptyDataError as exc:
-        raise ValueError(f"Input CSV is completely empty: {input_csv}") from exc
-        
-    _COORD_VALUES = {"x", "y", "z", "likelihood", "error", "nll"}
-    if len(peek) < 3:
-        is_multiindex = False
-    else:
-        row2_vals = {str(v).strip().lower() for v in peek.iloc[2].values}
-        is_multiindex = bool(row2_vals & _COORD_VALUES) and len(row2_vals) <= len(_COORD_VALUES) + 2
+        singlecam = importlib.import_module("eks.singlecam_smoother")
+        marker_array = importlib.import_module("eks.marker_array")
+        core = importlib.import_module("eks.core")
+    except ImportError as exc:
+        raise ImportError(
+            "The official Paninski Lab 'ensemble-kalman-smoother' package is required "
+            "for `behavior-pipeline step eks`. Run this step in the "
+            "'bp_lightning-pose-eks' environment or reinstall ensemble-kalman-smoother."
+        ) from exc
 
-    if not is_multiindex:
-        raise ValueError("The official EKS package requires DLC-style 3-row MultiIndex CSVs.")
-
-    logger.debug("Detected MultiIndex header in '%s'.", input_csv.name)
-    df = pd.read_csv(input_csv, header=[0, 1, 2], index_col=0)
-
-    # ── Smooth coordinate columns ─────────────────────────────────────────
-    body_parts = df.columns.get_level_values(1).unique().tolist()
-    
-    logger.info("Applying Paninski EKS to '%s' with %d bodyparts (smooth_param=%s)", 
-                input_csv.name, len(body_parts), smooth_param)
-                
-    smoothed_df = ensemble_kalman_smoother_singlecam(
-        markers_list=[df],
-        bodypart_list=body_parts,
-        smooth_param=smooth_param
+    return (
+        singlecam.ensemble_kalman_smoother_singlecam,
+        marker_array.MarkerArray,
+        core.ensemble,
     )
-
-    smoothed_df.to_csv(output_csv)
-    logger.info("Smoothed CSV written: %s", output_csv)
-    return output_csv
 
 
 def _load_prediction_csv(input_csv: Path) -> tuple[pd.DataFrame, bool]:
@@ -223,17 +49,148 @@ def _load_prediction_csv(input_csv: Path) -> tuple[pd.DataFrame, bool]:
         peek = pd.read_csv(input_csv, header=None, nrows=3, index_col=0)
     except pd.errors.EmptyDataError as exc:
         raise ValueError(f"Input CSV is completely empty: {input_csv}") from exc
-        
+
     coord_values = {"x", "y", "z", "likelihood", "error", "nll"}
     if len(peek) < 3:
         is_multiindex = False
     else:
         row2_vals = {str(v).strip().lower() for v in peek.iloc[2].values}
         is_multiindex = bool(row2_vals & coord_values) and len(row2_vals) <= len(coord_values) + 2
-        
+
     if is_multiindex:
         return pd.read_csv(input_csv, header=[0, 1, 2], index_col=0), True
     return pd.read_csv(input_csv, index_col=0), False
+
+
+def _validate_prediction_frames(frames: list[pd.DataFrame], csv_paths: list[Path]) -> None:
+    base = frames[0]
+    for frame in frames[1:]:
+        if list(frame.columns) != list(base.columns):
+            raise ValueError(f"Prediction CSV schema mismatch while ensembling: {csv_paths}")
+        if list(frame.index) != list(base.index):
+            raise ValueError(f"Prediction CSV frame index mismatch while ensembling: {csv_paths}")
+
+
+def _multiindex_keypoints(frame: pd.DataFrame) -> tuple[str, list[str]]:
+    scorers = frame.columns.get_level_values(0).unique().tolist()
+    scorer = scorers[0] if scorers else "scorer"
+    body_parts: list[str] = []
+    for bp in frame.columns.get_level_values(1).tolist():
+        if bp not in body_parts:
+            body_parts.append(bp)
+    return scorer, body_parts
+
+
+def _flat_keypoints(frame: pd.DataFrame) -> list[str]:
+    body_parts: list[str] = []
+    for col in frame.columns:
+        col = str(col)
+        for suffix in ("_x", "_y", "_likelihood"):
+            if col.endswith(suffix):
+                bp = col[: -len(suffix)]
+                if bp not in body_parts:
+                    body_parts.append(bp)
+    return body_parts
+
+
+def _frames_to_marker_array(
+    frames: list[pd.DataFrame],
+    is_multiindex: bool,
+    marker_array_class,
+) -> tuple[object, list[str], str]:
+    """Convert same-schema prediction frames to Paninski MarkerArray format."""
+    if is_multiindex:
+        scorer, keypoints = _multiindex_keypoints(frames[0])
+    else:
+        scorer = "scorer"
+        keypoints = _flat_keypoints(frames[0])
+
+    if not keypoints:
+        raise ValueError("Prediction CSVs contain no x/y/likelihood keypoint columns.")
+
+    n_models = len(frames)
+    n_frames = len(frames[0])
+    data = np.zeros((n_models, 1, n_frames, len(keypoints), 3), dtype=float)
+
+    for model_idx, frame in enumerate(frames):
+        numeric = frame.apply(pd.to_numeric, errors="coerce")
+        for keypoint_idx, keypoint in enumerate(keypoints):
+            if is_multiindex:
+                x_col = (scorer, keypoint, "x")
+                y_col = (scorer, keypoint, "y")
+                likelihood_col = (scorer, keypoint, "likelihood")
+            else:
+                x_col = f"{keypoint}_x"
+                y_col = f"{keypoint}_y"
+                likelihood_col = f"{keypoint}_likelihood"
+
+            if x_col not in numeric.columns or y_col not in numeric.columns:
+                raise ValueError(f"Prediction CSV is missing x/y columns for keypoint '{keypoint}'.")
+
+            data[model_idx, 0, :, keypoint_idx, 0] = numeric[x_col].to_numpy(dtype=float)
+            data[model_idx, 0, :, keypoint_idx, 1] = numeric[y_col].to_numpy(dtype=float)
+            if likelihood_col in numeric.columns:
+                data[model_idx, 0, :, keypoint_idx, 2] = numeric[likelihood_col].to_numpy(dtype=float)
+            else:
+                data[model_idx, 0, :, keypoint_idx, 2] = 1.0
+
+    return marker_array_class(data, data_fields=["x", "y", "likelihood"]), keypoints, scorer
+
+
+def _marker_array_to_prediction_df(
+    marker_array,
+    keypoints: list[str],
+    index: pd.Index,
+    scorer: str,
+    is_multiindex: bool,
+    fields: tuple[str, ...] = ("x", "y", "likelihood"),
+) -> pd.DataFrame:
+    data_fields = list(getattr(marker_array, "data_fields", fields))
+    arr = marker_array.get_array(squeeze=True)
+
+    if arr.ndim == 2:
+        arr = arr[:, None, :]
+    elif arr.ndim == 4:
+        arr = arr[0]
+
+    values = []
+    columns = []
+    for keypoint_idx, keypoint in enumerate(keypoints):
+        for field in fields:
+            if field not in data_fields:
+                continue
+            field_idx = data_fields.index(field)
+            values.append(arr[:, keypoint_idx, field_idx])
+            if is_multiindex:
+                columns.append((scorer, keypoint, field))
+            else:
+                columns.append(f"{keypoint}_{field}")
+
+    matrix = np.vstack(values).T if values else np.empty((len(index), 0))
+    if is_multiindex:
+        column_index = pd.MultiIndex.from_tuples(
+            columns,
+            names=["scorer", "bodyparts", "coords"],
+        )
+    else:
+        column_index = columns
+    return pd.DataFrame(matrix, columns=column_index, index=index)
+
+
+def smooth_pose_csv(
+    input_csv: "str | Path",
+    output_csv: "str | Path",
+    smooth_param: float = 1e-2,
+    coord_suffixes: Optional[List[str]] = None,
+) -> Path:
+    """Smooth a single prediction CSV using official Paninski Lab EKS."""
+    return smooth_ensemble_pose_csvs(
+        input_csvs=[input_csv],
+        output_csv=output_csv,
+        ensemble_raw_csv=None,
+        smooth_param=smooth_param,
+        coord_suffixes=coord_suffixes,
+    )
 
 
 def smooth_ensemble_pose_csvs(
@@ -243,18 +200,13 @@ def smooth_ensemble_pose_csvs(
     smooth_param: float = 1e-2,
     coord_suffixes: Optional[List[str]] = None,
 ) -> Path:
-    """
-    Smooth an ensemble of same-schema prediction CSVs.
+    """Smooth model-slot prediction CSVs with official Paninski Lab EKS."""
+    del coord_suffixes  # Paninski EKS smooths the standard x/y coordinate fields.
 
-    The model ensemble is kept intact until smoothing: the per-frame ensemble
-    mean is used as the observation and the model-to-model variance is added
-    to the Kalman measurement noise. This makes disagreement between models
-    reduce trust in the observation rather than being erased by pre-averaging.
-    """
-    if coord_suffixes is None:
-        coord_suffixes = ["x", "y"]
     if not input_csvs:
         raise FileNotFoundError("No prediction CSVs supplied for ensemble smoothing.")
+
+    paninski_smoother, marker_array_class, paninski_ensemble = _load_paninski_modules()
 
     csv_paths = [Path(path).resolve() for path in input_csvs]
     for path in csv_paths:
@@ -270,86 +222,53 @@ def smooth_ensemble_pose_csvs(
         except Exception as exc:
             logger.warning("Dropping corrupted model prediction from ensemble: %s (%s)", path.name, exc)
             run_summary.add_corrupted_file(path.name, f"EKS smooth load failed: {exc}")
-            
+
     if not loaded:
         raise ValueError("All supplied prediction CSVs were empty or corrupted. Cannot ensemble.")
-        
+
     csv_paths = valid_csv_paths
     frames = [item[0] for item in loaded]
     is_multiindex = loaded[0][1]
     if any(item[1] != is_multiindex for item in loaded):
         raise ValueError(f"Mixed prediction CSV header styles cannot be ensembled: {csv_paths}")
 
-    base = frames[0].copy()
-    for frame in frames[1:]:
-        if list(frame.columns) != list(base.columns):
-            raise ValueError(f"Prediction CSV schema mismatch while ensembling: {csv_paths}")
-        if list(frame.index) != list(base.index):
-            raise ValueError(f"Prediction CSV frame index mismatch while ensembling: {csv_paths}")
+    _validate_prediction_frames(frames, csv_paths)
 
-    stack = np.stack([frame.astype(float).to_numpy() for frame in frames], axis=0)
-    mean_values = np.nanmean(stack, axis=0)
-    var_values = np.nanvar(stack, axis=0)
+    marker_array, keypoints, scorer = _frames_to_marker_array(
+        frames=frames,
+        is_multiindex=is_multiindex,
+        marker_array_class=marker_array_class,
+    )
 
-    ensemble_mean = base.copy()
-    ensemble_mean.loc[:, :] = mean_values
-    smoothed = ensemble_mean.copy()
+    logger.info(
+        "Applying Paninski Lab EKS to %d model prediction(s), %d keypoint(s) (smooth_param=%s)",
+        len(csv_paths),
+        len(keypoints),
+        smooth_param,
+    )
 
-    if is_multiindex:
-        body_parts = ensemble_mean.columns.get_level_values(1).unique().tolist()
-        scorers = ensemble_mean.columns.get_level_values(0).unique().tolist()
-        scorer = scorers[0] if scorers else "scorer"
+    ensemble_marker_array = paninski_ensemble(
+        marker_array,
+        avg_mode="mean",
+        var_mode="confidence_weighted_var",
+    )
+    ensemble_mean = _marker_array_to_prediction_df(
+        ensemble_marker_array,
+        keypoints=keypoints,
+        index=frames[0].index,
+        scorer=scorer,
+        is_multiindex=is_multiindex,
+        fields=("x", "y", "likelihood"),
+    )
 
-        for bp in body_parts:
-            lk_col = (scorer, bp, "likelihood")
-            lk = ensemble_mean[lk_col].values if lk_col in ensemble_mean.columns else None
-
-            for coord in coord_suffixes:
-                col = (scorer, bp, coord)
-                if col not in ensemble_mean.columns:
-                    continue
-                col_idx = ensemble_mean.columns.get_loc(col)
-                raw = ensemble_mean[col].values.astype(float)
-                measurement_var = var_values[:, col_idx]
-                smoothed[col] = kalman_smooth_1d(
-                    raw,
-                    likelihoods=lk,
-                    measurement_variance=measurement_var,
-                    smooth_param=smooth_param,
-                )
-                logger.debug(
-                    "  Ensemble-smoothed (%s, %s, %s) from %d model(s)",
-                    scorer,
-                    bp,
-                    coord,
-                    len(csv_paths),
-                )
-    else:
-        bp_names: List[str] = []
-        for col in ensemble_mean.columns:
-            for suf in coord_suffixes:
-                if col.endswith(f"_{suf}"):
-                    bp = col[: -(len(suf) + 1)]
-                    if bp not in bp_names:
-                        bp_names.append(bp)
-
-        for bp in bp_names:
-            lk_col = f"{bp}_likelihood"
-            lk = ensemble_mean[lk_col].values if lk_col in ensemble_mean.columns else None
-
-            for coord in coord_suffixes:
-                col = f"{bp}_{coord}"
-                if col not in ensemble_mean.columns:
-                    continue
-                col_idx = ensemble_mean.columns.get_loc(col)
-                raw = ensemble_mean[col].values.astype(float)
-                measurement_var = var_values[:, col_idx]
-                smoothed[col] = kalman_smooth_1d(
-                    raw,
-                    likelihoods=lk,
-                    measurement_variance=measurement_var,
-                    smooth_param=smooth_param,
-                )
+    smoothed_df, _smooth_params = paninski_smoother(
+        marker_array=marker_array,
+        keypoint_names=keypoints,
+        smooth_param=smooth_param,
+        avg_mode="mean",
+        var_mode="confidence_weighted_var",
+    )
+    smoothed_df.index = frames[0].index
 
     output_csv = Path(output_csv).resolve()
     output_csv.parent.mkdir(parents=True, exist_ok=True)
@@ -358,6 +277,7 @@ def smooth_ensemble_pose_csvs(
         ensemble_raw_csv.parent.mkdir(parents=True, exist_ok=True)
         ensemble_mean.to_csv(ensemble_raw_csv)
         logger.info("Ensemble mean CSV written: %s", ensemble_raw_csv)
-    smoothed.to_csv(output_csv)
-    logger.info("Ensemble-smoothed CSV written: %s", output_csv)
+
+    smoothed_df.to_csv(output_csv)
+    logger.info("Paninski EKS CSV written: %s", output_csv)
     return output_csv

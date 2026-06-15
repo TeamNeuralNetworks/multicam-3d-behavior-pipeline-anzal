@@ -238,8 +238,8 @@ behavior-pipeline step train --training-mode serial-slots
 
 - **Time:** Computationally heavy task (GPU needed for predict, CPU for eks)
 - **Environment:** Activates `bp_lightning-pose-eks`
-- **Under the Hood:** Executes a forward pass over the full `.mp4` recordings to produce raw 2D pixel coordinates, then applies ensemble-aware Kalman smoothing. When several model slots are available, their predictions are kept separate through smoothing so model-to-model disagreement can be used as frame-wise uncertainty.
-*Data Provenance:* Predictions are securely namespaced by model slot under `your_trial_dir/predictions/<model_tag>/model_<slot>/`. By default, `predict` runs every completed slot and `eks` ensembles all available slot predictions into `your_trial_dir/predictions/<model_tag>/{cam}.csv` and `{cam}_eks.csv`. The `{cam}.csv` file is the ensemble mean kept for compatibility; `{cam}_eks.csv` is smoothed using the selected models' disagreement as uncertainty. Use `--force` with slot IDs to restrict either step:
+- **Under the Hood:** Executes a forward pass over the full `.mp4` recordings to produce raw 2D pixel coordinates, then applies the official Paninski Lab `ensemble-kalman-smoother`. When several model slots are available, their predictions are kept separate through smoothing so model-to-model disagreement can be used as frame-wise uncertainty.
+*Data Provenance:* Predictions are securely namespaced by model slot under `your_trial_dir/predictions/<model_tag>/model_<slot>/`. By default, `predict` runs every completed slot and `eks` ensembles all available slot predictions into `your_trial_dir/predictions/<model_tag>/{cam}.csv` and `{cam}_eks.csv`. The `{cam}.csv` file is the ensemble mean kept for compatibility; `{cam}_eks.csv` is produced by Paninski Lab EKS. Each used slot also gets a byte-for-byte `{cam}_eks_input.csv` sidecar. Use `--force` with slot IDs to restrict either step:
 
 ```bash
 behavior-pipeline step predict --model-tag <tag> --model-dir <path>

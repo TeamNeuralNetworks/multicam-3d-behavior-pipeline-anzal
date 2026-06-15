@@ -15,6 +15,26 @@ Update this file whenever Codex modifies the repository.
 - Fixed `behavior-pipeline step label-videos`.
   - Prevents `label-videos` from being misrouted into the interactive DLC camera-labeling branch.
   - Raises a clear error when no top-level prediction CSVs are available to render, instead of silently passing with no overlay videos.
+- Updated `behavior-pipeline step eks` provenance.
+  - Preserves canonical per-slot raw prediction CSVs under `trial/predictions/<tag>/model_<slot>/<camera>.csv`.
+  - Writes byte-for-byte per-slot EKS input sidecars as `trial/predictions/<tag>/model_<slot>/<camera>_eks_input.csv`.
+  - Expands top-level EKS provenance with resolved trial path, model tag, camera, selected slots, used slot CSVs, sidecar paths, official Paninski function name, and `smooth_param`.
+
+### `src/behavior_pipeline/pipeline/eks_smoother.py`
+
+- Replaced the local NumPy/RTS production smoother with the official Paninski Lab `ensemble-kalman-smoother` package.
+  - Uses `eks.singlecam_smoother.ensemble_kalman_smoother_singlecam`.
+  - Converts model-slot prediction CSVs into Paninski `MarkerArray` input shape `(n_models, 1, n_frames, n_keypoints, 3)`.
+  - Writes the compatibility ensemble mean CSV and the Paninski-smoothed EKS CSV while preserving existing output paths.
+  - Raises a clear error if the official package is unavailable.
+
+### `src/behavior_pipeline/pipeline/__init__.py`
+
+- Corrected the `eks_smoother` description to identify the Paninski Lab integration instead of the old native NumPy smoother.
+
+### `README.md`
+
+- Updated EKS documentation to state that smoothing uses the official Paninski Lab `ensemble-kalman-smoother` and records per-slot EKS input sidecars.
 
 ### `src/behavior_pipeline/pipeline/lp_predict_video.py`
 
@@ -34,6 +54,14 @@ Update this file whenever Codex modifies the repository.
   - Confirms missing CSVs fail loudly.
   - Confirms `MirrorSideCam` fallback from `SideCam.mp4` saves as `MirrorSideCam.csv`.
 - Added coverage that `label-videos` dispatches to the overlay renderer and fails clearly when `eks` has not written renderable top-level prediction CSVs.
+- Added coverage that selected-slot EKS writes per-slot sidecars and resolved provenance.
+
+### `tests/test_eks_smoother.py`
+
+- Replaced local-smoother expectations with Paninski-only coverage.
+  - Confirms the official Paninski smoother boundary is called.
+  - Confirms MarkerArray conversion shape, keypoints, fields, and model count.
+  - Confirms schema mismatches and missing official dependencies fail clearly.
 
 ## 2026-06-12
 
