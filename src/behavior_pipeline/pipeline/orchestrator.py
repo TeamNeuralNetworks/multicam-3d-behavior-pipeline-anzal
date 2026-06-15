@@ -396,32 +396,34 @@ def _select_free_gpu() -> tuple[str, int, int]:
 
 
 def _is_training_complete(output_dir: Path) -> bool:
-    """Return True if litpose's train_status.json reports a fully completed run.
+    """Return True if a model output directory contains a completed run.
 
-    litpose writes ``outputs/train_status.json`` after each training job:
+    litpose may write ``outputs/train_status.json`` after each training job:
       {"status": "COMPLETED", "progress": {"completed": 750, "total": 750, ...}}
 
     We treat training as complete only when:
-      - the file exists, AND
-      - ``status == "COMPLETED"``, AND
-      - ``progress.completed == progress.total``  (all epochs finished)
+      - ``train_status.json`` reports ``status == "COMPLETED"`` and
+        ``progress.completed >= progress.total``; OR
+      - the skip-evaluation launcher completed before older versions wrote
+        that sentinel, leaving a config and at least one Lightning checkpoint.
 
-    To force a retrain, delete ``outputs/train_status.json``.
+    To force a retrain, use ``--force <slot>``.
     """
     status_file = output_dir / "train_status.json"
-    if not status_file.exists():
-        return False
-    try:
-        with status_file.open(encoding="utf-8") as fh:
-            data = json.load(fh)
-        if data.get("status") != "COMPLETED":
+    if status_file.exists():
+        try:
+            with status_file.open(encoding="utf-8") as fh:
+                data = json.load(fh)
+            if data.get("status") != "COMPLETED":
+                return False
+            progress = data.get("progress", {})
+            completed = progress.get("completed", 0)
+            total     = progress.get("total", -1)
+            return total > 0 and completed >= total
+        except Exception:
             return False
-        progress = data.get("progress", {})
-        completed = progress.get("completed", 0)
-        total     = progress.get("total", -1)
-        return total > 0 and completed >= total
-    except Exception:
-        return False
+
+    return (output_dir / "config.yaml").exists() and any(output_dir.rglob("*.ckpt"))
 
 
 def _parse_model_slots(force: List[str] | str | bool, max_slots: int) -> Optional[List[int]]:
@@ -757,7 +759,6 @@ def _dispatch(
         # Auto-clean any broken/corrupted project directories from previous crashes
         broken_dirs = [d for d in projects_root.glob(f"{ref_cam}*") if d.is_dir() and not (d / "config.yaml").exists()]
         for d in broken_dirs:
-            import shutil
             logger.warning("Removing corrupted DLC directory (missing config.yaml): %s", d)
             shutil.rmtree(d)
 
@@ -791,7 +792,6 @@ def _dispatch(
 
         # Monkeypatch realpath/resolve so DeepLabCut does not resolve our uniquely
         # named symlinks back to 'SideCam.mp4' and crash on multi-video projects.
-        import os
         import pathlib
         original_realpath = os.path.realpath
         original_posix_resolve = pathlib.PosixPath.resolve
@@ -875,8 +875,11 @@ def _dispatch(
         )
         return True
 
-    # ── interactive labeling steps ────────────────────────────────────────────
-    if step.startswith("label-") or step == "dlc-label":
+    # ── interactive DLC labeling steps ───────────────────────────────────────
+    # Keep diagnostic overlay rendering (``label-videos``) out of this branch.
+    camera_label_steps = {f"label-{c.lower()}" for c in cameras if c != ref_cam}
+    camera_label_steps.update({"label-face", "label-front", "label-mirrorside"})
+    if step == "dlc-label" or step in camera_label_steps:
         if step == "dlc-label":
             cam = ref_cam
             prefix = cam
@@ -884,11 +887,6 @@ def _dispatch(
             # Dynamically reverse lookup camera from step name
             dynamic_cam_map = {f"label-{c.lower()}": c for c in cameras if c != ref_cam}
             dynamic_cam_map.update({"label-face": "FaceCam", "label-front": "FrontCam", "label-mirrorside": "MirrorSideCam"})
-            
-            if step not in dynamic_cam_map:
-                logger.error("Unknown camera labeling step: %s", step)
-                return False
-                
             cam = dynamic_cam_map[step]
             prefix = cam
             
@@ -996,9 +994,6 @@ def _dispatch(
             raise FileNotFoundError(
                 f"No LP project configs found for '{active_root}'. Run build-lp first."
             )
-        # Resolve the litpose binary cross-platform (Windows .exe / Linux / macOS)
-        litpose_bin = shutil.which("litpose") or shutil.which("litpose.exe") or "litpose"
-
         model_root = paths.get("model_dir", projects_root.parent / "outputs") / (root_to_use if root_to_use else "default") / "single"
         base_model_dirs = []
         for lp_cfg_path in lp_projects:
@@ -1110,7 +1105,6 @@ def _dispatch(
 
                     # If hardware is physically incapable of 6000 MiB and we haven't asked yet
                     if 0 < total_vram < 6000 and not prompted_for_squeeze:
-                        import sys
                         if sys.stdin.isatty():
                             print(f"\n[WARNING] GPU {gpu_idx} only has {total_vram} MiB total VRAM (Need ~6000 MiB).")
                             choice = input("Do you want to halve the training batch size to try squeezing into this GPU? (y/n): ").strip().lower()
@@ -1137,7 +1131,17 @@ def _dispatch(
                 logger.info("  logs   : %s/train.log", output_dir)
                 logger.info("=" * 60)
 
-                cmd = [litpose_bin, "train", str(lp_cfg_path), "--output_dir", str(output_dir)]
+                cmd = [
+                    sys.executable,
+                    "-m",
+                    "behavior_pipeline.pipeline.lp_train_skip_eval",
+                    str(lp_cfg_path),
+                    "--output_dir",
+                    str(output_dir),
+                    "--overrides",
+                    "eval.predict_vids_after_training=false",
+                    "eval.save_vids_after_training=false",
+                ]
                 if batch_size_divisor > 1:
                     # Dynamically halve batch size via Hydra override
                     cmd.append(f"training.train_batch_size={4 // batch_size_divisor}")
@@ -1163,7 +1167,6 @@ def _dispatch(
                     logger.error("Training failed for %s. Check %s/train.log", cam, output_dir)
                     raise subprocess.CalledProcessError(p.returncode, p.args)
                     
-            import json
             for slot, lp_cfg_path, base_model_dir in tasks:
                 output_dir = _model_slot_dir(base_model_dir, slot)
                 cam = base_model_dir[1]
@@ -1203,8 +1206,6 @@ def _dispatch(
         tag = root_to_use if root_to_use else "default"
         model_root = outputs_base / tag / "single"
 
-        litpose_bin = shutil.which("litpose") or shutil.which("litpose.exe") or "litpose"
-
         from behavior_pipeline.utils.path_utils import get_trial_dirs
         trial_dirs = get_trial_dirs(analysis_root)
 
@@ -1217,7 +1218,7 @@ def _dispatch(
         for cam in cameras_list:
             base_model_dirs.append((model_root, cam))
 
-        selected_slots = _parse_model_slots(force, max_slots)
+        selected_slots = None if force is True or force == [] else _parse_model_slots(force, max_slots)
 
         tasks = []
         for base_model_dir in base_model_dirs:
@@ -1255,6 +1256,13 @@ def _dispatch(
 
                     tasks.append((cam, slot, i, total_trials, trial_dir, cam_vid, outputs_root))
 
+        if not tasks:
+            raise RuntimeError(
+                "No prediction tasks were scheduled because no completed model "
+                "slots were found. Run `behavior-pipeline step train` to completion "
+                "before `behavior-pipeline step predict`."
+            )
+
         import time
         procs = []
         try:
@@ -1268,68 +1276,46 @@ def _dispatch(
                     trial_dir.name,
                 )
 
-                # Create dummy CSV for inference without modifying original config
-                cfg_yaml_path = outputs_root / "config.yaml"
-                keypoints = []
-                if cfg_yaml_path.exists():
-                    with open(cfg_yaml_path, "r") as f:
-                        lp_c = yaml.safe_load(f)
-                        keypoints = lp_c.get("data", {}).get("keypoint_names", [])
-
-                # FIX: Dummy CSV must be unique per-trial to prevent concurrent overwrites
-                dummy_csv = outputs_root / f"dummy_{cam}_{trial_dir.name}.csv"
-                header = "scorer," + ",".join([f"inference"]*len(keypoints)*2) + "\n"
-                header += "bodyparts," + ",".join([kp for kp in keypoints for _ in range(2)]) + "\n"
-                header += "coords," + ",".join(["x", "y"] * len(keypoints)) + "\n"
-                header += "dummy_img1.png," + ",".join(["0.0"] * len(keypoints) * 2) + "\n"
-                header += "dummy_img2.png," + ",".join(["0.0"] * len(keypoints) * 2) + "\n"
-                dummy_csv.write_text(header)
-                
-                # FIX: Use unique video_preds directory per-trial to prevent CSV swapping
-                unique_vid_preds = f"video_preds_{trial_dir.name}"
+                # Use one explicit output folder per model slot/trial. The
+                # internal launcher passes this to Lightning Pose directly,
+                # avoiding the CLI's fixed ``video_preds`` output directory.
+                unique_vid_preds = outputs_root / f"video_preds_{trial_dir.name}"
+                if unique_vid_preds.exists():
+                    shutil.rmtree(unique_vid_preds)
 
                 while True:
                     # Clean up finished processes and check for silent failures!
                     active_procs = []
-                    for c, p, out_dir, t_dir, v_preds in procs:
+                    for c, proc_slot, p, out_dir, t_dir, v_preds, source_stem in procs:
                         if p.poll() is None:
-                            active_procs.append((c, p, out_dir, t_dir, v_preds))
+                            active_procs.append((c, proc_slot, p, out_dir, t_dir, v_preds, source_stem))
                         else:
                             if p.returncode != 0:
                                 logger.error("[FAIL] predict for %s in %s: exit %s", c, t_dir.name, p.returncode)
                                 raise subprocess.CalledProcessError(p.returncode, p.args)
                             
                             # On success, handle CSV outputs from the unique dir
-                            raw_csv = None
-                            vid_preds_dir = out_dir / v_preds
-                            if vid_preds_dir.exists():
-                                candidates = list(vid_preds_dir.glob("*.csv"))
-                                if candidates:
-                                    raw_csv = candidates[0]
-                                    
-                            if raw_csv is not None:
-                                pred_dir = t_dir / "predictions" / pred_dir_name / _model_slot_label(slot)
-                                pred_dir.mkdir(parents=True, exist_ok=True)
-                                dest_csv = pred_dir / f"{c}.csv"
-                                shutil.move(str(raw_csv), str(dest_csv))
-                                logger.info("  -> Secured CSV into %s", dest_csv)
-
-                                provenance_file = pred_dir / f"{c}_model_provenance.txt"
-                                provenance_file.write_text(
-                                    f"Model Directory: {cam}\n"
-                                    f"Model Slot: {_model_slot_label(slot)}\n"
-                                    f"Absolute Path: {out_dir.resolve()}\n"
+                            raw_csv = v_preds / f"{source_stem}.csv"
+                            if not raw_csv.exists():
+                                raise RuntimeError(
+                                    f"Prediction subprocess for {c} {_model_slot_label(proc_slot)} "
+                                    f"in {t_dir.name} exited successfully, but expected CSV "
+                                    f"was not created: {raw_csv}"
                                 )
-                                
-                                # Clean up unique temp directory
-                                shutil.rmtree(vid_preds_dir)
-                            else:
-                                logger.error("  -> Could not find generated CSV for %s in outputs", c)
-                                
-                            # Clean up dummy csv
-                            task_dummy = out_dir / f"dummy_{c}_{t_dir.name}.csv"
-                            if task_dummy.exists():
-                                task_dummy.unlink()
+
+                            pred_dir = t_dir / "predictions" / pred_dir_name / _model_slot_label(proc_slot)
+                            pred_dir.mkdir(parents=True, exist_ok=True)
+                            dest_csv = pred_dir / f"{c}.csv"
+                            shutil.move(str(raw_csv), str(dest_csv))
+                            logger.info("  -> Secured CSV into %s", dest_csv)
+
+                            provenance_file = pred_dir / f"{c}_model_provenance.txt"
+                            provenance_file.write_text(
+                                f"Model Directory: {c}\n"
+                                f"Model Slot: {_model_slot_label(proc_slot)}\n"
+                                f"Absolute Path: {out_dir.resolve()}\n"
+                            )
+                            shutil.rmtree(v_preds)
 
                     procs = active_procs
 
@@ -1342,71 +1328,70 @@ def _dispatch(
                     logger.info("Waiting for >3000 MiB VRAM. Active predictions: %d. Max free VRAM: %s MiB", len(procs), free_vram)
                     time.sleep(15)
 
-                pred_env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpu_idx}
+                pred_env = {
+                    **os.environ,
+                    "CUDA_VISIBLE_DEVICES": gpu_idx,
+                    # PyTorch 2.6 defaults torch.load() to weights_only=True.
+                    # Lightning Pose checkpoints may include OmegaConf objects, and
+                    # its prediction path loads the checkpoint through Lightning
+                    # internals after its own compatibility retry.
+                    "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD": "1",
+                }
 
                 cmd = [
-                    litpose_bin, 
-                    "predict", 
-                    str(outputs_root), 
+                    sys.executable,
+                    "-m",
+                    "behavior_pipeline.pipeline.lp_predict_video",
+                    str(outputs_root),
                     str(cam_vid),
-                    f"data.csv_file={str(dummy_csv.resolve())}",
-                    f"eval.predict_vids_dir={unique_vid_preds}"
+                    "--output_dir",
+                    str(unique_vid_preds),
+                    "--skip_viz",
                 ]
                 
-                # We do not redirect stdout for predict since it's cleaner, just let it output or silence it.
-                # It doesn't write to train.log.
                 p = subprocess.Popen(
                     cmd,
                     env=pred_env,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.STDOUT
                 )
-                procs.append((cam, p, outputs_root, trial_dir, unique_vid_preds))
+                procs.append((cam, slot, p, outputs_root, trial_dir, unique_vid_preds, cam_vid.stem))
 
                 # Sleep slightly so VRAM allocation registers
                 time.sleep(5)
 
             # Final wait for all remaining processes
-            for cam, p, outputs_root, trial_dir, v_preds in procs:
+            for cam, slot, p, outputs_root, trial_dir, v_preds, source_stem in procs:
                 p.wait()
                 if p.returncode != 0:
                     logger.error("[FAIL] predict for %s in %s: exit %s", cam, trial_dir.name, p.returncode)
                     raise subprocess.CalledProcessError(p.returncode, p.args)
                 
                 # Process CSVs for the trailing jobs from unique directories
-                raw_csv = None
-                vid_preds_dir = outputs_root / v_preds
-                if vid_preds_dir.exists():
-                    candidates = list(vid_preds_dir.glob("*.csv"))
-                    if candidates:
-                        raw_csv = candidates[0]
-                        
-                if raw_csv is not None:
-                    pred_dir = trial_dir / "predictions" / pred_dir_name / _model_slot_label(slot)
-                    pred_dir.mkdir(parents=True, exist_ok=True)
-                    dest_csv = pred_dir / f"{cam}.csv"
-                    shutil.move(str(raw_csv), str(dest_csv))
-                    logger.info("  -> Secured CSV into %s", dest_csv)
-
-                    provenance_file = pred_dir / f"{cam}_model_provenance.txt"
-                    provenance_file.write_text(
-                        f"Model Directory: {cam}\n"
-                        f"Model Slot: {_model_slot_label(slot)}\n"
-                        f"Absolute Path: {outputs_root.resolve()}\n"
+                raw_csv = v_preds / f"{source_stem}.csv"
+                if not raw_csv.exists():
+                    raise RuntimeError(
+                        f"Prediction subprocess for {cam} {_model_slot_label(slot)} "
+                        f"in {trial_dir.name} exited successfully, but expected CSV "
+                        f"was not created: {raw_csv}"
                     )
-                    
-                    # Clean up unique temp directory
-                    shutil.rmtree(vid_preds_dir)
-                else:
-                    logger.error("  -> Could not find generated CSV for %s in outputs", cam)
 
-                # Clean up dummy csv
-                task_dummy = outputs_root / f"dummy_{cam}_{trial_dir.name}.csv"
-                if task_dummy.exists():
-                    task_dummy.unlink()
+                pred_dir = trial_dir / "predictions" / pred_dir_name / _model_slot_label(slot)
+                pred_dir.mkdir(parents=True, exist_ok=True)
+                dest_csv = pred_dir / f"{cam}.csv"
+                shutil.move(str(raw_csv), str(dest_csv))
+                logger.info("  -> Secured CSV into %s", dest_csv)
+
+                provenance_file = pred_dir / f"{cam}_model_provenance.txt"
+                provenance_file.write_text(
+                    f"Model Directory: {cam}\n"
+                    f"Model Slot: {_model_slot_label(slot)}\n"
+                    f"Absolute Path: {outputs_root.resolve()}\n"
+                )
+                shutil.rmtree(v_preds)
 
         finally:
-            for c, p, out_dir, t_dir, v_preds in procs:
+            for c, slot, p, out_dir, t_dir, v_preds, source_stem in procs:
                 if p.poll() is None:
                     logger.warning("Forcefully terminating background inference process for %s to prevent VRAM leak.", c)
                     p.terminate()
@@ -1426,7 +1411,7 @@ def _dispatch(
         active_root = cfg.get("paths", {}).get("active_analysis_root", "")
         model_tag = cfg.get("paths", {}).get("model_tag", None)
         pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
-        selected_slots = _parse_model_slots(force)
+        selected_slots = None if force is True or force == [] else _parse_model_slots(force, cfg.get("ensemble_size", 5))
 
         from behavior_pipeline.utils.path_utils import get_trial_dirs
         trial_dirs = sorted(get_trial_dirs(analysis_root))
@@ -1587,6 +1572,7 @@ def _dispatch(
         from behavior_pipeline.utils.path_utils import get_trial_dirs
         trial_dirs = sorted(get_trial_dirs(analysis_root))
         total_trials = len(trial_dirs)
+        rendered_count = 0
         
         for i, trial_dir in enumerate(trial_dirs, 1):
             logger.info("Labeling trial %d/%d: %s", i, total_trials, trial_dir.name)
@@ -1608,6 +1594,7 @@ def _dispatch(
                 if raw_csv.exists():
                     out_path_raw = out_dir / f"{cam}_raw_labeled.mp4"
                     _post.overlay_labels(video_path=video_src, csv_path=raw_csv, output_path=out_path_raw, likelihood_threshold=0.6, dot_radius=6, show_labels=True)
+                    rendered_count += 1
                     logger.info("Raw Labeled video: %s", out_path_raw)
                     
                 eks_csv = pred_dir / f"{cam}_eks.csv"
@@ -1616,7 +1603,14 @@ def _dispatch(
                 if eks_csv.exists():
                     out_path_eks = out_dir / f"{cam}_eks_labeled.mp4"
                     _post.overlay_labels(video_path=video_src, csv_path=eks_csv, output_path=out_path_eks, likelihood_threshold=0.6, dot_radius=6, show_labels=True)
+                    rendered_count += 1
                     logger.info("EKS Labeled video: %s", out_path_eks)
+        if rendered_count == 0:
+            raise FileNotFoundError(
+                "No top-level prediction CSVs were found for label-videos. "
+                "Run `behavior-pipeline step eks` first so the ensemble mean "
+                "`<camera>.csv` and smoothed `<camera>_eks.csv` files are written."
+            )
         return True
 
     # ── Auto 3D visualisation (runs after every triangulate) ──────────────────

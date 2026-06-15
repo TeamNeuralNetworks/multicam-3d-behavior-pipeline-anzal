@@ -3,6 +3,38 @@
 This file tracks code and test changes made by Codex in this conversation.
 Update this file whenever Codex modifies the repository.
 
+## 2026-06-15
+
+### `src/behavior_pipeline/pipeline/orchestrator.py`
+
+- Fixed pipeline prediction CSV collection.
+  - Replaced `litpose predict` subprocess launches with the internal `lp_predict_video` launcher so each trial writes to an explicit temporary output directory.
+  - Removed reliance on `+eval.predict_vids_dir`, which Lightning Pose ignores for video prediction.
+  - Requires the expected per-video prediction CSV after each successful subprocess and raises a hard error if it is missing, preventing false `[PASS] predict` runs.
+  - Preserves the documented destination layout under `trial/predictions/<tag>/model_<slot>/<camera>.csv`, including `MirrorSideCam` fallback predictions sourced from `SideCam.mp4`.
+- Fixed `behavior-pipeline step label-videos`.
+  - Prevents `label-videos` from being misrouted into the interactive DLC camera-labeling branch.
+  - Raises a clear error when no top-level prediction CSVs are available to render, instead of silently passing with no overlay videos.
+
+### `src/behavior_pipeline/pipeline/lp_predict_video.py`
+
+- Added an internal Lightning Pose video prediction launcher.
+  - Calls `Model.from_dir2()` and `predict_on_video_file(..., output_dir=..., compute_metrics=False)` directly.
+  - Keeps `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1` for PyTorch 2.6 checkpoint compatibility.
+
+### `tests/test_lp_predict_video.py`
+
+- Added coverage that the internal prediction launcher passes explicit output directories, disables metric computation, forwards Hydra overrides, and sets the PyTorch checkpoint-loading compatibility flag.
+
+### `tests/test_orchestrator_force.py`
+
+- Updated prediction coverage for the internal launcher.
+  - Confirms bare `predict --force` still schedules all completed model slots.
+  - Confirms successful prediction CSVs are moved into the per-trial model-slot namespace.
+  - Confirms missing CSVs fail loudly.
+  - Confirms `MirrorSideCam` fallback from `SideCam.mp4` saves as `MirrorSideCam.csv`.
+- Added coverage that `label-videos` dispatches to the overlay renderer and fails clearly when `eks` has not written renderable top-level prediction CSVs.
+
 ## 2026-06-12
 
 ### `src/behavior_pipeline/cli.py`
@@ -20,11 +52,81 @@ Update this file whenever Codex modifies the repository.
   - Namespaces each source under `analysis_root / <dropzone_folder_name>` when multiple dropzones are supplied, preventing same-named trials from different folders overwriting each other.
   - Handles duplicate dropzone folder names by suffixing later namespaces.
 
+### `src/behavior_pipeline/pipeline/dlc_builder.py`
+
+- Fixed `_prune_unlabeled_frames()` for DLC HDF5 files with MultiIndex columns.
+  - Cleaned label files are now rewritten with Pandas fixed-format HDF instead of table-format HDF, avoiding `cannot use a multi-index on axis [1]` failures.
+  - If a previous failed run left the DLC HDF5 unreadable, pruning now recovers from the neighboring `CollectedData_*.csv` and rewrites a clean HDF5 file.
+  - If a previous failed run left the DLC HDF5 readable but with a malformed index, pruning now detects that the index lacks `imgNNNNN.png` names and repairs the HDF5 from CSV.
+  - DLC CSV files whose row index is split across `labeled-data,<camera>,imgNNNNN.png` columns are now parsed correctly.
+  - Label files are rewritten before unlabeled PNGs are deleted, preventing image/label desynchronization if a rewrite fails.
+  - Pruning now refuses to delete all extracted images when no labeled coordinate rows can be detected.
+- Updated `build-secondary` trial resolution.
+  - Generic single-video DLC folders such as `labeled-data/SideCam` now map back to the only active trial when the analysis root contains exactly one trial.
+  - Generic folders in multi-trial runs now map through the reference DLC config's resolved video path when it points at a discovered trial.
+  - Generic folders still fail clearly if neither the folder name nor the reference DLC config can identify a discovered trial.
+  - If reference PNGs were deleted by an earlier failed prune but labeled CSV/HDF rows still exist, `build-secondary` restores the missing reference images from the source video before syncing secondary frames.
+  - `build-secondary` now raises if no secondary DLC project can be created or updated, preventing false `[PASS] build-secondary` runs.
+
+### `src/behavior_pipeline/pipeline/orchestrator.py`
+
+- Fixed `behavior-pipeline step train` crashing before launch with local import shadowing errors.
+  - Removed inner `import shutil`, `import os`, `import sys`, and `import json` statements that shadowed module-level imports across `_dispatch()`.
+- Updated `train`.
+  - Adds `eval.predict_vids_after_training=false` and `eval.save_vids_after_training=false` Hydra overrides to every Lightning Pose training launch.
+  - Passes those overrides through Lightning Pose's required `--overrides` flag so the `litpose train` CLI accepts them.
+  - Launches training through the internal skip-evaluation runner instead of the `litpose train` CLI.
+  - This prevents Lightning Pose from crashing after successful max-epoch training during its unconditional built-in train/val/test prediction pass on PyTorch 2.6 checkpoint loading.
+  - Model-slot completion detection now accepts existing skip-evaluation outputs that contain `config.yaml` and at least one `.ckpt` even if no `train_status.json` was written by an older run.
+- Updated `predict`.
+  - Raises a clear error when no completed model slots are found, instead of logging per-camera warnings and reporting `[PASS] predict`.
+  - Passes Lightning Pose prediction overrides through the required `--overrides` flag.
+  - Uses Hydra append syntax for `+eval.predict_vids_dir=...`, since Lightning Pose's structured config does not define that key.
+  - Adds `--overwrite` and `--skip_viz` to pipeline-managed prediction launches.
+  - Treats bare `--force` as "rerun all completed model slots"; explicit slot selections like `--force 0,1` still restrict prediction to those slots.
+  - Tracks each background prediction process's model slot so model_0/model_1 CSVs are filed under the correct prediction directory.
+  - Sets `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1` for Lightning Pose prediction subprocesses so PyTorch 2.6 can load checkpoints containing Lightning/OmegaConf metadata.
+
+### `src/behavior_pipeline/pipeline/lp_builder.py`
+
+- Fixed LP project image paths for secondary DLC folders.
+  - `build-lp` now copies/symlinks frames into `labeled-data/<DLC frame folder>/`, matching the relative image paths written into `CollectedData_<camera>.csv`.
+  - This fixes Lightning Pose training failing with missing files such as `labeled-data/11-14-48_FaceCam/img00631.png`.
+- Generated LP configs now set `eval.predict_vids_after_training: false`; pipeline-managed inference remains in `behavior-pipeline step predict`.
+
+### `src/behavior_pipeline/pipeline/lp_train_skip_eval.py`
+
+- Added an internal Lightning Pose training launcher.
+  - Mirrors the Lightning Pose CLI config loading and override handling.
+  - Calls `lightning_pose.train.train(..., skip_evaluation=True)` so training can finish cleanly while inference remains delegated to the pipeline `predict` step.
+  - Writes `train_status.json` after successful training so downstream `predict` can discover completed model slots.
+
 ### `tests/test_batch_convert.py`
 
 - Added tests for single-root and multi-root ingest layout.
   - Confirms single-dropzone output paths are unchanged.
   - Confirms multiple dropzones are gathered into one analysis root with per-dropzone namespaces.
+
+### `tests/test_dlc_builder.py`
+
+- Added tests for safe DLC HDF5 pruning, unreadable and malformed HDF recovery from CSV, split-index DLC CSV parsing, no-label prune safety, generic labeled-data mapping, unknown generic folder failure, and `build-secondary` fail-loud behavior when no secondary project is built.
+
+### `tests/test_orchestrator_force.py`
+
+- Added a train dispatch smoke test that verifies the Lightning Pose command is reached without the `shutil` scoping crash.
+- Added coverage that train launches disable Lightning Pose post-training prediction and that predict fails clearly when no completed model slots exist.
+- Added coverage that model-slot completion can be inferred from a config plus checkpoint when a status sentinel is absent.
+- Added coverage that bare `predict --force` schedules all completed slots, launches Lightning Pose with `--overrides`, and sets the PyTorch checkpoint-loading compatibility flag.
+
+### `tests/test_lp_train_skip_eval.py`
+
+- Added coverage that the internal Lightning Pose launcher calls the training API with `skip_evaluation=True`.
+- Confirms the launcher writes `train_status.json` after successful training.
+
+### `tests/test_lp_builder.py`
+
+- Added coverage that LP CSV image paths resolve to actual copied/symlinked frame files when DLC frame folders include trial-specific names.
+- Confirms generated LP configs disable Lightning Pose post-training prediction.
 
 ### `tests/test_cli_frame_selection.py`
 
@@ -52,7 +154,7 @@ Update this file whenever Codex modifies the repository.
 ## 2026-06-11
 
 ### `src/behavior_pipeline/pipeline/dlc_builder.py`
-- Fixed a bug where `_prune_unlabeled_frames` silently crashed on Pandas MultiIndex tuples. Unlabeled raw frames are now correctly deleted from the reference camera.
+- Added initial `_prune_unlabeled_frames` logic for deleting unlabeled reference-camera frames before secondary synchronization.
 - Added auto-wipe logic to `build-secondary`: any orphaned frames that were deleted from the reference camera are now automatically wiped from secondary projects before syncing, removing the need to manually delete the `projects` folder.
 
 ### `src/behavior_pipeline/pipeline/orchestrator.py`

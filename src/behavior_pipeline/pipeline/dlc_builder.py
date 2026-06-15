@@ -158,6 +158,205 @@ def _resolve_secondary_video(trial_dir: Path, sec_camera: str) -> tuple[Optional
     return None, False
 
 
+def _resolve_ref_frame_trial(
+    ref_frame_dir: Path,
+    all_trial_dirs: List[Path],
+    fallback_trial_dir: Path,
+) -> Path:
+    """
+    Map a reference DLC labeled-data folder back to its source trial.
+
+    Newer scaffolded projects use unique folder names containing the trial
+    name.  Single-video DLC projects may still use a generic camera folder
+    such as ``SideCam``; in that case the reference DLC config's resolved
+    video path supplies the trial directory.
+    """
+    for trial_dir in all_trial_dirs:
+        if trial_dir.name in ref_frame_dir.name:
+            return trial_dir
+
+    fallback_trial_dir = Path(fallback_trial_dir).resolve()
+    for trial_dir in all_trial_dirs:
+        if trial_dir.resolve() == fallback_trial_dir:
+            return trial_dir
+
+    if len(all_trial_dirs) == 1:
+        return all_trial_dirs[0]
+
+    raise RuntimeError(
+        "Could not map reference labeled-data folder "
+        f"'{ref_frame_dir.name}' to any trial under the active analysis root. "
+        f"The reference DLC config points at {fallback_trial_dir}, but that "
+        "directory is not one of the discovered trials."
+    )
+
+
+def _read_dlc_csv(csv_file: Path):
+    """
+    Read a DLC CollectedData CSV with either a single path index or DLC's
+    split ``labeled-data,<camera>,imgNNNNN.png`` row index.
+    """
+    import pandas as pd
+
+    df = pd.read_csv(csv_file, header=[0, 1, 2], index_col=0)
+    unnamed_prefix = "Unnamed:"
+    columns = list(df.columns)
+    if len(columns) >= 2:
+        first_two_are_split_index = all(
+            all(str(level).startswith(unnamed_prefix) for level in col)
+            for col in columns[:2]
+        )
+        if first_two_are_split_index:
+            df = pd.read_csv(csv_file, header=[0, 1, 2], index_col=[0, 1, 2])
+    return df
+
+
+def _read_dlc_collected_data(data_file: Path, csv_fallback: Optional[Path] = None):
+    """
+    Read a DLC CollectedData HDF/CSV file, recovering corrupted HDF files from
+    the neighboring CSV when available.
+    """
+    import pandas as pd
+
+    if data_file.suffix == ".h5":
+        try:
+            return pd.read_hdf(data_file), data_file
+        except Exception as exc:
+            if csv_fallback is None:
+                raise
+            logger.warning(
+                "  Could not read DLC HDF5 labels (%s); recovering from CSV %s.",
+                exc,
+                csv_fallback,
+            )
+            return _read_dlc_csv(csv_fallback), csv_fallback
+
+    return _read_dlc_csv(data_file), data_file
+
+
+def _labeled_frame_basenames(df) -> set[str]:
+    """
+    Return image basenames for rows with at least one labeled coordinate.
+    """
+    import pandas as pd
+
+    if df.empty:
+        return set()
+
+    numeric_df = df.apply(pd.to_numeric, errors="coerce")
+    labeled_mask = numeric_df.notna().any(axis=1)
+    labeled_rows = df[labeled_mask].index.tolist()
+
+    labeled_basenames = set()
+    for row in labeled_rows:
+        if isinstance(row, tuple):
+            row = row[-1]
+        labeled_basenames.add(Path(str(row)).name)
+    return labeled_basenames
+
+
+def _labeled_frame_names_from_dir(ref_frame_dir: Path) -> List[str]:
+    """
+    Read labeled frame basenames from a DLC labeled-data directory.
+    """
+    csv_files = list(ref_frame_dir.glob("CollectedData_*.csv"))
+    h5_files = list(ref_frame_dir.glob("CollectedData_*.h5"))
+    if not csv_files and not h5_files:
+        return []
+
+    data_file = h5_files[0] if h5_files else csv_files[0]
+    csv_fallback = csv_files[0] if csv_files else None
+    try:
+        df, _ = _read_dlc_collected_data(data_file, csv_fallback)
+    except Exception as exc:
+        logger.warning("  Could not read label data from %s: %s", ref_frame_dir, exc)
+        return []
+
+    names = sorted(_labeled_frame_basenames(df))
+    if names and all(name.lower().startswith("img") for name in names):
+        return names
+
+    if csv_fallback is not None and data_file.suffix == ".h5":
+        csv_df = _read_dlc_csv(csv_fallback)
+        csv_names = sorted(_labeled_frame_basenames(csv_df))
+        if csv_names and all(name.lower().startswith("img") for name in csv_names):
+            logger.warning(
+                "  HDF5 label index in %s does not contain image names; using CSV labels from %s.",
+                data_file,
+                csv_fallback,
+            )
+            return csv_names
+
+    return names
+
+
+def _repair_malformed_h5_from_csv(ref_frame_dir: Path) -> None:
+    """
+    Rewrite a readable-but-malformed DLC HDF5 file from its CSV companion.
+    """
+    csv_files = list(ref_frame_dir.glob("CollectedData_*.csv"))
+    h5_files = list(ref_frame_dir.glob("CollectedData_*.h5"))
+    if not csv_files or not h5_files:
+        return
+
+    try:
+        h5_df, _ = _read_dlc_collected_data(h5_files[0], None)
+        h5_names = sorted(_labeled_frame_basenames(h5_df))
+    except Exception:
+        h5_names = []
+
+    if h5_names and all(name.lower().startswith("img") for name in h5_names):
+        return
+
+    csv_df = _read_dlc_csv(csv_files[0])
+    csv_names = _labeled_frame_basenames(csv_df)
+    if not csv_names:
+        return
+
+    h5_tmp = h5_files[0].with_name(f"{h5_files[0].name}.tmp")
+    csv_df.to_hdf(h5_tmp, key='df_with_missing', format='fixed', mode='w')
+    h5_tmp.replace(h5_files[0])
+    logger.warning("  Repaired malformed DLC HDF5 labels from CSV: %s", h5_files[0])
+
+
+def _restore_missing_frame_images(frame_dir: Path, video_path: Path, frame_names: List[str]) -> None:
+    """
+    Recreate missing DLC frame PNGs from their source video.
+    """
+    missing_names = [name for name in frame_names if not (frame_dir / name).exists()]
+    if not missing_names:
+        return
+
+    if not video_path.exists():
+        logger.warning("  Cannot restore missing frame images; video not found: %s", video_path)
+        return
+
+    try:
+        import cv2  # type: ignore
+    except ImportError as exc:
+        raise ImportError("opencv-python is required. pip install opencv-python") from exc
+
+    import re as _re
+
+    cap = cv2.VideoCapture(str(video_path))
+    restored = 0
+    for frame_name in missing_names:
+        match = _re.search(r"img(\d+)\.png", frame_name, _re.IGNORECASE)
+        if not match:
+            continue
+        frame_num = int(match.group(1))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, float(frame_num))
+        ret, frame = cap.read()
+        if ret:
+            cv2.imwrite(str(frame_dir / frame_name), frame)
+            restored += 1
+        else:
+            logger.warning("  Could not restore frame %d from %s", frame_num, video_path.name)
+    cap.release()
+
+    logger.warning("  Restored %d missing reference frame image(s) in %s.", restored, frame_dir)
+
+
 def _collect_extracted_frame_dirs(
     analysis_root: Path,
     ref_camera: str,
@@ -201,51 +400,83 @@ def _prune_unlabeled_frames(ref_frame_dir: Path) -> None:
     data_file = h5_files[0] if h5_files else csv_files[0]
     
     try:
-        if data_file.suffix == '.h5':
-            df = pd.read_hdf(data_file)
-        else:
-            # DLC csv has 3 headers: scorer, bodyparts, coords
-            df = pd.read_csv(data_file, header=[0, 1, 2], index_col=0)
+        df, data_file = _read_dlc_collected_data(
+            data_file,
+            csv_files[0] if csv_files else None,
+        )
             
         # Check if the dataframe has any numeric data (coordinates)
         if df.empty:
             return
 
-        # Labeled rows have at least one non-NaN value
-        labeled_mask = df.notna().any(axis=1)
-        labeled_rows = df[labeled_mask].index.tolist()
-        
-        labeled_basenames = set()
-        for r in labeled_rows:
-            if isinstance(r, tuple):
-                r = r[-1]  # Take the last element if it's a tuple
-            labeled_basenames.add(Path(str(r)).name)
+        labeled_basenames = _labeled_frame_basenames(df)
+        if (
+            labeled_basenames
+            and not any(name.lower().startswith("img") for name in labeled_basenames)
+            and csv_files
+        ):
+            csv_df = _read_dlc_csv(csv_files[0])
+            csv_basenames = _labeled_frame_basenames(csv_df)
+            if csv_basenames and all(name.lower().startswith("img") for name in csv_basenames):
+                logger.warning(
+                    "  HDF5 label index does not contain image names; recovering labels from CSV %s.",
+                    csv_files[0],
+                )
+                df = csv_df
+                data_file = csv_files[0]
+                labeled_basenames = csv_basenames
             
         all_images = list(ref_frame_dir.glob("img*.png")) + list(ref_frame_dir.glob("img*.jpg"))
         unlabeled_images = [img for img in all_images if img.name not in labeled_basenames]
         
         if not unlabeled_images:
+            if data_file.suffix == '.csv' and h5_files and labeled_basenames:
+                h5_tmp = h5_files[0].with_name(f"{h5_files[0].name}.tmp")
+                df.to_hdf(h5_tmp, key='df_with_missing', format='fixed', mode='w')
+                h5_tmp.replace(h5_files[0])
+                logger.warning("  Repaired DLC HDF5 labels from CSV: %s", h5_files[0])
+            return
+
+        if not labeled_basenames:
+            logger.warning(
+                "  Label file for %s contains no labeled frame rows; skipping "
+                "pruning to avoid deleting all extracted images.",
+                ref_frame_dir,
+            )
             return
             
         logger.info("  Pruning %d completely unlabeled frames out of %d total extracted.", len(unlabeled_images), len(all_images))
-        
-        # 1. Delete physical image files that aren't labeled
+
+        # Rewrite labels first. Only delete images after every label file has
+        # been safely replaced, so a failed HDF write cannot desync labels/images.
+        labeled_mask = [Path(str(row[-1] if isinstance(row, tuple) else row)).name in labeled_basenames for row in df.index]
+        df_cleaned = df.loc[labeled_mask]
+
+        written_tmp_files = []
+        if data_file.suffix == '.h5':
+            h5_tmp = data_file.with_name(f"{data_file.name}.tmp")
+            df_cleaned.to_hdf(h5_tmp, key='df_with_missing', format='fixed', mode='w')
+            written_tmp_files.append((h5_tmp, data_file))
+            if csv_files:
+                csv_tmp = csv_files[0].with_name(f"{csv_files[0].name}.tmp")
+                df_cleaned.to_csv(csv_tmp)
+                written_tmp_files.append((csv_tmp, csv_files[0]))
+        else:
+            csv_tmp = data_file.with_name(f"{data_file.name}.tmp")
+            df_cleaned.to_csv(csv_tmp)
+            written_tmp_files.append((csv_tmp, data_file))
+            if h5_files:
+                h5_tmp = h5_files[0].with_name(f"{h5_files[0].name}.tmp")
+                df_cleaned.to_hdf(h5_tmp, key='df_with_missing', format='fixed', mode='w')
+                written_tmp_files.append((h5_tmp, h5_files[0]))
+
+        for tmp_path, target_path in written_tmp_files:
+            tmp_path.replace(target_path)
+
         for img_path in unlabeled_images:
             if img_path.exists():
                 img_path.unlink()
-                
-        # 2. Drop unlabeled rows and rewrite dataset
-        df_cleaned = df.loc[labeled_mask]
-        
-        if data_file.suffix == '.h5':
-            df_cleaned.to_hdf(data_file, key='df_with_missing', format='table', mode='w')
-            if csv_files:
-                df_cleaned.to_csv(csv_files[0])
-        else:
-            df_cleaned.to_csv(data_file)
-            if h5_files:
-                df_cleaned.to_hdf(h5_files[0], key='df_with_missing', format='table', mode='w')
-                
+
     except Exception as e:
         import traceback
         logger.warning("  Failed to prune unlabeled frames. Error: %s", e)
@@ -400,12 +631,12 @@ def auto_build_dlc(
 
     ref_frame_dirs = [
         d for d in ref_labeled_root.iterdir()
-        if d.is_dir() and any(d.glob("img*.png"))
+        if d.is_dir() and (any(d.glob("img*.png")) or any(d.glob("CollectedData_*.*")))
     ] if ref_labeled_root.exists() else []
 
     if not ref_frame_dirs:
         raise FileNotFoundError(
-            f"No extracted frame images (img*.png) found under {ref_labeled_root}.\n"
+            f"No extracted frame folders or CollectedData files found under {ref_labeled_root}.\n"
             "Run deeplabcut.extract_frames() on the reference camera project first."
         )
 
@@ -419,6 +650,7 @@ def auto_build_dlc(
     # ── Create DLC projects and extract synced frames per secondary camera ────
     from behavior_pipeline.utils.path_utils import get_trial_dirs
     all_trial_dirs = get_trial_dirs(analysis_root)
+    built_secondary_cameras = set()
 
     for sec_cam in secondary_cameras:
         logger.info("\n  [BUILD-DLC] Processing secondary camera: %s", sec_cam)
@@ -433,17 +665,11 @@ def auto_build_dlc(
         # We match ref_frame_dir.name (e.g. 11-14-48_SideCam.mp4 or 11-14-48) to the trial
         valid_trials_for_sec = {}
         for rfd in ref_frame_dirs:
-            # e.g., rfd.name might be "11-14-48_SideCam" or "SideCam" (if old style)
-            # Find the matching trial_dir
-            match_tdir = None
-            for td in all_trial_dirs:
-                if td.name in rfd.name:
-                    match_tdir = td
-                    break
-            
-            if not match_tdir:
-                logger.warning("Could not resolve trial dir for labeled folder: %s", rfd.name)
-                continue
+            match_tdir = _resolve_ref_frame_trial(
+                ref_frame_dir=rfd,
+                all_trial_dirs=all_trial_dirs,
+                fallback_trial_dir=trial_dir,
+            )
                 
             sec_video, used_mirror_fallback = _resolve_secondary_video(match_tdir, sec_cam)
             if sec_video is None:
@@ -526,9 +752,23 @@ def auto_build_dlc(
         logger.info("  Patched bodyparts  : %s", sec_cfg["bodyparts"])
 
         # 3. Extract frames for EACH valid trial
+        camera_has_synced_frames = False
         for rfd, (tdir, sec_vid_real, target_folder_name) in valid_trials_for_sec.items():
             frame_files   = sorted(rfd.glob("img*.png"))
             frame_names   = [f.name for f in frame_files]
+            if not frame_names:
+                frame_names = _labeled_frame_names_from_dir(rfd)
+                if frame_names:
+                    logger.warning(
+                        "  Reference PNGs missing in %s; using %d frame names "
+                        "from CollectedData labels.",
+                        rfd,
+                        len(frame_names),
+                    )
+            if frame_names:
+                ref_video_for_trial, _ = _resolve_secondary_video(tdir, ref_camera)
+                if ref_video_for_trial is not None:
+                    _restore_missing_frame_images(rfd, ref_video_for_trial, frame_names)
             frame_numbers = []
             import re as _re
             for fn in frame_names:
@@ -554,6 +794,7 @@ def auto_build_dlc(
 
             if not to_extract:
                 logger.info("  %s: All %d frames already extracted.", target_folder_name, len(frame_names))
+                camera_has_synced_frames = bool(frame_names)
             else:
                 try:
                     import cv2  # type: ignore
@@ -572,5 +813,18 @@ def auto_build_dlc(
                         logger.warning("  Could not read frame %d from %s", frame_num, sec_vid_real.name)
                 cap.release()
                 logger.info("  %s: Extracted %d synced frames.", target_folder_name, extracted)
+                if extracted > 0 or any((sec_labeled_dir / name).exists() for name in frame_names):
+                    camera_has_synced_frames = True
+
+        if camera_has_synced_frames:
+            built_secondary_cameras.add(sec_cam)
+
+    if secondary_cameras and not built_secondary_cameras:
+        raise RuntimeError(
+            "build-secondary did not create or update any secondary DLC projects. "
+            "Check that the active analysis root contains secondary camera videos "
+            "matching config.yml and that the reference labeled-data folders can "
+            "be mapped to trial directories."
+        )
 
     logger.info("\n[BUILD-DLC] Complete.")

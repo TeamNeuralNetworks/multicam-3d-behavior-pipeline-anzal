@@ -133,3 +133,352 @@ def test_select_training_slots_for_count_fills_partial_slots(monkeypatch, tmp_pa
 def test_select_training_slots_for_count_rejects_out_of_range(tmp_path: Path):
     with pytest.raises(ValueError, match="--n must be between"):
         orchestrator._select_training_slots_for_count([tmp_path / "LP_FaceCam_default"], 6, 5)
+
+
+def test_training_complete_accepts_checkpoint_without_status(tmp_path: Path):
+    output_dir = tmp_path / "model_0" / "FaceCam"
+    ckpt_dir = output_dir / "tb_logs" / "test" / "version_0" / "checkpoints"
+    ckpt_dir.mkdir(parents=True)
+    (output_dir / "config.yaml").write_text("data: {}\n", encoding="utf-8")
+    (ckpt_dir / "epoch=1-step=2-best.ckpt").touch()
+
+    assert orchestrator._is_training_complete(output_dir) is True
+
+
+def test_train_dispatch_resolves_litpose_without_shutil_scope_error(monkeypatch, tmp_path: Path):
+    projects_root = tmp_path / "projects"
+    lp_project = projects_root / "LP_FaceCam_default"
+    lp_project.mkdir(parents=True)
+    lp_config = lp_project / "config.yaml"
+    lp_config.write_text("training:\n  max_epochs: 1\n", encoding="utf-8")
+
+    popen_calls = []
+
+    class FakeProc:
+        args = ["litpose", "train"]
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+        def terminate(self):
+            pass
+
+    def fake_popen(cmd, env, stdout, stderr):
+        popen_calls.append(cmd)
+        return FakeProc()
+
+    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 9999, 9999))
+    monkeypatch.setattr(orchestrator, "_is_training_complete", lambda path: False)
+    monkeypatch.setattr(orchestrator.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+
+    cfg = {
+        "paths": {"active_analysis_root": "default"},
+        "cameras": ["FaceCam"],
+        "reference_camera": "FaceCam",
+    }
+    paths = {
+        "analysis_root": tmp_path,
+        "projects_root": projects_root,
+        "model_dir": tmp_path / "outputs",
+        "raw_root": tmp_path,
+        "calibration_root": tmp_path,
+    }
+
+    assert orchestrator._dispatch("train", cfg, paths, tmp_path, force="0") is True
+    assert popen_calls
+    assert popen_calls[0][1:4] == [
+        "-m",
+        "behavior_pipeline.pipeline.lp_train_skip_eval",
+        str(lp_config),
+    ]
+    assert str(lp_config) in popen_calls[0]
+    assert "--overrides" in popen_calls[0]
+    assert "eval.predict_vids_after_training=false" in popen_calls[0]
+    assert "eval.save_vids_after_training=false" in popen_calls[0]
+
+
+def test_predict_fails_when_no_completed_model_slots(monkeypatch, tmp_path: Path):
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+
+    trial_dir = tmp_path / "run" / "trial_01"
+    trial_dir.mkdir(parents=True)
+    (trial_dir / "FaceCam.mp4").touch()
+
+    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+
+    cfg = {
+        "paths": {"active_analysis_root": "default"},
+        "cameras": ["FaceCam"],
+        "reference_camera": "FaceCam",
+    }
+    paths = {
+        "analysis_root": tmp_path / "run",
+        "projects_root": projects_root,
+        "model_dir": tmp_path / "outputs",
+        "raw_root": tmp_path,
+        "calibration_root": tmp_path,
+    }
+
+    with pytest.raises(RuntimeError, match="No prediction tasks were scheduled"):
+        orchestrator._dispatch("predict", cfg, paths, tmp_path)
+
+
+def test_predict_bare_force_runs_all_completed_slots_with_internal_launcher(monkeypatch, tmp_path: Path):
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+    outputs_root = tmp_path / "outputs"
+
+    for slot in (0, 1):
+        model_dir = outputs_root / "default" / "single" / f"model_{slot}" / "FaceCam"
+        model_dir.mkdir(parents=True)
+        (model_dir / "config.yaml").write_text("data:\n  keypoint_names: [a, b]\n", encoding="utf-8")
+        (model_dir / "train_status.json").write_text(
+            '{"status": "COMPLETED", "progress": {"completed": 1, "total": 1}}',
+            encoding="utf-8",
+        )
+        (model_dir / "model.ckpt").touch()
+
+    trial_dir = tmp_path / "run" / "trial_01"
+    trial_dir.mkdir(parents=True)
+    (trial_dir / "FaceCam.mp4").touch()
+
+    popen_calls = []
+    popen_envs = []
+
+    class FakeProc:
+        args = ["python", "-m", "behavior_pipeline.pipeline.lp_predict_video"]
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+        def terminate(self):
+            pass
+
+    def fake_popen(cmd, env, stdout, stderr):
+        popen_calls.append(cmd)
+        popen_envs.append(env)
+        output_dir = Path(cmd[cmd.index("--output_dir") + 1])
+        video_path = Path(cmd[4])
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / f"{video_path.stem}.csv").write_text("predictions\n", encoding="utf-8")
+        return FakeProc()
+
+    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 9999, 9999))
+    monkeypatch.setattr(orchestrator.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+
+    cfg = {
+        "paths": {"active_analysis_root": "default"},
+        "cameras": ["FaceCam"],
+        "reference_camera": "FaceCam",
+    }
+    paths = {
+        "analysis_root": tmp_path / "run",
+        "projects_root": projects_root,
+        "model_dir": outputs_root,
+        "raw_root": tmp_path,
+        "calibration_root": tmp_path,
+    }
+
+    assert orchestrator._dispatch("predict", cfg, paths, tmp_path, force=True) is True
+    assert len(popen_calls) == 2
+    assert any("model_0" in " ".join(cmd) for cmd in popen_calls)
+    assert any("model_1" in " ".join(cmd) for cmd in popen_calls)
+    assert all(env["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] == "1" for env in popen_envs)
+    for cmd in popen_calls:
+        assert cmd[1:3] == ["-m", "behavior_pipeline.pipeline.lp_predict_video"]
+        assert "--skip_viz" in cmd
+        assert "--output_dir" in cmd
+        assert "--overrides" not in cmd
+        assert not any(part.startswith("+eval.predict_vids_dir=") for part in cmd)
+
+
+def test_predict_fails_when_subprocess_creates_no_csv(monkeypatch, tmp_path: Path):
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+    outputs_root = tmp_path / "outputs"
+    model_dir = outputs_root / "default" / "single" / "model_0" / "FaceCam"
+    model_dir.mkdir(parents=True)
+    (model_dir / "config.yaml").write_text("data:\n  keypoint_names: [a]\n", encoding="utf-8")
+    (model_dir / "train_status.json").write_text(
+        '{"status": "COMPLETED", "progress": {"completed": 1, "total": 1}}',
+        encoding="utf-8",
+    )
+    (model_dir / "model.ckpt").touch()
+
+    trial_dir = tmp_path / "run" / "trial_01"
+    trial_dir.mkdir(parents=True)
+    (trial_dir / "FaceCam.mp4").touch()
+
+    class FakeProc:
+        args = ["python", "-m", "behavior_pipeline.pipeline.lp_predict_video"]
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+        def terminate(self):
+            pass
+
+    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 9999, 9999))
+    monkeypatch.setattr(orchestrator.subprocess, "Popen", lambda *args, **kwargs: FakeProc())
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+
+    cfg = {
+        "paths": {"active_analysis_root": "default"},
+        "cameras": ["FaceCam"],
+        "reference_camera": "FaceCam",
+    }
+    paths = {
+        "analysis_root": tmp_path / "run",
+        "projects_root": projects_root,
+        "model_dir": outputs_root,
+        "raw_root": tmp_path,
+        "calibration_root": tmp_path,
+    }
+
+    with pytest.raises(RuntimeError, match="expected CSV was not created"):
+        orchestrator._dispatch("predict", cfg, paths, tmp_path, force=True)
+
+
+def test_predict_mirrorside_fallback_saves_camera_named_csv(monkeypatch, tmp_path: Path):
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+    outputs_root = tmp_path / "outputs"
+    model_dir = outputs_root / "default" / "single" / "model_0" / "MirrorSideCam"
+    model_dir.mkdir(parents=True)
+    (model_dir / "config.yaml").write_text("data:\n  keypoint_names: [a]\n", encoding="utf-8")
+    (model_dir / "train_status.json").write_text(
+        '{"status": "COMPLETED", "progress": {"completed": 1, "total": 1}}',
+        encoding="utf-8",
+    )
+    (model_dir / "model.ckpt").touch()
+
+    trial_dir = tmp_path / "run" / "trial_01"
+    trial_dir.mkdir(parents=True)
+    (trial_dir / "SideCam.mp4").touch()
+
+    class FakeProc:
+        args = ["python", "-m", "behavior_pipeline.pipeline.lp_predict_video"]
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+        def terminate(self):
+            pass
+
+    def fake_popen(cmd, env, stdout, stderr):
+        output_dir = Path(cmd[cmd.index("--output_dir") + 1])
+        video_path = Path(cmd[4])
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / f"{video_path.stem}.csv").write_text("predictions\n", encoding="utf-8")
+        return FakeProc()
+
+    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 9999, 9999))
+    monkeypatch.setattr(orchestrator.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+
+    cfg = {
+        "paths": {"active_analysis_root": "default"},
+        "cameras": ["MirrorSideCam"],
+        "reference_camera": "SideCam",
+    }
+    paths = {
+        "analysis_root": tmp_path / "run",
+        "projects_root": projects_root,
+        "model_dir": outputs_root,
+        "raw_root": tmp_path,
+        "calibration_root": tmp_path,
+    }
+
+    assert orchestrator._dispatch("predict", cfg, paths, tmp_path, force=True) is True
+    assert (
+        trial_dir
+        / "predictions"
+        / "default"
+        / "model_0"
+        / "MirrorSideCam.csv"
+    ).exists()
+
+
+def test_label_videos_dispatches_to_overlay_renderer(monkeypatch, tmp_path: Path):
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+    trial_dir = tmp_path / "run" / "trial_01"
+    pred_dir = trial_dir / "predictions" / "default"
+    pred_dir.mkdir(parents=True)
+    (trial_dir / "FaceCam.mp4").touch()
+    (pred_dir / "FaceCam.csv").write_text("predictions\n", encoding="utf-8")
+
+    from behavior_pipeline.pipeline import postprocess
+
+    calls = []
+
+    def fake_overlay_labels(**kwargs):
+        calls.append(kwargs)
+
+    monkeypatch.setattr(postprocess, "overlay_labels", fake_overlay_labels)
+
+    cfg = {
+        "paths": {"active_analysis_root": "default"},
+        "cameras": ["FaceCam"],
+        "reference_camera": "SideCam",
+    }
+    paths = {
+        "analysis_root": tmp_path / "run",
+        "projects_root": projects_root,
+        "model_dir": tmp_path / "outputs",
+        "raw_root": tmp_path,
+        "calibration_root": tmp_path,
+    }
+
+    assert orchestrator._dispatch("label-videos", cfg, paths, tmp_path, force=True) is True
+    assert len(calls) == 1
+    assert calls[0]["video_path"] == trial_dir / "FaceCam.mp4"
+    assert calls[0]["csv_path"] == pred_dir / "FaceCam.csv"
+    assert calls[0]["output_path"] == trial_dir / "labeled_videos" / "FaceCam_raw_labeled.mp4"
+
+
+def test_label_videos_fails_when_no_top_level_predictions(monkeypatch, tmp_path: Path):
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+    trial_dir = tmp_path / "run" / "trial_01"
+    trial_dir.mkdir(parents=True)
+    (trial_dir / "FaceCam.mp4").touch()
+
+    cfg = {
+        "paths": {"active_analysis_root": "default"},
+        "cameras": ["FaceCam"],
+        "reference_camera": "SideCam",
+    }
+    paths = {
+        "analysis_root": tmp_path / "run",
+        "projects_root": projects_root,
+        "model_dir": tmp_path / "outputs",
+        "raw_root": tmp_path,
+        "calibration_root": tmp_path,
+    }
+
+    with pytest.raises(FileNotFoundError, match="Run `behavior-pipeline step eks` first"):
+        orchestrator._dispatch("label-videos", cfg, paths, tmp_path, force=True)

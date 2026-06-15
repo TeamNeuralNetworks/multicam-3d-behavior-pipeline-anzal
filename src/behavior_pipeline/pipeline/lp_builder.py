@@ -404,9 +404,9 @@ def build_lp_from_dlc(
     output_lp_dir:
         Root of the LP project to create.
     video_dir:
-        Directory containing the MP4 for unlabeled-frame training.
-        If ``None``, LP's ``eval.predict_vids_after_training`` is set to
-        ``false`` and an empty ``videos/`` directory is created.
+        Directory containing the MP4 for downstream prediction. Training-time
+        prediction remains disabled because the pipeline runs inference in its
+        dedicated ``predict`` step.
     image_resize:
         ``(height, width)`` to resize images during training.  Default
         ``(256, 256)`` matches LP's built-in default.
@@ -501,7 +501,9 @@ def build_lp_from_dlc(
     logger.info("  DLC CSV       : %s", dlc_csv)
 
     # ── Scaffold LP output directory ──────────────────────────────────────────
-    lp_labeled_dir = output_lp_dir / "labeled-data" / cam_name
+    # Keep the DLC frame-folder name so the LP CSV index
+    # (labeled-data/<frame_dir.name>/imgNNNNN.png) resolves under data_dir.
+    lp_labeled_dir = output_lp_dir / "labeled-data" / frame_dir.name
     lp_video_dir   = output_lp_dir / "videos"
     lp_labeled_dir.mkdir(parents=True, exist_ok=True)
     lp_video_dir.mkdir(parents=True, exist_ok=True)
@@ -664,7 +666,7 @@ def build_lp_from_dlc(
     
     lp_hydra_cfg.update({
         "eval": {
-            "predict_vids_after_training": video_dir is not None,
+            "predict_vids_after_training": False,
             "test_videos_directory": str(lp_video_dir) if video_dir else str(lp_video_dir),
             "save_vids_after_training": False,
             "colormap": "cool",
@@ -704,5 +706,3 @@ def build_lp_from_dlc(
     )
 
     return lp_config_path
-
-
