@@ -994,28 +994,58 @@ def _dispatch(
             _validate_dlc_bodyparts(dlc_cfg, expected_bodyparts, dlc_cfg_path)
         logger.info("Opening DLC labeling GUI for %s. Save and CLOSE when done.", cam)
         _require_env("deeplabcut", step, "DEEPLABCUT")
-        # DLC 3.x launch_napari opens the config and natively sets up the GUI.
-        import napari
-        from deeplabcut.gui.widgets import launch_napari  # type: ignore
-        viewer = launch_napari(str(dlc_cfg_path))
         
-        # We let launch_napari keep its default empty Points layer because 
-        # new projects need it to start labeling.
-        labeled_data_root = dlc_cfg_path.parent / "labeled-data"
+        import copy
+        import subprocess
+        import sys
+        import textwrap
         
-        has_pngs = False
-        if labeled_data_root.exists():
-            for folder in sorted(labeled_data_root.iterdir()):
-                if folder.is_dir() and any(folder.glob("*.png")):
-                    has_pngs = True
-                    # Open ONLY the first folder to initialize the GUI and the dropdown!
-                    viewer.open(str(folder), plugin="napari-deeplabcut")
-                    break
-                    
-        if not has_pngs:
-            logger.warning("No extracted PNG frames found...")
+        original_video_sets = copy.deepcopy(dlc_cfg.get("video_sets", {}))
+        
+        if not original_video_sets:
+            logger.warning("No video_sets found in DLC config. Cannot launch labeling GUI.")
+            return True
             
-        napari.run()   # blocks until all napari windows are closed
+        logger.info("Starting Multi-Session Sandbox loop for %d trials...", len(original_video_sets))
+        
+        script = textwrap.dedent(f"""\
+            import sys
+            import napari
+            from pathlib import Path
+            from deeplabcut.gui.widgets import launch_napari
+            
+            cfg_path = r"{dlc_cfg_path}"
+            viewer = launch_napari(cfg_path)
+            
+            labeled_data_root = Path(cfg_path).parent / "labeled-data"
+            if labeled_data_root.exists():
+                for folder in sorted(labeled_data_root.iterdir()):
+                    if folder.is_dir() and any(folder.glob("*.png")):
+                        viewer.open(str(folder), plugin="napari-deeplabcut")
+                        break
+            
+            napari.run()
+        """)
+        
+        try:
+            for video_path, video_info in original_video_sets.items():
+                logger.info("Opening labeling GUI for trial: %s", Path(video_path).name)
+                dlc_cfg["video_sets"] = {video_path: video_info}
+                with open(dlc_cfg_path, "w", encoding="utf-8") as fh:
+                    yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
+                
+                try:
+                    subprocess.run([sys.executable, "-c", script], check=True)
+                except subprocess.CalledProcessError as e:
+                    logger.error("Napari GUI exited with error code %d", e.returncode)
+                    break
+        except KeyboardInterrupt:
+            logger.warning("Labeling aborted by user (Ctrl+C).")
+        finally:
+            dlc_cfg["video_sets"] = original_video_sets
+            with open(dlc_cfg_path, "w", encoding="utf-8") as fh:
+                yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
+            logger.info("Restored master config with %d trials.", len(original_video_sets))
         return True
 
     # ── build secondary DLC projects ─────────────────────────────────────────
