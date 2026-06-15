@@ -128,18 +128,13 @@ def _compute_axis_limits(
 # Serial path  (plot_3d_trajectory.py)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _render_serial(
+def _render_static_plot(
     coords: Dict[str, np.ndarray],
     num_frames: int,
     out_dir: Path,
     bodyparts: List[str],
-    trail_len: int,
 ) -> None:
-    """Serial FuncAnimation render — mirrors plot_3d_trajectory.py exactly."""
-    limits = _compute_axis_limits(coords, bodyparts)
-    margin = 10
-
-    # Static plot with gradient
+    """Generate the static 3D gradient plot."""
     fig_s = plt.figure(figsize=(10, 8))
     ax_s  = fig_s.add_subplot(111, projection="3d")
     time_arr = np.linspace(0, 1, num_frames)
@@ -159,6 +154,18 @@ def _render_serial(
     plt.savefig(static_out, dpi=300)
     plt.close(fig_s)
     logger.info(f"Static plot saved to {static_out}")
+
+
+def _render_serial(
+    coords: Dict[str, np.ndarray],
+    num_frames: int,
+    out_dir: Path,
+    bodyparts: List[str],
+    trail_len: int,
+) -> None:
+    """Serial FuncAnimation render — mirrors plot_3d_trajectory.py exactly."""
+    limits = _compute_axis_limits(coords, bodyparts)
+    margin = 10
 
     # Animated plot
     fig = plt.figure(figsize=(10, 8))
@@ -309,18 +316,18 @@ def _render_parallel(
         for i in range(0, num_frames, chunk_size)
     ]
 
-    print(f"Rendering {num_frames} frames using {_n_workers} cores "
-          f"({len(args_list)} chunks of ~{chunk_size} frames)…")
+    logger.info(f"Rendering {num_frames} frames using {_n_workers} cores "
+                f"({len(args_list)} chunks of ~{chunk_size} frames)…")
 
     pool = mp.Pool(processes=_n_workers)
     completed = 0
     for chunk_frames in pool.imap_unordered(_render_chunk, args_list):
         completed += chunk_frames
-        print(f"Rendered {completed}/{num_frames} frames")
+        logger.info(f"Rendered {completed}/{num_frames} frames")
     pool.close()
     pool.join()
 
-    print("Stitching frames with ffmpeg…")
+    logger.info("Stitching frames with ffmpeg…")
     out_vid = out_dir / "3d_trajectory.mp4"
     if out_vid.exists():
         out_vid.unlink()
@@ -332,9 +339,9 @@ def _render_parallel(
         *_FFMPEG_ENCODE_ARGS,
         str(out_vid),
     ]
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    print("Done! Cleaning up frames…")
+    logger.info("Done! Cleaning up frames…")
     shutil.rmtree(frames_dir)
     logger.info(f"Parallel render saved to {out_vid}")
 
@@ -443,6 +450,8 @@ def plot_3d_trajectory(
 
     coords, num_frames = _load_coords(input_csv, _bps)
     logger.info(f"Loaded {num_frames} frames from {input_csv}")
+
+    _render_static_plot(coords, num_frames, out_dir, _bps)
 
     # ── Dispatch to serial or parallel render ─────────────────────────────────
     if parallel:

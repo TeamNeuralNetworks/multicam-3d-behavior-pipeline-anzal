@@ -429,6 +429,10 @@ def main():
     phase_p.add_argument("--model-ensemble-size", type=int, default=None, help="Override config.yml ensemble_size")
     phase_p.add_argument("--model-dir", type=str, default=None, help="Override and auto-save model_dir (for pre-trained inference models) in config.yml")
     phase_p.add_argument("--calibration-dir", type=str, default=None, help="Override and auto-save calibration_root in config.yml")
+    phase_p.add_argument("--parallel", action="store_true", default=None, help="[visualize-3d] Use multiprocessing frame-chunk rendering")
+    phase_p.add_argument("--no-parallel", dest="parallel", action="store_false", help="[visualize-3d] Disable parallel rendering")
+    phase_p.add_argument("--n-workers", type=int, default=None, help="[visualize-3d] Number of worker processes")
+    phase_p.add_argument("--trail-len", type=int, default=230, help="[visualize-3d] Trail length in frames")
 
     step_p = subparsers.add_parser("step", help="Run a single orchestrator step.")
     step_p.add_argument("step_name", choices=_orch.ALL_STEPS + ["extract-outliers"], help="Step to run.")
@@ -463,6 +467,10 @@ def main():
     step_p.add_argument("--threshold", type=float, default=0.6, help="Confidence threshold for outlier extraction (default 0.6)")
     step_p.add_argument("--max-frames", type=int, default=50, help="Max outlier frames to extract per camera (default 50)")
     step_p.add_argument("--jump-threshold", type=float, default=50.0, help="Pixel jump threshold for high-confidence errors (default 50.0)")
+    step_p.add_argument("--parallel", action="store_true", default=None, help="[visualize-3d] Use multiprocessing frame-chunk rendering")
+    step_p.add_argument("--no-parallel", dest="parallel", action="store_false", help="[visualize-3d] Disable parallel rendering")
+    step_p.add_argument("--n-workers", type=int, default=None, help="[visualize-3d] Number of worker processes")
+    step_p.add_argument("--trail-len", type=int, default=230, help="[visualize-3d] Trail length in frames")
 
     status_p = subparsers.add_parser("status", help="Print current pipeline step states.")
 
@@ -622,11 +630,17 @@ def main():
         force_arg = getattr(args, "force", False)
         if force_arg == []:
             force_arg = True
+
+        viz_opts = {
+            "parallel": getattr(args, "parallel", None),
+            "n_workers": getattr(args, "n_workers", None),
+            "trail_len": getattr(args, "trail_len", 230),
+        }
         
         if args.command == "phase":
             try:
                 run_summary.step_name = f"phase: {args.phase}"
-                _orch.run_phase(args.phase, cfg, paths, state, REPO_ROOT, force_arg)
+                _orch.run_phase(args.phase, cfg, paths, state, REPO_ROOT, force_arg, visualize_3d_options=viz_opts)
             finally:
                 run_summary.print_summary()
         elif args.command == "step":
@@ -656,6 +670,7 @@ def main():
                     frame_selection=getattr(args, "frame_selection", None),
                     add_frames=getattr(args, "add_frames", 0),
                     training_mode=getattr(args, "training_mode", "parallel"),
+                    visualize_3d_options=viz_opts,
                 )
             finally:
                 run_summary.print_summary()

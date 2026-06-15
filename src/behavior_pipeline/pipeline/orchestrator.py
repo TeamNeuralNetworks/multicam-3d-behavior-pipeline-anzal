@@ -683,6 +683,7 @@ def run_step(
     frame_selection: Optional[str] = None,
     add_frames: int = 0,
     training_mode: str = "parallel",
+    visualize_3d_options: dict | None = None,
 ) -> bool:
     """
     Execute a single pipeline step.  Returns True on success.
@@ -720,6 +721,7 @@ def run_step(
             frame_selection=frame_selection,
             add_frames=add_frames,
             training_mode=training_mode,
+            visualize_3d_options=visualize_3d_options,
         )
     except SystemExit as se:
         # Interactive steps call sys.exit(0) after the GUI closes cleanly.
@@ -750,11 +752,12 @@ def _dispatch(
     cfg: dict,
     paths: dict,
     repo_root: Path,
-    force: bool = False,
+    force: bool | list = False,
     train_n: Optional[int] = None,
     frame_selection: Optional[str] = None,
     add_frames: int = 0,
     training_mode: str = "parallel",
+    visualize_3d_options: dict | None = None,
 ) -> bool:
     """Call the correct pipeline function for *step*."""
     cameras       = cfg.get("cameras", [])
@@ -1837,6 +1840,13 @@ def _dispatch(
                 "Run the 'triangulate' step first."
             )
 
+        viz_opts = visualize_3d_options or {}
+        parallel = viz_opts.get("parallel")
+        if parallel is None:
+            parallel = True
+        n_workers = viz_opts.get("n_workers")
+        trail_len = viz_opts.get("trail_len", 230)
+
         for csv_path, out_dir in csv_jobs:
             out_dir.mkdir(parents=True, exist_ok=True)
             logger.info(
@@ -1847,7 +1857,9 @@ def _dispatch(
                 plot_3d_trajectory(
                     input_csv=csv_path,
                     out_dir=out_dir,
-                    parallel=False,
+                    parallel=parallel,
+                    n_workers=n_workers,
+                    trail_len=trail_len,
                 )
                 logger.info("[visualize-3d] Done: %s", out_dir)
             except Exception as exc:
@@ -1873,6 +1885,7 @@ def run_phase(
     repo_root: Path,
     force: bool = False,
     stop_before: Optional[str] = None,
+    visualize_3d_options: dict | None = None,
 ) -> None:
     """
     Run all non-interactive steps in *phase* sequentially.
@@ -1922,7 +1935,7 @@ def run_phase(
             )
             sys.exit(0)
 
-        ok = run_step(step, cfg, paths, state, repo_root, force=force)
+        ok = run_step(step, cfg, paths, state, repo_root, force=force, visualize_3d_options=visualize_3d_options)
         if not ok:
             logger.error("Phase '%s' aborted at step '%s'.", phase, step)
             sys.exit(1)

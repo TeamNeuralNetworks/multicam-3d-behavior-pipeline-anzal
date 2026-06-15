@@ -11,7 +11,7 @@ def test_run_step_passes_force_to_dispatch(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(orchestrator, "step_done", lambda state, step: False)
     monkeypatch.setattr(orchestrator, "_sentinel_exists", lambda step, paths, cfg: False)
 
-    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None, frame_selection=None, add_frames=0, training_mode="parallel"):
+    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None, frame_selection=None, add_frames=0, training_mode="parallel", visualize_3d_options=None):
         seen["force"] = force
         seen["train_n"] = train_n
         seen["frame_selection"] = frame_selection
@@ -34,7 +34,7 @@ def test_train_is_repeatable_even_when_state_done(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(orchestrator, "step_done", lambda state, step: True)
     monkeypatch.setattr(orchestrator, "_sentinel_exists", lambda step, paths, cfg: False)
 
-    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None, frame_selection=None, add_frames=0, training_mode="parallel"):
+    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None, frame_selection=None, add_frames=0, training_mode="parallel", visualize_3d_options=None):
         seen["called"] = True
         return True
 
@@ -74,7 +74,7 @@ def test_run_step_passes_train_n_to_dispatch(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(orchestrator, "step_done", lambda state, step: False)
     monkeypatch.setattr(orchestrator, "_sentinel_exists", lambda step, paths, cfg: False)
 
-    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None, frame_selection=None, add_frames=0, training_mode="parallel"):
+    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None, frame_selection=None, add_frames=0, training_mode="parallel", visualize_3d_options=None):
         seen["train_n"] = train_n
         return True
 
@@ -93,7 +93,7 @@ def test_run_step_passes_frame_selection_to_dispatch(monkeypatch, tmp_path: Path
     monkeypatch.setattr(orchestrator, "step_done", lambda state, step: False)
     monkeypatch.setattr(orchestrator, "_sentinel_exists", lambda step, paths, cfg: False)
 
-    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None, frame_selection=None, add_frames=0, training_mode="parallel"):
+    def fake_dispatch(step, cfg, paths, repo_root, force=False, train_n=None, frame_selection=None, add_frames=0, training_mode="parallel", visualize_3d_options=None):
         seen["frame_selection"] = frame_selection
         return True
 
@@ -956,8 +956,8 @@ def test_visualize_3d_discovers_per_trial_pose3d(monkeypatch, tmp_path: Path):
 
     calls = []
 
-    def fake_plot_3d_trajectory(input_csv, out_dir, parallel):
-        calls.append((Path(input_csv), Path(out_dir), parallel))
+    def fake_plot_3d_trajectory(input_csv, out_dir, parallel, n_workers, trail_len):
+        calls.append((Path(input_csv), Path(out_dir), parallel, n_workers, trail_len))
 
     monkeypatch.setattr(kinematics, "plot_3d_trajectory", fake_plot_3d_trajectory)
 
@@ -975,7 +975,9 @@ def test_visualize_3d_discovers_per_trial_pose3d(monkeypatch, tmp_path: Path):
         (
             csv_path,
             trial_dir / "outputs" / "3d_triangulation" / "trial_01",
-            False,
+            True,
+            None,
+            230,
         )
     ]
 
@@ -994,7 +996,7 @@ def test_visualize_3d_keeps_legacy_root_pose3d(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(
         kinematics,
         "plot_3d_trajectory",
-        lambda input_csv, out_dir, parallel: calls.append((Path(input_csv), Path(out_dir), parallel)),
+        lambda input_csv, out_dir, parallel, n_workers, trail_len: calls.append((Path(input_csv), Path(out_dir), parallel, n_workers, trail_len)),
     )
 
     cfg = {"paths": {"active_analysis_root": "default"}, "cameras": ["FaceCam"]}
@@ -1011,6 +1013,8 @@ def test_visualize_3d_keeps_legacy_root_pose3d(monkeypatch, tmp_path: Path):
         (
             csv_path,
             tmp_path / "run" / "outputs" / "3d_triangulation" / "legacy",
-            False,
+            True,
+            None,
+            230,
         )
     ]

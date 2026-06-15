@@ -5,6 +5,24 @@ Update this file whenever Codex modifies the repository.
 
 ## 2026-06-15
 
+### `src/behavior_pipeline/analytics/kinematics.py`
+
+- Refactored `visualize-3d` rendering.
+  - Separated static 3D trajectory plot generation (`_render_static_plot`) from animated rendering.
+  - Enabled static plot generation alongside parallel video rendering.
+  - Upgraded parallel renderer to log progress via `logger.info` instead of `print()`.
+
+### `src/behavior_pipeline/cli.py`
+
+- Added `visualize-3d` rendering controls.
+  - `behavior-pipeline phase 3d` and `behavior-pipeline step visualize-3d` now accept `--parallel`, `--no-parallel`, `--n-workers`, and `--trail-len` arguments.
+
+### `src/behavior_pipeline/pipeline/orchestrator.py`
+
+- Optimized `visualize-3d` step.
+  - `visualize-3d` now defaults to parallel rendering (`parallel=True`).
+  - Threaded new visualization options (`parallel`, `n_workers`, `trail_len`) down to the rendering backend.
+
 ### `src/behavior_pipeline/pipeline/orchestrator.py`
 
 - Fixed pipeline prediction CSV collection.
