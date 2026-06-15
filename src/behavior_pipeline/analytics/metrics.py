@@ -303,7 +303,12 @@ class CompressionEvaluator:
         if self.trial_dirs:
             preds_dir = self.trial_dirs[0] / "predictions"
             if preds_dir.exists():
-                available_tags = [d.name for d in preds_dir.iterdir() if d.is_dir()]
+                found_tags = set()
+                for csv_path in preds_dir.rglob("*.csv"):
+                    rel_dir = csv_path.parent.relative_to(preds_dir)
+                    # Convert to posix string to match baseline args (e.g. "default/model_0")
+                    found_tags.add(rel_dir.as_posix())
+                available_tags = sorted(list(found_tags))
         
         # Determine tags to compare (exclude baseline)
         self.qualities = [q for q in available_tags if q != self.baseline]
