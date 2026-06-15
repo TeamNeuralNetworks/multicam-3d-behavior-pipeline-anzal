@@ -227,12 +227,9 @@ def eks_to_anipose_h5(
       - Numeric data stored as float64.
       - The HDF5 key ``"df_with_missing"`` (the same key DLC uses).
 
-    The EKS output CSV is expected to have:
-      - A single header row with columns of the form
-        ``<bodypart>_x``, ``<bodypart>_y``, ``<bodypart>_zscore`` (and
-        optionally ``<bodypart>_likelihood``).
-      - A leading column with frame identifiers (e.g. frame index or
-        timestamps) that will be used as the DataFrame index.
+    The EKS output CSV may be flat or DLC-style MultiIndex. Only canonical
+    Anipose pose coordinates (``x``, ``y``, ``likelihood``) are written to HDF5;
+    Paninski diagnostic fields are ignored.
 
     Parameters
     ----------
@@ -270,7 +267,22 @@ def eks_to_anipose_h5(
     except pd.errors.EmptyDataError as exc:
         raise DataIntegrityError(f"Prediction CSV is completely empty: {input_csv}") from exc
 
-    _COORD_VALUES = {"x", "y", "z", "likelihood", "zscore", "error", "nll"}
+    _ANIPOSE_COORD_VALUES = {"x", "y", "likelihood"}
+    _COORD_VALUES = _ANIPOSE_COORD_VALUES | {
+        "z",
+        "zscore",
+        "error",
+        "nll",
+        "x_posterior_var",
+        "y_posterior_var",
+        "likelihood_posterior_var",
+        "x_ens_var",
+        "y_ens_var",
+        "likelihood_ens_var",
+        "x_ens_median",
+        "y_ens_median",
+        "likelihood_ens_median",
+    }
     if len(raw) < 3:
         is_multiindex = False
     else:
@@ -326,6 +338,21 @@ def eks_to_anipose_h5(
                 len(unparsed), unparsed[:5],
             )
         data.columns = pd.MultiIndex.from_tuples(tuples, names=["scorer", "bodyparts", "coords"])
+
+    anipose_cols = [c for c in data.columns if str(c[2]).strip().lower() in _ANIPOSE_COORD_VALUES]
+    if not anipose_cols:
+        raise ValueError(
+            f"No canonical Anipose pose columns found in EKS CSV '{input_csv}'. "
+            "Expected coordinates named x, y, and/or likelihood."
+        )
+    ignored_cols = len(data.columns) - len(anipose_cols)
+    if ignored_cols:
+        logger.info(
+            "Ignoring %d non-Anipose EKS diagnostic column(s) while writing %s.",
+            ignored_cols,
+            output_h5.name,
+        )
+    data = data.loc[:, anipose_cols]
 
     # --- Apply crop shifting if cfg is provided ---
     if cfg is not None:

@@ -19,6 +19,7 @@ dependencies = [
     "opencv-python",
     "scikit-learn",
     "tables",
+    "ensemble-kalman-smoother",
 ]
 
 [project.optional-dependencies]
@@ -32,3 +33,6 @@ behavior-pipeline = "behavior_pipeline.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

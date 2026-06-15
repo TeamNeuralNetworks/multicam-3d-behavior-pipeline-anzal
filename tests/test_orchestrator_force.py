@@ -251,6 +251,7 @@ def test_predict_bare_force_runs_all_completed_slots_with_internal_launcher(monk
 
     popen_calls = []
     popen_envs = []
+    output_dirs = []
 
     class FakeProc:
         args = ["python", "-m", "behavior_pipeline.pipeline.lp_predict_video"]
@@ -269,6 +270,7 @@ def test_predict_bare_force_runs_all_completed_slots_with_internal_launcher(monk
         popen_calls.append(cmd)
         popen_envs.append(env)
         output_dir = Path(cmd[cmd.index("--output_dir") + 1])
+        output_dirs.append(output_dir)
         video_path = Path(cmd[4])
         output_dir.mkdir(parents=True, exist_ok=True)
         (output_dir / f"{video_path.stem}.csv").write_text("predictions\n", encoding="utf-8")
@@ -297,6 +299,7 @@ def test_predict_bare_force_runs_all_completed_slots_with_internal_launcher(monk
     assert any("model_0" in " ".join(cmd) for cmd in popen_calls)
     assert any("model_1" in " ".join(cmd) for cmd in popen_calls)
     assert all(env["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] == "1" for env in popen_envs)
+    assert all("video_preds_trial_01_" in path.name for path in output_dirs)
     for cmd in popen_calls:
         assert cmd[1:3] == ["-m", "behavior_pipeline.pipeline.lp_predict_video"]
         assert "--skip_viz" in cmd
@@ -353,8 +356,225 @@ def test_predict_fails_when_subprocess_creates_no_csv(monkeypatch, tmp_path: Pat
         "calibration_root": tmp_path,
     }
 
-    with pytest.raises(RuntimeError, match="expected CSV was not created"):
+    with pytest.raises(RuntimeError, match="expected CSV was not created.*Prediction log"):
         orchestrator._dispatch("predict", cfg, paths, tmp_path, force=True)
+
+
+def test_predict_logs_failed_subprocess_and_limits_concurrency(monkeypatch, tmp_path: Path):
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+    outputs_root = tmp_path / "outputs"
+    model_dir = outputs_root / "default" / "single" / "model_0" / "FaceCam"
+    model_dir.mkdir(parents=True)
+    (model_dir / "config.yaml").write_text("data:\n  keypoint_names: [a]\n", encoding="utf-8")
+    (model_dir / "train_status.json").write_text(
+        '{"status": "COMPLETED", "progress": {"completed": 1, "total": 1}}',
+        encoding="utf-8",
+    )
+    (model_dir / "model.ckpt").touch()
+
+    trial_dir = tmp_path / "run" / "trial_01"
+    trial_dir.mkdir(parents=True)
+    (trial_dir / "FaceCam.mp4").touch()
+
+    active_counts = []
+
+    class FakeProc:
+        args = ["python", "-m", "behavior_pipeline.pipeline.lp_predict_video"]
+        returncode = 1
+
+        def __init__(self):
+            active_counts.append(1)
+
+        def poll(self):
+            return 1
+
+        def wait(self):
+            return 1
+
+        def terminate(self):
+            pass
+
+    def fake_popen(cmd, env, stdout, stderr):
+        stdout.write("lp failure details\n")
+        stdout.flush()
+        return FakeProc()
+
+    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 9999, 9999))
+    monkeypatch.setattr(orchestrator.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+
+    cfg = {
+        "paths": {"active_analysis_root": "default"},
+        "cameras": ["FaceCam"],
+        "reference_camera": "FaceCam",
+    }
+    paths = {
+        "analysis_root": tmp_path / "run",
+        "projects_root": projects_root,
+        "model_dir": outputs_root,
+        "raw_root": tmp_path,
+        "calibration_root": tmp_path,
+    }
+
+    with pytest.raises(RuntimeError, match="Prediction log"):
+        orchestrator._dispatch("predict", cfg, paths, tmp_path, force=True)
+
+    log_file = model_dir / "prediction_logs" / next((model_dir / "prediction_logs").iterdir()).name
+    assert log_file.read_text(encoding="utf-8") == "lp failure details\n"
+    assert max(active_counts) == 1
+
+
+def test_predict_default_concurrency_waits_for_active_process(monkeypatch, tmp_path: Path):
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+    outputs_root = tmp_path / "outputs"
+    model_dir = outputs_root / "default" / "single" / "model_0" / "FaceCam"
+    model_dir.mkdir(parents=True)
+    (model_dir / "config.yaml").write_text("data:\n  keypoint_names: [a]\n", encoding="utf-8")
+    (model_dir / "train_status.json").write_text(
+        '{"status": "COMPLETED", "progress": {"completed": 1, "total": 1}}',
+        encoding="utf-8",
+    )
+    (model_dir / "model.ckpt").touch()
+
+    run_root = tmp_path / "run"
+    for name in ("trial_01", "trial_02"):
+        trial_dir = run_root / name
+        trial_dir.mkdir(parents=True)
+        (trial_dir / "FaceCam.mp4").touch()
+
+    active = 0
+    max_active = 0
+    poll_events = []
+
+    class FakeProc:
+        args = ["python", "-m", "behavior_pipeline.pipeline.lp_predict_video"]
+        returncode = 0
+
+        def __init__(self):
+            self._first_poll = True
+
+        def poll(self):
+            nonlocal active
+            if self._first_poll:
+                self._first_poll = False
+                poll_events.append("active")
+                return None
+            if active:
+                active -= 1
+            poll_events.append("done")
+            return 0
+
+        def wait(self):
+            nonlocal active
+            if active:
+                active -= 1
+            return 0
+
+        def terminate(self):
+            pass
+
+    def fake_popen(cmd, env, stdout, stderr):
+        nonlocal active, max_active
+        output_dir = Path(cmd[cmd.index("--output_dir") + 1])
+        video_path = Path(cmd[4])
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / f"{video_path.stem}.csv").write_text("predictions\n", encoding="utf-8")
+        active += 1
+        max_active = max(max_active, active)
+        return FakeProc()
+
+    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 9999, 9999))
+    monkeypatch.setattr(orchestrator.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+
+    cfg = {
+        "paths": {"active_analysis_root": "default"},
+        "cameras": ["FaceCam"],
+        "reference_camera": "FaceCam",
+    }
+    paths = {
+        "analysis_root": run_root,
+        "projects_root": projects_root,
+        "model_dir": outputs_root,
+        "raw_root": tmp_path,
+        "calibration_root": tmp_path,
+    }
+
+    assert orchestrator._dispatch("predict", cfg, paths, tmp_path, force=True) is True
+    assert max_active == 1
+    assert poll_events[:2] == ["active", "done"]
+
+
+def test_predict_uses_relative_path_slug_for_duplicate_trial_names(monkeypatch, tmp_path: Path):
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+    outputs_root = tmp_path / "outputs"
+    model_dir = outputs_root / "default" / "single" / "model_0" / "FaceCam"
+    model_dir.mkdir(parents=True)
+    (model_dir / "config.yaml").write_text("data:\n  keypoint_names: [a]\n", encoding="utf-8")
+    (model_dir / "train_status.json").write_text(
+        '{"status": "COMPLETED", "progress": {"completed": 1, "total": 1}}',
+        encoding="utf-8",
+    )
+    (model_dir / "model.ckpt").touch()
+
+    run_root = tmp_path / "run"
+    for parent in ("mouse_a", "mouse_b"):
+        trial_dir = run_root / parent / "trial_01"
+        trial_dir.mkdir(parents=True)
+        (trial_dir / "FaceCam.mp4").touch()
+
+    output_dirs = []
+
+    class FakeProc:
+        args = ["python", "-m", "behavior_pipeline.pipeline.lp_predict_video"]
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+        def terminate(self):
+            pass
+
+    def fake_popen(cmd, env, stdout, stderr):
+        output_dir = Path(cmd[cmd.index("--output_dir") + 1])
+        output_dirs.append(output_dir)
+        video_path = Path(cmd[4])
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / f"{video_path.stem}.csv").write_text("predictions\n", encoding="utf-8")
+        return FakeProc()
+
+    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 9999, 9999))
+    monkeypatch.setattr(orchestrator.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+
+    cfg = {
+        "paths": {"active_analysis_root": "default"},
+        "cameras": ["FaceCam"],
+        "reference_camera": "FaceCam",
+    }
+    paths = {
+        "analysis_root": run_root,
+        "projects_root": projects_root,
+        "model_dir": outputs_root,
+        "raw_root": tmp_path,
+        "calibration_root": tmp_path,
+    }
+
+    assert orchestrator._dispatch("predict", cfg, paths, tmp_path, force=True) is True
+    names = [path.name for path in output_dirs]
+    assert len(names) == 2
+    assert len(set(names)) == 2
+    assert any("mouse_a__trial_01" in name for name in names)
+    assert any("mouse_b__trial_01" in name for name in names)
 
 
 def test_predict_mirrorside_fallback_saves_camera_named_csv(monkeypatch, tmp_path: Path):
@@ -552,3 +772,66 @@ def test_eks_selected_slots_writes_sidecars_and_resolved_provenance(monkeypatch,
     assert str((pred_dir / "model_0" / "FaceCam_eks_input.csv").resolve()) in provenance
     assert str((pred_dir / "model_2" / "FaceCam.csv").resolve()) in provenance
     assert str((pred_dir / "model_2" / "FaceCam_eks_input.csv").resolve()) in provenance
+
+
+def test_eks_fails_when_no_outputs_are_written(monkeypatch, tmp_path: Path):
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+    trial_dir = tmp_path / "run" / "trial_01"
+    trial_dir.mkdir(parents=True)
+    (trial_dir / "FaceCam.mp4").touch()
+
+    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+
+    cfg = {
+        "paths": {"active_analysis_root": "default"},
+        "cameras": ["FaceCam"],
+        "reference_camera": "SideCam",
+    }
+    paths = {
+        "analysis_root": tmp_path / "run",
+        "projects_root": projects_root,
+        "model_dir": tmp_path / "outputs",
+        "raw_root": tmp_path,
+        "calibration_root": tmp_path,
+    }
+
+    with pytest.raises(RuntimeError, match="EKS did not produce any smoothed outputs"):
+        orchestrator._dispatch("eks", cfg, paths, tmp_path, force=True)
+
+
+def test_eks_succeeds_when_one_camera_smooths_and_another_skips(monkeypatch, tmp_path: Path):
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+    trial_dir = tmp_path / "run" / "trial_01"
+    pred_dir = trial_dir / "predictions" / "default"
+    slot_dir = pred_dir / "model_0"
+    slot_dir.mkdir(parents=True)
+    (slot_dir / "FaceCam.csv").write_text("predictions\n", encoding="utf-8")
+    (trial_dir / "FaceCam.mp4").touch()
+
+    def fake_smooth_ensemble_pose_csvs(input_csvs, ensemble_raw_csv, output_csv, smooth_param):
+        Path(ensemble_raw_csv).write_text("ensemble\n", encoding="utf-8")
+        Path(output_csv).write_text("eks\n", encoding="utf-8")
+
+    from behavior_pipeline.pipeline import eks_smoother
+
+    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(eks_smoother, "smooth_ensemble_pose_csvs", fake_smooth_ensemble_pose_csvs)
+
+    cfg = {
+        "paths": {"active_analysis_root": "default"},
+        "cameras": ["FaceCam", "FrontCam"],
+        "reference_camera": "SideCam",
+    }
+    paths = {
+        "analysis_root": tmp_path / "run",
+        "projects_root": projects_root,
+        "model_dir": tmp_path / "outputs",
+        "raw_root": tmp_path,
+        "calibration_root": tmp_path,
+    }
+
+    assert orchestrator._dispatch("eks", cfg, paths, tmp_path, force=True) is True
+    assert (pred_dir / "FaceCam_eks.csv").exists()
+    assert not (pred_dir / "FrontCam_eks.csv").exists()

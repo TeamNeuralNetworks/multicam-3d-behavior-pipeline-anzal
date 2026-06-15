@@ -19,6 +19,11 @@ Update this file whenever Codex modifies the repository.
   - Preserves canonical per-slot raw prediction CSVs under `trial/predictions/<tag>/model_<slot>/<camera>.csv`.
   - Writes byte-for-byte per-slot EKS input sidecars as `trial/predictions/<tag>/model_<slot>/<camera>_eks_input.csv`.
   - Expands top-level EKS provenance with resolved trial path, model tag, camera, selected slots, used slot CSVs, sidecar paths, official Paninski function name, and `smooth_param`.
+- Hardened prediction and EKS step failure handling.
+  - Prediction subprocess output is now written to deterministic per-slot log files and failure messages point at those logs.
+  - Prediction temporary folders now include a deterministic relative trial-path slug, preventing collisions when different nested trials share the same folder name.
+  - Prediction now defaults to one active subprocess at a time while retaining the existing VRAM check, reducing accidental GPU oversubscription.
+  - `eks` now raises a clear error when no smoothed outputs are produced, preventing false `[PASS] eks` runs.
 
 ### `src/behavior_pipeline/pipeline/eks_smoother.py`
 
@@ -27,6 +32,18 @@ Update this file whenever Codex modifies the repository.
   - Converts model-slot prediction CSVs into Paninski `MarkerArray` input shape `(n_models, 1, n_frames, n_keypoints, 3)`.
   - Writes the compatibility ensemble mean CSV and the Paninski-smoothed EKS CSV while preserving existing output paths.
   - Raises a clear error if the official package is unavailable.
+
+### `src/behavior_pipeline/pipeline/format_utils.py`
+
+- Updated `eks_to_anipose_h5()`.
+  - Filters Paninski diagnostic columns before writing Anipose HDF5 files.
+  - Preserves only canonical `x`, `y`, and `likelihood` pose coordinates for Anipose.
+  - Raises a clear error if an EKS CSV contains no canonical pose coordinates.
+
+### `pyproject.toml`
+
+- Added `ensemble-kalman-smoother` as a required project dependency.
+- Configured pytest to collect active tests from `tests/`, excluding archived historical tests from default `pytest` runs.
 
 ### `src/behavior_pipeline/pipeline/__init__.py`
 
@@ -53,8 +70,15 @@ Update this file whenever Codex modifies the repository.
   - Confirms successful prediction CSVs are moved into the per-trial model-slot namespace.
   - Confirms missing CSVs fail loudly.
   - Confirms `MirrorSideCam` fallback from `SideCam.mp4` saves as `MirrorSideCam.csv`.
+  - Confirms prediction logs are written, relative-path slugs prevent temp directory collisions, and prediction concurrency defaults to one active process.
 - Added coverage that `label-videos` dispatches to the overlay renderer and fails clearly when `eks` has not written renderable top-level prediction CSVs.
 - Added coverage that selected-slot EKS writes per-slot sidecars and resolved provenance.
+- Added coverage that EKS fails when zero outputs are produced while still allowing partial-camera success when at least one output is smoothed.
+
+### `tests/test_format_utils.py`
+
+- Added Anipose conversion regression coverage for Paninski diagnostic-column filtering.
+- Added checks that the required EKS dependency and active pytest testpaths are declared.
 
 ### `tests/test_eks_smoother.py`
 

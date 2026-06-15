@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import os
+import hashlib
 import logging
 import re
 import shutil
@@ -510,6 +511,20 @@ def _select_training_slots_for_count(base_model_dirs: List[tuple[Path, str]], ta
 
 def _model_slot_label(slot: int) -> str:
     return f"model_{slot}"
+
+
+def _relative_path_slug(path: Path, root: Path) -> str:
+    """Return a deterministic filesystem-safe slug for ``path`` under ``root``."""
+    resolved_path = Path(path).resolve()
+    resolved_root = Path(root).resolve()
+    try:
+        rel = resolved_path.relative_to(resolved_root)
+    except ValueError:
+        rel = resolved_path
+    raw = "__".join(rel.parts)
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._")
+    digest = hashlib.sha1(str(resolved_path).encode("utf-8")).hexdigest()[:8]
+    return f"{slug or resolved_path.name}_{digest}"
 
 
 def _normalize_frame_selection(frame_selection: Optional[str]) -> str:
@@ -1264,6 +1279,63 @@ def _dispatch(
             )
 
         import time
+
+        try:
+            max_concurrent_predictions = int(lp_cfg.get("max_concurrent_predictions", 1))
+        except (TypeError, ValueError):
+            max_concurrent_predictions = 1
+        max_concurrent_predictions = max(1, max_concurrent_predictions)
+
+        def _finish_prediction_process(
+            cam: str,
+            proc_slot: int,
+            proc: subprocess.Popen,
+            out_dir: Path,
+            t_dir: Path,
+            v_preds: Path,
+            source_stem: str,
+            log_handle,
+            log_path: Path,
+        ) -> None:
+            if not log_handle.closed:
+                log_handle.close()
+            if proc.returncode != 0:
+                logger.error(
+                    "[FAIL] predict for %s in %s: exit %s (log: %s)",
+                    cam,
+                    t_dir.name,
+                    proc.returncode,
+                    log_path,
+                )
+                raise RuntimeError(
+                    f"Prediction subprocess for {cam} {_model_slot_label(proc_slot)} "
+                    f"in {t_dir.name} failed with exit {proc.returncode}. "
+                    f"Prediction log: {log_path}"
+                )
+
+            raw_csv = v_preds / f"{source_stem}.csv"
+            if not raw_csv.exists():
+                raise RuntimeError(
+                    f"Prediction subprocess for {cam} {_model_slot_label(proc_slot)} "
+                    f"in {t_dir.name} exited successfully, but expected CSV "
+                    f"was not created: {raw_csv}. Prediction log: {log_path}"
+                )
+
+            pred_dir = t_dir / "predictions" / pred_dir_name / _model_slot_label(proc_slot)
+            pred_dir.mkdir(parents=True, exist_ok=True)
+            dest_csv = pred_dir / f"{cam}.csv"
+            shutil.move(str(raw_csv), str(dest_csv))
+            logger.info("  -> Secured CSV into %s", dest_csv)
+
+            provenance_file = pred_dir / f"{cam}_model_provenance.txt"
+            provenance_file.write_text(
+                f"Model Directory: {cam}\n"
+                f"Model Slot: {_model_slot_label(proc_slot)}\n"
+                f"Absolute Path: {out_dir.resolve()}\n"
+                f"Prediction Log: {log_path.resolve()}\n"
+            )
+            shutil.rmtree(v_preds)
+
         procs = []
         try:
             for cam, slot, i, total_trials, trial_dir, cam_vid, outputs_root in tasks:
@@ -1276,48 +1348,36 @@ def _dispatch(
                     trial_dir.name,
                 )
 
+                trial_slug = _relative_path_slug(trial_dir, analysis_root)
+
                 # Use one explicit output folder per model slot/trial. The
                 # internal launcher passes this to Lightning Pose directly,
                 # avoiding the CLI's fixed ``video_preds`` output directory.
-                unique_vid_preds = outputs_root / f"video_preds_{trial_dir.name}"
+                unique_vid_preds = outputs_root / f"video_preds_{trial_slug}"
                 if unique_vid_preds.exists():
                     shutil.rmtree(unique_vid_preds)
 
                 while True:
                     # Clean up finished processes and check for silent failures!
                     active_procs = []
-                    for c, proc_slot, p, out_dir, t_dir, v_preds, source_stem in procs:
+                    for c, proc_slot, p, out_dir, t_dir, v_preds, source_stem, log_fh, log_path in procs:
                         if p.poll() is None:
-                            active_procs.append((c, proc_slot, p, out_dir, t_dir, v_preds, source_stem))
+                            active_procs.append((c, proc_slot, p, out_dir, t_dir, v_preds, source_stem, log_fh, log_path))
                         else:
-                            if p.returncode != 0:
-                                logger.error("[FAIL] predict for %s in %s: exit %s", c, t_dir.name, p.returncode)
-                                raise subprocess.CalledProcessError(p.returncode, p.args)
-                            
-                            # On success, handle CSV outputs from the unique dir
-                            raw_csv = v_preds / f"{source_stem}.csv"
-                            if not raw_csv.exists():
-                                raise RuntimeError(
-                                    f"Prediction subprocess for {c} {_model_slot_label(proc_slot)} "
-                                    f"in {t_dir.name} exited successfully, but expected CSV "
-                                    f"was not created: {raw_csv}"
-                                )
-
-                            pred_dir = t_dir / "predictions" / pred_dir_name / _model_slot_label(proc_slot)
-                            pred_dir.mkdir(parents=True, exist_ok=True)
-                            dest_csv = pred_dir / f"{c}.csv"
-                            shutil.move(str(raw_csv), str(dest_csv))
-                            logger.info("  -> Secured CSV into %s", dest_csv)
-
-                            provenance_file = pred_dir / f"{c}_model_provenance.txt"
-                            provenance_file.write_text(
-                                f"Model Directory: {c}\n"
-                                f"Model Slot: {_model_slot_label(proc_slot)}\n"
-                                f"Absolute Path: {out_dir.resolve()}\n"
+                            _finish_prediction_process(
+                                c, proc_slot, p, out_dir, t_dir, v_preds, source_stem, log_fh, log_path
                             )
-                            shutil.rmtree(v_preds)
 
                     procs = active_procs
+
+                    if len(procs) >= max_concurrent_predictions:
+                        logger.info(
+                            "Waiting for prediction concurrency slot. Active predictions: %d/%d",
+                            len(procs),
+                            max_concurrent_predictions,
+                        )
+                        time.sleep(5)
+                        continue
 
                     gpu_idx, free_vram, total_vram = _select_free_gpu()
 
@@ -1348,53 +1408,41 @@ def _dispatch(
                     str(unique_vid_preds),
                     "--skip_viz",
                 ]
-                
-                p = subprocess.Popen(
-                    cmd,
-                    env=pred_env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.STDOUT
-                )
-                procs.append((cam, slot, p, outputs_root, trial_dir, unique_vid_preds, cam_vid.stem))
+
+                log_dir = outputs_root / "prediction_logs"
+                log_dir.mkdir(parents=True, exist_ok=True)
+                log_path = log_dir / f"predict_{trial_slug}.log"
+                log_fh = log_path.open("w", encoding="utf-8")
+
+                try:
+                    p = subprocess.Popen(
+                        cmd,
+                        env=pred_env,
+                        stdout=log_fh,
+                        stderr=subprocess.STDOUT
+                    )
+                except Exception:
+                    log_fh.close()
+                    raise
+                procs.append((cam, slot, p, outputs_root, trial_dir, unique_vid_preds, cam_vid.stem, log_fh, log_path))
 
                 # Sleep slightly so VRAM allocation registers
                 time.sleep(5)
 
             # Final wait for all remaining processes
-            for cam, slot, p, outputs_root, trial_dir, v_preds, source_stem in procs:
+            for cam, slot, p, outputs_root, trial_dir, v_preds, source_stem, log_fh, log_path in procs:
                 p.wait()
-                if p.returncode != 0:
-                    logger.error("[FAIL] predict for %s in %s: exit %s", cam, trial_dir.name, p.returncode)
-                    raise subprocess.CalledProcessError(p.returncode, p.args)
-                
-                # Process CSVs for the trailing jobs from unique directories
-                raw_csv = v_preds / f"{source_stem}.csv"
-                if not raw_csv.exists():
-                    raise RuntimeError(
-                        f"Prediction subprocess for {cam} {_model_slot_label(slot)} "
-                        f"in {trial_dir.name} exited successfully, but expected CSV "
-                        f"was not created: {raw_csv}"
-                    )
-
-                pred_dir = trial_dir / "predictions" / pred_dir_name / _model_slot_label(slot)
-                pred_dir.mkdir(parents=True, exist_ok=True)
-                dest_csv = pred_dir / f"{cam}.csv"
-                shutil.move(str(raw_csv), str(dest_csv))
-                logger.info("  -> Secured CSV into %s", dest_csv)
-
-                provenance_file = pred_dir / f"{cam}_model_provenance.txt"
-                provenance_file.write_text(
-                    f"Model Directory: {cam}\n"
-                    f"Model Slot: {_model_slot_label(slot)}\n"
-                    f"Absolute Path: {outputs_root.resolve()}\n"
+                _finish_prediction_process(
+                    cam, slot, p, outputs_root, trial_dir, v_preds, source_stem, log_fh, log_path
                 )
-                shutil.rmtree(v_preds)
 
         finally:
-            for c, slot, p, out_dir, t_dir, v_preds, source_stem in procs:
+            for c, slot, p, out_dir, t_dir, v_preds, source_stem, log_fh, log_path in procs:
                 if p.poll() is None:
                     logger.warning("Forcefully terminating background inference process for %s to prevent VRAM leak.", c)
                     p.terminate()
+                if not log_fh.closed:
+                    log_fh.close()
 
         return True
 
@@ -1416,6 +1464,7 @@ def _dispatch(
         from behavior_pipeline.utils.path_utils import get_trial_dirs
         trial_dirs = sorted(get_trial_dirs(analysis_root))
         total_trials = len(trial_dirs)
+        eks_outputs_written = 0
         for i, trial_dir in enumerate(trial_dirs, 1):
             logger.info("Smoothing trial %d/%d: %s", i, total_trials, trial_dir.name)
             pred_dir = trial_dir / "predictions" / pred_dir_name
@@ -1494,6 +1543,13 @@ def _dispatch(
                     f"{source_lines}\n"
                 )
                 logger.info("EKS written: %s (%d model prediction(s))", eks_csv, len(raw_sources))
+                eks_outputs_written += 1
+        if eks_outputs_written == 0:
+            raise RuntimeError(
+                "EKS did not produce any smoothed outputs. Run `behavior-pipeline step predict` "
+                "first and verify per-slot prediction CSVs exist under "
+                f"trial/predictions/{pred_dir_name}/model_<slot>/<camera>.csv."
+            )
         return True
 
     # ── RAW → Anipose HDF5 ────────────────────────────────────────────────────

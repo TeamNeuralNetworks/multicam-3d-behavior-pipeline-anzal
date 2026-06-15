@@ -91,21 +91,40 @@ def test_predict_pristine_config_override(monkeypatch, tmp_path):
         "predict_trial_dirs": [trial_dir]
     }
     
-    mock_popen = MagicMock()
-    mock_proc = MagicMock()
-    mock_proc.poll.return_value = 0
-    mock_proc.wait.return_value = 0
-    mock_proc.returncode = 0
-    mock_popen.return_value = mock_proc
-    monkeypatch.setattr(subprocess, "Popen", mock_popen)
+    class FakeProc:
+        args = ["python", "-m", "behavior_pipeline.pipeline.lp_predict_video"]
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+        def terminate(self):
+            pass
+
+    popen_calls = []
+
+    def fake_popen(cmd, env, stdout, stderr):
+        popen_calls.append(cmd)
+        output_dir = Path(cmd[cmd.index("--output_dir") + 1])
+        video_path = Path(cmd[4])
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / f"{video_path.stem}.csv").write_text("predictions\n", encoding="utf-8")
+        return FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
     
     orchestrator._dispatch("predict", cfg, paths, tmp_path)
     
-    # Ensure subprocess.Popen was called with data.csv_file override
-    assert mock_popen.called
-    cmd_args = mock_popen.call_args[0][0]
+    # Ensure prediction uses the internal explicit-output launcher without patching config.yaml.
+    assert popen_calls
+    cmd_args = popen_calls[0]
     cmd_str = " ".join(cmd_args)
-    assert "data.csv_file=" in cmd_str
+    assert "behavior_pipeline.pipeline.lp_predict_video" in cmd_str
+    assert "--output_dir" in cmd_args
+    assert "data.csv_file=" not in cmd_str
 
 
 def test_dlc_label_warns_empty_png(monkeypatch, tmp_path, caplog):
@@ -204,4 +223,3 @@ def test_robust_resolve_fuzzy_parent(tmp_path, monkeypatch):
     
     # User asks for "models", which is in tmp_path (2 levels up)
     assert robust_resolve("models") == target
-
