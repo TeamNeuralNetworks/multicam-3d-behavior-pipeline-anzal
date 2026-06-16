@@ -161,3 +161,24 @@ class TestPlot3DTrajectory:
                 anipose_project_dir=project_dir,
             )
             mock_ani.assert_called_once_with(project_dir)
+
+    def test_sidecar_metadata_is_passed_to_renderers(self, tmp_path, minimal_pose_csv):
+        from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
+        import json
+        
+        # Create a sidecar file next to the minimal_pose_csv
+        sidecar_path = minimal_pose_csv.with_name(f"{minimal_pose_csv.stem}.metadata.json")
+        with open(sidecar_path, "w", encoding="utf-8") as f:
+            json.dump({"model_tag": "test_metadata_tag"}, f)
+            
+        with patch("behavior_pipeline.analytics.kinematics._render_serial") as mock_ser:
+            plot_3d_trajectory(
+                input_csv=minimal_pose_csv,
+                out_dir=tmp_path / "out",
+                parallel=False,
+            )
+            # Assert _render_serial was called and the kwarg metadata was passed with the parsed dict
+            mock_ser.assert_called_once()
+            _, kwargs = mock_ser.call_args
+            assert "metadata" in kwargs
+            assert kwargs["metadata"] == {"model_tag": "test_metadata_tag"}

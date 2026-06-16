@@ -87,10 +87,25 @@ class TestCompressionEvaluatorInit:
 class TestCSVHelpers:
     def test_parse_lp_csv_returns_dataframe(self, minimal_lp_csv):
         from behavior_pipeline.analytics.metrics import _parse_lp_csv
-        df = _parse_lp_csv(minimal_lp_csv)
-        assert df is not None
+        result = _parse_lp_csv(minimal_lp_csv)
+        assert result is not None
+        df, meta = result
         assert isinstance(df, pd.DataFrame)
+        assert isinstance(meta, dict)
         assert len(df) == 100
+
+    def test_parse_lp_csv_loads_sidecar(self, minimal_lp_csv):
+        from behavior_pipeline.analytics.metrics import _parse_lp_csv
+        import json
+        
+        sidecar = minimal_lp_csv.with_name(f"{minimal_lp_csv.stem}.metadata.json")
+        with open(sidecar, "w", encoding="utf-8") as f:
+            json.dump({"model_tag": "sidecar_tester"}, f)
+            
+        result = _parse_lp_csv(minimal_lp_csv)
+        assert result is not None
+        _, meta = result
+        assert meta.get("model_tag") == "sidecar_tester"
 
     def test_parse_lp_csv_missing_returns_none(self, tmp_path):
         from behavior_pipeline.analytics.metrics import _parse_lp_csv
@@ -98,7 +113,7 @@ class TestCSVHelpers:
 
     def test_get_bodypart_coords_extracts_correctly(self, minimal_lp_csv):
         from behavior_pipeline.analytics.metrics import _parse_lp_csv, _get_bodypart_coords
-        df = _parse_lp_csv(minimal_lp_csv)
+        df, _ = _parse_lp_csv(minimal_lp_csv)
         x, y, lk = _get_bodypart_coords(df, "head_bar")
         assert len(x) == 100
         assert len(y) == 100
@@ -107,7 +122,7 @@ class TestCSVHelpers:
 
     def test_get_bodypart_coords_missing_raises(self, minimal_lp_csv):
         from behavior_pipeline.analytics.metrics import _parse_lp_csv, _get_bodypart_coords
-        df = _parse_lp_csv(minimal_lp_csv)
+        df, _ = _parse_lp_csv(minimal_lp_csv)
         with pytest.raises(ValueError, match="Could not find"):
             _get_bodypart_coords(df, "nonexistent_bodypart")
 
