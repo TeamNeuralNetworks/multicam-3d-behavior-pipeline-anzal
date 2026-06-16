@@ -176,7 +176,7 @@ def test_scaffold_multiview_combines_single_view_projects(tmp_path: Path):
         "CollectedData_SideCam.csv",
     ]
     assert cfg["data"]["view_names"] == ["default_Face", "default_Mirror", "default_Side"]
-    assert cfg["data"]["mirrored_column_matches"] == [0]
+    assert cfg["data"]["mirrored_column_matches"] == []
     assert cfg["model"]["losses_to_use"] == ["pca_multiview", "temporal"]
     assert set(cfg["cameras"]) == {"FaceCam", "MirrorSideCam", "SideCam"}
     assert cfg["cameras"]["SideCam"]["is_reference"] is True

@@ -1335,6 +1335,7 @@ def _dispatch(
                 image_resize  = (lp_cfg.get("image_height", 256), lp_cfg.get("image_width", 256)),
                 train_prob    = lp_cfg.get("train_prob",   0.8),
                 multiview_training = False,
+                training_overrides = lp_cfg.get("singleview_overrides", {}),
             )
         if tracking_mode == "multiview":
             _lp.scaffold_multiview_from_single_projects(
@@ -1342,6 +1343,7 @@ def _dispatch(
                 tag=root_to_use if root_to_use else "default",
                 projects_root=projects_root,
                 ref_camera=ref_cam,
+                training_overrides = lp_cfg.get("multiview_overrides", {}),
             )
         return True
 
@@ -1761,7 +1763,8 @@ def _dispatch(
                 # Use one explicit output folder per model slot/trial. The
                 # internal launcher passes this to Lightning Pose directly,
                 # avoiding the CLI's fixed ``video_preds`` output directory.
-                unique_vid_preds = outputs_root / f"video_preds_{trial_slug}"
+                import uuid
+                unique_vid_preds = outputs_root / f"video_preds_{trial_slug}_{cam}_{uuid.uuid4().hex[:8]}"
                 if unique_vid_preds.exists():
                     shutil.rmtree(unique_vid_preds)
 

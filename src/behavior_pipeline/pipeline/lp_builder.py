@@ -402,6 +402,7 @@ def build_lp_from_dlc(
     backbone: str = "resnet50_animal_ap10k",
     model_name: str = "test",
     multiview_training: bool = True,
+    training_overrides: Optional[dict] = None,
 ) -> Path:
     """Scaffold a ready-to-train Lightning Pose project from a single DLC project.
 
@@ -657,6 +658,9 @@ def build_lp_from_dlc(
             latest_ckpt = str(max(ckpt_files, key=lambda p: p.stat().st_mtime).resolve())
             logger.info("  Found checkpoint for transfer learning: %s", latest_ckpt)
 
+    # Setup training overrides
+    training_overrides = training_overrides or {}
+
     lp_hydra_cfg: Dict[str, object] = {
         "data": {
             "image_resize_dims": {"height": h, "width": w},
@@ -670,7 +674,7 @@ def build_lp_from_dlc(
         },
         "training": {
             "imgaug": "dlc",
-            "train_batch_size": 4,
+            "train_batch_size": training_overrides.get("train_batch_size", 4),
             "val_batch_size": 8,
             "test_batch_size": 8,
             "train_prob": train_prob,
@@ -712,11 +716,11 @@ def build_lp_from_dlc(
         },
         "dali": {
             "base": {
-                "train": {"sequence_length": 32},
+                "train": {"sequence_length": training_overrides.get("sequence_length", 32)},
                 "predict": {"sequence_length": 96},
             },
             "context": {
-                "train": {"batch_size": 16},
+                "train": {"batch_size": training_overrides.get("context_batch_size", 16)},
                 "predict": {"sequence_length": 96},
             },
         },
@@ -792,6 +796,7 @@ def scaffold_multiview_from_single_projects(
     tag: str,
     projects_root: Path,
     ref_camera: str,
+    training_overrides: Optional[dict] = None,
 ) -> Path:
     """
     Build a unified Lightning Pose multiview project from per-camera LP projects.
@@ -890,6 +895,27 @@ def scaffold_multiview_from_single_projects(
     num_keypoints = int(data_cfg.get("num_keypoints") or len(data_cfg.get("keypoint_names", [])))
     data_cfg["mirrored_column_matches"] = list(range(num_keypoints))
     mv_cfg["cameras"] = camera_block
+
+    # Scale down batch sizes to prevent GPU OOM during multiview temporal training
+    training_overrides = training_overrides or {}
+    if "training" in mv_cfg:
+        mv_cfg["training"]["train_batch_size"] = training_overrides.get(
+            "train_batch_size", max(1, mv_cfg["training"].get("train_batch_size", 4) // len(cameras))
+        )
+        mv_cfg["training"]["val_batch_size"] = max(1, mv_cfg["training"].get("val_batch_size", 8) // len(cameras))
+        mv_cfg["training"]["test_batch_size"] = max(1, mv_cfg["training"].get("test_batch_size", 8) // len(cameras))
+    
+    if "dali" in mv_cfg:
+        if "base" in mv_cfg["dali"] and "train" in mv_cfg["dali"]["base"]:
+            seq_len = mv_cfg["dali"]["base"]["train"].get("sequence_length", 32)
+            mv_cfg["dali"]["base"]["train"]["sequence_length"] = training_overrides.get(
+                "sequence_length", max(16, seq_len // len(cameras))
+            )
+        if "context" in mv_cfg["dali"] and "train" in mv_cfg["dali"]["context"]:
+            ctx_batch = mv_cfg["dali"]["context"]["train"].get("batch_size", 16)
+            mv_cfg["dali"]["context"]["train"]["batch_size"] = training_overrides.get(
+                "context_batch_size", max(4, ctx_batch // len(cameras))
+            )
 
     losses = mv_cfg.setdefault("losses", {})
     losses["pca_multiview"] = {

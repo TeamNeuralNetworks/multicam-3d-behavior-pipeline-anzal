@@ -57,6 +57,17 @@ lightning_pose:
   image_resize: [256, 256]
   multiview: true  # Toggle false to disable 3D PCA constraints and train a purely 2D model
 
+  # Fine-grained training hyperparameters (Overrides default scaling)
+  # Automatically manages VRAM usage based on the tracking mode.
+  singleview_overrides:
+    train_batch_size: 4
+    sequence_length: 32
+    context_batch_size: 16
+  multiview_overrides:
+    train_batch_size: 1
+    sequence_length: 16
+    context_batch_size: 4
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Canonical Bodypart Taxonomy (MASTER DEFINITION)
 #
