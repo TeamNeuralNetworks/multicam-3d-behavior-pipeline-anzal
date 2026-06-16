@@ -9,6 +9,7 @@ This module exposes the `behavior-pipeline` commands, including the core pipelin
 Important CLI Overrides:
   --data-root: Dynamically overrides the `paths.analysis_root` in config.yml, allowing you to quickly hot-swap video quality datasets for inference or training without touching configuration files.
   --projects-root: Dynamically overrides the location where Lightning Pose reads/writes model projects and weights, critical for decoupled training environments.
+  --multiview / --singleview: Dynamically forces 3D PCA constraints (or pure 2D) on the active model_tag, permanently saving the tracking paradigm to your sidecars and config.
 """
 import argparse
 import sys
@@ -579,8 +580,14 @@ def main():
         # --- Smart Model Tag Resolution ---
         if "paths" not in cfg: cfg["paths"] = {}
         
+        provided_multiview = getattr(args, "multiview", None)
+        eff_multiview = provided_multiview if provided_multiview is not None else cfg.get("lightning_pose", {}).get("multiview", True)
+        view_suffix = "_mv" if eff_multiview else "_sv"
+        
         provided_tag = getattr(args, "model_tag", None)
         if provided_tag is not None:
+            if not provided_tag.endswith(("_mv", "_sv")):
+                provided_tag = f"{provided_tag}{view_suffix}"
             cfg["paths"]["model_tag"] = provided_tag
             # Auto-save it to config.yml for downstream steps
             if hasattr(args, "config") and Path(args.config).exists():
@@ -595,6 +602,8 @@ def main():
         else:
             # Smartly fetch last used tag from config, fallback to 'default'
             saved_tag = cfg.get("paths", {}).get("active_model_tag", "default")
+            if not saved_tag.endswith(("_mv", "_sv")):
+                saved_tag = f"{saved_tag}{view_suffix}"
             cfg["paths"]["model_tag"] = saved_tag
             logger.info("[Auto-Tag] Using active_model_tag: %s", saved_tag)
             

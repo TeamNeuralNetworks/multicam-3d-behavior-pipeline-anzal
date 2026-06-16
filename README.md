@@ -239,7 +239,7 @@ behavior-pipeline step train --training-mode serial-slots
 - **Time:** Computationally heavy task (GPU needed for predict, CPU for eks)
 - **Environment:** Activates `bp_lightning-pose-eks`
 - **Under the Hood:** Executes a forward pass over the full `.mp4` recordings to produce raw 2D pixel coordinates, then applies the official Paninski Lab `ensemble-kalman-smoother`. When several model slots are available, their predictions are kept separate through smoothing so model-to-model disagreement can be used as frame-wise uncertainty.
-*Data Provenance:* Predictions are securely namespaced by model slot under `your_trial_dir/predictions/<model_tag>/model_<slot>/`. By default, `predict` runs every completed slot and `eks` ensembles all available slot predictions into `your_trial_dir/predictions/<model_tag>/{cam}.csv` and `{cam}_eks.csv`. The `{cam}.csv` file is the ensemble mean kept for compatibility; `{cam}_eks.csv` is produced by Paninski Lab EKS. Each used slot also gets a byte-for-byte `{cam}_eks_input.csv` sidecar. Use `--force` with slot IDs to restrict either step:
+*Data Provenance:* Predictions are securely namespaced by model slot under `your_trial_dir/predictions/<model_tag>/model_<slot>/`. By default, `predict` runs every completed slot and `eks` ensembles all available slot predictions into `your_trial_dir/predictions/<model_tag>/{cam}.csv` and `{cam}_eks.csv`. The pipeline automatically dumps a `.metadata.json` sidecar next to every generated CSV (including EKS and 3D outputs) to permanently record its `model_tag`, `mode` (`multiview`/`singleview`), `pipeline_step`, and `ensemble_slots` so data origin is never lost. Use `--force` with slot IDs to restrict either step:
 
 ```bash
 behavior-pipeline step predict --model-tag <tag> --model-dir <path>
@@ -374,6 +374,7 @@ Below is a complete glossary of all flags available in the `behavior-pipeline` t
 - `--model-ensemble-size`: Dynamically changes the target number of models in an ensemble.
 - `--model-dir`: Overrides the directory where Lightning Pose reads/writes heavy model weights. Expected to contain model folders. Saving behavior: Saves path permanently to config.
 - `--calibration-dir`: Overrides the directory where calibration outputs are stored/read from. Expected to contain `calibration.toml`. Saving behavior: Saves path permanently to config.
+- `--multiview` / `--singleview`: Forces the model training and subsequent tracking mode to use 3D PCA constraints (`multiview`) or purely independent 2D geometry (`singleview`). Automatically appends `_mv` or `_sv` to your `model-tag` to ensure physical model isolation. Saving behavior: Saves state permanently to config.
 - `--n`: For `step train` only. Trains until this many model slots exist (up to 5), then stops.
 - `--training-mode`: For `step train` only. `parallel` (default) aggressively trains all queued models concurrently. `serial-slots` trains sequentially by slot, waiting for all cameras in `model_0` to finish before queuing `model_1`.
 - `--parallel` / `--no-parallel`: For `phase 3d` and `step visualize-3d` only. Enables/disables parallel rendering.
