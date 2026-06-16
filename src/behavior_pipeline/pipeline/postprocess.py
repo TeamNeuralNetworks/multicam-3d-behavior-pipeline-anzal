@@ -471,6 +471,180 @@ def overlay_labels(
     return output_path
 
 
+def overlay_label_layers(
+    video_path: str | Path,
+    layers: List[Dict[str, object]],
+    output_path: str | Path,
+    likelihood_threshold: float = 0.6,
+    dot_radius: int = 5,
+    show_labels: bool = True,
+    fps_override: Optional[float] = None,
+) -> Path:
+    """Render several pose CSV layers onto one diagnostic video.
+
+    Each layer dict must include ``csv_path`` and may include ``label`` and
+    ``kind``.  ``kind="eks"`` is drawn with larger green markers; raw model
+    layers are drawn smaller with palette colors so model disagreement remains
+    visible.
+    """
+    try:
+        import cv2  # type: ignore
+    except ImportError as exc:
+        raise ImportError(
+            "opencv-python is not installed.  Run: pip install opencv-python"
+        ) from exc
+    import numpy as np  # type: ignore
+
+    video_path = Path(video_path).resolve()
+    output_path = Path(output_path).resolve().with_suffix(".mp4")
+
+    if not video_path.exists():
+        raise FileNotFoundError(f"Video not found: {video_path}")
+    if not layers:
+        raise ValueError("At least one pose layer is required.")
+
+    loaded_layers: List[Dict[str, object]] = []
+    for idx, layer in enumerate(layers):
+        csv_path = Path(layer["csv_path"]).resolve()
+        if not csv_path.exists():
+            raise FileNotFoundError(f"CSV not found: {csv_path}")
+
+        df = _load_pose_csv_flat(csv_path)
+        body_parts: List[str] = []
+        for col in df.columns:
+            if col.endswith("_x"):
+                bp = col[:-2]
+                if f"{bp}_y" in df.columns:
+                    body_parts.append(bp)
+
+        if not body_parts:
+            raise ValueError(
+                f"No pose x/y column pairs found in '{csv_path}'. Expected flat "
+                "<bodypart>_x / <bodypart>_y columns or a DLC/Paninski MultiIndex "
+                "CSV with coord levels named x and y. "
+                f"Available columns: {list(df.columns)}"
+            )
+
+        kind = str(layer.get("kind", "raw")).lower()
+        color = (30, 220, 30) if kind == "eks" else _get_colour(idx)
+        loaded_layers.append(
+            {
+                "csv_path": csv_path,
+                "df": df,
+                "body_parts": body_parts,
+                "label": str(layer.get("label", csv_path.stem)),
+                "kind": kind,
+                "color": color,
+            }
+        )
+
+    _ensure_parent(output_path)
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"OpenCV could not open video: {video_path}")
+
+    src_fps: float = fps_override or (cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    frame_w: int = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    frame_h: int = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total_frames: int = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+    tmp_path = Path(tempfile.mktemp(suffix="_overlay_layers_tmp.mp4"))
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(str(tmp_path), fourcc, src_fps, (frame_w, frame_h))
+    if not writer.isOpened():
+        cap.release()
+        raise RuntimeError(
+            "OpenCV VideoWriter could not be opened for output. "
+            "Check codec support (mp4v) and output path permissions."
+        )
+
+    logger.info(
+        "Overlaying %d pose layer(s) onto '%s'  (threshold=%.2f)",
+        len(loaded_layers), video_path.name, likelihood_threshold,
+    )
+
+    frame_idx = 0
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            for layer in loaded_layers:
+                df = layer["df"]
+                if frame_idx >= len(df):  # type: ignore[arg-type]
+                    continue
+
+                row = df.iloc[frame_idx]  # type: ignore[attr-defined]
+                kind = layer["kind"]
+                label = layer["label"]
+                color = layer["color"]
+                is_eks = kind == "eks"
+                layer_radius = dot_radius + 2 if is_eks else max(2, dot_radius - 2)
+
+                for bp in layer["body_parts"]:  # type: ignore[union-attr]
+                    x_val = row.get(f"{bp}_x", np.nan)
+                    y_val = row.get(f"{bp}_y", np.nan)
+                    lk_val = row.get(f"{bp}_likelihood", 1.0)
+
+                    if np.isnan(x_val) or np.isnan(y_val):
+                        continue
+
+                    cx, cy = int(round(x_val)), int(round(y_val))
+
+                    if float(lk_val) >= likelihood_threshold:
+                        if is_eks:
+                            cv2.circle(frame, (cx, cy), layer_radius, color, thickness=-1)
+                            cv2.circle(frame, (cx, cy), layer_radius + 2, (255, 255, 255), thickness=2)
+                        else:
+                            cv2.circle(frame, (cx, cy), layer_radius, color, thickness=2)
+                    else:
+                        cv2.circle(frame, (cx, cy), layer_radius, (180, 180, 180), thickness=1)
+
+                    if show_labels:
+                        cv2.putText(
+                            frame,
+                            f"{label}:{bp}",
+                            (cx + layer_radius + 2, cy - layer_radius),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            fontScale=0.35,
+                            color=color,
+                            thickness=1,
+                            lineType=cv2.LINE_AA,
+                        )
+
+            writer.write(frame)
+            frame_idx += 1
+
+            if frame_idx % 500 == 0:
+                logger.info("  … processed %d / %d frames", frame_idx, total_frames)
+
+    finally:
+        cap.release()
+        writer.release()
+        logger.debug("VideoCapture and VideoWriter released (finally block).")
+
+    try:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", str(tmp_path),
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-crf", "18", "-preset", "fast",
+                "-movflags", "+faststart",
+                str(output_path),
+            ],
+            check=True,
+            capture_output=True,
+        )
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
+
+    logger.info("Layered annotated video written to %s  (%d frames)", output_path, frame_idx)
+    return output_path
+
+
 # ---------------------------------------------------------------------------
 # Trial-based batch helper
 # ---------------------------------------------------------------------------

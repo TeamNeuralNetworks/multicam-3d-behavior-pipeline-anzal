@@ -1,4 +1,4 @@
- from pathlib import Path
+from pathlib import Path
 
 import pytest
 
@@ -651,15 +651,19 @@ def test_label_videos_dispatches_to_overlay_renderer(monkeypatch, tmp_path: Path
     (trial_dir / "FaceCam.mp4").touch()
     (pred_dir / "FaceCam.csv").write_text("predictions\n", encoding="utf-8")
     (pred_dir / "FaceCam_eks.csv").write_text("eks\n", encoding="utf-8")
+    for slot in (0, 1):
+        slot_dir = pred_dir / f"model_{slot}"
+        slot_dir.mkdir()
+        (slot_dir / "FaceCam.csv").write_text(f"slot-{slot}\n", encoding="utf-8")
 
     from behavior_pipeline.pipeline import postprocess
 
     calls = []
 
-    def fake_overlay_labels(**kwargs):
+    def fake_overlay_label_layers(**kwargs):
         calls.append(kwargs)
 
-    monkeypatch.setattr(postprocess, "overlay_labels", fake_overlay_labels)
+    monkeypatch.setattr(postprocess, "overlay_label_layers", fake_overlay_label_layers)
 
     cfg = {
         "paths": {"active_analysis_root": "default"},
@@ -675,13 +679,103 @@ def test_label_videos_dispatches_to_overlay_renderer(monkeypatch, tmp_path: Path
     }
 
     assert orchestrator._dispatch("label-videos", cfg, paths, tmp_path, force=True) is True
-    assert len(calls) == 2
+    assert len(calls) == 1
     assert calls[0]["video_path"] == trial_dir / "FaceCam.mp4"
-    assert calls[0]["csv_path"] == pred_dir / "FaceCam.csv"
-    assert calls[0]["output_path"] == trial_dir / "labeled_videos" / "FaceCam_raw_labeled.mp4"
-    assert calls[1]["video_path"] == trial_dir / "FaceCam.mp4"
-    assert calls[1]["csv_path"] == pred_dir / "FaceCam_eks.csv"
-    assert calls[1]["output_path"] == trial_dir / "labeled_videos" / "FaceCam_eks_labeled.mp4"
+    assert calls[0]["output_path"] == trial_dir / "labeled_videos" / "FaceCam_eks_raw_models_labeled_default_singleview_ens2.mp4"
+    assert [layer["label"] for layer in calls[0]["layers"]] == ["EKS", "model_0", "model_1"]
+    assert [layer["csv_path"] for layer in calls[0]["layers"]] == [
+        pred_dir / "FaceCam_eks.csv",
+        pred_dir / "model_0" / "FaceCam.csv",
+        pred_dir / "model_1" / "FaceCam.csv",
+    ]
+
+
+def test_label_videos_uses_eks_provenance_slot_count(monkeypatch, tmp_path: Path):
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+    trial_dir = tmp_path / "run" / "trial_01"
+    pred_dir = trial_dir / "predictions" / "tag with spaces"
+    pred_dir.mkdir(parents=True)
+    (trial_dir / "FaceCam.mp4").touch()
+    (pred_dir / "FaceCam.csv").write_text("predictions\n", encoding="utf-8")
+    (pred_dir / "FaceCam_eks.csv").write_text("eks\n", encoding="utf-8")
+    for slot in (0, 2):
+        slot_dir = pred_dir / f"model_{slot}"
+        slot_dir.mkdir()
+        (slot_dir / "FaceCam.csv").write_text(f"slot-{slot}\n", encoding="utf-8")
+    (pred_dir / "FaceCam_eks_model_provenance.txt").write_text(
+        "Model Tag: tag with spaces\n"
+        "Camera: FaceCam\n"
+        "Slots Used: model_0, model_2\n",
+        encoding="utf-8",
+    )
+
+    from behavior_pipeline.pipeline import postprocess
+
+    calls = []
+
+    def fake_overlay_label_layers(**kwargs):
+        calls.append(kwargs)
+
+    monkeypatch.setattr(postprocess, "overlay_label_layers", fake_overlay_label_layers)
+
+    cfg = {
+        "paths": {"model_tag": "tag with spaces", "active_analysis_root": "default"},
+        "cameras": ["FaceCam"],
+        "reference_camera": "SideCam",
+    }
+    paths = {
+        "analysis_root": tmp_path / "run",
+        "projects_root": projects_root,
+        "model_dir": tmp_path / "outputs",
+        "raw_root": tmp_path,
+        "calibration_root": tmp_path,
+    }
+
+    assert orchestrator._dispatch("label-videos", cfg, paths, tmp_path, force=True) is True
+    assert len(calls) == 1
+    assert calls[0]["output_path"] == trial_dir / "labeled_videos" / "FaceCam_eks_raw_models_labeled_tag_with_spaces_singleview_ens2.mp4"
+    assert [layer["label"] for layer in calls[0]["layers"]] == ["EKS", "model_0", "model_2"]
+
+
+def test_label_videos_legacy_eks_without_provenance_uses_ens1(monkeypatch, tmp_path: Path):
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+    trial_dir = tmp_path / "run" / "trial_01"
+    trial_dir.mkdir(parents=True)
+    (trial_dir / "FaceCam.mp4").touch()
+    (trial_dir / "FaceCam.csv").write_text("predictions\n", encoding="utf-8")
+    (trial_dir / "FaceCam_eks.csv").write_text("eks\n", encoding="utf-8")
+
+    from behavior_pipeline.pipeline import postprocess
+
+    calls = []
+
+    def fake_overlay_label_layers(**kwargs):
+        calls.append(kwargs)
+
+    monkeypatch.setattr(postprocess, "overlay_label_layers", fake_overlay_label_layers)
+
+    cfg = {
+        "paths": {"active_analysis_root": "default"},
+        "cameras": ["FaceCam"],
+        "reference_camera": "SideCam",
+    }
+    paths = {
+        "analysis_root": tmp_path / "run",
+        "projects_root": projects_root,
+        "model_dir": tmp_path / "outputs",
+        "raw_root": tmp_path,
+        "calibration_root": tmp_path,
+    }
+
+    assert orchestrator._dispatch("label-videos", cfg, paths, tmp_path, force=True) is True
+    assert len(calls) == 1
+    assert calls[0]["output_path"] == trial_dir / "labeled_videos" / "FaceCam_eks_raw_models_labeled_default_singleview_ens1.mp4"
+    assert calls[0]["layers"] == [
+        {"csv_path": trial_dir / "FaceCam_eks.csv", "label": "EKS", "kind": "eks"},
+        {"csv_path": trial_dir / "FaceCam.csv", "label": "raw", "kind": "raw"},
+    ]
 
 
 def test_label_videos_fails_when_no_top_level_predictions(monkeypatch, tmp_path: Path):

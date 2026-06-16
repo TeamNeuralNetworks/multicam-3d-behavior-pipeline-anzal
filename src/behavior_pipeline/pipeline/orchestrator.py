@@ -513,6 +513,69 @@ def _model_slot_label(slot: int) -> str:
     return f"model_{slot}"
 
 
+def _filename_token(value: object, fallback: str = "unknown") -> str:
+    """Return a compact filesystem-safe token for generated filenames."""
+    raw = str(value) if value is not None else fallback
+    token = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._")
+    return token or fallback
+
+
+def _prediction_dir_name_from_cfg(cfg: dict) -> str:
+    paths_cfg = cfg.get("paths", {}) if cfg else {}
+    active_root = paths_cfg.get("active_analysis_root", "")
+    model_tag = paths_cfg.get("model_tag", None)
+    return model_tag if model_tag is not None else active_root if active_root else "generic"
+
+
+def _eks_ensemble_count(pred_dir: Path, cam: str) -> int:
+    provenance_file = pred_dir / f"{cam}_eks_model_provenance.txt"
+    if provenance_file.exists():
+        try:
+            text = provenance_file.read_text(encoding="utf-8")
+        except OSError:
+            text = ""
+        match = re.search(r"^Slots Used:\s*(.+)$", text, flags=re.MULTILINE)
+        if match:
+            slots = set(re.findall(r"\bmodel_\d+\b", match.group(1)))
+            if slots:
+                return len(slots)
+
+    slot_sources = [
+        slot_dir / f"{cam}.csv"
+        for slot_dir in pred_dir.glob("model_*")
+        if slot_dir.is_dir() and (slot_dir / f"{cam}.csv").exists()
+    ]
+    if slot_sources:
+        return len(slot_sources)
+
+    return 1
+
+
+def _eks_used_slot_labels(pred_dir: Path, cam: str) -> List[str]:
+    provenance_file = pred_dir / f"{cam}_eks_model_provenance.txt"
+    if provenance_file.exists():
+        try:
+            text = provenance_file.read_text(encoding="utf-8")
+        except OSError:
+            text = ""
+        match = re.search(r"^Slots Used:\s*(.+)$", text, flags=re.MULTILINE)
+        if match:
+            slots = set(re.findall(r"\bmodel_\d+\b", match.group(1)))
+            if slots:
+                return sorted(slots, key=lambda label: int(label.rsplit("_", 1)[1]))
+
+    return sorted(
+        (
+            slot_dir.name
+            for slot_dir in pred_dir.glob("model_*")
+            if slot_dir.is_dir()
+            and slot_dir.name.rsplit("_", 1)[-1].isdigit()
+            and (slot_dir / f"{cam}.csv").exists()
+        ),
+        key=lambda label: int(label.rsplit("_", 1)[1]),
+    )
+
+
 def _relative_path_slug(path: Path, root: Path) -> str:
     """Return a deterministic filesystem-safe slug for ``path`` under ``root``."""
     resolved_path = Path(path).resolve()
@@ -1964,9 +2027,9 @@ def _dispatch(
 
     if step == "label-videos":
         from behavior_pipeline.pipeline import postprocess as _post
-        active_root = cfg.get("paths", {}).get("active_analysis_root", "")
-        model_tag = cfg.get("paths", {}).get("model_tag", None)
-        pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
+        pred_dir_name = _prediction_dir_name_from_cfg(cfg)
+        model_token = _filename_token(pred_dir_name, fallback="generic")
+        model_type_token = "singleview"
 
         from behavior_pipeline.utils.path_utils import get_trial_dirs
         trial_dirs = sorted(get_trial_dirs(analysis_root))
@@ -1990,20 +2053,40 @@ def _dispatch(
                 raw_csv = pred_dir / f"{cam}.csv"
                 if not raw_csv.exists() and (trial_dir / f"{cam}.csv").exists():
                     raw_csv = trial_dir / f"{cam}.csv"
-                if raw_csv.exists():
-                    out_path_raw = out_dir / f"{cam}_raw_labeled.mp4"
-                    _post.overlay_labels(video_path=video_src, csv_path=raw_csv, output_path=out_path_raw, likelihood_threshold=0.6, dot_radius=6, show_labels=True)
-                    rendered_count += 1
-                    logger.info("Raw Labeled video: %s", out_path_raw)
                     
                 eks_csv = pred_dir / f"{cam}_eks.csv"
                 if not eks_csv.exists() and (trial_dir / f"{cam}_eks.csv").exists():
                     eks_csv = trial_dir / f"{cam}_eks.csv"
                 if eks_csv.exists():
-                    out_path_eks = out_dir / f"{cam}_eks_labeled.mp4"
-                    _post.overlay_labels(video_path=video_src, csv_path=eks_csv, output_path=out_path_eks, likelihood_threshold=0.6, dot_radius=6, show_labels=True)
+                    ensemble_count = _eks_ensemble_count(pred_dir, cam)
+                    layers = [{"csv_path": eks_csv, "label": "EKS", "kind": "eks"}]
+                    raw_slot_count = 0
+                    for slot_label in _eks_used_slot_labels(pred_dir, cam):
+                        slot_raw_csv = pred_dir / slot_label / f"{cam}.csv"
+                        if slot_raw_csv.exists():
+                            layers.append(
+                                {
+                                    "csv_path": slot_raw_csv,
+                                    "label": slot_label,
+                                    "kind": "raw",
+                                }
+                            )
+                            raw_slot_count += 1
+
+                    if raw_slot_count == 0 and raw_csv.exists():
+                        layers.append({"csv_path": raw_csv, "label": "raw", "kind": "raw"})
+
+                    out_path = out_dir / f"{cam}_eks_raw_models_labeled_{model_token}_{model_type_token}_ens{ensemble_count}.mp4"
+                    _post.overlay_label_layers(
+                        video_path=video_src,
+                        layers=layers,
+                        output_path=out_path,
+                        likelihood_threshold=0.6,
+                        dot_radius=6,
+                        show_labels=True,
+                    )
                     rendered_count += 1
-                    logger.info("EKS Labeled video: %s", out_path_eks)
+                    logger.info("Combined EKS/raw model labeled video: %s", out_path)
         if rendered_count == 0:
             raise FileNotFoundError(
                 "No top-level prediction CSVs were found for label-videos. "
