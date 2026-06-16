@@ -897,6 +897,17 @@ def run_step(
     return success
 
 
+def _write_metadata_sidecar(target_filepath: Path, metadata: dict) -> None:
+    """Write a JSON metadata sidecar next to the target file."""
+    sidecar_path = target_filepath.with_name(f"{target_filepath.stem}.metadata.json")
+    try:
+        import json
+        with sidecar_path.open("w", encoding="utf-8") as fh:
+            json.dump(metadata, fh, indent=4)
+    except Exception as e:
+        logger.warning("Failed to write metadata sidecar %s: %s", sidecar_path, e)
+
+
 def _dispatch(
     step: str,
     cfg: dict,
@@ -1653,6 +1664,19 @@ def _dispatch(
             shutil.move(str(raw_csv), str(dest_csv))
             logger.info("  -> Secured CSV into %s", dest_csv)
 
+            # Add sidecar
+            import datetime
+            _write_metadata_sidecar(
+                target_filepath=dest_csv,
+                metadata={
+                    "model_tag": pred_dir_name,
+                    "mode": "singleview",
+                    "ensemble_slots": [_model_slot_label(proc_slot)],
+                    "pipeline_step": "predict",
+                    "timestamp": datetime.datetime.now().isoformat() + "Z"
+                }
+            )
+
             provenance_file = pred_dir / f"{cam}_model_provenance.txt"
             provenance_file.write_text(
                 f"Model Directory: {cam}\n"
@@ -1844,6 +1868,22 @@ def _dispatch(
                     output_csv=eks_csv,
                     smooth_param=smooth_param,
                 )
+                
+                # Write sidecar for eks_csv and raw_csv (ensemble mean)
+                import datetime
+                for csv_output in [eks_csv, raw_csv]:
+                    _write_metadata_sidecar(
+                        target_filepath=csv_output,
+                        metadata={
+                            "model_tag": pred_dir_name,
+                            "mode": "singleview",
+                            "ensemble_slots": [record["slot"] for record in source_records],
+                            "pipeline_step": "eks",
+                            "smooth_param": smooth_param,
+                            "timestamp": datetime.datetime.now().isoformat() + "Z"
+                        }
+                    )
+
                 provenance_file = raw_csv.parent / f"{cam}_eks_model_provenance.txt"
                 selected_slot_text = (
                     ", ".join(_model_slot_label(slot) for slot in selected_slots)
@@ -1884,9 +1924,20 @@ def _dispatch(
         from behavior_pipeline.utils.path_utils import get_trial_dirs
         trial_dirs = sorted(get_trial_dirs(analysis_root))
         total_trials = len(trial_dirs)
+        model_tag = cfg.get("paths", {}).get("model_tag", "generic")
         for i, trial_dir in enumerate(trial_dirs, 1):
             logger.info("Formatting trial %d/%d for Anipose: %s", i, total_trials, trial_dir.name)
-            _fmt.process_trial_eks2anipose(trial_dir=trial_dir, scorer="RAW", cfg=cfg)
+            h5_files = _fmt.process_trial_eks2anipose(trial_dir=trial_dir, scorer="RAW", cfg=cfg)
+            import datetime
+            for h5_file in h5_files:
+                _write_metadata_sidecar(
+                    target_filepath=h5_file,
+                    metadata={
+                        "model_tag": model_tag,
+                        "pipeline_step": "eks2anipose",
+                        "timestamp": datetime.datetime.now().isoformat() + "Z"
+                    }
+                )
         return True
 
     # ── Anipose calibration ────────────────────────────────────────────────────
@@ -2023,6 +2074,17 @@ def _dispatch(
             len(pose3d_outputs),
             len(changed_outputs),
         )
+        model_tag = cfg.get("paths", {}).get("model_tag", "generic")
+        import datetime
+        for csv_file in changed_outputs:
+            _write_metadata_sidecar(
+                target_filepath=csv_file,
+                metadata={
+                    "model_tag": model_tag,
+                    "pipeline_step": "triangulate",
+                    "timestamp": datetime.datetime.now().isoformat() + "Z"
+                }
+            )
         return True
 
     if step == "label-videos":
@@ -2123,6 +2185,9 @@ def _dispatch(
             parallel = True
         n_workers = viz_opts.get("n_workers")
         trail_len = viz_opts.get("trail_len", 230)
+        
+        model_tag = cfg.get("paths", {}).get("model_tag", "generic")
+        import datetime
 
         for csv_path, out_dir in csv_jobs:
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -2139,6 +2204,17 @@ def _dispatch(
                     trail_len=trail_len,
                 )
                 logger.info("[visualize-3d] Done: %s", out_dir)
+                
+                # Write metadata sidecar into the output directory
+                _write_metadata_sidecar(
+                    target_filepath=out_dir / f"{csv_path.stem}.tmp",
+                    metadata={
+                        "model_tag": model_tag,
+                        "pipeline_step": "visualize-3d",
+                        "timestamp": datetime.datetime.now().isoformat() + "Z"
+                    }
+                )
+                
             except Exception as exc:
                 logger.error(
                     "[visualize-3d] Failed for '%s': %s — continuing.",

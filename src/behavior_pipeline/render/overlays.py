@@ -145,6 +145,17 @@ def _is_training_completed(status_file: Path) -> bool:
         return False
 
 
+def _write_metadata_sidecar(target_filepath: Path, metadata: dict) -> None:
+    """Write a JSON metadata sidecar next to the target file."""
+    sidecar_path = target_filepath.with_name(f"{target_filepath.stem}.metadata.json")
+    try:
+        import json
+        with sidecar_path.open("w", encoding="utf-8") as fh:
+            json.dump(metadata, fh, indent=4)
+    except Exception as e:
+        print(f"    [warn] Failed to write metadata sidecar {sidecar_path}: {e}")
+
+
 def _smooth_pose_csv(input_csv: Path, output_csv: Path, smooth_param: float = 1.0) -> None:
     """Delegate to the project's existing EKS smoother utility."""
     # Import lazily to avoid circular imports / missing deps at module load time
@@ -584,6 +595,16 @@ class OverlayRenderer:
                         dot_radius=6, show_labels=True,
                         crf=self.crf, gop=self.gop, output_fps=self.output_fps,
                     )
+                    import datetime
+                    _write_metadata_sidecar(
+                        target_filepath=out_path_raw,
+                        metadata={
+                            "model_tag": quality,
+                            "mode": "singleview",
+                            "pipeline_step": "label-videos (raw)",
+                            "timestamp": datetime.datetime.now().isoformat() + "Z"
+                        }
+                    )
 
                 if needs_eks:
                     print(f"    Rendering EKS overlay…")
@@ -593,6 +614,16 @@ class OverlayRenderer:
                         likelihood_threshold=self.likelihood_threshold,
                         dot_radius=6, show_labels=True,
                         crf=self.crf, gop=self.gop, output_fps=self.output_fps,
+                    )
+                    import datetime
+                    _write_metadata_sidecar(
+                        target_filepath=out_path_eks,
+                        metadata={
+                            "model_tag": quality,
+                            "mode": "singleview",
+                            "pipeline_step": "label-videos (eks)",
+                            "timestamp": datetime.datetime.now().isoformat() + "Z"
+                        }
                     )
 
     # ── Multi-view rendering ──────────────────────────────────────────────────
@@ -644,6 +675,16 @@ class OverlayRenderer:
                         dot_radius=6, show_labels=True,
                         crf=self.crf, gop=self.gop, output_fps=self.output_fps,
                     )
+                    import datetime
+                    _write_metadata_sidecar(
+                        target_filepath=out_path_raw,
+                        metadata={
+                            "model_tag": quality,
+                            "mode": "multiview",
+                            "pipeline_step": "label-videos (raw)",
+                            "timestamp": datetime.datetime.now().isoformat() + "Z"
+                        }
+                    )
 
                 if needs_eks:
                     print(f"    Rendering EKS overlay…")
@@ -653,6 +694,16 @@ class OverlayRenderer:
                         likelihood_threshold=self.likelihood_threshold,
                         dot_radius=6, show_labels=True,
                         crf=self.crf, gop=self.gop, output_fps=self.output_fps,
+                    )
+                    import datetime
+                    _write_metadata_sidecar(
+                        target_filepath=out_path_eks,
+                        metadata={
+                            "model_tag": quality,
+                            "mode": "multiview",
+                            "pipeline_step": "label-videos (eks)",
+                            "timestamp": datetime.datetime.now().isoformat() + "Z"
+                        }
                     )
 
     # ── Quality-marker rendering ──────────────────────────────────────────────

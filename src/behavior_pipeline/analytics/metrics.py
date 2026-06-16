@@ -57,12 +57,24 @@ from scipy.stats import gaussian_kde
 # CSV helpers  (mirrored from evaluate_compression_error.py)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _parse_lp_csv(csv_path: Path) -> Optional[pd.DataFrame]:
-    """Parse a DeepLabCut/LightningPose style multi-index CSV."""
+def _parse_lp_csv(csv_path: Path) -> Optional[Tuple[pd.DataFrame, dict]]:
+    """Parse a DeepLabCut/LightningPose style multi-index CSV and its sidecar."""
     try:
-        return pd.read_csv(csv_path, header=[0, 1, 2], index_col=0)
+        df = pd.read_csv(csv_path, header=[0, 1, 2], index_col=0)
     except (FileNotFoundError, pd.errors.EmptyDataError):
         return None
+        
+    import json
+    metadata = {}
+    sidecar_path = csv_path.with_name(f"{csv_path.stem}.metadata.json")
+    if sidecar_path.exists():
+        try:
+            with open(sidecar_path, "r", encoding="utf-8") as f:
+                metadata = json.load(f)
+        except Exception:
+            pass
+            
+    return df, metadata
 
 
 def _get_bodypart_coords(
@@ -109,6 +121,7 @@ def _raincloud_plot(
     y_col: str,
     order: List[str],
     color: str = "#4C9BE8",
+    label_map: Optional[dict] = None,
 ) -> None:
     """Raincloud: left half-violin (KDE) + IQR box + right jittered strip."""
     rng = np.random.default_rng(42)
@@ -169,7 +182,8 @@ def _raincloud_plot(
         ax.scatter(i + jitter, vals, alpha=0.35, s=7, color=DOT_COL, zorder=3, linewidths=0)
 
     ax.set_xticks(range(len(order)))
-    ax.set_xticklabels(order, rotation=20, ha="right", fontsize=8)
+    rich_labels = [label_map.get(cat, cat) for cat in order] if label_map else order
+    ax.set_xticklabels(rich_labels, rotation=20, ha="right", fontsize=8)
     ax.set_xlim(-0.6, len(order) - 0.5)
 
 
@@ -185,6 +199,7 @@ def _collect_errors(
     suffix: str,
     mode: str,
     trial_dirs: List[Path],
+    label_map: Optional[dict] = None,
 ) -> Optional[pd.DataFrame]:
     """Return a concatenated error DataFrame for one camera + smoothing type across all trials."""
     mv_cam_map = {
@@ -199,9 +214,13 @@ def _collect_errors(
 
     for trial_dir in trial_dirs:
         base_csv = trial_dir / "predictions" / baseline / f"{file_cam}{suffix}.csv"
-        df_base = _parse_lp_csv(base_csv)
-        if df_base is None:
+        parsed_base = _parse_lp_csv(base_csv)
+        if parsed_base is None:
             continue
+        df_base, meta_base = parsed_base
+        if label_map is not None and baseline not in label_map:
+            tag = meta_base.get("model_tag")
+            label_map[baseline] = f"{baseline}\n({tag})" if tag and tag != "generic" else baseline
 
         num_frames = len(df_base)
         for bp in bodyparts:
@@ -211,9 +230,13 @@ def _collect_errors(
 
         for q in qualities:
             q_csv = trial_dir / "predictions" / q / f"{file_cam}{suffix}.csv"
-            df_q = _parse_lp_csv(q_csv)
-            if df_q is None:
+            parsed_q = _parse_lp_csv(q_csv)
+            if parsed_q is None:
                 continue
+            df_q, meta_q = parsed_q
+            if label_map is not None and q not in label_map:
+                tag = meta_q.get("model_tag")
+                label_map[q] = f"{q}\n({tag})" if tag and tag != "generic" else q
 
             min_len = min(len(df_q), num_frames)
             db = df_base.iloc[:min_len]
@@ -358,11 +381,12 @@ class CompressionEvaluator:
     # ── Per-camera raincloud figure ─────────────────────────────────────────
 
     def _plot_per_camera(self, cam: str) -> None:
+        label_map = {}
         error_raw      = _collect_errors(
-            cam, self.qualities, self.baseline, self.bodyparts, "", self.mode, self.trial_dirs
+            cam, self.qualities, self.baseline, self.bodyparts, "", self.mode, self.trial_dirs, label_map
         )
         error_smoothed = _collect_errors(
-            cam, self.qualities, self.baseline, self.bodyparts, "_eks", self.mode, self.trial_dirs
+            cam, self.qualities, self.baseline, self.bodyparts, "_eks", self.mode, self.trial_dirs, label_map
         )
 
         if error_raw is None and error_smoothed is None:
@@ -401,7 +425,7 @@ class CompressionEvaluator:
                 ax = axes[i]
                 if err_df is not None:
                     bp_df = err_df[err_df["BodyPart"] == bp]
-                    _raincloud_plot(ax, bp_df, "Quality", "Error", self.plot_labels)
+                    _raincloud_plot(ax, bp_df, "Quality", "Error", self.plot_labels, label_map=label_map)
                 else:
                     ax.text(0.5, 0.5, "no data", ha="center", va="center",
                             transform=ax.transAxes, fontsize=9)
@@ -432,6 +456,8 @@ class CompressionEvaluator:
         if nrows == 1:
             axes = [axes]
 
+        label_map = {}
+
         for col_idx, (sname, suffix) in enumerate(smoothings):
             for row_idx, bp in enumerate(self.bodyparts):
                 ax = axes[row_idx][col_idx]
@@ -439,7 +465,7 @@ class CompressionEvaluator:
                 for cam in self.cameras:
                     err_df = _collect_errors(
                         cam, self.qualities, self.baseline, self.bodyparts,
-                        suffix=suffix, mode=self.mode,
+                        suffix=suffix, mode=self.mode, trial_dirs=self.trial_dirs, label_map=label_map
                     )
                     if err_df is None:
                         continue
@@ -470,7 +496,8 @@ class CompressionEvaluator:
 
                 ax.set_title(f"{bp}  —  {sname}", fontsize=9)
                 ax.set_xticks(range(len(self.plot_labels)))
-                ax.set_xticklabels(self.plot_labels, rotation=20, ha="right", fontsize=8)
+                rich_labels = [label_map.get(q, q) for q in self.plot_labels]
+                ax.set_xticklabels(rich_labels, rotation=20, ha="right", fontsize=8)
                 ax.set_xlim(-0.5, len(self.plot_labels) - 0.5)
                 ax.set_ylabel("Mean pixel error ± SEM (px)", fontsize=8)
                 ax.grid(axis="y", linestyle="--", alpha=0.5)
@@ -503,12 +530,13 @@ class CompressionEvaluator:
 
         print("  Collecting data for model comparison…")
         all_stats: Dict[str, dict] = {}
+        label_map = {}
         for sname, suffix in smoothings:
             all_stats[sname] = {}
             for cam in self.cameras:
                 err_df = _collect_errors(
                     cam, self.qualities, self.baseline, self.bodyparts,
-                    suffix=suffix, mode=self.mode,
+                    suffix=suffix, mode=self.mode, trial_dirs=self.trial_dirs, label_map=label_map
                 )
                 cam_stats: dict = {}
                 if err_df is not None:
@@ -575,7 +603,8 @@ class CompressionEvaluator:
                         legend_handles[q] = h
 
                 ax.set_xticks(range(len(self.plot_labels)))
-                ax.set_xticklabels(self.plot_labels, rotation=20, ha="right", fontsize=8)
+                rich_labels = [label_map.get(q, q) for q in self.plot_labels]
+                ax.set_xticklabels(rich_labels, rotation=20, ha="right", fontsize=8)
                 ax.set_xlim(-0.6, len(self.plot_labels) - 0.5)
                 ax.set_title(f"{bp}  —  {sname}", fontsize=9)
                 ax.set_ylabel("Mean pixel error ± SEM (px)", fontsize=8)

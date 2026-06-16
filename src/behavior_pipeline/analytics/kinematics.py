@@ -133,6 +133,7 @@ def _render_static_plot(
     num_frames: int,
     out_dir: Path,
     bodyparts: List[str],
+    metadata: Optional[dict] = None,
 ) -> None:
     """Generate the static 3D gradient plot."""
     fig_s = plt.figure(figsize=(10, 8))
@@ -146,7 +147,11 @@ def _render_static_plot(
         ax_s.plot([], [], [], "o",
                   color=plt.get_cmap(_CMAPS.get(bp, "viridis"))(0.8), label=bp)
     ax_s.set_xlabel("X (mm)"); ax_s.set_ylabel("Y (mm)"); ax_s.set_zlabel("Z (mm)")
-    ax_s.set_title(f"3D Trajectories ({num_frames} frames) — FaceCam View")
+    
+    title = f"3D Trajectories ({num_frames} frames) — FaceCam View"
+    if metadata and "model_tag" in metadata:
+        title += f"\nModel: {metadata['model_tag']}"
+    ax_s.set_title(title)
     ax_s.legend()
     ax_s.view_init(elev=15, azim=90)
     ax_s.invert_xaxis()
@@ -162,6 +167,7 @@ def _render_serial(
     out_dir: Path,
     bodyparts: List[str],
     trail_len: int,
+    metadata: Optional[dict] = None,
 ) -> None:
     """Serial FuncAnimation render — mirrors plot_3d_trajectory.py exactly."""
     limits = _compute_axis_limits(coords, bodyparts)
@@ -215,7 +221,10 @@ def _render_serial(
             trails[bp].set_data(trail_pts[:, 0], trail_pts[:, 1])
             trails[bp].set_3d_properties(trail_pts[:, 2])
 
-        ax.set_title(f"Frame {frame_idx}")
+        title = f"Frame {frame_idx}"
+        if metadata and "model_tag" in metadata:
+            title += f" | Model: {metadata['model_tag']}"
+        ax.set_title(title)
         return list(scatters.values()) + lines + list(trails.values())
 
     ani = animation.FuncAnimation(fig, _update, frames=num_frames, blit=False)
@@ -232,7 +241,7 @@ def _render_serial(
 
 def _render_chunk(args: tuple) -> int:
     """Worker: render a contiguous block of frames and save PNGs."""
-    start_frame, end_frame, coords, bps, trail_len, limits, out_dir = args
+    start_frame, end_frame, coords, bps, trail_len, limits, out_dir, metadata = args
 
     fig = plt.figure(figsize=(10, 8))
     ax  = fig.add_subplot(111, projection="3d")
@@ -258,7 +267,10 @@ def _render_chunk(args: tuple) -> int:
     }
 
     for frame_idx in range(start_frame, end_frame):
-        ax.set_title(f"Frame {frame_idx}")
+        title = f"Frame {frame_idx}"
+        if metadata and "model_tag" in metadata:
+            title += f" | Model: {metadata['model_tag']}"
+        ax.set_title(title)
         for bp in bps:
             pt = coords[bp][frame_idx]
             scatters[bp].set_data(np.array([pt[0]]), np.array([pt[1]]))
@@ -292,6 +304,7 @@ def _render_parallel(
     bodyparts: List[str],
     trail_len: int,
     n_workers: Optional[int],
+    metadata: Optional[dict] = None,
 ) -> None:
     """Parallel frame-chunk render + ffmpeg stitch — mirrors plot_3d_trajectory_parallel.py."""
     frames_dir = out_dir / "frames"
@@ -312,6 +325,7 @@ def _render_parallel(
             trail_len,
             limits,
             str(frames_dir),
+            metadata,
         )
         for i in range(0, num_frames, chunk_size)
     ]
@@ -451,14 +465,26 @@ def plot_3d_trajectory(
     coords, num_frames = _load_coords(input_csv, _bps)
     logger.info(f"Loaded {num_frames} frames from {input_csv}")
 
-    _render_static_plot(coords, num_frames, out_dir, _bps)
+    # ── Load Metadata Sidecar ──────────────────────────────────────────────────
+    import json
+    metadata = None
+    sidecar_path = input_csv.with_name(f"{input_csv.stem}.metadata.json")
+    if sidecar_path.exists():
+        try:
+            with open(sidecar_path, "r", encoding="utf-8") as f:
+                metadata = json.load(f)
+            logger.info("Loaded metadata sidecar: %s", sidecar_path.name)
+        except Exception as e:
+            logger.warning("Failed to load metadata sidecar: %s", e)
+
+    _render_static_plot(coords, num_frames, out_dir, _bps, metadata)
 
     # ── Dispatch to serial or parallel render ─────────────────────────────────
     if parallel:
         _parallel_trail_len = min(trail_len, 50)   # memory-efficient for chunk mode
         logger.info(f"Parallel mode: {n_workers or 'auto'} workers, "
                     f"trail_len={_parallel_trail_len}")
-        _render_parallel(coords, num_frames, out_dir, _bps, _parallel_trail_len, n_workers)
+        _render_parallel(coords, num_frames, out_dir, _bps, _parallel_trail_len, n_workers, metadata)
     else:
         logger.info(f"Serial mode: trail_len={trail_len}")
-        _render_serial(coords, num_frames, out_dir, _bps, trail_len)
+        _render_serial(coords, num_frames, out_dir, _bps, trail_len, metadata)
