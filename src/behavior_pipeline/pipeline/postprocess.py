@@ -396,6 +396,23 @@ def overlay_labels(
         bp: _get_colour(i) for i, bp in enumerate(body_parts)
     }
 
+    # Load sidecar metadata if available
+    metadata_text = ""
+    sidecar_path = csv_path.with_name(f"{csv_path.stem}.metadata.json")
+    if sidecar_path.exists():
+        import json
+        try:
+            with open(sidecar_path, 'r', encoding="utf-8") as f:
+                meta = json.load(f)
+            tag = meta.get("model_tag", "unknown")
+            mode = meta.get("mode", "unknown")
+            slots = meta.get("ensemble_slots", [])
+            metadata_text = f"Model: {tag} ({mode})"
+            if slots:
+                metadata_text += f" | Slots: {','.join(slots)}"
+        except Exception as e:
+            logger.warning("Failed to parse sidecar %s: %s", sidecar_path, e)
+
     # ------------------------------------------------------------------
     # Frame-by-frame processing loop.
     # cap and writer are ALWAYS released in the finally block to prevent
@@ -437,6 +454,18 @@ def overlay_labels(
                             thickness=1,
                             lineType=cv2.LINE_AA,
                         )
+
+            if metadata_text:
+                cv2.putText(
+                    frame,
+                    metadata_text,
+                    (20, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    fontScale=0.6,
+                    color=(200, 200, 200),
+                    thickness=2,
+                    lineType=cv2.LINE_AA,
+                )
 
             writer.write(frame)
             frame_idx += 1
