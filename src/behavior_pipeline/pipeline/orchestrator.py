@@ -1670,7 +1670,7 @@ def _dispatch(
                 target_filepath=dest_csv,
                 metadata={
                     "model_tag": pred_dir_name,
-                    "mode": "singleview",
+                    "mode": "multiview" if lp_cfg.get("multiview", True) else "singleview",
                     "ensemble_slots": [_model_slot_label(proc_slot)],
                     "pipeline_step": "predict",
                     "timestamp": datetime.datetime.now().isoformat() + "Z"
@@ -1876,7 +1876,7 @@ def _dispatch(
                         target_filepath=csv_output,
                         metadata={
                             "model_tag": pred_dir_name,
-                            "mode": "singleview",
+                            "mode": "multiview" if lp_cfg.get("multiview", True) else "singleview",
                             "ensemble_slots": [record["slot"] for record in source_records],
                             "pipeline_step": "eks",
                             "smooth_param": smooth_param,

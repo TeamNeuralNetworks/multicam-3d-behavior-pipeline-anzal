@@ -429,6 +429,8 @@ def main():
     phase_p.add_argument("--model-ensemble-size", type=int, default=None, help="Override config.yml ensemble_size")
     phase_p.add_argument("--model-dir", type=str, default=None, help="Override and auto-save model_dir (for pre-trained inference models) in config.yml")
     phase_p.add_argument("--calibration-dir", type=str, default=None, help="Override and auto-save calibration_root in config.yml")
+    phase_p.add_argument("--multiview", dest="multiview", action="store_true", default=None, help="Enable 3D PCA multiview training constraints")
+    phase_p.add_argument("--singleview", dest="multiview", action="store_false", help="Disable multiview constraints (train purely 2D)")
     phase_p.add_argument("--parallel", action="store_true", default=None, help="[visualize-3d] Use multiprocessing frame-chunk rendering")
     phase_p.add_argument("--no-parallel", dest="parallel", action="store_false", help="[visualize-3d] Disable parallel rendering")
     phase_p.add_argument("--n-workers", type=int, default=None, help="[visualize-3d] Number of worker processes")
@@ -449,6 +451,8 @@ def main():
     step_p.add_argument("--model-ensemble-size", type=int, default=None, help="Override config.yml ensemble_size")
     step_p.add_argument("--model-dir", type=str, default=None, help="Override and auto-save model_dir (for pre-trained inference models) in config.yml")
     step_p.add_argument("--calibration-dir", type=str, default=None, help="Override and auto-save calibration_root in config.yml")
+    step_p.add_argument("--multiview", dest="multiview", action="store_true", default=None, help="Enable 3D PCA multiview training constraints")
+    step_p.add_argument("--singleview", dest="multiview", action="store_false", help="Disable multiview constraints (train purely 2D)")
     step_p.add_argument("--n", type=int, default=None, help="For 'step train': train until this many model slots exist, up to 5.")
     step_p.add_argument(
         "--training-mode",
@@ -620,6 +624,22 @@ def main():
                 with open(args.config, "w") as f:
                     yaml.dump(raw_cfg, f, default_flow_style=False, sort_keys=False)
                 logger.info("Automatically updated config.yml calibration_root to -> %s", provided_calib)
+                
+        provided_multiview = getattr(args, "multiview", None)
+        if provided_multiview is not None:
+            if "lightning_pose" not in cfg: cfg["lightning_pose"] = {}
+            cfg["lightning_pose"]["multiview"] = provided_multiview
+            # Auto-save it to config.yml for downstream steps
+            if hasattr(args, "config") and Path(args.config).exists():
+                import yaml
+                with open(args.config, "r") as f:
+                    raw_cfg = yaml.safe_load(f) or {}
+                if "lightning_pose" not in raw_cfg: raw_cfg["lightning_pose"] = {}
+                raw_cfg["lightning_pose"]["multiview"] = provided_multiview
+                with open(args.config, "w") as f:
+                    yaml.dump(raw_cfg, f, default_flow_style=False, sort_keys=False)
+                mode_str = "multiview (3D PCA)" if provided_multiview else "singleview (2D only)"
+                logger.info("Automatically updated config.yml lightning_pose.multiview to -> %s", mode_str)
             
         paths = _orch.resolve_paths(cfg)
         if hasattr(args, "config"): paths["config_path"] = Path(args.config).resolve()

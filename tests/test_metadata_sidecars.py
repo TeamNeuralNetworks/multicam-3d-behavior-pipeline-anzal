@@ -15,6 +15,7 @@ def test_write_metadata_sidecar(tmp_path):
     metadata = {
         "pipeline_step": "predict",
         "model_tag": "v1_test",
+        "mode": "multiview",
         "ensemble_slots": ["model1", "model2"]
     }
     _write_metadata_sidecar(target_file, metadata)
@@ -27,6 +28,7 @@ def test_write_metadata_sidecar(tmp_path):
         
     assert loaded["pipeline_step"] == "predict"
     assert loaded["model_tag"] == "v1_test"
+    assert loaded["mode"] == "multiview"
     assert len(loaded["ensemble_slots"]) == 2
 
 def test_write_metadata_sidecar_preserves_target_content(tmp_path):
