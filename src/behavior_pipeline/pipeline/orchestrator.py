@@ -621,6 +621,17 @@ def _dlc_frame_files(config_path: Path) -> List[Path]:
     labeled_root = config_path.parent / "labeled-data"
     if not labeled_root.exists():
         return []
+    with config_path.open("r", encoding="utf-8") as fh:
+        dlc_cfg = yaml.safe_load(fh) or {}
+    video_sets = dlc_cfg.get("video_sets", {}) or {}
+    if video_sets:
+        folder_names = {Path(video).stem for video in video_sets}
+        return sorted(
+            path
+            for folder_name in folder_names
+            for path in (labeled_root / folder_name).glob("img*.png")
+            if path.is_file()
+        )
     return sorted(path for path in labeled_root.glob("*/img*.png") if path.is_file())
 
 
@@ -638,12 +649,25 @@ def _extract_dlc_frames(
         if count <= 0:
             return
         _set_dlc_numframes(config_path, count)
-        deeplabcut_module.extract_frames(
-            str(config_path),
-            mode="automatic",
-            algo=algo,
-            userfeedback=False,
-        )
+        import pathlib
+        original_realpath = os.path.realpath
+        original_posix_resolve = pathlib.PosixPath.resolve
+        original_windows_resolve = pathlib.WindowsPath.resolve
+
+        os.path.realpath = os.path.abspath
+        pathlib.PosixPath.resolve = pathlib.PosixPath.absolute
+        pathlib.WindowsPath.resolve = pathlib.WindowsPath.absolute
+        try:
+            deeplabcut_module.extract_frames(
+                str(config_path),
+                mode="automatic",
+                algo=algo,
+                userfeedback=False,
+            )
+        finally:
+            os.path.realpath = original_realpath
+            pathlib.PosixPath.resolve = original_posix_resolve
+            pathlib.WindowsPath.resolve = original_windows_resolve
 
     try:
         if selection in {"uniform", "kmeans"}:
@@ -670,6 +694,69 @@ def _extract_dlc_frames(
                 frame_path.unlink()
     finally:
         _set_dlc_numframes(config_path, num_frames)
+
+
+def _patch_dlc_video_sets(config_path: Path, videos: List[str]) -> None:
+    """Force DLC video_sets to use pipeline-unique symlink paths."""
+    with config_path.open("r", encoding="utf-8") as fh:
+        dlc_cfg = yaml.safe_load(fh) or {}
+
+    old_video_sets = dlc_cfg.get("video_sets", {}) or {}
+    default_meta = {"crop": "0, 1, 0, 1"}
+    if old_video_sets:
+        first_meta = next(iter(old_video_sets.values()))
+        if isinstance(first_meta, dict):
+            default_meta = first_meta
+
+    dlc_cfg["video_sets"] = {
+        str(Path(video)): dict(default_meta) for video in videos
+    }
+    with config_path.open("w", encoding="utf-8") as fh:
+        yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
+
+
+def _dlc_expected_frame_dirs(config_path: Path, videos: List[str]) -> List[Path]:
+    labeled_root = config_path.parent / "labeled-data"
+    return [labeled_root / Path(video).stem for video in videos]
+
+
+def _extract_dlc_frames_by_video(
+    deeplabcut_module: object,
+    config_path: Path,
+    videos: List[str],
+    num_frames: int,
+    frame_selection: Optional[str] = None,
+) -> None:
+    """Extract reference frames independently for each trial video."""
+    with config_path.open("r", encoding="utf-8") as fh:
+        full_cfg = yaml.safe_load(fh) or {}
+
+    full_video_sets = full_cfg.get("video_sets", {}) or {}
+    try:
+        for video in videos:
+            video = str(Path(video))
+            if video not in full_video_sets:
+                raise KeyError(f"Video missing from DLC config video_sets: {video}")
+
+            logger.info(
+                "[dlc-setup] Extracting %d frame(s) for trial video %s.",
+                num_frames,
+                Path(video).stem,
+            )
+            trial_cfg = dict(full_cfg)
+            trial_cfg["video_sets"] = {video: full_video_sets[video]}
+            with config_path.open("w", encoding="utf-8") as fh:
+                yaml.dump(trial_cfg, fh, default_flow_style=False, sort_keys=False)
+            _extract_dlc_frames(
+                deeplabcut_module=deeplabcut_module,
+                config_path=config_path,
+                num_frames=num_frames,
+                frame_selection=frame_selection,
+            )
+    finally:
+        full_cfg["video_sets"] = full_video_sets
+        with config_path.open("w", encoding="utf-8") as fh:
+            yaml.dump(full_cfg, fh, default_flow_style=False, sort_keys=False)
 
 
 def run_step(
@@ -847,27 +934,108 @@ def _dispatch(
             logger.warning("Removing corrupted DLC directory (missing config.yaml): %s", d)
             shutil.rmtree(d)
 
+        num_frames = ann_cfg.get("num_frames", 250)   # blueprint: 250 frames
+        n_videos = len(videos)
+
+        frames_per_video = num_frames // n_videos
+        remainder = num_frames % n_videos
+
+        if frames_per_video < 1:
+            frames_per_video = 1
+
+        selection = _normalize_frame_selection(frame_selection)
+        if frames_per_video < 2 and selection == "kmeans":
+            raise ValueError(
+                f"[dlc-setup] K-Means clustering requires at least 2 frames per video to form meaningful clusters. "
+                f"You requested {num_frames} total frames across {n_videos} trials, which evaluates to {frames_per_video} frames per video. "
+                f"Please update 'annotation.num_frames' in config.yml to a higher number (at least {n_videos * 2}), "
+                f"or switch to '--frame-selection uniform' in the CLI."
+            )
+
+        if frames_per_video == 1:
+            logger.warning("[dlc-setup] Forcing 1 frame per video because requested frames is less than number of trials.")
+        elif remainder != 0:
+            actual_total = frames_per_video * n_videos
+            logger.warning(
+                "[dlc-setup] You selected %d trials and wanted %d frames. "
+                "It's not evenly divisible, so falling back to %d frames total "
+                "(%d frames per video).",
+                n_videos, num_frames, actual_total, frames_per_video
+            )
+        else:
+            logger.info("[dlc-setup] Extracting %d frames per video across %d trials.", frames_per_video, n_videos)
+
+        run_summary.add_custom_metric("Trials Used", str(n_videos))
+        run_summary.add_custom_metric("Frames Target", f"{frames_per_video * n_videos} ({frames_per_video} per video)")
+
+        if num_frames < 200:
+            logger.warning(
+                "[dlc-setup] annotation.num_frames=%d is below 200. "
+                "Networks trained on fewer than 200 frames are prone to overfitting "
+                "to static postures and will fail on rapid ballistic movements. "
+                "Set annotation.num_frames >= 250 in config.yml.",
+                num_frames,
+            )
+
         existing = next(projects_root.glob(f"{ref_cam}*/config.yaml"), None)
         if existing:
             with open(existing, "r", encoding="utf-8") as fh:
                 existing_cfg = yaml.safe_load(fh) or {}
             _validate_dlc_bodyparts(existing_cfg, bodyparts, existing)
-            
-            if add_frames > 0:
-                logger.info("Adding %d frames to existing DLC project: %s", add_frames, existing)
-                run_summary.add_custom_metric("Action", f"Added {add_frames} extra frames")
+            with open(existing, "r", encoding="utf-8") as fh:
+                existing_cfg = yaml.safe_load(fh) or {}
+            existing_cfg.update({
+                "bodyparts":      bodyparts,
+                "skeleton":       [[bodyparts[0], bodyparts[1]]] if len(bodyparts) >= 2 else [],
+                "numframes2pick": frames_per_video,
+                "dotsize":        8,
+                "Task":           f"{ref_cam}_DLC",
+            })
+            with open(existing, "w", encoding="utf-8") as fh:
+                yaml.dump(existing_cfg, fh, default_flow_style=False, sort_keys=False)
+
+            _patch_dlc_video_sets(Path(existing), videos)
+            expected_dirs = _dlc_expected_frame_dirs(Path(existing), videos)
+            stale_dirs = [
+                d for d in (Path(existing).parent / "labeled-data").iterdir()
+                if d.is_dir() and d not in expected_dirs
+            ] if (Path(existing).parent / "labeled-data").exists() else []
+            for stale_dir in stale_dirs:
+                if any(stale_dir.glob("img*.png")):
+                    logger.warning(
+                        "[dlc-setup] Ignoring stale non-trial DLC frame folder: %s",
+                        stale_dir,
+                    )
+
+            frames_to_pick = add_frames if add_frames > 0 else frames_per_video
+            missing_trial_frames = [
+                d for d in expected_dirs
+                if add_frames > 0 or not any(d.glob("img*.png"))
+            ]
+            if missing_trial_frames:
+                logger.info(
+                    "%s %d frame(s) per trial in existing DLC project: %s",
+                    "Adding" if add_frames > 0 else "Extracting",
+                    frames_to_pick,
+                    existing,
+                )
+                run_summary.add_custom_metric(
+                    "Action",
+                    f"{'Added' if add_frames > 0 else 'Extracted'} {frames_to_pick} frames per trial",
+                )
                 run_summary.add_custom_metric("Project", str(existing.parent.name))
                 _require_env("deeplabcut", "dlc-setup", "DEEPLABCUT")
                 import deeplabcut  # noqa: E401
-                _extract_dlc_frames(
+                _extract_dlc_frames_by_video(
                     deeplabcut_module=deeplabcut,
                     config_path=Path(existing),
-                    num_frames=add_frames,
+                    videos=videos,
+                    num_frames=frames_to_pick,
                     frame_selection=frame_selection,
                 )
             else:
-                logger.info("DLC project already exists: %s", existing)
-                run_summary.add_custom_metric("Status", "Project already existed")
+                logger.info("DLC project already has trial-scoped frames: %s", existing)
+                run_summary.add_custom_metric("Status", "Project already had trial-scoped frames")
             return True
 
         _require_env("deeplabcut", "dlc-setup", "DEEPLABCUT")
@@ -899,48 +1067,7 @@ def _dispatch(
             pathlib.PosixPath.resolve = original_posix_resolve
             pathlib.WindowsPath.resolve = original_windows_resolve
         
-        num_frames = ann_cfg.get("num_frames", 250)   # blueprint: 250 frames
-        n_videos = len(videos)
-        
-        frames_per_video = num_frames // n_videos
-        remainder = num_frames % n_videos
-        
-        if frames_per_video < 1:
-            frames_per_video = 1
-            
-        if frames_per_video < 2 and frame_selection.lower() == "kmean":
-            raise ValueError(
-                f"[dlc-setup] K-Means clustering requires at least 2 frames per video to form meaningful clusters. "
-                f"You requested {num_frames} total frames across {n_videos} trials, which evaluates to {frames_per_video} frames per video. "
-                f"Please update 'annotation.num_frames' in config.yml to a higher number (at least {n_videos * 2}), "
-                f"or switch to '--frame-selection uniform' in the CLI."
-            )
-            
-        if frames_per_video == 1:
-            logger.warning("[dlc-setup] Forcing 1 frame per video because requested frames is less than number of trials.")
-        elif remainder != 0:
-            actual_total = frames_per_video * n_videos
-            logger.warning(
-                "[dlc-setup] You selected %d trials and wanted %d frames. "
-                "It's not evenly divisible, so falling back to %d frames total "
-                "(%d frames per video).",
-                n_videos, num_frames, actual_total, frames_per_video
-            )
-        else:
-            logger.info("[dlc-setup] Extracting %d frames per video across %d trials.", frames_per_video, n_videos)
-            
-        run_summary.add_custom_metric("Trials Used", str(n_videos))
-        run_summary.add_custom_metric("Frames Target", f"{frames_per_video * n_videos} ({frames_per_video} per video)")
-            
-        if num_frames < 200:
-            logger.warning(
-                "[dlc-setup] annotation.num_frames=%d is below 200. "
-                "Networks trained on fewer than 200 frames are prone to overfitting "
-                "to static postures and will fail on rapid ballistic movements. "
-                "Set annotation.num_frames >= 250 in config.yml.",
-                num_frames,
-            )
-            
+        _patch_dlc_video_sets(Path(config_path), videos)
         with open(config_path, "r", encoding="utf-8") as fh:
             dlc_cfg = yaml.safe_load(fh) or {}
         dlc_cfg.update({
@@ -952,9 +1079,10 @@ def _dispatch(
         })
         with open(config_path, "w", encoding="utf-8") as fh:
             yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
-        _extract_dlc_frames(
+        _extract_dlc_frames_by_video(
             deeplabcut_module=deeplabcut,
             config_path=Path(config_path),
+            videos=videos,
             num_frames=frames_per_video,
             frame_selection=frame_selection,
         )
@@ -995,10 +1123,8 @@ def _dispatch(
             _validate_dlc_bodyparts(dlc_cfg, expected_bodyparts, dlc_cfg_path)
         logger.info("Opening DLC labeling GUI for %s. Save and CLOSE when done.", cam)
         _require_env("deeplabcut", step, "DEEPLABCUT")
-        
+
         import copy
-        import subprocess
-        import sys
         import textwrap
         
         original_video_sets = copy.deepcopy(dlc_cfg.get("video_sets", {}))
@@ -1012,89 +1138,78 @@ def _dispatch(
             logger.warning("No labeled-data folder found.")
             return True
 
-        # Get all valid frame directories (ignoring already hidden ones)
-        all_folders = [f for f in labeled_data_root.iterdir() if f.is_dir() and not f.name.startswith(".hidden_")]
-        if not all_folders:
-            logger.warning("No directories found inside labeled-data.")
-            return True
-            
         # Map physical folders back to their original video paths in the config
         videos = list(original_video_sets.keys())
-        stems_seen = {}
         folder_to_vid = {}
         for vid in videos:
-            stem = Path(vid).stem
-            count = stems_seen.get(stem, 0)
-            folder_name = stem if count == 0 else f"{stem}{count}"
-            stems_seen[stem] = count + 1
-            folder_to_vid[folder_name] = vid
+            folder_to_vid[Path(vid).stem] = vid
+
+        # Get only folders that correspond to configured videos. This prevents
+        # stale generic folders such as labeled-data/SideCam from joining the
+        # trial-by-trial GUI loop after a previous bad extraction.
+        all_folders = [
+            labeled_data_root / folder_name
+            for folder_name in folder_to_vid
+            if (labeled_data_root / folder_name).is_dir()
+        ]
+        if not all_folders:
+            logger.warning("No configured trial directories found inside labeled-data.")
+            return True
+
+        stale_folders = [
+            f for f in labeled_data_root.iterdir()
+            if f.is_dir()
+            and not f.name.startswith(".hidden_")
+            and f.name not in folder_to_vid
+        ]
+        for stale_folder in stale_folders:
+            logger.warning("Ignoring stale DLC labeled-data folder during GUI loop: %s", stale_folder)
 
         logger.info("Starting Multi-Session Sandbox loop for %d trials...", len(all_folders))
         
-        script = textwrap.dedent(f"""\
-            import sys
-            import deeplabcut
-            
-            cfg_path = r"{dlc_cfg_path}"
-            deeplabcut.label_frames(cfg_path)
-        """)
-        
         try:
             for active_folder in sorted(all_folders):
-                # Skip if already fully labeled or if user wants to review? 
-                # Actually, let's just open it. If they close it immediately, we move to the next.
-                # The user just wants it isolated.
-                
                 vid_path = folder_to_vid.get(active_folder.name)
                 if not vid_path:
                     logger.warning("Could not find config video for folder %s", active_folder.name)
                     continue
-                    
+
                 logger.info("Opening labeling GUI for isolated trial folder: %s", active_folder.name)
-                
+
                 # Rewrite config to ONLY contain this video
                 dlc_cfg["video_sets"] = {vid_path: original_video_sets[vid_path]}
                 with open(dlc_cfg_path, "w", encoding="utf-8") as fh:
                     yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
-                
-                # Hide all other folders so DeepLabCut doesn't scan them
-                hidden_paths = []
-                for other in all_folders:
-                    if other != active_folder:
-                        hidden = other.parent / f".hidden_{other.name}"
-                        other.rename(hidden)
-                        hidden_paths.append((hidden, other))
-                
+
+                script = textwrap.dedent(f"""\
+                    import deeplabcut
+                    import napari
+
+                    cfg_path = r"{dlc_cfg_path}"
+                    deeplabcut.label_frames(cfg_path, image_folder={active_folder.name!r})
+                    napari.run()
+                """)
+
+                gui_env = os.environ.copy()
+                gui_env.setdefault("QT_OPENGL", "software")
+                gui_env.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
+                gui_env.setdefault("MESA_LOADER_DRIVER_OVERRIDE", "llvmpipe")
+                gui_env.setdefault("MPLCONFIGDIR", "/tmp/behavior_pipeline_matplotlib")
+                Path(gui_env["MPLCONFIGDIR"]).mkdir(parents=True, exist_ok=True)
+
                 try:
-                    subprocess.run([sys.executable, "-c", script], check=True)
+                    subprocess.run([sys.executable, "-c", script], check=True, env=gui_env)
                 except subprocess.CalledProcessError as e:
                     logger.error("Napari GUI exited with error code %d", e.returncode)
-                    # Restore and break immediately
-                    for hidden, orig in hidden_paths:
-                        if hidden.exists(): hidden.rename(orig)
                     break
-                    
-                # Restore hidden folders for next iteration
-                for hidden, orig in hidden_paths:
-                    if hidden.exists():
-                        hidden.rename(orig)
-                        
         except KeyboardInterrupt:
             logger.warning("Labeling aborted by user (Ctrl+C).")
         finally:
-            # Absolute safety net: ensure nothing remains hidden if something crashes
-            for potential_hidden in labeled_data_root.glob(".hidden_*"):
-                if potential_hidden.is_dir():
-                    orig_name = potential_hidden.name.replace(".hidden_", "", 1)
-                    orig_path = potential_hidden.parent / orig_name
-                    if not orig_path.exists():
-                        potential_hidden.rename(orig_path)
-                        
             # Restore master config
             dlc_cfg["video_sets"] = original_video_sets
             with open(dlc_cfg_path, "w", encoding="utf-8") as fh:
                 yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
-            logger.info("Restored master config and folders.")
+            logger.info("Restored master config.")
         return True
 
     # ── build secondary DLC projects ─────────────────────────────────────────

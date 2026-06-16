@@ -146,6 +146,57 @@ def test_dlc_label_rejects_empty_bodyparts_before_gui(tmp_path: Path):
         orchestrator._dispatch("dlc-label", cfg, paths, tmp_path)
 
 
+def test_dlc_label_launches_trial_folder_with_blocking_napari(monkeypatch, tmp_path: Path):
+    paths = _paths(tmp_path)
+    project_dir = paths["projects_root"] / "SideCam_DLC-unknown_scorer-2026-06-10"
+    frame_dir = project_dir / "labeled-data" / "trial_a_SideCam"
+    frame_dir.mkdir(parents=True)
+    (frame_dir / "img00001.png").touch()
+    stale_dir = project_dir / "labeled-data" / "SideCam"
+    stale_dir.mkdir()
+    (stale_dir / "img99999.png").touch()
+    config_path = project_dir / "config.yaml"
+    video_path = paths["analysis_root"] / "trial_a_SideCam.mp4"
+    video_path.touch()
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "bodyparts": ["head_bar", "left_paw", "right_paw"],
+                "video_sets": {str(video_path): {"crop": "0, 1, 0, 1"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+
+    calls = []
+
+    def fake_run(cmd, check, env):
+        calls.append({"cmd": cmd, "check": check, "env": env})
+
+    monkeypatch.setattr(orchestrator.subprocess, "run", fake_run)
+
+    cfg = {
+        "bodyparts": ["head_bar", "left_paw", "right_paw"],
+        "cameras": ["SideCam"],
+        "reference_camera": "SideCam",
+    }
+
+    assert orchestrator._dispatch("dlc-label", cfg, paths, tmp_path) is True
+    assert len(calls) == 1
+    script = calls[0]["cmd"][2]
+    assert "deeplabcut.label_frames(cfg_path, image_folder='trial_a_SideCam')" in script
+    assert "napari.run()" in script
+    assert calls[0]["env"]["QT_OPENGL"] == "software"
+    assert calls[0]["env"]["LIBGL_ALWAYS_SOFTWARE"] == "1"
+    assert calls[0]["env"]["MESA_LOADER_DRIVER_OVERRIDE"] == "llvmpipe"
+    assert calls[0]["env"]["MPLCONFIGDIR"] == "/tmp/behavior_pipeline_matplotlib"
+    restored_cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    assert restored_cfg["video_sets"] == {str(video_path): {"crop": "0, 1, 0, 1"}}
+    assert stale_dir.exists()
+
+
 def test_dlc_setup_syncs_existing_bodypart_mismatch(monkeypatch, tmp_path: Path):
     paths = _paths(tmp_path)
     project_dir = paths["projects_root"] / "SideCam_DLC-unknown_scorer-2026-06-10"

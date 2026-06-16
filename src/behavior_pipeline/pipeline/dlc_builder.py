@@ -178,14 +178,27 @@ def _resolve_ref_frame_trial(
         stems_seen = {}
         for vid in videos:
             stem = Path(vid).stem
+            parent_dir = Path(vid).resolve().parent
+            if stem == ref_frame_dir.name:
+                for td in all_trial_dirs:
+                    if td.resolve() == parent_dir:
+                        return td
+
             count = stems_seen.get(stem, 0)
             folder_name = stem if count == 0 else f"{stem}{count}"
             stems_seen[stem] = count + 1
             if folder_name == ref_frame_dir.name:
-                parent_dir = Path(vid).parent.resolve()
                 for td in all_trial_dirs:
                     if td.resolve() == parent_dir:
                         return td
+        if len(all_trial_dirs) > 1:
+            raise RuntimeError(
+                "Could not map reference labeled-data folder "
+                f"'{ref_frame_dir.name}' to a configured video in {dlc_cfg_path}. "
+                "This is usually a stale generic DLC folder from a previous "
+                "multi-trial extraction; rerun dlc-setup so frames are placed "
+                "under trial-scoped folders such as '<trial>_<camera>'."
+            )
 
     # Fallback to loose name matching if dlc_cfg_path is not provided
     for trial_dir in all_trial_dirs:
@@ -646,15 +659,35 @@ def auto_build_dlc(
     ref_project_dir  = ref_dlc_config.parent
     ref_labeled_root = ref_project_dir / "labeled-data"
 
-    ref_frame_dirs = [
+    configured_folder_names = set()
+    stems_seen = {}
+    for vid in video_set_keys:
+        stem = Path(vid).stem
+        configured_folder_names.add(stem)
+        count = stems_seen.get(stem, 0)
+        configured_folder_names.add(stem if count == 0 else f"{stem}{count}")
+        stems_seen[stem] = count + 1
+
+    candidate_ref_frame_dirs = [
         d for d in ref_labeled_root.iterdir()
         if d.is_dir() and (any(d.glob("img*.png")) or any(d.glob("CollectedData_*.*")))
     ] if ref_labeled_root.exists() else []
 
+    ref_frame_dirs = [
+        d for d in candidate_ref_frame_dirs
+        if d.name in configured_folder_names
+    ]
+    for stale_dir in sorted(set(candidate_ref_frame_dirs) - set(ref_frame_dirs)):
+        logger.warning(
+            "  Ignoring stale reference labeled-data folder not present in DLC video_sets: %s",
+            stale_dir,
+        )
+
     if not ref_frame_dirs:
         raise FileNotFoundError(
-            f"No extracted frame folders or CollectedData files found under {ref_labeled_root}.\n"
-            "Run deeplabcut.extract_frames() on the reference camera project first."
+            f"No configured extracted frame folders or CollectedData files found under {ref_labeled_root}.\n"
+            "Run behavior-pipeline step dlc-setup so reference frames are "
+            "extracted into trial-scoped folders matching DLC video_sets."
         )
 
     # Prune unlabeled frames for ALL videos
@@ -694,7 +727,7 @@ def auto_build_dlc(
                 logger.warning("Video not found for '%s' in trial dir %s", sec_cam, match_tdir)
                 continue
                 
-            unique_name = f"{match_tdir.name}_{sec_video.name}"
+            unique_name = f"{match_tdir.name}_{sec_cam}.mp4"
             symlink_path = dlc_source_videos / unique_name
             if symlink_path.exists() or symlink_path.is_symlink():
                 symlink_path.unlink()
@@ -757,6 +790,16 @@ def auto_build_dlc(
             sec_cfg = yaml.safe_load(fh)
         sec_cfg["bodyparts"] = ref_dlc_cfg.get("bodyparts", sec_cfg.get("bodyparts", []))
         sec_cfg["skeleton"]  = ref_dlc_cfg.get("skeleton",  sec_cfg.get("skeleton", []))
+        existing_video_sets = sec_cfg.get("video_sets", {}) or {}
+        default_video_meta = {"crop": "0, 1, 0, 1"}
+        if existing_video_sets:
+            first_video_meta = next(iter(existing_video_sets.values()))
+            if isinstance(first_video_meta, dict):
+                default_video_meta = first_video_meta
+        sec_cfg["video_sets"] = {
+            str(Path(video)): dict(default_video_meta)
+            for video in sec_videos_to_symlink
+        }
         
         for _vk, _vv in list(sec_cfg.get("video_sets", {}).items()):
             if isinstance(_vv, str):
@@ -780,9 +823,9 @@ def auto_build_dlc(
             if not labeled_frame_names:
                 logger.warning("  Skipping %s: No labels found.", target_folder_name)
                 continue
-            if frame_names and len(labeled_frame_names) < len(frame_names):
+            if frame_names and set(labeled_frame_names) != set(frame_names):
                 logger.warning(
-                    "  Skipping %s: Labeling incomplete (%d/%d frames labeled). "
+                    "  Skipping %s: Labeling incomplete or mismatched (%d/%d frames labeled). "
                     "Finish all labels for this trial before secondary extraction kicks in.",
                     target_folder_name, len(labeled_frame_names), len(frame_names)
                 )
@@ -807,8 +850,9 @@ def auto_build_dlc(
             import re as _re
             for fn in frame_names:
                 m = _re.search(r"img(\d+)\.png", fn, _re.IGNORECASE)
-                if m:
-                    frame_numbers.append(int(m.group(1)))
+                if not m:
+                    raise RuntimeError(f"Could not parse DLC frame number from {rfd / fn}")
+                frame_numbers.append(int(m.group(1)))
 
             sec_labeled_dir = new_dlc_config.parent / "labeled-data" / target_folder_name
             sec_labeled_dir.mkdir(parents=True, exist_ok=True)
@@ -836,6 +880,17 @@ def auto_build_dlc(
                     raise ImportError("opencv-python is required. pip install opencv-python") from exc
 
                 cap = cv2.VideoCapture(str(sec_vid_real))
+                frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                out_of_range = [
+                    num for num, _ in to_extract
+                    if frame_count and num >= frame_count
+                ]
+                if out_of_range:
+                    cap.release()
+                    raise RuntimeError(
+                        f"{sec_vid_real} has {frame_count} frames but secondary "
+                        f"extraction requested frame(s) up to {max(out_of_range)}."
+                    )
                 extracted = 0
                 
                 # Use mathematically precise sequential reading to bypass VFR/PTS drift

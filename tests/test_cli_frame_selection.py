@@ -20,6 +20,7 @@ def _patch_step_runtime(monkeypatch, seen: dict) -> None:
         train_n=None,
         frame_selection=None, add_frames=0,
         training_mode="parallel",
+        visualize_3d_options=None,
     ):
         seen["step"] = step
         seen["frame_selection"] = frame_selection

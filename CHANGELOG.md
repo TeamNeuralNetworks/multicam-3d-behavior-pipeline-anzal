@@ -3,6 +3,48 @@
 This file tracks code and test changes made by Codex in this conversation.
 Update this file whenever Codex modifies the repository.
 
+## 2026-06-16
+
+### `src/behavior_pipeline/pipeline/orchestrator.py`
+
+- Fixed `train` after GUI-launch changes.
+  - Removed local `sys`/`subprocess` imports from `_dispatch` that shadowed module-level imports and caused `local variable 'sys' referenced before assignment` in the training branch.
+- Fixed DLC/Napari label GUI launch.
+  - Trial labeling subprocesses now call `deeplabcut.label_frames(..., image_folder=<trial_folder>)` followed by `napari.run()` so the GUI blocks until the user closes it.
+  - Removed temporary hiding/unhiding of unrelated `labeled-data` folders during the GUI loop.
+  - Added WSL-safe GUI environment defaults for software Qt/OpenGL rendering and a writable Matplotlib cache directory.
+- Fixed multi-trial DLC reference frame extraction.
+  - `dlc-setup` now forces DLC `video_sets` to use the pipeline's unique per-trial symlink names before extracting frames.
+  - DLC frame extraction now preserves symlink names during extraction so DeepLabCut cannot collapse multiple trial videos into the same camera-named folder.
+  - Reference frames are extracted one trial video at a time, so `annotation.num_frames: 250` across 3 trials yields 83 frames in each trial-scoped folder instead of one stale generic camera folder.
+  - Existing DLC projects now extract missing trial-scoped folders instead of silently accepting a bad prior extraction.
+  - The trial-by-trial labeling GUI loop now ignores stale `labeled-data` folders that are not present in the DLC config.
+
+### `src/behavior_pipeline/pipeline/dlc_builder.py`
+
+- Hardened secondary DLC project builds.
+  - Secondary projects now keep config `video_sets` aligned with the same unique folder names used for extracted frames.
+  - `MirrorSideCam` fallback still reads from `SideCam.mp4` but writes to `MirrorSideCam`-named trial folders.
+  - Secondary extraction now ignores stale reference folders, requires exact label/image frame-name agreement, and errors clearly on unparseable or out-of-range frame numbers.
+
+### `src/behavior_pipeline/pipeline/lp_builder.py`
+
+- Fixed DLC-to-Lightning Pose project builds for multi-trial labeling.
+  - `build_lp_from_dlc()` now aggregates every labeled DLC trial folder with a `CollectedData_*.csv` instead of silently using only the first folder.
+  - The combined LP CSV preserves each trial folder in the image paths so all copied/symlinked frames resolve under the LP project.
+
+### `tests/test_cli_frame_selection.py`
+
+- Updated the CLI step test stub to accept the current `run_step` keyword arguments.
+
+### `tests/test_dlc_bodyparts.py`
+
+- Added coverage that the DLC label subprocess opens a specific trial folder, calls `napari.run()`, applies GUI-safe environment defaults, and restores the DLC config.
+
+### `tests/test_lp_builder.py`
+
+- Added coverage that LP builds aggregate labeled frames from multiple DLC trial folders.
+
 ## 2026-06-15
 
 ### `src/behavior_pipeline/analytics/kinematics.py`

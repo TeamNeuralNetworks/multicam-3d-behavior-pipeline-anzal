@@ -476,45 +476,62 @@ def build_lp_from_dlc(
     labeled_data_root = dlc_project_dir / "labeled-data"
     frame_dirs = [
         d for d in labeled_data_root.iterdir()
-        if d.is_dir() and any(d.glob("img*.png"))
+        if d.is_dir()
+        and any(d.glob("img*.png"))
+        and any(d.glob("CollectedData_*.csv"))
     ] if labeled_data_root.exists() else []
 
     if not frame_dirs:
         raise FileNotFoundError(
-            f"No extracted frames (img*.png) found under {labeled_data_root}.\n"
-            "Run deeplabcut.extract_frames() and label the project first."
+            f"No labeled frame folders found under {labeled_data_root}.\n"
+            "Run deeplabcut.extract_frames(), label the project, and save "
+            "CollectedData CSVs before building LP."
         )
 
-    frame_dir = frame_dirs[0]
-    frame_files = sorted(frame_dir.glob("img*.png"))
-    logger.info("  Frames found  : %d in '%s'", len(frame_files), frame_dir.name)
+    frame_dirs = sorted(frame_dirs)
+    frame_dir_records = []
+    total_frames = 0
+    for frame_dir in frame_dirs:
+        frame_files = sorted(frame_dir.glob("img*.png"))
+        csv_candidates = sorted(frame_dir.glob("CollectedData_*.csv"))
+        if not csv_candidates:
+            continue
+        dlc_csv = csv_candidates[0]
+        frame_dir_records.append((frame_dir, frame_files, dlc_csv))
+        total_frames += len(frame_files)
+        logger.info("  Frames found  : %d in '%s'", len(frame_files), frame_dir.name)
+        logger.info("  DLC CSV       : %s", dlc_csv)
 
-    # ── Find DLC CollectedData CSV ────────────────────────────────────────────
-    csv_candidates = list(frame_dir.glob("CollectedData_*.csv")) + \
-                     list(labeled_data_root.glob("CollectedData_*.csv"))
-    if not csv_candidates:
+    if not frame_dir_records:
         raise FileNotFoundError(
-            f"No CollectedData_*.csv found under {labeled_data_root}.\n"
+            f"No CollectedData_*.csv found under labeled frame folders in {labeled_data_root}.\n"
             "Complete labeling in the DLC GUI and save before building LP."
         )
-    dlc_csv = csv_candidates[0]
-    logger.info("  DLC CSV       : %s", dlc_csv)
+    logger.info(
+        "  Labeled trials : %d folder(s), %d frame image(s)",
+        len(frame_dir_records),
+        total_frames,
+    )
 
     # ── Scaffold LP output directory ──────────────────────────────────────────
-    # Keep the DLC frame-folder name so the LP CSV index
-    # (labeled-data/<frame_dir.name>/imgNNNNN.png) resolves under data_dir.
-    lp_labeled_dir = output_lp_dir / "labeled-data" / frame_dir.name
     lp_video_dir   = output_lp_dir / "videos"
-    lp_labeled_dir.mkdir(parents=True, exist_ok=True)
     lp_video_dir.mkdir(parents=True, exist_ok=True)
 
     # ── Copy labeled frames into LP project ───────────────────────────────────
-    already = {f.name for f in lp_labeled_dir.glob("img*.png")}
     copied = 0
+    already_count = 0
     import sys as _sys
-    for src in frame_files:
-        dst = lp_labeled_dir / src.name
-        if src.name not in already:
+    for frame_dir, frame_files, _dlc_csv in frame_dir_records:
+        # Keep each DLC frame-folder name so LP CSV indices such as
+        # labeled-data/<trial>_<camera>/imgNNNNN.png resolve under data_dir.
+        lp_labeled_dir = output_lp_dir / "labeled-data" / frame_dir.name
+        lp_labeled_dir.mkdir(parents=True, exist_ok=True)
+        already = {f.name for f in lp_labeled_dir.glob("img*.png")}
+        already_count += len(already)
+        for src in frame_files:
+            dst = lp_labeled_dir / src.name
+            if src.name in already:
+                continue
             if _sys.platform != "win32":
                 try:
                     dst.symlink_to(src.resolve())
@@ -523,14 +540,43 @@ def build_lp_from_dlc(
             else:
                 shutil.copy2(src, dst)
             copied += 1
-    logger.info("  Frames copied/symlinked : %d (already present: %d)", copied, len(already))
+    logger.info("  Frames copied/symlinked : %d (already present: %d)", copied, already_count)
 
     # ── Convert DLC CSV → LP CSV (x+y only, no likelihood) ───────────────────
     lp_csv_name = f"CollectedData_{cam_name}.csv"
     lp_csv_path = output_lp_dir / lp_csv_name
-    _fmt.dlc_to_lp_csv(
-        input_csv  = dlc_csv,
-        output_csv = lp_csv_path,
+    import pandas as pd
+
+    converted_frames = []
+    for _frame_dir, _frame_files, dlc_csv in frame_dir_records:
+        df = _fmt._read_dlc_csv(dlc_csv)
+        keep = [coord.lower() != "likelihood" for (_, _, coord) in df.columns]
+        df = df.loc[:, keep]
+        if df.empty or df.shape[1] == 0:
+            raise ValueError(
+                f"No x/y columns remain after dropping likelihood in {dlc_csv}. "
+                "Ensure the CSV is a standard DLC CollectedData file."
+            )
+        df = df.dropna(how="all")
+        img_mask = df.index.get_level_values(-1).astype(str).str.lower().str.endswith((".png", ".jpg", ".jpeg"))
+        df = df.loc[img_mask]
+        if len(df) == 0:
+            raise ValueError(
+                f"No labeled-frame rows found in {dlc_csv} after filtering. "
+                "Check that labeling was completed and saved from DLC."
+            )
+        df.index = ["/".join(str(v) for v in idx) for idx in df.index]
+        converted_frames.append(df)
+
+    lp_df = pd.concat(converted_frames, axis=0)
+    lp_df = lp_df[~lp_df.index.duplicated(keep="first")]
+    lp_csv_path.parent.mkdir(parents=True, exist_ok=True)
+    lp_df.to_csv(lp_csv_path)
+    logger.info(
+        "Written %d labeled frames, %d keypoints to %s",
+        len(lp_df),
+        lp_df.shape[1] // 2,
+        lp_csv_path,
     )
     logger.info("  LP CSV        : %s", lp_csv_path)
 
@@ -691,7 +737,7 @@ def build_lp_from_dlc(
     logger.info("=" * 72)
     logger.info("  [BUILD-LP-FROM-DLC] Complete.")
     logger.info("  LP project    : %s", output_lp_dir)
-    logger.info("  Frames        : %d  (%s)", len(frame_files), lp_labeled_dir)
+    logger.info("  Frames        : %d across %d folder(s)  (%s)", len(lp_df), len(frame_dir_records), output_lp_dir / "labeled-data")
     logger.info("  CSV           : %s", lp_csv_path)
     logger.info("  Config        : %s", lp_config_path)
     logger.info("  Keypoints     : %d  %s", len(bodyparts), bodyparts)
