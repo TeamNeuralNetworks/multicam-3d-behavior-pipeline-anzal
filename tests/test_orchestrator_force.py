@@ -68,6 +68,12 @@ def test_parse_model_slots_rejects_out_of_range():
         orchestrator._parse_model_slots("5", 5)
 
 
+def test_tracking_mode_from_cfg_requires_explicit_multiview():
+    assert orchestrator._tracking_mode_from_cfg({"lightning_pose": {"multiview": True}}) == "multiview"
+    assert orchestrator._tracking_mode_from_cfg({"lightning_pose": {"multiview": False}}) == "singleview"
+    assert orchestrator._tracking_mode_from_cfg({}) == "singleview"
+
+
 def test_run_step_passes_train_n_to_dispatch(monkeypatch, tmp_path: Path):
     seen = {}
 
@@ -203,6 +209,60 @@ def test_train_dispatch_resolves_litpose_without_shutil_scope_error(monkeypatch,
     assert "eval.save_vids_after_training=false" in popen_calls[0]
 
 
+def test_train_multiview_uses_unified_project_and_model_root(monkeypatch, tmp_path: Path):
+    projects_root = tmp_path / "projects"
+    mv_project = projects_root / "multiview" / "LP_Multiview_test1_mv"
+    mv_project.mkdir(parents=True)
+    lp_config = mv_project / "config.yaml"
+    lp_config.write_text("training:\n  max_epochs: 1\n", encoding="utf-8")
+
+    popen_calls = []
+
+    class FakeProc:
+        args = ["litpose", "train"]
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+        def terminate(self):
+            pass
+
+    def fake_popen(cmd, env, stdout, stderr):
+        popen_calls.append(cmd)
+        return FakeProc()
+
+    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 9999, 9999))
+    monkeypatch.setattr(orchestrator, "_is_training_complete", lambda path: False)
+    monkeypatch.setattr(orchestrator.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+
+    cfg = {
+        "paths": {"model_tag": "test1_mv", "active_analysis_root": "default"},
+        "lightning_pose": {"multiview": True},
+        "cameras": ["FaceCam", "SideCam"],
+        "reference_camera": "SideCam",
+    }
+    paths = {
+        "analysis_root": tmp_path,
+        "projects_root": projects_root,
+        "model_dir": tmp_path / "outputs",
+        "raw_root": tmp_path,
+        "calibration_root": tmp_path,
+    }
+
+    assert orchestrator._dispatch("train", cfg, paths, tmp_path, force="0") is True
+    assert len(popen_calls) == 1
+    assert str(lp_config) in popen_calls[0]
+    assert popen_calls[0][popen_calls[0].index("--output_dir") + 1] == str(
+        tmp_path / "outputs" / "test1_mv" / "multiview" / "model_0"
+    )
+
+
 def test_predict_fails_when_no_completed_model_slots(monkeypatch, tmp_path: Path):
     projects_root = tmp_path / "projects"
     projects_root.mkdir()
@@ -306,6 +366,73 @@ def test_predict_bare_force_runs_all_completed_slots_with_internal_launcher(monk
         assert "--output_dir" in cmd
         assert "--overrides" not in cmd
         assert not any(part.startswith("+eval.predict_vids_dir=") for part in cmd)
+
+
+def test_predict_multiview_uses_shared_model_root_for_all_cameras(monkeypatch, tmp_path: Path):
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+    outputs_root = tmp_path / "outputs"
+    model_dir = outputs_root / "test1_mv" / "multiview" / "model_0"
+    model_dir.mkdir(parents=True)
+    (model_dir / "config.yaml").write_text("data:\n  keypoint_names: [a]\n", encoding="utf-8")
+    (model_dir / "train_status.json").write_text(
+        '{"status": "COMPLETED", "progress": {"completed": 1, "total": 1}}',
+        encoding="utf-8",
+    )
+    (model_dir / "model.ckpt").touch()
+
+    trial_dir = tmp_path / "run" / "trial_01"
+    trial_dir.mkdir(parents=True)
+    (trial_dir / "FaceCam.mp4").touch()
+    (trial_dir / "SideCam.mp4").touch()
+
+    popen_calls = []
+
+    class FakeProc:
+        args = ["python", "-m", "behavior_pipeline.pipeline.lp_predict_video"]
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+        def terminate(self):
+            pass
+
+    def fake_popen(cmd, env, stdout, stderr):
+        popen_calls.append(cmd)
+        output_dir = Path(cmd[cmd.index("--output_dir") + 1])
+        video_path = Path(cmd[4])
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / f"{video_path.stem}.csv").write_text("predictions\n", encoding="utf-8")
+        return FakeProc()
+
+    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 9999, 9999))
+    monkeypatch.setattr(orchestrator.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+
+    cfg = {
+        "paths": {"model_tag": "test1_mv", "active_analysis_root": "default"},
+        "lightning_pose": {"multiview": True},
+        "cameras": ["FaceCam", "SideCam"],
+        "reference_camera": "SideCam",
+    }
+    paths = {
+        "analysis_root": tmp_path / "run",
+        "projects_root": projects_root,
+        "model_dir": outputs_root,
+        "raw_root": tmp_path,
+        "calibration_root": tmp_path,
+    }
+
+    assert orchestrator._dispatch("predict", cfg, paths, tmp_path, force=True) is True
+    assert len(popen_calls) == 2
+    assert all(cmd[3] == str(model_dir) for cmd in popen_calls)
+    assert (trial_dir / "predictions" / "test1_mv" / "model_0" / "FaceCam.csv").exists()
+    assert (trial_dir / "predictions" / "test1_mv" / "model_0" / "SideCam.csv").exists()
 
 
 def test_predict_fails_when_subprocess_creates_no_csv(monkeypatch, tmp_path: Path):
@@ -721,6 +848,7 @@ def test_label_videos_uses_eks_provenance_slot_count(monkeypatch, tmp_path: Path
 
     cfg = {
         "paths": {"model_tag": "tag with spaces", "active_analysis_root": "default"},
+        "lightning_pose": {"multiview": True},
         "cameras": ["FaceCam"],
         "reference_camera": "SideCam",
     }
@@ -734,7 +862,7 @@ def test_label_videos_uses_eks_provenance_slot_count(monkeypatch, tmp_path: Path
 
     assert orchestrator._dispatch("label-videos", cfg, paths, tmp_path, force=True) is True
     assert len(calls) == 1
-    assert calls[0]["output_path"] == trial_dir / "labeled_videos" / "FaceCam_eks_raw_models_labeled_tag_with_spaces_singleview_ens2.mp4"
+    assert calls[0]["output_path"] == trial_dir / "labeled_videos" / "FaceCam_eks_raw_models_labeled_tag_with_spaces_multiview_ens2.mp4"
     assert [layer["label"] for layer in calls[0]["layers"]] == ["EKS", "model_0", "model_2"]
 
 

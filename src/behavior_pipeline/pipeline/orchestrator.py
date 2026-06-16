@@ -455,17 +455,18 @@ def _parse_model_slots(force: List[str] | str | bool, max_slots: int) -> Optiona
     return slots or [0]
 
 
-def _model_slot_dir(base_model_dir: tuple[Path, str], slot: int) -> Path:
+def _model_slot_dir(base_model_dir: tuple[Path, Optional[str]], slot: int) -> Path:
     """
     Returns the absolute path to a specific model slot's directory.
-    Constructs the path using the new `{tag}/single/model_{slot}/{cam}` hierarchy
-    where base_model_dir is a tuple of (model_root_path, camera_name).
+    Single-view uses `{tag}/single/model_{slot}/{cam}`; multiview uses
+    `{tag}/multiview/model_{slot}` with camera set to None.
     """
     model_root, cam = base_model_dir
-    return model_root / f"model_{slot}" / cam
+    slot_dir = model_root / f"model_{slot}"
+    return slot_dir / cam if cam else slot_dir
 
 
-def _available_model_slots(base_model_dir: tuple[Path, str], max_slots: int) -> List[int]:
+def _available_model_slots(base_model_dir: tuple[Path, Optional[str]], max_slots: int) -> List[int]:
     slots: List[int] = []
     for slot in range(max_slots):
         if _is_training_complete(_model_slot_dir(base_model_dir, slot)):
@@ -473,14 +474,14 @@ def _available_model_slots(base_model_dir: tuple[Path, str], max_slots: int) -> 
     return slots
 
 
-def _select_next_training_slot(base_model_dirs: List[tuple[Path, str]], max_slots: int) -> Optional[int]:
+def _select_next_training_slot(base_model_dirs: List[tuple[Path, Optional[str]]], max_slots: int) -> Optional[int]:
     for slot in range(max_slots):
         if any(not _is_training_complete(_model_slot_dir(base, slot)) for base in base_model_dirs):
             return slot
     return None
 
 
-def _complete_training_slots(base_model_dirs: List[tuple[Path, str]], max_slots: int) -> List[int]:
+def _complete_training_slots(base_model_dirs: List[tuple[Path, Optional[str]]], max_slots: int) -> List[int]:
     """Return slots that are complete for every camera/model directory."""
     slots: List[int] = []
     for slot in range(max_slots):
@@ -489,7 +490,7 @@ def _complete_training_slots(base_model_dirs: List[tuple[Path, str]], max_slots:
     return slots
 
 
-def _select_training_slots_for_count(base_model_dirs: List[tuple[Path, str]], target_count: int, max_slots: int) -> List[int]:
+def _select_training_slots_for_count(base_model_dirs: List[tuple[Path, Optional[str]]], target_count: int, max_slots: int) -> List[int]:
     """Select incomplete slots needed to reach ``target_count`` complete models."""
     if target_count < 1 or target_count > max_slots:
         raise ValueError(f"--n must be between 1 and {max_slots}.")
@@ -525,6 +526,11 @@ def _prediction_dir_name_from_cfg(cfg: dict) -> str:
     active_root = paths_cfg.get("active_analysis_root", "")
     model_tag = paths_cfg.get("model_tag", None)
     return model_tag if model_tag is not None else active_root if active_root else "generic"
+
+
+def _tracking_mode_from_cfg(cfg: dict) -> str:
+    lp_cfg = cfg.get("lightning_pose", {}) if cfg else {}
+    return "multiview" if lp_cfg.get("multiview", False) else "singleview"
 
 
 def _eks_ensemble_count(pred_dir: Path, cam: str) -> int:
@@ -1305,6 +1311,7 @@ def _dispatch(
         active_root = cfg.get("paths", {}).get("active_analysis_root", "default")
         model_tag = cfg.get("paths", {}).get("model_tag", None)
         root_to_use = model_tag if model_tag is not None else active_root
+        tracking_mode = _tracking_mode_from_cfg(cfg)
         for cam in cameras:
             dlc_cfg_path = next(dlc_root.glob(f"{cam}*/config.yaml"), None)
             if dlc_cfg_path is None:
@@ -1327,7 +1334,14 @@ def _dispatch(
                 backbone      = lp_cfg.get("backbone",     "resnet50_animal_ap10k"),
                 image_resize  = (lp_cfg.get("image_height", 256), lp_cfg.get("image_width", 256)),
                 train_prob    = lp_cfg.get("train_prob",   0.8),
-                multiview_training = lp_cfg.get("multiview", True),
+                multiview_training = False,
+            )
+        if tracking_mode == "multiview":
+            _lp.scaffold_multiview_from_single_projects(
+                cameras=cameras,
+                tag=root_to_use if root_to_use else "default",
+                projects_root=projects_root,
+                ref_camera=ref_cam,
             )
         return True
 
@@ -1337,21 +1351,33 @@ def _dispatch(
         active_root = cfg.get("paths", {}).get("active_analysis_root", "")
         model_tag = cfg.get("paths", {}).get("model_tag", None)
         root_to_use = model_tag if model_tag is not None else active_root
-        lp_pattern  = f"LP_*_{root_to_use}/config.yaml" if root_to_use else "LP_*/config.yaml"
-        lp_projects = sorted(projects_root.glob(lp_pattern))
-        if not root_to_use:
-            lp_projects = [p for p in lp_projects if len(p.parent.name.split("_")) == 2]
+        tag = root_to_use if root_to_use else "default"
+        tracking_mode = _tracking_mode_from_cfg(cfg)
+        logger.info("Training mode resolved to %s for tag '%s'.", tracking_mode, tag)
+
+        if tracking_mode == "multiview":
+            lp_projects = [projects_root / "multiview" / f"LP_Multiview_{tag}" / "config.yaml"]
+            model_root = paths.get("model_dir", projects_root.parent / "outputs") / tag / "multiview"
+            base_model_dirs: List[tuple[Path, Optional[str]]] = [(model_root, None)]
+            for cam in cameras:
+                run_summary.cameras.add(cam)
+        else:
+            lp_pattern  = f"LP_*_{root_to_use}/config.yaml" if root_to_use else "LP_*/config.yaml"
+            lp_projects = sorted(projects_root.glob(lp_pattern))
+            if not root_to_use:
+                lp_projects = [p for p in lp_projects if len(p.parent.name.split("_")) == 2]
+            model_root = paths.get("model_dir", projects_root.parent / "outputs") / tag / "single"
+            base_model_dirs = []
+            for lp_cfg_path in lp_projects:
+                cam = lp_cfg_path.parent.name.replace("LP_", "").replace(f"_{root_to_use}", "").rstrip("_")
+                base_model_dirs.append((model_root, cam))
+                run_summary.cameras.add(cam)
             
-        if not lp_projects:
+        if not lp_projects or not all(Path(p).exists() for p in lp_projects):
             raise FileNotFoundError(
-                f"No LP project configs found for '{active_root}'. Run build-lp first."
+                f"No {tracking_mode} LP project configs found for '{tag}'. Run build-lp first."
             )
-        model_root = paths.get("model_dir", projects_root.parent / "outputs") / (root_to_use if root_to_use else "default") / "single"
-        base_model_dirs = []
         for lp_cfg_path in lp_projects:
-            cam = lp_cfg_path.parent.name.replace("LP_", "").replace(f"_{root_to_use}", "").rstrip("_")
-            base_model_dirs.append((model_root, cam))
-            run_summary.cameras.add(cam)
             if run_summary.epochs == 0:
                 try:
                     with open(lp_cfg_path, 'r') as f:
@@ -1403,7 +1429,7 @@ def _dispatch(
 
         try:
             for slot, lp_cfg_path, base_model_dir in tasks:
-                cam = base_model_dir[1]
+                cam = base_model_dir[1] or "Multiview"
                 
                 if training_mode == "serial-slots":
                     if current_slot_for_barrier is not None and slot != current_slot_for_barrier:
@@ -1521,7 +1547,7 @@ def _dispatch(
                     
             for slot, lp_cfg_path, base_model_dir in tasks:
                 output_dir = _model_slot_dir(base_model_dir, slot)
-                cam = base_model_dir[1]
+                cam = base_model_dir[1] or "Multiview"
                 label = f"{cam} ({_model_slot_label(slot)})"
                 status_file = output_dir / "train_status.json"
                 if status_file.exists():
@@ -1556,57 +1582,89 @@ def _dispatch(
 
         outputs_base = paths.get("model_dir", projects_root.parent / "outputs")
         tag = root_to_use if root_to_use else "default"
-        model_root = outputs_base / tag / "single"
+        tracking_mode = _tracking_mode_from_cfg(cfg)
+        model_kind = "multiview" if tracking_mode == "multiview" else "single"
+        model_root = outputs_base / tag / model_kind
+        logger.info("Prediction mode resolved to %s for tag '%s'.", tracking_mode, tag)
 
         from behavior_pipeline.utils.path_utils import get_trial_dirs
         trial_dirs = get_trial_dirs(analysis_root)
 
         if not model_root.exists() and root_to_use:
-            logger.info("No specific models found for '%s'. Falling back to default generic models.", root_to_use)
-            model_root = outputs_base / "default" / "single"
+            logger.info("No specific %s models found for '%s'. Falling back to default generic models.", tracking_mode, root_to_use)
+            model_root = outputs_base / "default" / model_kind
 
-        base_model_dirs = []
         cameras_list = cfg.get("cameras", [])
-        for cam in cameras_list:
-            base_model_dirs.append((model_root, cam))
-
         selected_slots = None if force is True or force == [] else _parse_model_slots(force, max_slots)
 
         tasks = []
-        for base_model_dir in base_model_dirs:
-            cam = base_model_dir[1]
-
+        if tracking_mode == "multiview":
+            base_model_dir = (model_root, None)
             available_slots = _available_model_slots(base_model_dir, max_slots)
             slots_to_predict = selected_slots if selected_slots is not None else available_slots
             if not slots_to_predict:
-                logger.warning("No completed model slots for %s – skipping.", cam)
-                continue
-
+                logger.warning("No completed multiview model slots – skipping prediction.")
             for slot in slots_to_predict:
                 outputs_root = _model_slot_dir(base_model_dir, slot)
                 if not _is_training_complete(outputs_root):
-                    logger.warning("Model slot %s for %s is not complete – skipping.", _model_slot_label(slot), cam)
+                    logger.warning("Multiview model slot %s is not complete – skipping.", _model_slot_label(slot))
                     continue
 
                 ckpt_files = sorted(outputs_root.rglob("*.ckpt"))
                 if not ckpt_files:
-                    logger.warning("No trained checkpoint for %s %s – skipping.", cam, _model_slot_label(slot))
+                    logger.warning("No trained checkpoint for multiview %s – skipping.", _model_slot_label(slot))
                     continue
                 if not (outputs_root / "config.yaml").exists():
-                    logger.warning("No config.yaml in outputs/ for %s %s – skipping.", cam, _model_slot_label(slot))
+                    logger.warning("No config.yaml in outputs/ for multiview %s – skipping.", _model_slot_label(slot))
                     continue
 
                 total_trials = len(trial_dirs)
                 for i, trial_dir in enumerate(sorted(trial_dirs), 1):
-                    cam_vid = trial_dir / f"{cam}.mp4"
-                    if not cam_vid.exists():
-                        if cam == "MirrorSideCam" and (trial_dir / "SideCam.mp4").exists():
-                            logger.info("MirrorSideCam.mp4 not found for prediction. Falling back to SideCam.mp4")
-                            cam_vid = trial_dir / "SideCam.mp4"
-                        else:
-                            continue
+                    for cam in cameras_list:
+                        cam_vid = trial_dir / f"{cam}.mp4"
+                        if not cam_vid.exists():
+                            if cam == "MirrorSideCam" and (trial_dir / "SideCam.mp4").exists():
+                                logger.info("MirrorSideCam.mp4 not found for prediction. Falling back to SideCam.mp4")
+                                cam_vid = trial_dir / "SideCam.mp4"
+                            else:
+                                continue
+                        tasks.append((cam, slot, i, total_trials, trial_dir, cam_vid, outputs_root))
+        else:
+            base_model_dirs = [(model_root, cam) for cam in cameras_list]
+            for base_model_dir in base_model_dirs:
+                cam = base_model_dir[1]
 
-                    tasks.append((cam, slot, i, total_trials, trial_dir, cam_vid, outputs_root))
+                available_slots = _available_model_slots(base_model_dir, max_slots)
+                slots_to_predict = selected_slots if selected_slots is not None else available_slots
+                if not slots_to_predict:
+                    logger.warning("No completed model slots for %s – skipping.", cam)
+                    continue
+
+                for slot in slots_to_predict:
+                    outputs_root = _model_slot_dir(base_model_dir, slot)
+                    if not _is_training_complete(outputs_root):
+                        logger.warning("Model slot %s for %s is not complete – skipping.", _model_slot_label(slot), cam)
+                        continue
+
+                    ckpt_files = sorted(outputs_root.rglob("*.ckpt"))
+                    if not ckpt_files:
+                        logger.warning("No trained checkpoint for %s %s – skipping.", cam, _model_slot_label(slot))
+                        continue
+                    if not (outputs_root / "config.yaml").exists():
+                        logger.warning("No config.yaml in outputs/ for %s %s – skipping.", cam, _model_slot_label(slot))
+                        continue
+
+                    total_trials = len(trial_dirs)
+                    for i, trial_dir in enumerate(sorted(trial_dirs), 1):
+                        cam_vid = trial_dir / f"{cam}.mp4"
+                        if not cam_vid.exists():
+                            if cam == "MirrorSideCam" and (trial_dir / "SideCam.mp4").exists():
+                                logger.info("MirrorSideCam.mp4 not found for prediction. Falling back to SideCam.mp4")
+                                cam_vid = trial_dir / "SideCam.mp4"
+                            else:
+                                continue
+
+                        tasks.append((cam, slot, i, total_trials, trial_dir, cam_vid, outputs_root))
 
         if not tasks:
             raise RuntimeError(
@@ -1670,7 +1728,7 @@ def _dispatch(
                 target_filepath=dest_csv,
                 metadata={
                     "model_tag": pred_dir_name,
-                    "mode": "multiview" if lp_cfg.get("multiview", True) else "singleview",
+                    "mode": tracking_mode,
                     "ensemble_slots": [_model_slot_label(proc_slot)],
                     "pipeline_step": "predict",
                     "timestamp": datetime.datetime.now().isoformat() + "Z"
@@ -1809,6 +1867,7 @@ def _dispatch(
         active_root = cfg.get("paths", {}).get("active_analysis_root", "")
         model_tag = cfg.get("paths", {}).get("model_tag", None)
         pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
+        tracking_mode = _tracking_mode_from_cfg(cfg)
         selected_slots = None if force is True or force == [] else _parse_model_slots(force, cfg.get("ensemble_size", 5))
 
         from behavior_pipeline.utils.path_utils import get_trial_dirs
@@ -1876,7 +1935,7 @@ def _dispatch(
                         target_filepath=csv_output,
                         metadata={
                             "model_tag": pred_dir_name,
-                            "mode": "multiview" if lp_cfg.get("multiview", True) else "singleview",
+                            "mode": tracking_mode,
                             "ensemble_slots": [record["slot"] for record in source_records],
                             "pipeline_step": "eks",
                             "smooth_param": smooth_param,
@@ -2091,7 +2150,7 @@ def _dispatch(
         from behavior_pipeline.pipeline import postprocess as _post
         pred_dir_name = _prediction_dir_name_from_cfg(cfg)
         model_token = _filename_token(pred_dir_name, fallback="generic")
-        model_type_token = "singleview"
+        model_type_token = _tracking_mode_from_cfg(cfg)
 
         from behavior_pipeline.utils.path_utils import get_trial_dirs
         trial_dirs = sorted(get_trial_dirs(analysis_root))

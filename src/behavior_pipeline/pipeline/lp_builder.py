@@ -61,6 +61,35 @@ import yaml
 logger = logging.getLogger(__name__)
 
 
+def _multiview_view_name(camera: str) -> str:
+    """Return the Lightning Pose multiview view token for a camera name."""
+    mapping = {
+        "FaceCam": "default_Face",
+        "FrontCam": "default_Front",
+        "SideCam": "default_Side",
+        "MirrorSideCam": "default_Mirror",
+    }
+    if camera in mapping:
+        return mapping[camera]
+    stem = camera[:-3] if camera.endswith("Cam") else camera
+    return f"default_{stem}"
+
+
+def _multiview_session_stem(video_stem: str, camera: str) -> str:
+    """Return the shared video-session prefix expected by LP multiview."""
+    candidates = [
+        f"_{camera}",
+        camera,
+        f"_{camera.removesuffix('Cam')}",
+        camera.removesuffix("Cam"),
+    ]
+    for suffix in candidates:
+        if suffix and video_stem.endswith(suffix):
+            session = video_stem[: -len(suffix)].strip("_")
+            return session or "default"
+    return "default"
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 #  INTERNAL HELPERS
 # ══════════════════════════════════════════════════════════════════════════════
@@ -670,7 +699,11 @@ def build_lp_from_dlc(
             "uniform_heatmaps_for_nan_keypoints": True,
         },
         "model": {
-            "losses_to_use": [],
+            "losses_to_use": (
+                ["pca_multiview", "temporal"]
+                if multiview_training
+                else ["pca_singleview"]
+            ),
             "backbone": backbone,
             "model_type": "heatmap",
             "heatmap_loss_type": "mse",
@@ -752,3 +785,133 @@ def build_lp_from_dlc(
     )
 
     return lp_config_path
+
+
+def scaffold_multiview_from_single_projects(
+    cameras: List[str],
+    tag: str,
+    projects_root: Path,
+    ref_camera: str,
+) -> Path:
+    """
+    Build a unified Lightning Pose multiview project from per-camera LP projects.
+
+    The per-camera projects remain the source of converted LP CSVs, frame
+    folders, and video symlinks.  This function creates one
+    ``projects/multiview/LP_Multiview_<tag>`` config that Lightning Pose can
+    train as a shared multiview model.
+    """
+    projects_root = Path(projects_root).resolve()
+    tag = tag or "default"
+    mv_dir = projects_root / "multiview" / f"LP_Multiview_{tag}"
+    videos_dir = mv_dir / "videos"
+    labeled_root = mv_dir / "labeled-data"
+    mv_dir.mkdir(parents=True, exist_ok=True)
+    videos_dir.mkdir(parents=True, exist_ok=True)
+    labeled_root.mkdir(parents=True, exist_ok=True)
+    for stale_video in videos_dir.glob("*.mp4"):
+        stale_video.unlink()
+
+    ref_project = projects_root / f"LP_{ref_camera}_{tag}"
+    ref_config_path = ref_project / "config.yaml"
+    if not ref_config_path.exists():
+        raise FileNotFoundError(
+            f"Reference LP project config not found for multiview scaffold: {ref_config_path}"
+        )
+
+    with ref_config_path.open("r", encoding="utf-8") as fh:
+        mv_cfg = yaml.safe_load(fh) or {}
+
+    csv_files: List[str] = []
+    camera_block: Dict[str, Dict[str, object]] = {}
+    view_names = [_multiview_view_name(cam) for cam in cameras]
+    for cam in cameras:
+        view_name = _multiview_view_name(cam)
+        src_project = projects_root / f"LP_{cam}_{tag}"
+        if not src_project.exists():
+            raise FileNotFoundError(
+                f"Single-view LP project required for multiview scaffold is missing: {src_project}"
+            )
+
+        src_csv = src_project / f"CollectedData_{cam}.csv"
+        if not src_csv.exists():
+            raise FileNotFoundError(f"LP CSV missing for multiview scaffold: {src_csv}")
+        dst_csv = mv_dir / src_csv.name
+        shutil.copy2(src_csv, dst_csv)
+        csv_files.append(dst_csv.name)
+
+        src_labeled_root = src_project / "labeled-data"
+        labeled_dirs: List[str] = []
+        source_labeled_dirs = (
+            sorted(d for d in src_labeled_root.iterdir() if d.is_dir())
+            if src_labeled_root.exists()
+            else []
+        )
+        for src_dir in source_labeled_dirs:
+            dst_dir = labeled_root / src_dir.name
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            for src_frame in sorted(src_dir.glob("img*.png")):
+                dst_frame = dst_dir / src_frame.name
+                if dst_frame.exists():
+                    continue
+                try:
+                    dst_frame.symlink_to(src_frame.resolve())
+                except OSError:
+                    shutil.copy2(src_frame, dst_frame)
+            labeled_dirs.append(f"labeled-data/{src_dir.name}")
+
+        src_video_root = src_project / "videos"
+        video_names: List[str] = []
+        source_videos = sorted(src_video_root.glob("*.mp4")) if src_video_root.exists() else []
+        if not source_videos and cam == "MirrorSideCam":
+            side_video_root = projects_root / f"LP_SideCam_{tag}" / "videos"
+            source_videos = sorted(side_video_root.glob("*.mp4")) if side_video_root.exists() else []
+        for src_video in source_videos:
+            session_stem = _multiview_session_stem(src_video.stem, cam)
+            dst_video = videos_dir / f"{session_stem}_{view_name}{src_video.suffix}"
+            if not dst_video.exists():
+                try:
+                    dst_video.symlink_to(src_video.resolve())
+                except OSError:
+                    shutil.copy2(src_video, dst_video)
+            video_names.append(dst_video.name)
+
+        camera_block[cam] = {
+            "videos": video_names,
+            "labeled_data": labeled_dirs,
+            "is_reference": cam == ref_camera,
+        }
+
+    data_cfg = mv_cfg.setdefault("data", {})
+    data_cfg["data_dir"] = str(mv_dir)
+    data_cfg["video_dir"] = str(videos_dir)
+    data_cfg["csv_file"] = csv_files
+    data_cfg["view_names"] = view_names
+    num_keypoints = int(data_cfg.get("num_keypoints") or len(data_cfg.get("keypoint_names", [])))
+    data_cfg["mirrored_column_matches"] = list(range(num_keypoints))
+    mv_cfg["cameras"] = camera_block
+
+    losses = mv_cfg.setdefault("losses", {})
+    losses["pca_multiview"] = {
+        "log_weight": 5.0,
+        "components_to_keep": 3,
+        "epsilon": None,
+    }
+    losses["temporal"] = {
+        "log_weight": 5.0,
+        "epsilon": 20.0,
+        "prob_threshold": 0.05,
+    }
+    model_cfg = mv_cfg.setdefault("model", {})
+    model_cfg["losses_to_use"] = ["pca_multiview", "temporal"]
+    eval_cfg = mv_cfg.setdefault("eval", {})
+    eval_cfg["test_videos_directory"] = str(videos_dir)
+
+    mv_config_path = mv_dir / "config.yaml"
+    with mv_config_path.open("w", encoding="utf-8") as fh:
+        yaml.dump(mv_cfg, fh, default_flow_style=False, sort_keys=False, allow_unicode=True)
+
+    logger.info("  Multiview LP project: %s", mv_dir)
+    logger.info("  Multiview CSVs      : %s", csv_files)
+    logger.info("  Multiview Config    : %s", mv_config_path)
+    return mv_config_path

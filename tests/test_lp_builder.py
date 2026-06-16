@@ -3,7 +3,10 @@ from pathlib import Path
 import pandas as pd
 import yaml
 
-from behavior_pipeline.pipeline.lp_builder import build_lp_from_dlc
+from behavior_pipeline.pipeline.lp_builder import (
+    build_lp_from_dlc,
+    scaffold_multiview_from_single_projects,
+)
 
 
 def test_build_lp_preserves_dlc_frame_folder_paths(tmp_path: Path):
@@ -125,3 +128,60 @@ def test_build_lp_aggregates_multiple_dlc_trial_folders(tmp_path: Path):
         "11-14-48_FaceCam",
         "11-23-05_FaceCam",
     }
+
+
+def test_scaffold_multiview_combines_single_view_projects(tmp_path: Path):
+    projects_root = tmp_path / "projects"
+    mv_videos = projects_root / "multiview" / "LP_Multiview_test1_mv" / "videos"
+    mv_videos.mkdir(parents=True)
+    (mv_videos / "FaceCam.mp4").touch()
+
+    for cam in ("FaceCam", "MirrorSideCam", "SideCam"):
+        lp_dir = projects_root / f"LP_{cam}_test1_mv"
+        (lp_dir / "labeled-data" / f"trial_01_{cam}").mkdir(parents=True)
+        (lp_dir / "labeled-data" / f"trial_01_{cam}" / "img00001.png").touch()
+        (lp_dir / "videos").mkdir()
+        if cam != "MirrorSideCam":
+            (lp_dir / "videos" / f"{cam}.mp4").touch()
+        (lp_dir / f"CollectedData_{cam}.csv").write_text(
+            "scorer,scorer\nbodyparts,paw\ncoords,x\nlabeled-data/trial_01/img00001.png,1\n",
+            encoding="utf-8",
+        )
+        (lp_dir / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "data": {"data_dir": str(lp_dir), "csv_file": f"CollectedData_{cam}.csv"},
+                    "model": {"losses_to_use": ["pca_singleview"]},
+                    "losses": {"pca_singleview": {"log_weight": 5.0}},
+                    "eval": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    config_path = scaffold_multiview_from_single_projects(
+        cameras=["FaceCam", "MirrorSideCam", "SideCam"],
+        tag="test1_mv",
+        projects_root=projects_root,
+        ref_camera="SideCam",
+    )
+
+    cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    mv_dir = projects_root / "multiview" / "LP_Multiview_test1_mv"
+    assert config_path == mv_dir / "config.yaml"
+    assert cfg["data"]["data_dir"] == str(mv_dir)
+    assert cfg["data"]["csv_file"] == [
+        "CollectedData_FaceCam.csv",
+        "CollectedData_MirrorSideCam.csv",
+        "CollectedData_SideCam.csv",
+    ]
+    assert cfg["data"]["view_names"] == ["default_Face", "default_Mirror", "default_Side"]
+    assert cfg["data"]["mirrored_column_matches"] == [0]
+    assert cfg["model"]["losses_to_use"] == ["pca_multiview", "temporal"]
+    assert set(cfg["cameras"]) == {"FaceCam", "MirrorSideCam", "SideCam"}
+    assert cfg["cameras"]["SideCam"]["is_reference"] is True
+    assert (mv_dir / "CollectedData_FaceCam.csv").exists()
+    assert not (mv_dir / "videos" / "FaceCam.mp4").exists()
+    assert (mv_dir / "videos" / "default_default_Face.mp4").exists()
+    assert (mv_dir / "videos" / "default_default_Mirror.mp4").exists()
+    assert (mv_dir / "videos" / "default_default_Side.mp4").exists()

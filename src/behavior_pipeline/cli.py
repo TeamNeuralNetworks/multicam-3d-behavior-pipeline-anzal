@@ -582,6 +582,9 @@ def main():
         
         provided_multiview = getattr(args, "multiview", None)
         eff_multiview = provided_multiview if provided_multiview is not None else cfg.get("lightning_pose", {}).get("multiview", True)
+        if "lightning_pose" not in cfg:
+            cfg["lightning_pose"] = {}
+        cfg["lightning_pose"]["multiview"] = eff_multiview
         view_suffix = "_mv" if eff_multiview else "_sv"
         
         provided_tag = getattr(args, "model_tag", None)
