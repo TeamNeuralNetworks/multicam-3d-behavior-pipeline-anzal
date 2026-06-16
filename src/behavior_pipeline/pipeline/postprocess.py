@@ -320,12 +320,6 @@ def overlay_labels(
         If no flat or MultiIndex pose ``x`` / ``y`` column pairs are found in
         the CSV.
     """
-    try:
-        import cv2  # type: ignore
-    except ImportError as exc:
-        raise ImportError(
-            "opencv-python is not installed.  Run: pip install opencv-python"
-        ) from exc
     import numpy as np  # type: ignore
 
     video_path = Path(video_path).resolve()
@@ -365,6 +359,13 @@ def overlay_labels(
     # ------------------------------------------------------------------
     # Open source video — strict cv2 only; no moviepy, no full RAM load.
     # ------------------------------------------------------------------
+    try:
+        import cv2  # type: ignore
+    except ImportError as exc:
+        raise ImportError(
+            "opencv-python is not installed.  Run: pip install opencv-python"
+        ) from exc
+
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"OpenCV could not open video: {video_path}")
