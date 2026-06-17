@@ -12,7 +12,7 @@ This repository provides the Behavior Pipeline Multicam: a comprehensive command
 The pipeline relies heavily on the `ffmpeg` system binary for fast multi-threaded video transcoding and rendering. You must install it globally on your host OS before proceeding.
 **On Ubuntu / WSL:**
 ```bash
-sudo apt update && sudo apt install ffmpeg -y
+sudo apt update && sudo apt install ffmpeg libgl1-mesa-glx libglib2.0-0 -y
 ```
 
 ### Base Conda Environment (Required)
