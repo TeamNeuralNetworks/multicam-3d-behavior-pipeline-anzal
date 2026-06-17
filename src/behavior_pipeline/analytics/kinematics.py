@@ -333,13 +333,11 @@ def _render_parallel(
     logger.info(f"Rendering {num_frames} frames using {_n_workers} cores "
                 f"({len(args_list)} chunks of ~{chunk_size} frames)…")
 
-    pool = mp.Pool(processes=_n_workers)
-    completed = 0
-    for chunk_frames in pool.imap_unordered(_render_chunk, args_list):
-        completed += chunk_frames
-        logger.info(f"Rendered {completed}/{num_frames} frames")
-    pool.close()
-    pool.join()
+    with mp.Pool(processes=_n_workers) as pool:
+        completed = 0
+        for chunk_frames in pool.imap_unordered(_render_chunk, args_list):
+            completed += chunk_frames
+            logger.info(f"Rendered {completed}/{num_frames} frames")
 
     logger.info("Stitching frames with ffmpeg…")
     out_vid = out_dir / "3d_trajectory.mp4"
