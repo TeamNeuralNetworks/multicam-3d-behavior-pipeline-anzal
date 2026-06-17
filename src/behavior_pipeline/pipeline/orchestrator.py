@@ -1496,6 +1496,12 @@ def _dispatch(
                             if choice == 'y':
                                 batch_size_divisor = 2
                                 break
+                            else:
+                                raise RuntimeError(f"Cannot train: GPU {gpu_idx} only has {total_vram} MiB total VRAM and batch size reduction was rejected.")
+                        else:
+                            logger.warning("GPU %s only has %s MiB total VRAM. Automatically halving batch size.", gpu_idx, total_vram)
+                            batch_size_divisor = 2
+                            break
                         prompted_for_squeeze = True
 
                     logger.info("Waiting for >6000 MiB VRAM. Active trainings: %d. Max free VRAM: %s MiB", len(procs), free_vram)

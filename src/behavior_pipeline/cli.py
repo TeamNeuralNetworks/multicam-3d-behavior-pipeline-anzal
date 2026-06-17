@@ -780,7 +780,13 @@ def _handle_evaluate(args, cfg) -> None:
             analysis_root = Path(cfg["paths"]["analysis_roots"][cfg["paths"]["active_analysis_root"]])
             # Try to construct the path if not fully provided
             if not (analysis_root / input_csv).exists():
-                input_csv = list(analysis_root.rglob(input_csv.name))[0] if list(analysis_root.rglob(input_csv.name)) else input_csv
+                candidates = list(analysis_root.rglob(input_csv.name))
+                if candidates:
+                    input_csv = candidates[0]
+                else:
+                    raise FileNotFoundError(f"Could not resolve dynamic path for {input_csv.name} in {analysis_root}")
+            else:
+                input_csv = analysis_root / input_csv
         generate_static_gradient_plot(
             input_csv=input_csv,
             out_dir=args.outdir,
