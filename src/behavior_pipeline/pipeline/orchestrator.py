@@ -2387,7 +2387,7 @@ def _require_env(module_name: str, step: str, env_pkg_name: str) -> None:
         __import__(module_name)
     except ImportError:
         import sys, subprocess, os, json
-        registry_path = Path(__file__).resolve().parent.parent / "utils" / "env_registry.json"
+        registry_path = Path.home() / ".behavior_pipeline_envs.json"
         
         if not registry_path.exists():
             raise RuntimeError(f"Cannot run '{step}'. The environment registry is missing.\nRun 'behavior-pipeline setup-envs' first.")

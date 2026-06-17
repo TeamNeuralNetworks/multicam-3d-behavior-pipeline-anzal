@@ -4,7 +4,9 @@ import json
 from pathlib import Path
 import sys
 
-ENV_REGISTRY = Path(__file__).resolve().parent / "env_registry.json"
+import sys
+
+ENV_REGISTRY = Path.home() / ".behavior_pipeline_envs.json"
 
 def get_conda_envs():
     """Retrieve a list of all conda environments."""
@@ -37,7 +39,10 @@ def prompt_for_env(package_name, available_envs):
         try:
             idx = int(choice)
             if 0 <= idx < len(available_envs):
-                py_path = Path(available_envs[idx]) / "bin" / "python"
+                if sys.platform == "win32":
+                    py_path = Path(available_envs[idx]) / "python.exe"
+                else:
+                    py_path = Path(available_envs[idx]) / "bin" / "python"
                 return {"name": env_names[idx], "path": str(py_path)}
             else:
                 print("Invalid index. Try again.")
@@ -67,7 +72,11 @@ def create_new_env(package_name):
         envs = get_conda_envs()
         for env_path in envs:
             if Path(env_path).name == env_name:
-                return {"name": env_name, "path": str(Path(env_path) / "bin" / "python")}
+                if sys.platform == "win32":
+                    py_path = Path(env_path) / "python.exe"
+                else:
+                    py_path = Path(env_path) / "bin" / "python"
+                return {"name": env_name, "path": str(py_path)}
                 
         # Fallback if not found
         return {"name": env_name, "path": f"conda run -n {env_name} python"}
