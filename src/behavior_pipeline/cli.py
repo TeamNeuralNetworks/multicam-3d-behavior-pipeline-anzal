@@ -251,7 +251,9 @@ def main():
     ingest_p.add_argument("--gop", type=int, default=1, help="H.264 GOP (default: 1).")
     ingest_p.add_argument("--preset", type=str, default="slow", help="H.264 encoder preset.")
     ingest_p.add_argument("--force", action="store_true", help="Force re-encode even if MP4 exists.")
-    ingest_p.add_argument("--smart-sync", action="store_true", help="Use hardware TSVs to exactly duplicate dropped frames during ingest.")
+    
+    import argparse
+    ingest_p.add_argument("--smart-sync", action=argparse.BooleanOptionalAction, default=True, help="Use hardware TSVs to exactly duplicate dropped frames during ingest (defaults to True).")
 
 
     # ── Render ────────────────────────────────────────────────────────────────
