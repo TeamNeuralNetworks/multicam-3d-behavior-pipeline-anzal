@@ -477,14 +477,14 @@ def plot_3d_trajectory(
         except Exception as e:
             logger.warning("Failed to load metadata sidecar: %s", e)
 
-    _render_static_plot(coords, num_frames, out_dir, _bps, metadata)
+    _render_static_plot(coords, num_frames, out_dir, _bps, metadata=metadata)
 
     # ── Dispatch to serial or parallel render ─────────────────────────────────
     if parallel:
         _parallel_trail_len = min(trail_len, 50)   # memory-efficient for chunk mode
         logger.info(f"Parallel mode: {n_workers or 'auto'} workers, "
                     f"trail_len={_parallel_trail_len}")
-        _render_parallel(coords, num_frames, out_dir, _bps, _parallel_trail_len, n_workers, metadata)
+        _render_parallel(coords, num_frames, out_dir, _bps, _parallel_trail_len, n_workers, metadata=metadata)
     else:
         logger.info(f"Serial mode: trail_len={trail_len}")
-        _render_serial(coords, num_frames, out_dir, _bps, trail_len, metadata)
+        _render_serial(coords, num_frames, out_dir, _bps, trail_len, metadata=metadata)

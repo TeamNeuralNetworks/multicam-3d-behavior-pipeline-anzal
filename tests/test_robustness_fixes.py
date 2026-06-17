@@ -136,6 +136,7 @@ def test_dlc_label_warns_empty_png(monkeypatch, tmp_path, caplog):
     (dlc_proj / "config.yaml").write_text("bodyparts:\n  - head_bar\n", encoding="utf-8")
     
     # We intentionally do not create PNGs inside labeled-data
+    (dlc_proj / "labeled-data").mkdir()
     
     cfg = {"cameras": ["SideCam"], "reference_camera": "SideCam"}
     paths = {

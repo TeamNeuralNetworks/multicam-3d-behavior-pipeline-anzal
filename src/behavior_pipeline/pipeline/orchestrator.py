@@ -1207,15 +1207,20 @@ def _dispatch(
         import copy
         import textwrap
         
+        labeled_data_root = Path(dlc_cfg_path).parent / "labeled-data"
+        if not labeled_data_root.exists():
+            logger.warning("No labeled-data folder found.")
+            return True
+
+        png_frames = list(labeled_data_root.rglob("*.png"))
+        if not png_frames:
+            logger.warning("No extracted PNG frames found. Cannot launch labeling GUI.")
+            return True
+
         original_video_sets = copy.deepcopy(dlc_cfg.get("video_sets", {}))
         
         if not original_video_sets:
             logger.warning("No video_sets found in DLC config. Cannot launch labeling GUI.")
-            return True
-            
-        labeled_data_root = Path(dlc_cfg_path).parent / "labeled-data"
-        if not labeled_data_root.exists():
-            logger.warning("No labeled-data folder found.")
             return True
 
         # Map physical folders back to their original video paths in the config

@@ -19,7 +19,9 @@ def minimal_config(tmp_path):
     preds = trial_dir / "predictions"
     preds.mkdir(parents=True, exist_ok=True); (preds.parent / "cam.mp4").touch()
     (preds / "test_raw").mkdir()
+    (preds / "test_raw" / "fake.csv").touch()
     (preds / "cfr_15_GOP_30").mkdir()
+    (preds / "cfr_15_GOP_30" / "fake.csv").touch()
 
     cfg = {
         "paths": {
