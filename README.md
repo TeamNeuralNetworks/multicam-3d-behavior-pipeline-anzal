@@ -449,4 +449,5 @@ Below is a complete glossary of all flags available in the `behavior-pipeline` t
 | [`docs/02_data_conversions_and_mapping.md`](docs/02_data_conversions_and_mapping.md) | FFmpeg flags, DLC→LP mapping, frame sync algorithm |
 | [`docs/03_anipose_and_3d_rendering.md`](docs/03_anipose_and_3d_rendering.md) | Calibration steps, output directories, plotting methodology |
 | [`docs/04_active_learning_and_training.md`](docs/04_active_learning_and_training.md) | Workflows for active learning, outlier extraction, and transfer learning |
+| [`docs/05_analytics_and_plots.md`](docs/05_analytics_and_plots.md) | Guide on generating and interpreting diagnostic plots and 3D kinematics |
 | [`docs/environments.md`](docs/environments.md) | Details on Python/CUDA Conda environment isolations |
