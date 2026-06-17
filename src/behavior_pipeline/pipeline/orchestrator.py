@@ -424,7 +424,31 @@ def _is_training_complete(output_dir: Path) -> bool:
         except Exception:
             return False
 
-    return (output_dir / "config.yaml").exists() and any(output_dir.rglob("*.ckpt"))
+    # Fallback: Ensure config exists and we have at least one checkpoint
+    if not ((output_dir / "config.yaml").exists() and any(output_dir.rglob("*.ckpt"))):
+        return False
+
+    # Stricter Check: Verify that metrics.csv shows the model actually reached the final epoch
+    metrics_file = next(output_dir.rglob("metrics.csv"), None)
+    if not metrics_file:
+        return False
+
+    try:
+        import yaml
+        import pandas as pd
+        with open(output_dir / "config.yaml", "r", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f)
+        max_epochs = cfg.get("training", {}).get("max_epochs", 0)
+        
+        df = pd.read_csv(metrics_file)
+        if "epoch" in df.columns:
+            # PyTorch Lightning epochs are 0-indexed (max_epochs 500 = epoch 499)
+            if df["epoch"].max() >= max_epochs - 1:
+                return True
+    except Exception:
+        pass
+
+    return False
 
 
 def _parse_model_slots(force: List[str] | str | bool, max_slots: int) -> Optional[List[int]]:

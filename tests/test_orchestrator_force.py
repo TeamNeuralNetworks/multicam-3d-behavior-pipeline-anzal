@@ -145,8 +145,11 @@ def test_training_complete_accepts_checkpoint_without_status(tmp_path: Path):
     output_dir = tmp_path / "model_0" / "FaceCam"
     ckpt_dir = output_dir / "tb_logs" / "test" / "version_0" / "checkpoints"
     ckpt_dir.mkdir(parents=True)
-    (output_dir / "config.yaml").write_text("data: {}\n", encoding="utf-8")
+    (output_dir / "config.yaml").write_text("training:\n  max_epochs: 2\n", encoding="utf-8")
     (ckpt_dir / "epoch=1-step=2-best.ckpt").touch()
+    
+    metrics_csv = output_dir / "metrics.csv"
+    metrics_csv.write_text("epoch\n0\n1\n", encoding="utf-8")
 
     assert orchestrator._is_training_complete(output_dir) is True
 
