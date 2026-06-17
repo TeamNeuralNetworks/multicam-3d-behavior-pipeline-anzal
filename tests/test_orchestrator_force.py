@@ -1126,7 +1126,8 @@ def test_triangulate_patches_config_and_accepts_per_trial_pose3d(monkeypatch, tm
 
     assert orchestrator._dispatch("triangulate", cfg, paths, tmp_path, force=True) is True
 
-    target_config = orchestrator._load_toml_file(paths["analysis_root"] / "config.toml")
+    from behavior_pipeline.pipeline.steps import anipose
+    target_config = anipose._load_toml_file(paths["analysis_root"] / "config.toml")
     assert target_config["nesting"] == 1
     assert target_config["pipeline"]["pose_2d"] == "pose-2d"
     assert target_config["pipeline"]["pose_3d"] == "pose-3d"

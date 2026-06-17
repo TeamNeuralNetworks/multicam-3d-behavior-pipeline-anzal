@@ -1,0 +1,181 @@
+from behavior_pipeline.pipeline import orchestrator
+import logging
+from typing import Optional, List, Dict
+import re
+from pathlib import Path
+import shutil
+from pathlib import Path
+
+from behavior_pipeline.pipeline.orchestrator import (
+    _tracking_mode_from_cfg,
+    _parse_model_slots,
+    _model_slot_label,
+)
+from behavior_pipeline.pipeline.orchestrator import _write_metadata_sidecar
+
+logger = logging.getLogger(__name__)
+
+def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
+    orchestrator._require_env("lightning_pose", "eks", "lightning-pose")
+    from behavior_pipeline.pipeline import eks_smoother as _eks
+    smooth_param = lp_cfg.get("smooth_param", 1e-2)
+    active_root = cfg.get("paths", {}).get("active_analysis_root", "")
+    model_tag = cfg.get("paths", {}).get("model_tag", None)
+    pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
+    tracking_mode = _tracking_mode_from_cfg(cfg)
+    selected_slots = None if force is True or force == [] else _parse_model_slots(force, cfg.get("ensemble_size", 5))
+
+    from behavior_pipeline.utils.path_utils import get_trial_dirs
+    trial_dirs = sorted(get_trial_dirs(analysis_root))
+    total_trials = len(trial_dirs)
+    eks_outputs_written = 0
+    for i, trial_dir in enumerate(trial_dirs, 1):
+        logger.info("Smoothing trial %d/%d: %s", i, total_trials, trial_dir.name)
+        pred_dir = trial_dir / "predictions" / pred_dir_name
+        for cam in cameras:
+            slot_dirs = sorted(
+                d for d in pred_dir.glob("model_*")
+                if d.is_dir() and d.name.split("_")[-1].isdigit()
+            )
+            if selected_slots is not None:
+                slot_dirs = [
+                    pred_dir / _model_slot_label(slot)
+                    for slot in selected_slots
+                ]
+
+            raw_sources = [
+                slot_dir / f"{cam}.csv"
+                for slot_dir in slot_dirs
+                if (slot_dir / f"{cam}.csv").exists()
+            ]
+
+            if not raw_sources:
+                legacy_csv = pred_dir / f"{cam}.csv"
+                if not legacy_csv.exists() and (trial_dir / f"{cam}.csv").exists():
+                    legacy_csv = trial_dir / f"{cam}.csv"
+                if legacy_csv.exists():
+                    raw_sources = [legacy_csv]
+
+            if not raw_sources:
+                continue
+
+            raw_csv = pred_dir / f"{cam}.csv"
+            eks_csv = raw_csv.parent / f"{cam}_eks.csv"
+            source_records = []
+            for raw_source in raw_sources:
+                slot_label = raw_source.parent.name if raw_source.parent.name.startswith("model_") else "legacy"
+                sidecar_path = None
+                if slot_label.startswith("model_"):
+                    sidecar_path = raw_source.with_name(f"{cam}_eks_input.csv")
+                    shutil.copy2(raw_source, sidecar_path)
+                source_records.append(
+                    {
+                        "slot": slot_label,
+                        "source": raw_source.resolve(),
+                        "sidecar": sidecar_path.resolve() if sidecar_path is not None else None,
+                    }
+                )
+
+            _eks.smooth_ensemble_pose_csvs(
+                input_csvs=raw_sources,
+                ensemble_raw_csv=raw_csv,
+                output_csv=eks_csv,
+                smooth_param=smooth_param,
+            )
+            
+            # Write sidecar for eks_csv and raw_csv (ensemble mean)
+            import datetime
+            for csv_output in [eks_csv, raw_csv]:
+                _write_metadata_sidecar(
+                    target_filepath=csv_output,
+                    metadata={
+                        "model_tag": pred_dir_name,
+                        "mode": tracking_mode,
+                        "ensemble_slots": [record["slot"] for record in source_records],
+                        "pipeline_step": "eks",
+                        "smooth_param": smooth_param,
+                        "timestamp": datetime.datetime.now().isoformat() + "Z"
+                    }
+                )
+
+            provenance_file = raw_csv.parent / f"{cam}_eks_model_provenance.txt"
+            selected_slot_text = (
+                ", ".join(_model_slot_label(slot) for slot in selected_slots)
+                if selected_slots is not None
+                else "all discovered model slots"
+            )
+            slots_used = ", ".join(record["slot"] for record in source_records)
+            source_lines = "\n".join(
+                f"  - Slot: {record['slot']}\n"
+                f"    Source CSV: {record['source']}\n"
+                f"    EKS input sidecar: {record['sidecar'] if record['sidecar'] is not None else 'n/a'}"
+                for record in source_records
+            )
+            provenance_file.write_text(
+                f"Trial: {trial_dir.resolve()}\n"
+                f"Model Tag: {pred_dir_name}\n"
+                f"Camera: {cam}\n"
+                f"Selected Slots: {selected_slot_text}\n"
+                f"Slots Used: {slots_used}\n"
+                f"Official EKS Function: {_eks.PANINSKI_EKS_FUNCTION}\n"
+                f"Smooth Param: {smooth_param}\n"
+                "EKS input model predictions:\n"
+                f"{source_lines}\n"
+            )
+            logger.info("EKS written: %s (%d model prediction(s))", eks_csv, len(raw_sources))
+            eks_outputs_written += 1
+    if eks_outputs_written == 0:
+        raise RuntimeError(
+            "EKS did not produce any smoothed outputs. Run `behavior-pipeline step predict` "
+            "first and verify per-slot prediction CSVs exist under "
+            f"trial/predictions/{pred_dir_name}/model_<slot>/<camera>.csv."
+        )
+    return True
+
+def _eks_ensemble_count(pred_dir: Path, cam: str) -> int:
+    provenance_file = pred_dir / f"{cam}_eks_model_provenance.txt"
+    if provenance_file.exists():
+        try:
+            text = provenance_file.read_text(encoding="utf-8")
+        except OSError:
+            text = ""
+        match = re.search(r"^Slots Used:\s*(.+)$", text, flags=re.MULTILINE)
+        if match:
+            slots = set(re.findall(r"\bmodel_\d+\b", match.group(1)))
+            if slots:
+                return len(slots)
+
+    slot_sources = [
+        slot_dir / f"{cam}.csv"
+        for slot_dir in pred_dir.glob("model_*")
+        if slot_dir.is_dir() and (slot_dir / f"{cam}.csv").exists()
+    ]
+    if slot_sources:
+        return len(slot_sources)
+
+    return 1
+
+def _eks_used_slot_labels(pred_dir: Path, cam: str) -> List[str]:
+    provenance_file = pred_dir / f"{cam}_eks_model_provenance.txt"
+    if provenance_file.exists():
+        try:
+            text = provenance_file.read_text(encoding="utf-8")
+        except OSError:
+            text = ""
+        match = re.search(r"^Slots Used:\s*(.+)$", text, flags=re.MULTILINE)
+        if match:
+            slots = set(re.findall(r"\bmodel_\d+\b", match.group(1)))
+            if slots:
+                return sorted(slots, key=lambda label: int(label.rsplit("_", 1)[1]))
+
+    return sorted(
+        (
+            slot_dir.name
+            for slot_dir in pred_dir.glob("model_*")
+            if slot_dir.is_dir()
+            and slot_dir.name.rsplit("_", 1)[-1].isdigit()
+            and (slot_dir / f"{cam}.csv").exists()
+        ),
+        key=lambda label: int(label.rsplit("_", 1)[1]),
+    )
+

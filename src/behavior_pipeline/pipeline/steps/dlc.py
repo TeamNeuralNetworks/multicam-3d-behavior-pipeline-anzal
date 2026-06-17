@@ -1,0 +1,501 @@
+from behavior_pipeline.pipeline import orchestrator
+import logging
+from typing import Optional, List, Dict
+import re
+import os
+import sys
+import shutil
+import textwrap
+import subprocess
+from pathlib import Path
+import yaml
+
+from behavior_pipeline.utils.log_utils import run_summary
+from behavior_pipeline.pipeline.orchestrator import _require_env
+from behavior_pipeline.pipeline import dlc_builder as _dlc
+
+logger = logging.getLogger(__name__)
+
+def run_dlc_setup(cfg, paths, ref_cam, projects_root, analysis_root, ann_cfg, frame_selection, add_frames):
+    from behavior_pipeline.utils.path_utils import get_trial_dirs
+
+    trial_dirs = get_trial_dirs(analysis_root)
+    if not trial_dirs:
+        raise FileNotFoundError("No trials found in analysis_root for dlc-setup.")
+        
+    bodyparts = _require_configured_bodyparts(cfg)
+    
+    dlc_source_videos = projects_root / "dlc_source_videos"
+    dlc_source_videos.mkdir(parents=True, exist_ok=True)
+    
+    videos = []
+    for tdir in trial_dirs:
+        vpath = tdir / f"{ref_cam}.mp4"
+        if not vpath.exists() and ref_cam == "MirrorSideCam":
+            vpath = tdir / "SideCam.mp4"
+        if vpath.exists():
+            unique_name = f"{tdir.name}_{vpath.name}"
+            symlink_path = dlc_source_videos / unique_name
+            if symlink_path.exists() or symlink_path.is_symlink():
+                symlink_path.unlink()
+            symlink_path.symlink_to(vpath.resolve())
+            videos.append(str(symlink_path))
+            
+    if not videos:
+        raise FileNotFoundError(f"No videos found for camera {ref_cam} across {len(trial_dirs)} trials.")
+
+    broken_dirs = [d for d in projects_root.glob(f"{ref_cam}*") if d.is_dir() and not (d / "config.yaml").exists()]
+    for d in broken_dirs:
+        logger.warning("Removing corrupted DLC directory (missing config.yaml): %s", d)
+        shutil.rmtree(d)
+
+    num_frames = ann_cfg.get("num_frames", 250)
+    n_videos = len(videos)
+    frames_per_video = num_frames // n_videos
+    remainder = num_frames % n_videos
+
+    if frames_per_video < 1:
+        frames_per_video = 1
+
+    selection = _normalize_frame_selection(frame_selection)
+    if frames_per_video < 2 and selection == "kmeans":
+        raise ValueError(
+            f"[dlc-setup] K-Means clustering requires at least 2 frames per video."
+        )
+
+    if frames_per_video == 1:
+        logger.warning("[dlc-setup] Forcing 1 frame per video because requested frames is less than number of trials.")
+    elif remainder != 0:
+        actual_total = frames_per_video * n_videos
+        logger.warning(
+            "[dlc-setup] You selected %d trials and wanted %d frames. Falling back to %d frames total.",
+            n_videos, num_frames, actual_total
+        )
+    else:
+        logger.info("[dlc-setup] Extracting %d frames per video across %d trials.", frames_per_video, n_videos)
+
+    run_summary.add_custom_metric("Trials Used", str(n_videos))
+    run_summary.add_custom_metric("Frames Target", f"{frames_per_video * n_videos} ({frames_per_video} per video)")
+
+    existing = next(projects_root.glob(f"{ref_cam}*/config.yaml"), None)
+    if existing:
+        with open(existing, "r", encoding="utf-8") as fh:
+            existing_cfg = yaml.safe_load(fh) or {}
+        _validate_dlc_bodyparts(existing_cfg, bodyparts, existing)
+        existing_cfg.update({
+            "bodyparts":      bodyparts,
+            "skeleton":       [[bodyparts[0], bodyparts[1]]] if len(bodyparts) >= 2 else [],
+            "numframes2pick": frames_per_video,
+            "dotsize":        8,
+            "Task":           f"{ref_cam}_DLC",
+        })
+        with open(existing, "w", encoding="utf-8") as fh:
+            yaml.dump(existing_cfg, fh, default_flow_style=False, sort_keys=False)
+
+        _patch_dlc_video_sets(Path(existing), videos)
+        expected_dirs = _dlc_expected_frame_dirs(Path(existing), videos)
+        frames_to_pick = add_frames if add_frames > 0 else frames_per_video
+        missing_trial_frames = [
+            d for d in expected_dirs
+            if add_frames > 0 or not any(d.glob("img*.png"))
+        ]
+        if missing_trial_frames:
+            logger.info("%s %d frame(s) per trial in existing DLC project: %s", "Adding" if add_frames > 0 else "Extracting", frames_to_pick, existing)
+            run_summary.add_custom_metric("Action", f"{'Added' if add_frames > 0 else 'Extracted'} {frames_to_pick} frames per trial")
+            run_summary.add_custom_metric("Project", str(existing.parent.name))
+            orchestrator._require_env("deeplabcut", "dlc-setup", "DEEPLABCUT")
+            import deeplabcut
+            _extract_dlc_frames_by_video(
+                deeplabcut_module=deeplabcut,
+                config_path=Path(existing),
+                videos=videos,
+                num_frames=frames_to_pick,
+                frame_selection=frame_selection,
+            )
+        else:
+            logger.info("DLC project already has trial-scoped frames: %s", existing)
+            run_summary.add_custom_metric("Status", "Project already had trial-scoped frames")
+        return True
+
+    orchestrator._require_env("deeplabcut", "dlc-setup", "DEEPLABCUT")
+    import deeplabcut
+
+    scorer = ann_cfg.get("scorer", "scorer")
+    import pathlib
+    original_realpath = os.path.realpath
+    original_posix_resolve = pathlib.PosixPath.resolve
+    original_windows_resolve = pathlib.WindowsPath.resolve
+    
+    os.path.realpath = os.path.abspath
+    pathlib.PosixPath.resolve = pathlib.PosixPath.absolute
+    pathlib.WindowsPath.resolve = pathlib.WindowsPath.absolute
+    
+    try:
+        config_path = deeplabcut.create_new_project(
+            project=f"{ref_cam}_DLC",
+            experimenter=scorer,
+            videos=videos,
+            working_directory=str(projects_root),
+            copy_videos=False,
+        )
+    finally:
+        os.path.realpath = original_realpath
+        pathlib.PosixPath.resolve = original_posix_resolve
+        pathlib.WindowsPath.resolve = original_windows_resolve
+    
+    _patch_dlc_video_sets(Path(config_path), videos)
+    with open(config_path, "r", encoding="utf-8") as fh:
+        dlc_cfg = yaml.safe_load(fh) or {}
+    dlc_cfg.update({
+        "bodyparts":      bodyparts,
+        "skeleton":       [[bodyparts[0], bodyparts[1]]] if len(bodyparts) >= 2 else [],
+        "numframes2pick": frames_per_video,
+        "dotsize":        8,
+        "Task":           f"{ref_cam}_DLC",
+    })
+    with open(config_path, "w", encoding="utf-8") as fh:
+        yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
+    _extract_dlc_frames_by_video(
+        deeplabcut_module=deeplabcut,
+        config_path=Path(config_path),
+        videos=videos,
+        num_frames=frames_per_video,
+        frame_selection=frame_selection,
+    )
+    return True
+
+def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
+    if step == "dlc-label":
+        cam = ref_cam
+        prefix = cam
+    else:
+        # Dynamically reverse lookup camera from step name
+        dynamic_cam_map = {f"label-{c.lower()}": c for c in cameras if c != ref_cam}
+        dynamic_cam_map.update({"label-face": "FaceCam", "label-front": "FrontCam", "label-mirrorside": "MirrorSideCam"})
+        cam = dynamic_cam_map[step]
+        prefix = cam
+        
+    dlc_cfg_path = next(projects_root.glob(f"{prefix}*/config.yaml"), None)
+    if dlc_cfg_path is None:
+        raise FileNotFoundError(
+            f"DLC project for {cam} not found under {projects_root}. "
+            "Run dlc-setup / build-secondary first."
+        )
+    with open(dlc_cfg_path, "r", encoding="utf-8") as fh:
+        dlc_cfg = yaml.safe_load(fh) or {}
+    if not dlc_cfg.get("bodyparts"):
+        raise ValueError(
+            f"DLC project for {cam} has no bodyparts: {dlc_cfg_path}. "
+            "This project was likely created from an old config lookup. "
+            "Delete/recreate the DLC project by rerunning dlc-setup after "
+            "fixing config.yml bodyparts."
+        )
+    expected_bodyparts = _configured_bodyparts(cfg)
+    if expected_bodyparts:
+        _validate_dlc_bodyparts(dlc_cfg, expected_bodyparts, dlc_cfg_path)
+    logger.info("Opening DLC labeling GUI for %s. Save and CLOSE when done.", cam)
+    orchestrator._require_env("deeplabcut", step, "DEEPLABCUT")
+
+    import copy
+    import textwrap
+    
+    labeled_data_root = Path(dlc_cfg_path).parent / "labeled-data"
+    if not labeled_data_root.exists():
+        logger.warning("No labeled-data folder found.")
+        return True
+
+    png_frames = list(labeled_data_root.rglob("*.png"))
+    if not png_frames:
+        logger.warning("No extracted PNG frames found. Cannot launch labeling GUI.")
+        return True
+
+    original_video_sets = copy.deepcopy(dlc_cfg.get("video_sets", {}))
+    
+    if not original_video_sets:
+        logger.warning("No video_sets found in DLC config. Cannot launch labeling GUI.")
+        return True
+
+    # Map physical folders back to their original video paths in the config
+    videos = list(original_video_sets.keys())
+    folder_to_vid = {}
+    for vid in videos:
+        folder_to_vid[Path(vid).stem] = vid
+
+    # Get only folders that correspond to configured videos. This prevents
+    # stale generic folders such as labeled-data/SideCam from joining the
+    # trial-by-trial GUI loop after a previous bad extraction.
+    all_folders = [
+        labeled_data_root / folder_name
+        for folder_name in folder_to_vid
+        if (labeled_data_root / folder_name).is_dir()
+    ]
+    if not all_folders:
+        logger.warning("No configured trial directories found inside labeled-data.")
+        return True
+
+    stale_folders = [
+        f for f in labeled_data_root.iterdir()
+        if f.is_dir()
+        and not f.name.startswith(".hidden_")
+        and f.name not in folder_to_vid
+    ]
+    for stale_folder in stale_folders:
+        logger.warning("Ignoring stale DLC labeled-data folder during GUI loop: %s", stale_folder)
+
+    logger.info("Starting Multi-Session Sandbox loop for %d trials...", len(all_folders))
+    
+    try:
+        for active_folder in sorted(all_folders):
+            vid_path = folder_to_vid.get(active_folder.name)
+            if not vid_path:
+                logger.warning("Could not find config video for folder %s", active_folder.name)
+                continue
+
+            logger.info("Opening labeling GUI for isolated trial folder: %s", active_folder.name)
+
+            # Rewrite config to ONLY contain this video
+            dlc_cfg["video_sets"] = {vid_path: original_video_sets[vid_path]}
+            with open(dlc_cfg_path, "w", encoding="utf-8") as fh:
+                yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
+
+            script = textwrap.dedent(f"""\
+                import deeplabcut
+                import napari
+
+                cfg_path = r"{dlc_cfg_path}"
+                deeplabcut.label_frames(cfg_path, image_folder={active_folder.name!r})
+                napari.run()
+            """)
+
+            gui_env = os.environ.copy()
+            gui_env.setdefault("QT_OPENGL", "software")
+            gui_env.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
+            gui_env.setdefault("MESA_LOADER_DRIVER_OVERRIDE", "llvmpipe")
+            gui_env.setdefault("MPLCONFIGDIR", "/tmp/behavior_pipeline_matplotlib")
+            Path(gui_env["MPLCONFIGDIR"]).mkdir(parents=True, exist_ok=True)
+
+            try:
+                subprocess.run([sys.executable, "-c", script], check=True, env=gui_env)
+            except subprocess.CalledProcessError as e:
+                logger.error("Napari GUI exited with error code %d", e.returncode)
+                break
+    except KeyboardInterrupt:
+        logger.warning("Labeling aborted by user (Ctrl+C).")
+    finally:
+        # Restore master config
+        dlc_cfg["video_sets"] = original_video_sets
+        with open(dlc_cfg_path, "w", encoding="utf-8") as fh:
+            yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
+        logger.info("Restored master config.")
+    return True
+
+
+def run_build_secondary(analysis_root, projects_root, paths, ref_cam):
+    orchestrator._require_env("deeplabcut", "build-secondary", "DEEPLABCUT")
+    from behavior_pipeline.pipeline import dlc_builder as _dlc
+    _dlc.auto_build_dlc(
+        analysis_root = analysis_root,
+        projects_root = projects_root,
+        config_path   = paths.get("config_path", analysis_root / "config.yml"),
+        ref_camera    = ref_cam,
+    )
+    return True
+
+
+
+def _configured_bodyparts(cfg: dict) -> list:
+    """Return canonical bodyparts from config, with legacy annotation fallback."""
+    bodyparts = cfg.get("bodyparts")
+    if bodyparts is None:
+        bodyparts = cfg.get("annotation", {}).get("bodyparts", [])
+    return list(bodyparts or [])
+
+def _require_configured_bodyparts(cfg: dict) -> list:
+    bodyparts = _configured_bodyparts(cfg)
+    if not bodyparts:
+        raise ValueError(
+            "No bodyparts configured. Add the canonical top-level 'bodyparts' "
+            "list to config.yml before running dlc-setup."
+        )
+    return bodyparts
+
+def _validate_dlc_bodyparts(dlc_cfg: dict, expected: list, config_path: Path) -> None:
+    """
+    Synchronizes the DeepLabCut project's bodyparts with the global config.yml.
+    
+    If the bodyparts in the DLC project differ from the canonical config, it
+    updates the DLC config.yaml directly to ensure they stay in sync, preventing
+    downstream data shape errors.
+    """
+    import yaml
+    actual = list(dlc_cfg.get("bodyparts") or [])
+    if actual != expected:
+        missing = [bp for bp in expected if bp not in actual]
+        extra = [bp for bp in actual if bp not in expected]
+        logger.info(
+            "Syncing DLC bodyparts to match config.yml in %s. "
+            "Added: %s, Removed: %s", config_path.name, missing or "none", extra or "none"
+        )
+        dlc_cfg["bodyparts"] = expected
+        with open(config_path, "w", encoding="utf-8") as fh:
+            yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
+
+def _normalize_frame_selection(frame_selection: Optional[str]) -> str:
+    selection = (frame_selection or "uniform").strip().lower().replace("-", "_")
+    aliases = {
+        "uniform": "uniform",
+        "kmean": "kmeans",
+        "kmeans": "kmeans",
+        "mixed": "mixed",
+    }
+    if selection not in aliases:
+        raise ValueError(
+            "Invalid frame selection mode "
+            f"'{frame_selection}'. Use one of: uniform, kmean, mixed."
+        )
+    return aliases[selection]
+
+def _set_dlc_numframes(config_path: Path, num_frames: int) -> None:
+    with config_path.open("r", encoding="utf-8") as fh:
+        dlc_cfg = yaml.safe_load(fh) or {}
+    dlc_cfg["numframes2pick"] = int(num_frames)
+    with config_path.open("w", encoding="utf-8") as fh:
+        yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
+
+def _dlc_frame_files(config_path: Path) -> List[Path]:
+    labeled_root = config_path.parent / "labeled-data"
+    if not labeled_root.exists():
+        return []
+    with config_path.open("r", encoding="utf-8") as fh:
+        dlc_cfg = yaml.safe_load(fh) or {}
+    video_sets = dlc_cfg.get("video_sets", {}) or {}
+    if video_sets:
+        folder_names = {Path(video).stem for video in video_sets}
+        return sorted(
+            path
+            for folder_name in folder_names
+            for path in (labeled_root / folder_name).glob("img*.png")
+            if path.is_file()
+        )
+    return sorted(path for path in labeled_root.glob("*/img*.png") if path.is_file())
+
+def _extract_dlc_frames(
+    deeplabcut_module: object,
+    config_path: Path,
+    num_frames: int,
+    frame_selection: Optional[str] = None,
+) -> None:
+    """Extract reference DLC frames using uniform, kmeans, or a 50/50 mix."""
+    selection = _normalize_frame_selection(frame_selection)
+    config_path = Path(config_path)
+
+    def _extract(count: int, algo: str) -> None:
+        if count <= 0:
+            return
+        _set_dlc_numframes(config_path, count)
+        import pathlib
+        original_realpath = os.path.realpath
+        original_posix_resolve = pathlib.PosixPath.resolve
+        original_windows_resolve = pathlib.WindowsPath.resolve
+
+        os.path.realpath = os.path.abspath
+        pathlib.PosixPath.resolve = pathlib.PosixPath.absolute
+        pathlib.WindowsPath.resolve = pathlib.WindowsPath.absolute
+        try:
+            deeplabcut_module.extract_frames(
+                str(config_path),
+                mode="automatic",
+                algo=algo,
+                userfeedback=False,
+            )
+        finally:
+            os.path.realpath = original_realpath
+            pathlib.PosixPath.resolve = original_posix_resolve
+            pathlib.WindowsPath.resolve = original_windows_resolve
+
+    try:
+        if selection in {"uniform", "kmeans"}:
+            _extract(num_frames, selection)
+            return
+
+        uniform_count = num_frames // 2
+        kmeans_count = num_frames - uniform_count
+
+        _extract(uniform_count, "uniform")
+        uniform_frames = _dlc_frame_files(config_path)
+        uniform_names = {path.name for path in uniform_frames}
+
+        _extract(kmeans_count, "kmeans")
+
+        kept_names = set(uniform_names)
+        for frame_path in _dlc_frame_files(config_path):
+            if len(kept_names) >= num_frames:
+                break
+            kept_names.add(frame_path.name)
+
+        for frame_path in _dlc_frame_files(config_path):
+            if frame_path.name not in kept_names:
+                frame_path.unlink()
+    finally:
+        _set_dlc_numframes(config_path, num_frames)
+
+def _patch_dlc_video_sets(config_path: Path, videos: List[str]) -> None:
+    """Force DLC video_sets to use pipeline-unique symlink paths."""
+    with config_path.open("r", encoding="utf-8") as fh:
+        dlc_cfg = yaml.safe_load(fh) or {}
+
+    old_video_sets = dlc_cfg.get("video_sets", {}) or {}
+    default_meta = {"crop": "0, 1, 0, 1"}
+    if old_video_sets:
+        first_meta = next(iter(old_video_sets.values()))
+        if isinstance(first_meta, dict):
+            default_meta = first_meta
+
+    dlc_cfg["video_sets"] = {
+        str(Path(video)): dict(default_meta) for video in videos
+    }
+    with config_path.open("w", encoding="utf-8") as fh:
+        yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
+
+def _dlc_expected_frame_dirs(config_path: Path, videos: List[str]) -> List[Path]:
+    labeled_root = config_path.parent / "labeled-data"
+    return [labeled_root / Path(video).stem for video in videos]
+
+def _extract_dlc_frames_by_video(
+    deeplabcut_module: object,
+    config_path: Path,
+    videos: List[str],
+    num_frames: int,
+    frame_selection: Optional[str] = None,
+) -> None:
+    """Extract reference frames independently for each trial video."""
+    with config_path.open("r", encoding="utf-8") as fh:
+        full_cfg = yaml.safe_load(fh) or {}
+
+    full_video_sets = full_cfg.get("video_sets", {}) or {}
+    try:
+        for video in videos:
+            video = str(Path(video))
+            if video not in full_video_sets:
+                raise KeyError(f"Video missing from DLC config video_sets: {video}")
+
+            logger.info(
+                "[dlc-setup] Extracting %d frame(s) for trial video %s.",
+                num_frames,
+                Path(video).stem,
+            )
+            trial_cfg = dict(full_cfg)
+            trial_cfg["video_sets"] = {video: full_video_sets[video]}
+            with config_path.open("w", encoding="utf-8") as fh:
+                yaml.dump(trial_cfg, fh, default_flow_style=False, sort_keys=False)
+            _extract_dlc_frames(
+                deeplabcut_module=deeplabcut_module,
+                config_path=config_path,
+                num_frames=num_frames,
+                frame_selection=frame_selection,
+            )
+    finally:
+        full_cfg["video_sets"] = full_video_sets
+        with config_path.open("w", encoding="utf-8") as fh:
+            yaml.dump(full_cfg, fh, default_flow_style=False, sort_keys=False)
+

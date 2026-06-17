@@ -1,0 +1,306 @@
+from behavior_pipeline.pipeline import orchestrator
+import logging
+from pathlib import Path
+from typing import Optional, List, Dict
+import shutil
+import subprocess
+from behavior_pipeline.pipeline.orchestrator import _write_metadata_sidecar
+
+logger = logging.getLogger(__name__)
+
+def run_eks2anipose(cfg, analysis_root):
+    from behavior_pipeline.pipeline import format_utils as _fmt
+    from behavior_pipeline.utils.path_utils import get_trial_dirs
+    trial_dirs = sorted(get_trial_dirs(analysis_root))
+    total_trials = len(trial_dirs)
+    model_tag = cfg.get("paths", {}).get("model_tag", "generic")
+    for i, trial_dir in enumerate(trial_dirs, 1):
+        logger.info("Formatting trial %d/%d for Anipose: %s", i, total_trials, trial_dir.name)
+        h5_files = _fmt.process_trial_eks2anipose(trial_dir=trial_dir, scorer="RAW", cfg=cfg)
+        import datetime
+        for h5_file in h5_files:
+            _write_metadata_sidecar(
+                target_filepath=h5_file,
+                metadata={
+                    "model_tag": model_tag,
+                    "pipeline_step": "eks2anipose",
+                    "timestamp": datetime.datetime.now().isoformat() + "Z"
+                }
+            )
+    return True
+
+def run_calibrate(cfg, calib_root):
+    orchestrator._require_env("anipose", "calibrate", "anipose")
+    from behavior_pipeline.utils.path_utils import find_sync_file
+    if (calib_root / "calibration.toml").exists():
+        logger.info("calibration.toml already exists – skipping.")
+        return True
+
+    # Auto-crop calibration videos if needed
+    from behavior_pipeline.pipeline import preprocess
+    for sidecam_vid in calib_root.rglob("SideCam.mp4"):
+        mirror_vid = sidecam_vid.with_name("MirrorSideCam.mp4")
+        if not mirror_vid.exists():
+            logger.info("Auto-splitting %s for calibration", sidecam_vid)
+            try:
+                d, m, f = preprocess.load_crop_config(cfg)
+                preprocess.crop_mirror(
+                    input_path=sidecam_vid,
+                    output_direct=sidecam_vid.with_name("SideCam_cropped.mp4"),
+                    output_mirror=mirror_vid,
+                    direct_coords=d,
+                    mirror_coords=m,
+                    flip_mirror=f
+                )
+                shutil.move(str(sidecam_vid.with_name("SideCam_cropped.mp4")), str(sidecam_vid))
+            except Exception as e:
+                logger.warning("Failed to auto-split calibration video: %s", e)
+
+    anipose_bin = shutil.which("anipose") or shutil.which("anipose.exe") or "anipose"
+    subprocess.run([anipose_bin, "calibrate"], cwd=str(calib_root), check=True)
+    return True
+
+
+def run_triangulate(cfg, analysis_root, calib_root):
+    orchestrator._require_env("anipose", "triangulate", "anipose")
+    from behavior_pipeline.utils.path_utils import get_trial_dirs
+    
+    # Auto-resolve calibration paths whether user points to AniposeProject or AniposeProject/calibration
+    if (calib_root / "calibration.toml").exists():
+        calib_toml = calib_root / "calibration.toml"
+        anipose_config = calib_root.parent / "config.toml"
+    elif (calib_root / "calibration" / "calibration.toml").exists():
+        calib_toml = calib_root / "calibration" / "calibration.toml"
+        anipose_config = calib_root / "config.toml"
+    else:
+        raise FileNotFoundError(
+            f"calibration.toml not found in {calib_root} or {calib_root / 'calibration'}. "
+            "Run the 'calibrate' step first."
+        )
+        
+    if not anipose_config.exists():
+        raise FileNotFoundError(
+            f"Anipose config.toml not found at {anipose_config}. "
+            "Ensure your calibration-dir points to a valid Anipose project or its calibration subfolder."
+        )
+
+    for t_file in [anipose_config, calib_toml]:
+        if t_file.exists():
+            try:
+                _load_toml_file(t_file)
+            except Exception as e:
+                raise ValueError(f"Syntax error in TOML file {t_file}: {e}")
+
+    trial_dirs = sorted(get_trial_dirs(analysis_root))
+    pose2d_dirs = [trial_dir / "pose-2d" for trial_dir in trial_dirs]
+    pose2d_inputs = [
+        pose_file
+        for pose_dir in pose2d_dirs
+        for pose_file in pose_dir.glob("*.h5")
+    ]
+    if not pose2d_inputs:
+        expected = "\n".join(f"  - {pose_dir}" for pose_dir in pose2d_dirs) or f"  - {analysis_root}/<trial>/pose-2d"
+        raise RuntimeError(
+            "No per-trial Anipose pose-2d HDF5 files were found. "
+            "Run `behavior-pipeline step eks2anipose` before `triangulate`.\n"
+            f"Expected pose-2d folders:\n{expected}"
+        )
+    pose3d_before = {
+        csv_file.resolve(): csv_file.stat().st_mtime_ns
+        for trial_dir in trial_dirs
+        for csv_file in (trial_dir / "pose-3d").glob("*.csv")
+    }
+
+    # Synchronize Anipose project skeleton into the active analysis root
+    target_config = analysis_root / "config.toml"
+    target_calib_dir = analysis_root / "calibration"
+    target_calib_toml = target_calib_dir / "calibration.toml"
+
+    anipose_config_data = _load_toml_file(anipose_config)
+    anipose_config_data["nesting"] = 1
+    pipeline_cfg = anipose_config_data.setdefault("pipeline", {})
+    pipeline_cfg["pose_2d"] = "pose-2d"
+    pipeline_cfg["pose_3d"] = "pose-3d"
+    pipeline_cfg["calibration_results"] = "calibration"
+    pipeline_cfg["videos_raw"] = "."
+    _write_toml_file(anipose_config_data, target_config)
+        
+    target_calib_dir.mkdir(exist_ok=True)
+    if target_calib_toml.resolve() != calib_toml.resolve():
+        shutil.copy2(calib_toml, target_calib_toml)
+
+    # Validate target TOMLs just in case user edited them manually and broke them
+    for t_file in [target_config, target_calib_toml]:
+        if t_file.exists():
+            try:
+                _load_toml_file(t_file)
+            except Exception as e:
+                raise ValueError(f"Syntax error in target TOML file {t_file}: {e}")
+
+    anipose_bin = shutil.which("anipose") or shutil.which("anipose.exe") or "anipose"
+    subprocess.run([anipose_bin, "triangulate"], cwd=str(analysis_root), check=True)
+    pose3d_outputs = [
+        csv_file
+        for trial_dir in trial_dirs
+        for csv_file in (trial_dir / "pose-3d").glob("*.csv")
+    ]
+    if not pose3d_outputs:
+        expected = "\n".join(f"  - {trial_dir / 'pose-3d'}" for trial_dir in trial_dirs)
+        raise RuntimeError(
+            "Anipose triangulate exited successfully but produced no per-trial "
+            "pose-3d CSV files. Check the active Anipose config.toml and camera "
+            "names, then rerun `behavior-pipeline step triangulate --force`.\n"
+            f"Expected pose-3d folders:\n{expected}"
+        )
+    changed_outputs = [
+        csv_file
+        for csv_file in pose3d_outputs
+        if pose3d_before.get(csv_file.resolve()) != csv_file.stat().st_mtime_ns
+    ]
+    logger.info(
+        "Triangulation found %d pose-3d CSV file(s); %d new or updated in this run.",
+        len(pose3d_outputs),
+        len(changed_outputs),
+    )
+    model_tag = cfg.get("paths", {}).get("model_tag", "generic")
+    import datetime
+    for csv_file in changed_outputs:
+        _write_metadata_sidecar(
+            target_filepath=csv_file,
+            metadata={
+                "model_tag": model_tag,
+                "pipeline_step": "triangulate",
+                "timestamp": datetime.datetime.now().isoformat() + "Z"
+            }
+        )
+    return True
+
+
+def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
+    from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
+    from behavior_pipeline.utils.path_utils import get_trial_dirs
+
+    root_pose3d_dir = analysis_root / "pose-3d"
+    csv_jobs = [
+        (csv_path, analysis_root / "outputs" / "3d_triangulation" / csv_path.stem)
+        for csv_path in sorted(root_pose3d_dir.glob("*.csv"))
+    ]
+    for trial_dir in sorted(get_trial_dirs(analysis_root)):
+        csv_jobs.extend(
+            (csv_path, trial_dir / "outputs" / "3d_triangulation" / csv_path.stem)
+            for csv_path in sorted((trial_dir / "pose-3d").glob("*.csv"))
+        )
+
+    if not csv_jobs:
+        raise FileNotFoundError(
+            f"No pose-3d CSVs found under {analysis_root} or its trial folders. "
+            "Run the 'triangulate' step first."
+        )
+
+    viz_opts = visualize_3d_options or {}
+    parallel = viz_opts.get("parallel")
+    if parallel is None:
+        parallel = True
+    n_workers = viz_opts.get("n_workers")
+    trail_len = viz_opts.get("trail_len", 230)
+    
+    model_tag = cfg.get("paths", {}).get("model_tag", "generic")
+    import datetime
+
+    for csv_path, out_dir in csv_jobs:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        logger.info(
+            "[visualize-3d] Generating 3D plots for '%s' → %s",
+            csv_path.name, out_dir,
+        )
+        try:
+            plot_3d_trajectory(
+                input_csv=csv_path,
+                out_dir=out_dir,
+                parallel=parallel,
+                n_workers=n_workers,
+                trail_len=trail_len,
+            )
+            logger.info("[visualize-3d] Done: %s", out_dir)
+            
+            # Write metadata sidecar into the output directory
+            _write_metadata_sidecar(
+                target_filepath=out_dir / f"{csv_path.stem}.tmp",
+                metadata={
+                    "model_tag": model_tag,
+                    "pipeline_step": "visualize-3d",
+                    "timestamp": datetime.datetime.now().isoformat() + "Z"
+                }
+            )
+            
+        except Exception as exc:
+            logger.error(
+                "[visualize-3d] Failed for '%s': %s — continuing.",
+                csv_path.name, exc,
+            )
+
+    return True
+
+def _load_toml_file(path: Path) -> dict:
+    """Load TOML with either stdlib/tomli readers or the legacy toml package."""
+    try:
+        import tomllib  # type: ignore
+        with Path(path).open("rb") as fh:
+            return tomllib.load(fh)
+    except ModuleNotFoundError:
+        try:
+            import tomli  # type: ignore
+            with Path(path).open("rb") as fh:
+                return tomli.load(fh)
+        except ModuleNotFoundError:
+            import toml  # type: ignore
+            return toml.load(path)
+
+def _format_toml_value(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_format_toml_value(item) for item in value) + "]"
+    if value is None:
+        return '""'
+    return _format_toml_value(str(value))
+
+def _write_toml_file(data: dict, path: Path) -> None:
+    """Write simple Anipose config TOML without requiring a specific TOML writer."""
+    try:
+        import toml  # type: ignore
+    except ModuleNotFoundError:
+        toml = None
+
+    with Path(path).open("w", encoding="utf-8") as fh:
+        if toml is not None:
+            toml.dump(data, fh)
+            return
+
+        scalar_items = [(key, value) for key, value in data.items() if not isinstance(value, dict)]
+        section_items = [(key, value) for key, value in data.items() if isinstance(value, dict)]
+
+        for key, value in scalar_items:
+            fh.write(f"{key} = {_format_toml_value(value)}\n")
+        if scalar_items and section_items:
+            fh.write("\n")
+
+        def write_section(prefix: tuple[str, ...], section: dict) -> None:
+            fh.write(f"[{'.'.join(prefix)}]\n")
+            nested = []
+            for key, value in section.items():
+                if isinstance(value, dict):
+                    nested.append((key, value))
+                else:
+                    fh.write(f"{key} = {_format_toml_value(value)}\n")
+            fh.write("\n")
+            for key, value in nested:
+                write_section(prefix + (key,), value)
+
+        for key, value in section_items:
+            write_section((key,), value)
+

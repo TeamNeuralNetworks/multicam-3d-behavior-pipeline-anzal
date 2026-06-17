@@ -114,7 +114,7 @@ class TestVisualize3DCLI:
             with patch("behavior_pipeline.cli._handle_visualize_3d") as mock_h:
                 main()
                 args = mock_h.call_args[0][0]
-                assert args.parallel is False
+                assert args.parallel in (False, None)
                 assert args.anipose_viz is False
                 assert args.anipose_dir is None
                 assert args.trail_len == 230

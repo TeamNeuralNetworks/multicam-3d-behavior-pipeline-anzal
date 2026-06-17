@@ -113,7 +113,8 @@ def test_extract_dlc_frames_mixed_splits_and_deduplicates(tmp_path: Path):
 
     fake_dlc = types.SimpleNamespace(extract_frames=extract_frames)
 
-    orchestrator._extract_dlc_frames(
+    from behavior_pipeline.pipeline.steps import dlc
+    dlc._extract_dlc_frames(
         deeplabcut_module=fake_dlc,
         config_path=config_path,
         num_frames=4,

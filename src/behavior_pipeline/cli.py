@@ -213,6 +213,25 @@ def main():
         description="Multicam Behavior Pipeline",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    
+    # --- Parent Parsers for code reuse ---
+    base_p = argparse.ArgumentParser(add_help=False)
+    base_p.add_argument("--config", type=Path, default=Path("config.yml"), help="Path to project config.yml. Default: config.yml")
+    base_p.add_argument("--projects-root", type=str, default=None, help="Override projects root directory.")
+    base_p.add_argument("--analysis-root", type=str, default=None, help="Override active_analysis_root.")
+
+    model_p = argparse.ArgumentParser(add_help=False)
+    model_p.add_argument("--model-dir", type=str, default=None, help="Override and auto-save model_dir.")
+    model_p.add_argument("--model-tag", type=str, default=None, help="Override model suffix.")
+    model_p.add_argument("--multiview", dest="multiview", action="store_true", default=None, help="Enable 3D PCA multiview constraints")
+    model_p.add_argument("--singleview", dest="multiview", action="store_false", help="Disable multiview constraints (train purely 2D)")
+
+    viz_p = argparse.ArgumentParser(add_help=False)
+    viz_p.add_argument("--parallel", action="store_true", default=None, help="[visualize-3d] Use multiprocessing rendering")
+    viz_p.add_argument("--no-parallel", dest="parallel", action="store_false", help="[visualize-3d] Disable parallel rendering")
+    viz_p.add_argument("--n-workers", type=int, default=None, help="[visualize-3d] Number of worker processes")
+    viz_p.add_argument("--trail-len", type=int, default=230, help="[visualize-3d] Trail length in frames")
+
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     # ── Ingest (Powered by orchestrator's batch_convert) ──────────────────────
@@ -237,6 +256,7 @@ def main():
     # ── Render ────────────────────────────────────────────────────────────────
     render_p = subparsers.add_parser(
         "render",
+        parents=[base_p, model_p],
         help="Render overlay-labeled videos from LP prediction CSVs.",
         description=(
             "Generate overlay videos for completed Lightning Pose projects.\n"
@@ -268,22 +288,6 @@ def main():
         ),
     )
     render_p.add_argument(
-        "--config", type=Path, default=Path("config.yml"),
-        help="Path to project config.yml (required for --quality-markers). Default: config.yml",
-    )
-    render_p.add_argument(
-        "--projects-root", type=Path, default=None,
-        help="Override projects root directory (default: read from config or ./projects).",
-    )
-    render_p.add_argument(
-        "--model-dir", type=str, default=None,
-        help="Override and auto-save model_dir (for pre-trained inference models) in config.yml.",
-    )
-    render_p.add_argument(
-        "--model-tag", type=str, default=None,
-        help="Override model suffix (e.g., 'default', or '' for generic)",
-    )
-    render_p.add_argument(
         "--crf", type=int, default=15,
         help="H.264 CRF for output video encoding. Default: 15 (near-lossless).",
     )
@@ -307,6 +311,7 @@ def main():
     # ── Evaluate ──────────────────────────────────────────────────────────────
     evaluate_p = subparsers.add_parser(
         "evaluate",
+        parents=[base_p, model_p],
         help="Evaluate tracking quality metrics and generate diagnostic plots.",
         description=(
             "Generate compression-error plots comparing quality sets against a baseline.\n"
@@ -321,18 +326,6 @@ def main():
             "compression: Euclidean pixel error vs. baseline (all comparison plots). "
             "gradient:    Static 3D time-gradient scatter plot from pose-3d CSV."
         ),
-    )
-    evaluate_p.add_argument(
-        "--config", type=Path, default=Path("config.yml"),
-        help="Path to project config.yml. Default: config.yml",
-    )
-    evaluate_p.add_argument(
-        "--model-dir", type=str, default=None,
-        help="Override and auto-save model_dir (for pre-trained inference models) in config.yml.",
-    )
-    evaluate_p.add_argument(
-        "--model-tag", type=str, default=None,
-        help="Override model suffix (e.g., 'default', or '' for generic)",
     )
     evaluate_p.add_argument(
         "--mode", choices=["singleview", "multiview"], default="singleview",
@@ -363,6 +356,7 @@ def main():
     # ── Visualize 3D ─────────────────────────────────────────────────────────
     viz3d_p = subparsers.add_parser(
         "visualize-3d",
+        parents=[base_p, model_p, viz_p],
         help="Generate 3D trajectory animation from Anipose pose-3d CSV.",
         description=(
             "Three execution modes:\n"
@@ -380,26 +374,6 @@ def main():
         help="Output directory. Default: outputs/3d_triangulation.",
     )
     viz3d_p.add_argument(
-        "--model-dir", type=str, default=None,
-        help="Override and auto-save model_dir (for pre-trained inference models) in config.yml.",
-    )
-    viz3d_p.add_argument(
-        "--model-tag", type=str, default=None,
-        help="Override model suffix (e.g., 'default', or '' for generic)",
-    )
-    viz3d_p.add_argument(
-        "--parallel", action="store_true",
-        help="Use multiprocessing frame-chunk rendering (faster for long recordings).",
-    )
-    viz3d_p.add_argument(
-        "--n-workers", type=int, default=None,
-        help="[--parallel] Number of worker processes. Default: cpu_count - 2.",
-    )
-    viz3d_p.add_argument(
-        "--trail-len", type=int, default=230,
-        help="Trail length in frames for paw trajectories. Default: 230 (≈1s at 230fps).",
-    )
-    viz3d_p.add_argument(
         "--anipose-viz", action="store_true",
         help=(
             "Delegate to `anipose run-viz` (label-2d + label-3d + label-combined). "
@@ -415,45 +389,27 @@ def main():
     setup_p = subparsers.add_parser("setup-envs", help="Map or create Conda environments for DLC/LP/Anipose.")
 
     # ── Orchestrator (Phase & Step) ───────────────────────────────────────────
-    phase_p = subparsers.add_parser("phase", help="Run an entire pipeline phase (local / hpc / 3d).")
+    phase_p = subparsers.add_parser("phase", parents=[base_p, model_p, viz_p], help="Run an entire pipeline phase (local / hpc / 3d).")
     phase_p.add_argument("phase", choices=list(_orch.PHASE_STEPS), help="Phase to run.")
-    phase_p.add_argument("--config", default="config.yml", type=Path, help="Path to config.yml")
     phase_p.add_argument(
         "--force",
         nargs="*",
         default=False,
         help="Re-run steps even if done. For train/predict/eks, optionally pass model slot(s), e.g. --force 0,2 or --force [0, 2].",
     )
-    phase_p.add_argument("--analysis-root", type=str, default=None, help="Override config.yml active_analysis_root")
-    phase_p.add_argument("--projects-root", type=str, default=None, help="Override config.yml projects_root")
-    phase_p.add_argument("--model-tag", type=str, default=None, help="Override model suffix (e.g., 'default', or '' for generic)")
     phase_p.add_argument("--model-ensemble-size", type=int, default=None, help="Override config.yml ensemble_size")
-    phase_p.add_argument("--model-dir", type=str, default=None, help="Override and auto-save model_dir (for pre-trained inference models) in config.yml")
     phase_p.add_argument("--calibration-dir", type=str, default=None, help="Override and auto-save calibration_root in config.yml")
-    phase_p.add_argument("--multiview", dest="multiview", action="store_true", default=None, help="Enable 3D PCA multiview training constraints")
-    phase_p.add_argument("--singleview", dest="multiview", action="store_false", help="Disable multiview constraints (train purely 2D)")
-    phase_p.add_argument("--parallel", action="store_true", default=None, help="[visualize-3d] Use multiprocessing frame-chunk rendering")
-    phase_p.add_argument("--no-parallel", dest="parallel", action="store_false", help="[visualize-3d] Disable parallel rendering")
-    phase_p.add_argument("--n-workers", type=int, default=None, help="[visualize-3d] Number of worker processes")
-    phase_p.add_argument("--trail-len", type=int, default=230, help="[visualize-3d] Trail length in frames")
 
-    step_p = subparsers.add_parser("step", help="Run a single orchestrator step.")
+    step_p = subparsers.add_parser("step", parents=[base_p, model_p, viz_p], help="Run a single orchestrator step.")
     step_p.add_argument("step_name", choices=_orch.ALL_STEPS + ["extract-outliers"], help="Step to run.")
-    step_p.add_argument("--config", default="config.yml", type=Path, help="Path to config.yml")
     step_p.add_argument(
         "--force",
         nargs="*",
         default=False,
         help="Re-run even if done. For train/predict/eks, optionally pass model slot(s), e.g. --force 0,2 or --force [0, 2].",
     )
-    step_p.add_argument("--analysis-root", type=str, default=None, help="Override config.yml active_analysis_root")
-    step_p.add_argument("--projects-root", type=str, default=None, help="Override config.yml projects_root")
-    step_p.add_argument("--model-tag", type=str, default=None, help="Override model suffix (e.g., 'default', or '' for generic)")
     step_p.add_argument("--model-ensemble-size", type=int, default=None, help="Override config.yml ensemble_size")
-    step_p.add_argument("--model-dir", type=str, default=None, help="Override and auto-save model_dir (for pre-trained inference models) in config.yml")
     step_p.add_argument("--calibration-dir", type=str, default=None, help="Override and auto-save calibration_root in config.yml")
-    step_p.add_argument("--multiview", dest="multiview", action="store_true", default=None, help="Enable 3D PCA multiview training constraints")
-    step_p.add_argument("--singleview", dest="multiview", action="store_false", help="Disable multiview constraints (train purely 2D)")
     step_p.add_argument("--n", type=int, default=None, help="For 'step train': train until this many model slots exist, up to 5.")
     step_p.add_argument(
         "--training-mode",
@@ -472,10 +428,6 @@ def main():
     step_p.add_argument("--threshold", type=float, default=0.6, help="Confidence threshold for outlier extraction (default 0.6)")
     step_p.add_argument("--max-frames", type=int, default=50, help="Max outlier frames to extract per camera (default 50)")
     step_p.add_argument("--jump-threshold", type=float, default=50.0, help="Pixel jump threshold for high-confidence errors (default 50.0)")
-    step_p.add_argument("--parallel", action="store_true", default=None, help="[visualize-3d] Use multiprocessing frame-chunk rendering")
-    step_p.add_argument("--no-parallel", dest="parallel", action="store_false", help="[visualize-3d] Disable parallel rendering")
-    step_p.add_argument("--n-workers", type=int, default=None, help="[visualize-3d] Number of worker processes")
-    step_p.add_argument("--trail-len", type=int, default=230, help="[visualize-3d] Trail length in frames")
 
     status_p = subparsers.add_parser("status", help="Print current pipeline step states.")
 

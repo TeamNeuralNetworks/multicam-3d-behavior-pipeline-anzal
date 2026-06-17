@@ -1,64 +1,39 @@
-# Behavior Pipeline - Base Configuration Template
-
-# Hardware settings will be dynamically injected here
 hardware: {}
-
-# Host routing maps hostnames to their respective storage roots
 host_routing:
-  wsl:  # e.g., if hostname contains 'wsl'
-    raw_root: "/mnt/c/data/raw"
-    projects_root: "/mnt/c/data/projects"
-  hpc:  # e.g., if hostname contains 'hpc'
-    raw_root: "/scratch/data/raw"
-    projects_root: "/scratch/data/projects"
+  wsl:
+    raw_root: /mnt/c/data/raw
+    projects_root: /mnt/c/data/projects
+  hpc:
+    raw_root: /scratch/data/raw
+    projects_root: /scratch/data/projects
   default:
-    raw_root: "/tmp/behavior/raw"
-    projects_root: "/tmp/behavior/projects"
-
-# Paths override (Optional)
-# Use dlc_projects_root to cleanly decouple Lightning Pose output workspaces
-# from your centralized DeepLabCut labels pool.
+    raw_root: /tmp/behavior/raw
+    projects_root: /tmp/behavior/projects
 paths:
-  # dlc_projects_root: "/path/to/central/dlc/projects"
-  # active_model_tag dynamically tracks the last used Lightning Pose model tag.
-  # This allows downstream commands (evaluate, render, visualize-3d) to automatically
-  # inherit the correct model without you needing to pass --model-tag again.
-  active_model_tag: "default"
-
-# Discovered datasets will be dynamically injected here
+  active_model_tag: default
 datasets: []
-
 cameras:
-  - FaceCam
-  - FrontCam
-  - MirrorSideCam
-  - SideCam
+- FaceCam
+- FrontCam
+- MirrorSideCam
+- SideCam
 reference_camera: SideCam
 strict_sync: false
-
-# Annotation Settings
 annotation:
-  num_frames: 250          # number of frames to extract per camera for labeling
-  # Initial frame selection defaults to DLC's uniform sampler.
-  # Override per run with: behavior-pipeline step dlc-setup --frame-selection uniform|kmean|mixed
-  scorer: unknown_scorer   # set to your lab member name before running dlc-setup
-
-# Conversion Settings
+  num_frames: 250
+  scorer: unknown_scorer
 conversion:
   archive_crf: 15
   archive_gop: 1
   archive_preset: slow
-
-# Lightning Pose Settings
 lightning_pose:
   backbone: resnet50_animal_ap10k
   max_epochs: 300
   train_prob: 0.8
-  image_resize: [256, 256]
-  multiview: true  # Toggle false to disable 3D PCA constraints and train a purely 2D model
-
-  # Fine-grained training hyperparameters (Overrides default scaling)
-  # Automatically manages VRAM usage based on the tracking mode.
+  image_resize:
+  - 256
+  - 256
+  multiview: true
   singleview_overrides:
     train_batch_size: 4
     sequence_length: 32
@@ -67,30 +42,19 @@ lightning_pose:
     train_batch_size: 1
     sequence_length: 16
     context_batch_size: 4
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Canonical Bodypart Taxonomy (MASTER DEFINITION)
-#
-# This list is the SINGLE SOURCE OF TRUTH for keypoint naming.
-# The CLI enforces that every camera's DLC config.yaml matches this list
-# EXACTLY (case-sensitive) before any DLC project is created or labelled.
-#
-# Adding, removing, or renaming a bodypart here requires re-running dlc-setup
-# for ALL cameras. Mismatches silently corrupt Lightning Pose's multiview PCA
-# because PCA covariance matrix columns are matched by exact string identity.
-# ─────────────────────────────────────────────────────────────────────────────
 bodyparts:
-  - head_bar
-  - left_paw
-  - right_paw
-
-# Note: The active configuration will be generated at runtime based on this template
-
-# Preprocess / Mirror settings
-# Used to handle combined camera views (e.g., SideCam and MirrorSideCam on one physical sensor).
-# The pipeline will predict on the full frame, and format_utils.py will apply these crops
-# to shift the coordinates into the correct virtual camera spaces for Anipose.
+- head_bar
+- left_paw
+- right_paw
 preprocess:
-  direct_crop: [0, 0, 720, 1080]      # [x_start, y_start, x_end, y_end]
-  mirror_crop: [720, 0, 1440, 1080]   # [x_start, y_start, x_end, y_end]
-  mirror_flip: true                   # Flip horizontally to match real-world orientation
+  direct_crop:
+  - 0
+  - 0
+  - 720
+  - 1080
+  mirror_crop:
+  - 720
+  - 0
+  - 1440
+  - 1080
+  mirror_flip: true

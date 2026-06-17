@@ -1,0 +1,567 @@
+from behavior_pipeline.pipeline import orchestrator
+import logging
+import os
+import sys
+import time
+import json
+import subprocess
+from pathlib import Path
+from typing import List, Optional
+import yaml
+
+from behavior_pipeline.utils.log_utils import run_summary
+from behavior_pipeline.utils.log_utils import run_summary
+
+logger = logging.getLogger(__name__)
+
+def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg):
+    from behavior_pipeline.pipeline import lp_builder as _lp
+    trial_dir  = paths.get("labeling_trial_dir")
+    dlc_root = paths.get("dlc_projects_root", projects_root)
+    active_root = cfg.get("paths", {}).get("active_analysis_root", "default")
+    model_tag = cfg.get("paths", {}).get("model_tag", None)
+    root_to_use = model_tag if model_tag is not None else active_root
+    tracking_mode = orchestrator._tracking_mode_from_cfg(cfg)
+    for cam in cameras:
+        dlc_cfg_path = next(dlc_root.glob(f"{cam}*/config.yaml"), None)
+        if dlc_cfg_path is None:
+            logger.warning("No DLC project for %s – skipping.", cam)
+            continue
+        labeled_csvs = list((dlc_cfg_path.parent / "labeled-data").rglob("CollectedData_*.csv"))
+        if not labeled_csvs:
+            logger.warning("No labeled data for %s – skipping.", cam)
+            continue
+        # Include analysis root in the LP project name so each quality
+        # set gets its own directory (LP_FaceCam_cfr_15_GOP_30, etc.)
+        suffix = f"_{root_to_use}" if root_to_use else ""
+        lp_out = projects_root / f"LP_{cam}{suffix}"
+        logger.info("Building LP project for %s → %s", cam, lp_out)
+        _lp.build_lp_from_dlc(
+            dlc_config    = dlc_cfg_path,
+            output_lp_dir = lp_out,
+            video_dir     = trial_dir,
+            max_epochs    = lp_cfg.get("max_epochs",   750),
+            backbone      = lp_cfg.get("backbone",     "resnet50_animal_ap10k"),
+            image_resize  = (lp_cfg.get("image_height", 256), lp_cfg.get("image_width", 256)),
+            train_prob    = lp_cfg.get("train_prob",   0.8),
+            multiview_training = False,
+            training_overrides = lp_cfg.get("singleview_overrides", {}),
+        )
+    if tracking_mode == "multiview":
+        _lp.scaffold_multiview_from_single_projects(
+            cameras=cameras,
+            tag=root_to_use if root_to_use else "default",
+            projects_root=projects_root,
+            ref_camera=ref_cam,
+            training_overrides = lp_cfg.get("multiview_overrides", {}),
+        )
+    return True
+
+
+def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode):
+    orchestrator._require_env("lightning_pose", "train", "lightning-pose")
+    active_root = cfg.get("paths", {}).get("active_analysis_root", "")
+    model_tag = cfg.get("paths", {}).get("model_tag", None)
+    root_to_use = model_tag if model_tag is not None else active_root
+    tag = root_to_use if root_to_use else "default"
+    tracking_mode = orchestrator._tracking_mode_from_cfg(cfg)
+    logger.info("Training mode resolved to %s for tag '%s'.", tracking_mode, tag)
+
+    if tracking_mode == "multiview":
+        lp_projects = [projects_root / "multiview" / f"LP_Multiview_{tag}" / "config.yaml"]
+        model_root = paths.get("model_dir", projects_root.parent / "outputs") / tag / "multiview"
+        base_model_dirs: List[tuple[Path, Optional[str]]] = [(model_root, None)]
+        for cam in cameras:
+            run_summary.cameras.add(cam)
+    else:
+        lp_pattern  = f"LP_*_{root_to_use}/config.yaml" if root_to_use else "LP_*/config.yaml"
+        lp_projects = sorted(projects_root.glob(lp_pattern))
+        if not root_to_use:
+            lp_projects = [p for p in lp_projects if len(p.parent.name.split("_")) == 2]
+        model_root = paths.get("model_dir", projects_root.parent / "outputs") / tag / "single"
+        base_model_dirs = []
+        for lp_cfg_path in lp_projects:
+            cam = lp_cfg_path.parent.name.replace("LP_", "").replace(f"_{root_to_use}", "").rstrip("_")
+            base_model_dirs.append((model_root, cam))
+            run_summary.cameras.add(cam)
+        
+    if not lp_projects or not all(Path(p).exists() for p in lp_projects):
+        raise FileNotFoundError(
+            f"No {tracking_mode} LP project configs found for '{tag}'. Run build-lp first."
+        )
+    for lp_cfg_path in lp_projects:
+        if run_summary.epochs == 0:
+            try:
+                with open(lp_cfg_path, 'r') as f:
+                    run_summary.epochs = yaml.safe_load(f).get("training", {}).get("max_epochs", 0)
+            except Exception:
+                pass
+
+    run_summary.tags_used.add(root_to_use)
+    
+    selected_slots = orchestrator._parse_model_slots(force, orchestrator.MAX_MODEL_SLOTS)
+    explicit_slot_selection = selected_slots is not None
+    if selected_slots is None:
+        target_count = train_n if train_n is not None else 1
+        selected_slots = orchestrator._select_training_slots_for_count(base_model_dirs, target_count, orchestrator.MAX_MODEL_SLOTS)
+        if not selected_slots:
+            completed_count = len(orchestrator._complete_training_slots(base_model_dirs))
+            if completed_count >= target_count:
+                logger.info(
+                    "[SKIP] train — %d/%d requested model slot(s) are already complete.",
+                    completed_count,
+                    target_count,
+                )
+                return True
+            logger.info(
+                "[SKIP] train — all %d model slots are complete. "
+                "Use --force <slot-list> to retrain selected slots.",
+                orchestrator.MAX_MODEL_SLOTS,
+            )
+            return True
+
+    procs = []
+    for slot in selected_slots:
+        logger.info("Training model slot %s", orchestrator._model_slot_label(slot))
+    
+    run_summary.models_used = len(selected_slots)
+
+    tasks = []
+    if training_mode == "serial-slots":
+        for slot in selected_slots:
+            for lp_cfg_path, base_model_dir in zip(lp_projects, base_model_dirs):
+                tasks.append((slot, lp_cfg_path, base_model_dir))
+    else:
+        for lp_cfg_path, base_model_dir in zip(lp_projects, base_model_dirs):
+            for slot in selected_slots:
+                tasks.append((slot, lp_cfg_path, base_model_dir))
+
+    current_slot_for_barrier = None
+
+    try:
+        for slot, lp_cfg_path, base_model_dir in tasks:
+            cam = base_model_dir[1] or "Multiview"
+            
+            if training_mode == "serial-slots":
+                if current_slot_for_barrier is not None and slot != current_slot_for_barrier:
+                    # Enforce hard barrier: wait for all cameras in the previous slot to finish
+                    logger.info("--- Waiting for all %s models to finish before starting %s ---", orchestrator._model_slot_label(current_slot_for_barrier), orchestrator._model_slot_label(slot))
+                    for c, p, log_fh, out_dir in procs:
+                        p.wait()
+                        log_fh.close()
+                        if p.returncode != 0:
+                            logger.error("Training failed for %s. Check %s/train.log", c, out_dir)
+                            raise subprocess.CalledProcessError(p.returncode, p.args)
+                    procs = []
+                current_slot_for_barrier = slot
+
+            # Decoupled output directory with bounded repeat-training slots:
+            # outputs/LP_SideCam_default/model_0, ..., model_4
+            output_dir = orchestrator._model_slot_dir(base_model_dir, slot)
+            output_dir.mkdir(parents=True, exist_ok=True)
+
+            # ── Skip cameras whose selected slot already completed ────────
+            if not explicit_slot_selection and orchestrator._is_training_complete(output_dir):
+                logger.info(
+                    "[SKIP] train | camera: %s | %s already COMPLETED.",
+                    cam,
+                    orchestrator._model_slot_label(slot),
+                )
+                continue
+
+            # Wait for available VRAM
+            batch_size_divisor = 1
+            prompted_for_squeeze = False
+            
+            while True:
+                # Clean up finished processes and check for silent failures!
+                active_procs = []
+                for c, p, fh, out in procs:
+                    if p.poll() is None:
+                        active_procs.append((c, p, fh, out))
+                    else:
+                        fh.close()
+                        if p.returncode != 0:
+                            logger.error("Training failed for %s. Check %s/train.log", c, out)
+                            raise subprocess.CalledProcessError(p.returncode, p.args)
+                procs = active_procs
+
+                gpu_idx, free_vram, total_vram = orchestrator._select_free_gpu()
+
+                # If we have enough free VRAM
+                if free_vram >= 6000:
+                    break
+
+                if total_vram == 0:
+                    raise RuntimeError("No GPU detected or nvidia-smi failed. Lightning Pose training requires a GPU.")
+
+                # If hardware is physically incapable of 6000 MiB and we haven't asked yet
+                if 0 < total_vram < 6000 and not prompted_for_squeeze:
+                    if sys.stdin.isatty():
+                        print(f"\n[WARNING] GPU {gpu_idx} only has {total_vram} MiB total VRAM (Need ~6000 MiB).")
+                        choice = input("Do you want to halve the training batch size to try squeezing into this GPU? (y/n): ").strip().lower()
+                        if choice == 'y':
+                            batch_size_divisor = 2
+                            break
+                        else:
+                            raise RuntimeError(f"Cannot train: GPU {gpu_idx} only has {total_vram} MiB total VRAM and batch size reduction was rejected.")
+                    else:
+                        logger.warning("GPU %s only has %s MiB total VRAM. Automatically halving batch size.", gpu_idx, total_vram)
+                        batch_size_divisor = 2
+                        break
+                    prompted_for_squeeze = True
+
+                logger.info("Waiting for >6000 MiB VRAM. Active trainings: %d. Max free VRAM: %s MiB", len(procs), free_vram)
+                time.sleep(15)
+
+            train_env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpu_idx}
+
+            logger.info("=" * 60)
+            logger.info(
+                "  Training LP  |  camera: %s  |  slot: %s  |  GPU: %s (Free VRAM: %s MiB)",
+                cam,
+                orchestrator._model_slot_label(slot),
+                gpu_idx,
+                free_vram,
+            )
+            logger.info("  config : %s", lp_cfg_path)
+            logger.info("  output : %s", output_dir)
+            logger.info("  logs   : %s/train.log", output_dir)
+            logger.info("=" * 60)
+
+            cmd = [
+                sys.executable,
+                "-m",
+                "behavior_pipeline.pipeline.lp_train_skip_eval",
+                str(lp_cfg_path),
+                "--output_dir",
+                str(output_dir),
+                "--overrides",
+                "eval.predict_vids_after_training=false",
+                "eval.save_vids_after_training=false",
+            ]
+            if batch_size_divisor > 1:
+                # Dynamically halve batch size via Hydra override
+                cmd.append(f"training.train_batch_size={4 // batch_size_divisor}")
+                
+            # Redirect stdout/stderr so parallel logs don't scramble the console
+            log_fh = open(output_dir / "train.log", "w", encoding="utf-8")
+            p = subprocess.Popen(
+                cmd,
+                env=train_env,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT
+            )
+            procs.append((cam, p, log_fh, output_dir))
+
+            # Sleep 10s so nvidia-smi has time to register the newly allocated VRAM
+            time.sleep(10)
+
+        # Wait for all remaining processes to finish before returning
+        for cam, p, log_fh, output_dir in procs:
+            p.wait()
+            log_fh.close()
+            if p.returncode != 0:
+                logger.error("Training failed for %s. Check %s/train.log", cam, output_dir)
+                raise subprocess.CalledProcessError(p.returncode, p.args)
+                
+        for slot, lp_cfg_path, base_model_dir in tasks:
+            output_dir = orchestrator._model_slot_dir(base_model_dir, slot)
+            cam = base_model_dir[1] or "Multiview"
+            label = f"{cam} ({orchestrator._model_slot_label(slot)})"
+            status_file = output_dir / "train_status.json"
+            if status_file.exists():
+                try:
+                    with status_file.open("r", encoding="utf-8") as fh:
+                        data = json.load(fh)
+                        completed = data.get("progress", {}).get("completed", 0)
+                        run_summary.model_epochs_completed[label] = completed
+                except Exception:
+                    pass
+
+    finally:
+        # Prevent zombie PyTorch processes! If the orchestrator crashes (e.g. from a CalledProcessError),
+        # forcefully terminate any background models that are still running.
+        for c, p, log_fh, out in procs:
+            if p.poll() is None:
+                logger.warning("Forcefully terminating background PyTorch process for %s to prevent VRAM leak.", c)
+                p.terminate()
+            if not log_fh.closed:
+                log_fh.close()
+
+    return True
+
+
+def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, lp_cfg):
+    orchestrator._require_env("lightning_pose", "predict", "lightning-pose")
+    import shutil
+    from behavior_pipeline.pipeline.orchestrator import _write_metadata_sidecar, _relative_path_slug
+
+    max_slots = cfg.get("ensemble_size", 5)
+    active_root = cfg.get("paths", {}).get("active_analysis_root", "")
+    model_tag = cfg.get("paths", {}).get("model_tag", None)
+    root_to_use = model_tag if model_tag is not None else active_root
+    pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
+
+    outputs_base = paths.get("model_dir", projects_root.parent / "outputs")
+    tag = root_to_use if root_to_use else "default"
+    tracking_mode = orchestrator._tracking_mode_from_cfg(cfg)
+    model_kind = "multiview" if tracking_mode == "multiview" else "single"
+    model_root = outputs_base / tag / model_kind
+    logger.info("Prediction mode resolved to %s for tag '%s'.", tracking_mode, tag)
+
+    from behavior_pipeline.utils.path_utils import get_trial_dirs
+    trial_dirs = get_trial_dirs(analysis_root)
+
+    if not model_root.exists() and root_to_use:
+        logger.info("No specific %s models found for '%s'. Falling back to default generic models.", tracking_mode, root_to_use)
+        model_root = outputs_base / "default" / model_kind
+
+    selected_slots = None if force is True or force == [] else orchestrator._parse_model_slots(force, max_slots)
+
+    tasks = []
+    if tracking_mode == "multiview":
+        base_model_dir = (model_root, None)
+        available_slots = orchestrator._available_model_slots(base_model_dir, max_slots)
+        slots_to_predict = selected_slots if selected_slots is not None else available_slots
+        if not slots_to_predict:
+            logger.warning("No completed multiview model slots – skipping prediction.")
+        for slot in slots_to_predict:
+            outputs_root = orchestrator._model_slot_dir(base_model_dir, slot)
+            if not orchestrator._is_training_complete(outputs_root):
+                logger.warning("Multiview model slot %s is not complete – skipping.", orchestrator._model_slot_label(slot))
+                continue
+
+            ckpt_files = sorted(outputs_root.rglob("*.ckpt"))
+            if not ckpt_files:
+                logger.warning("No trained checkpoint for multiview %s – skipping.", orchestrator._model_slot_label(slot))
+                continue
+            if not (outputs_root / "config.yaml").exists():
+                logger.warning("No config.yaml in outputs/ for multiview %s – skipping.", orchestrator._model_slot_label(slot))
+                continue
+
+            total_trials = len(trial_dirs)
+            for i, trial_dir in enumerate(sorted(trial_dirs), 1):
+                for cam in cameras_list:
+                    cam_vid = trial_dir / f"{cam}.mp4"
+                    if not cam_vid.exists():
+                        if cam == "MirrorSideCam" and (trial_dir / "SideCam.mp4").exists():
+                            logger.info("MirrorSideCam.mp4 not found for prediction. Falling back to SideCam.mp4")
+                            cam_vid = trial_dir / "SideCam.mp4"
+                        else:
+                            continue
+                    tasks.append((cam, slot, i, total_trials, trial_dir, cam_vid, outputs_root))
+    else:
+        base_model_dirs = [(model_root, cam) for cam in cameras_list]
+        for base_model_dir in base_model_dirs:
+            cam = base_model_dir[1]
+            available_slots = orchestrator._available_model_slots(base_model_dir, max_slots)
+            slots_to_predict = selected_slots if selected_slots is not None else available_slots
+            if not slots_to_predict:
+                logger.warning("No completed model slots for %s – skipping.", cam)
+                continue
+
+            for slot in slots_to_predict:
+                outputs_root = orchestrator._model_slot_dir(base_model_dir, slot)
+                if not orchestrator._is_training_complete(outputs_root):
+                    logger.warning("Model slot %s for %s is not complete – skipping.", orchestrator._model_slot_label(slot), cam)
+                    continue
+
+                ckpt_files = sorted(outputs_root.rglob("*.ckpt"))
+                if not ckpt_files:
+                    logger.warning("No trained checkpoint for %s %s – skipping.", cam, orchestrator._model_slot_label(slot))
+                    continue
+                if not (outputs_root / "config.yaml").exists():
+                    logger.warning("No config.yaml in outputs/ for %s %s – skipping.", cam, orchestrator._model_slot_label(slot))
+                    continue
+
+                total_trials = len(trial_dirs)
+                for i, trial_dir in enumerate(sorted(trial_dirs), 1):
+                    cam_vid = trial_dir / f"{cam}.mp4"
+                    if not cam_vid.exists():
+                        if cam == "MirrorSideCam" and (trial_dir / "SideCam.mp4").exists():
+                            logger.info("MirrorSideCam.mp4 not found for prediction. Falling back to SideCam.mp4")
+                            cam_vid = trial_dir / "SideCam.mp4"
+                        else:
+                            continue
+
+                    tasks.append((cam, slot, i, total_trials, trial_dir, cam_vid, outputs_root))
+
+    if not tasks:
+        raise RuntimeError(
+            "No prediction tasks were scheduled because no completed model "
+            "slots were found. Run `behavior-pipeline step train` to completion "
+            "before `behavior-pipeline step predict`."
+        )
+
+    try:
+        max_concurrent_predictions = int(lp_cfg.get("max_concurrent_predictions", 1))
+    except (TypeError, ValueError):
+        max_concurrent_predictions = 1
+    max_concurrent_predictions = max(1, max_concurrent_predictions)
+
+    def _finish_prediction_process(
+        cam: str,
+        proc_slot: int,
+        proc: subprocess.Popen,
+        out_dir: Path,
+        t_dir: Path,
+        v_preds: Path,
+        source_stem: str,
+        log_handle,
+        log_path: Path,
+    ) -> None:
+        if not log_handle.closed:
+            log_handle.close()
+        if proc.returncode != 0:
+            logger.error(
+                "[FAIL] predict for %s in %s: exit %s (log: %s)",
+                cam,
+                t_dir.name,
+                proc.returncode,
+                log_path,
+            )
+            raise RuntimeError(
+                f"Prediction subprocess for {cam} {orchestrator._model_slot_label(proc_slot)} "
+                f"in {t_dir.name} failed with exit {proc.returncode}. "
+                f"Prediction log: {log_path}"
+            )
+
+        raw_csv = v_preds / f"{source_stem}.csv"
+        if not raw_csv.exists():
+            raise RuntimeError(
+                f"Prediction subprocess for {cam} {orchestrator._model_slot_label(proc_slot)} "
+                f"in {t_dir.name} exited successfully, but expected CSV "
+                f"was not created: {raw_csv}. Prediction log: {log_path}"
+            )
+
+        pred_dir = t_dir / "predictions" / pred_dir_name / orchestrator._model_slot_label(proc_slot)
+        pred_dir.mkdir(parents=True, exist_ok=True)
+        dest_csv = pred_dir / f"{cam}.csv"
+        shutil.move(str(raw_csv), str(dest_csv))
+        logger.info("  -> Secured CSV into %s", dest_csv)
+
+        # Add sidecar
+        import datetime
+        _write_metadata_sidecar(
+            target_filepath=dest_csv,
+            metadata={
+                "model_tag": pred_dir_name,
+                "mode": tracking_mode,
+                "ensemble_slots": [orchestrator._model_slot_label(proc_slot)],
+                "pipeline_step": "predict",
+                "timestamp": datetime.datetime.now().isoformat() + "Z"
+            }
+        )
+
+        provenance_file = pred_dir / f"{cam}_model_provenance.txt"
+        provenance_file.write_text(
+            f"Model Directory: {cam}\n"
+            f"Model Slot: {orchestrator._model_slot_label(proc_slot)}\n"
+            f"Absolute Path: {out_dir.resolve()}\n"
+            f"Prediction Log: {log_path.resolve()}\n"
+        )
+        shutil.rmtree(v_preds)
+
+    procs = []
+    try:
+        for cam, slot, i, total_trials, trial_dir, cam_vid, outputs_root in tasks:
+            logger.info(
+                "Predicting %s %s on trial %d/%d: %s",
+                cam,
+                orchestrator._model_slot_label(slot),
+                i,
+                total_trials,
+                trial_dir.name,
+            )
+
+            trial_slug = _relative_path_slug(trial_dir, analysis_root)
+
+            import uuid
+            unique_vid_preds = outputs_root / f"video_preds_{trial_slug}_{cam}_{uuid.uuid4().hex[:8]}"
+            if unique_vid_preds.exists():
+                shutil.rmtree(unique_vid_preds)
+
+            while True:
+                active_procs = []
+                for c, proc_slot, p, out_dir, t_dir, v_preds, source_stem, log_fh, log_path in procs:
+                    if p.poll() is None:
+                        active_procs.append((c, proc_slot, p, out_dir, t_dir, v_preds, source_stem, log_fh, log_path))
+                    else:
+                        _finish_prediction_process(
+                            c, proc_slot, p, out_dir, t_dir, v_preds, source_stem, log_fh, log_path
+                        )
+
+                procs = active_procs
+
+                if len(procs) >= max_concurrent_predictions:
+                    logger.info(
+                        "Waiting for prediction concurrency slot. Active predictions: %d/%d",
+                        len(procs),
+                        max_concurrent_predictions,
+                    )
+                    time.sleep(5)
+                    continue
+
+                gpu_idx, free_vram, total_vram = orchestrator._select_free_gpu()
+
+                if free_vram >= 3000:
+                    break
+                    
+                if total_vram == 0:
+                    raise RuntimeError("No GPU detected or nvidia-smi failed. Lightning Pose prediction requires a GPU.")
+
+                logger.info("Waiting for >3000 MiB VRAM. Active predictions: %d. Max free VRAM: %s MiB", len(procs), free_vram)
+                time.sleep(15)
+
+            pred_env = {
+                **os.environ,
+                "CUDA_VISIBLE_DEVICES": gpu_idx,
+                "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD": "1",
+            }
+
+            cmd = [
+                sys.executable,
+                "-m",
+                "behavior_pipeline.pipeline.lp_predict_video",
+                str(outputs_root),
+                str(cam_vid),
+                "--output_dir",
+                str(unique_vid_preds),
+                "--skip_viz",
+            ]
+
+            log_dir = outputs_root / "prediction_logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_path = log_dir / f"predict_{trial_slug}.log"
+            log_fh = log_path.open("w", encoding="utf-8")
+
+            try:
+                p = subprocess.Popen(
+                    cmd,
+                    env=pred_env,
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT
+                )
+            except Exception:
+                log_fh.close()
+                raise
+            procs.append((cam, slot, p, outputs_root, trial_dir, unique_vid_preds, cam_vid.stem, log_fh, log_path))
+
+            time.sleep(5)
+
+        for cam, slot, p, outputs_root, trial_dir, v_preds, source_stem, log_fh, log_path in procs:
+            p.wait()
+            _finish_prediction_process(
+                cam, slot, p, outputs_root, trial_dir, v_preds, source_stem, log_fh, log_path
+            )
+
+    finally:
+        for c, slot, p, out_dir, t_dir, v_preds, source_stem, log_fh, log_path in procs:
+            if p.poll() is None:
+                logger.warning("Forcefully terminating background inference process for %s to prevent VRAM leak.", c)
+                p.terminate()
+            if not log_fh.closed:
+                log_fh.close()
+
+    return True
