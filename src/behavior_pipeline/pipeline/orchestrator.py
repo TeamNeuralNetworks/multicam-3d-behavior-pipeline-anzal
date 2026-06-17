@@ -377,6 +377,17 @@ def _is_training_complete(output_dir: Path) -> bool:
     To force a retrain, use ``--force <slot>``.
     """
     status_file = output_dir / "train_status.json"
+    
+    # Check if early stopping was enabled for this project
+    early_stopping_enabled = False
+    try:
+        import yaml
+        with open(output_dir / "config.yaml", "r", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f)
+        early_stopping_enabled = cfg.get("training", {}).get("early_stopping", False)
+    except Exception:
+        pass
+
     if status_file.exists():
         try:
             with status_file.open(encoding="utf-8") as fh:
@@ -386,6 +397,9 @@ def _is_training_complete(output_dir: Path) -> bool:
             progress = data.get("progress", {})
             completed = progress.get("completed", 0)
             total     = progress.get("total", -1)
+            
+            if early_stopping_enabled:
+                return True
             return total > 0 and completed >= total
         except Exception as e:
             print(f"Exception in _is_training_complete: {e}")
@@ -395,16 +409,16 @@ def _is_training_complete(output_dir: Path) -> bool:
     if not ((output_dir / "config.yaml").exists() and any(output_dir.rglob("*.ckpt"))):
         return False
 
+    if early_stopping_enabled:
+        return True
+
     # Stricter Check: Verify that metrics.csv shows the model actually reached the final epoch
     metrics_file = next(output_dir.rglob("metrics.csv"), None)
     if not metrics_file:
         return False
 
     try:
-        import yaml
         import pandas as pd
-        with open(output_dir / "config.yaml", "r", encoding="utf-8") as f:
-            cfg = yaml.safe_load(f)
         max_epochs = cfg.get("training", {}).get("max_epochs", 0)
         
         df = pd.read_csv(metrics_file)
