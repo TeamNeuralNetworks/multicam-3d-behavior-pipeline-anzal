@@ -490,6 +490,12 @@ def main():
             
         logger.info("Automatically updated config.yml active_analysis_root to -> %s", run_name)
 
+        logger.info("--- [ingest] complete. Automatically running [preflight] sync validation ---")
+        from behavior_pipeline.core.state import load_state
+        state = load_state(run_output)
+        paths_dict = _orch.resolve_paths(cfg_data)
+        _orch.run_step("preflight", cfg_data, paths_dict, state, REPO_ROOT, force=args.force)
+
     elif args.command in ["phase", "step", "render", "evaluate", "visualize-3d"]:
         # --- Auto-Context Resolution ---
         cwd = Path.cwd()

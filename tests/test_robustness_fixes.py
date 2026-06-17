@@ -12,7 +12,10 @@ from behavior_pipeline.core import hardware, utils, state, env
 
 def test_gpu_squeeze_prompt_triggers_and_adjusts_batch_size(monkeypatch, tmp_path):
     """Verifies that _dispatch('train') queries user to halve batch size for small GPUs."""
-    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.dlc._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.lp._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.eks._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.anipose._require_env", lambda *args, **kwargs: None)
     
     # Mock paths
     projects_root = tmp_path / "projects"
@@ -62,7 +65,10 @@ def test_gpu_squeeze_prompt_triggers_and_adjusts_batch_size(monkeypatch, tmp_pat
 
 def test_predict_pristine_config_override(monkeypatch, tmp_path):
     """Verifies predict uses Hydra overrides instead of patching config.yaml on disk."""
-    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.dlc._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.lp._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.eks._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.anipose._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 4000, 4000))
     projects_root = tmp_path / "projects"
     projects_root.mkdir()
@@ -130,7 +136,10 @@ def test_predict_pristine_config_override(monkeypatch, tmp_path):
 
 def test_dlc_label_warns_empty_png(monkeypatch, tmp_path, caplog):
     """Verifies dlc-label warns if no labeled-data images exist."""
-    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.dlc._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.lp._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.eks._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.anipose._require_env", lambda *args, **kwargs: None)
     projects_root = tmp_path / "projects"
     dlc_proj = projects_root / "SideCam_DLC-scorer-2026-06-10"
     dlc_proj.mkdir(parents=True)
@@ -155,7 +164,10 @@ def test_dlc_label_warns_empty_png(monkeypatch, tmp_path, caplog):
     monkeypatch.setitem(sys.modules, "deeplabcut.gui", MagicMock())
     monkeypatch.setitem(sys.modules, "deeplabcut.gui.widgets", MagicMock())
     monkeypatch.setitem(sys.modules, "napari", MagicMock())
-    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.dlc._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.lp._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.eks._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.anipose._require_env", lambda *args, **kwargs: None)
     
     orchestrator._dispatch("dlc-label", cfg, paths, tmp_path)
     

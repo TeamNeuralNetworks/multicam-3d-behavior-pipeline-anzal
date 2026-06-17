@@ -70,6 +70,7 @@ def test_ingest_accepts_multiple_dropzones(monkeypatch, tmp_path: Path):
     def fake_run_batch_ingestion(source_root, analysis_root, **kwargs):
         seen["source_root"] = source_root
         seen["analysis_root"] = analysis_root
+        analysis_root.mkdir(parents=True, exist_ok=True)
         return []
 
     monkeypatch.setattr(cli._bc, "run_batch_ingestion", fake_run_batch_ingestion)
