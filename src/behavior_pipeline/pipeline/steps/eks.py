@@ -7,6 +7,7 @@ import shutil
 from pathlib import Path
 
 from behavior_pipeline.core.utils import _tracking_mode_from_cfg
+from behavior_pipeline.core.env import _require_env
 from behavior_pipeline.core.hardware import (
     _parse_model_slots,
     _model_slot_label,
@@ -16,7 +17,7 @@ from behavior_pipeline.core.utils import _write_metadata_sidecar
 logger = logging.getLogger(__name__)
 
 def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
-    orchestrator._require_env("lightning_pose", "eks", "lightning-pose")
+    _require_env("lightning_pose", "eks", "lightning-pose")
     from behavior_pipeline.pipeline import eks_smoother as _eks
     smooth_param = lp_cfg.get("smooth_param", 1e-2)
     active_root = cfg.get("paths", {}).get("active_analysis_root", "")

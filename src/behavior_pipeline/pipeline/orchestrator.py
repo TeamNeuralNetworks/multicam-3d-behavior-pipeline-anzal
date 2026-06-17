@@ -299,6 +299,3 @@ def _dispatch(
 
     raise ValueError(f"Unknown step: {step!r}")
 
-def _require_env(env_name: str, step: str, env_var: str = "CONDA_DEFAULT_ENV") -> None:
-    if os.environ.get(env_var) != env_name and env_name not in os.environ.get("CONDA_DEFAULT_ENV", ""):
-        logger.warning(f"Step {step} expects environment {env_name}, but you are in {os.environ.get('CONDA_DEFAULT_ENV')}")

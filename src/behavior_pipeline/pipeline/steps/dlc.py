@@ -103,7 +103,7 @@ def run_dlc_setup(cfg, paths, ref_cam, projects_root, analysis_root, ann_cfg, fr
             logger.info("%s %d frame(s) per trial in existing DLC project: %s", "Adding" if add_frames > 0 else "Extracting", frames_to_pick, existing)
             run_summary.add_custom_metric("Action", f"{'Added' if add_frames > 0 else 'Extracted'} {frames_to_pick} frames per trial")
             run_summary.add_custom_metric("Project", str(existing.parent.name))
-            orchestrator._require_env("deeplabcut", "dlc-setup", "DEEPLABCUT")
+            _require_env("deeplabcut", "dlc-setup", "DEEPLABCUT")
             import deeplabcut
             _extract_dlc_frames_by_video(
                 deeplabcut_module=deeplabcut,
@@ -117,7 +117,7 @@ def run_dlc_setup(cfg, paths, ref_cam, projects_root, analysis_root, ann_cfg, fr
             run_summary.add_custom_metric("Status", "Project already had trial-scoped frames")
         return True
 
-    orchestrator._require_env("deeplabcut", "dlc-setup", "DEEPLABCUT")
+    _require_env("deeplabcut", "dlc-setup", "DEEPLABCUT")
     import deeplabcut
 
     scorer = ann_cfg.get("scorer", "scorer")
@@ -194,7 +194,7 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
     if expected_bodyparts:
         _validate_dlc_bodyparts(dlc_cfg, expected_bodyparts, dlc_cfg_path)
     logger.info("Opening DLC labeling GUI for %s. Save and CLOSE when done.", cam)
-    orchestrator._require_env("deeplabcut", step, "DEEPLABCUT")
+    _require_env("deeplabcut", step, "DEEPLABCUT")
 
     import copy
     import textwrap
@@ -291,7 +291,7 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
 
 
 def run_build_secondary(analysis_root, projects_root, paths, ref_cam):
-    orchestrator._require_env("deeplabcut", "build-secondary", "DEEPLABCUT")
+    _require_env("deeplabcut", "build-secondary", "DEEPLABCUT")
     from behavior_pipeline.pipeline import dlc_builder as _dlc
     _dlc.auto_build_dlc(
         analysis_root = analysis_root,

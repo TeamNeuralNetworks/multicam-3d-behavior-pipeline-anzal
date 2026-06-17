@@ -44,7 +44,7 @@ def test_dlc_setup_uses_top_level_bodyparts(monkeypatch, tmp_path: Path):
         extract_frames=lambda *args, **kwargs: extract_calls.append((args, kwargs)),
     )
     monkeypatch.setitem(sys.modules, "deeplabcut", fake_dlc)
-    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
 
     cfg = {
         "bodyparts": ["head_bar", "left_paw", "right_paw"],
@@ -79,7 +79,7 @@ def test_dlc_setup_frame_selection_kmean_maps_to_dlc_kmeans(monkeypatch, tmp_pat
         extract_frames=lambda *args, **kwargs: extract_calls.append((args, kwargs)),
     )
     monkeypatch.setitem(sys.modules, "deeplabcut", fake_dlc)
-    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
 
     cfg = {
         "bodyparts": ["head_bar", "left_paw", "right_paw"],
@@ -170,7 +170,7 @@ def test_dlc_label_launches_trial_folder_with_blocking_napari(monkeypatch, tmp_p
         encoding="utf-8",
     )
 
-    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
 
     calls = []
 
@@ -242,8 +242,7 @@ def test_build_secondary_uses_registered_dlc_env(monkeypatch, tmp_path: Path):
     calls = []
 
     monkeypatch.setattr(
-        orchestrator,
-        "_require_env",
+        "behavior_pipeline.core.env._require_env",
         lambda *args, **kwargs: calls.append(args),
     )
 

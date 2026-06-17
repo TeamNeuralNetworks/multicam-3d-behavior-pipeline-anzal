@@ -185,7 +185,7 @@ def test_train_dispatch_resolves_litpose_without_shutil_scope_error(monkeypatch,
         popen_calls.append(cmd)
         return FakeProc()
 
-    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 9999, 9999))
     monkeypatch.setattr(orchestrator, "_is_training_complete", lambda path: False)
     monkeypatch.setattr(orchestrator.subprocess, "Popen", fake_popen)
@@ -243,7 +243,7 @@ def test_train_multiview_uses_unified_project_and_model_root(monkeypatch, tmp_pa
         popen_calls.append(cmd)
         return FakeProc()
 
-    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 9999, 9999))
     monkeypatch.setattr(orchestrator, "_is_training_complete", lambda path: False)
     monkeypatch.setattr(orchestrator.subprocess, "Popen", fake_popen)
@@ -279,7 +279,7 @@ def test_predict_fails_when_no_completed_model_slots(monkeypatch, tmp_path: Path
     trial_dir.mkdir(parents=True)
     (trial_dir / "FaceCam.mp4").touch()
 
-    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
 
     cfg = {
         "paths": {"active_analysis_root": "default"},
@@ -344,7 +344,7 @@ def test_predict_bare_force_runs_all_completed_slots_with_internal_launcher(monk
         (output_dir / f"{video_path.stem}.csv").write_text("predictions\n", encoding="utf-8")
         return FakeProc()
 
-    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 9999, 9999))
     monkeypatch.setattr(orchestrator.subprocess, "Popen", fake_popen)
     monkeypatch.setattr("time.sleep", lambda seconds: None)
@@ -417,7 +417,7 @@ def test_predict_multiview_uses_shared_model_root_for_all_cameras(monkeypatch, t
         (output_dir / f"{video_path.stem}.csv").write_text("predictions\n", encoding="utf-8")
         return FakeProc()
 
-    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 9999, 9999))
     monkeypatch.setattr(orchestrator.subprocess, "Popen", fake_popen)
     monkeypatch.setattr("time.sleep", lambda seconds: None)
@@ -473,7 +473,7 @@ def test_predict_fails_when_subprocess_creates_no_csv(monkeypatch, tmp_path: Pat
         def terminate(self):
             pass
 
-    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 9999, 9999))
     monkeypatch.setattr(orchestrator.subprocess, "Popen", lambda *args, **kwargs: FakeProc())
     monkeypatch.setattr("time.sleep", lambda seconds: None)
@@ -535,7 +535,7 @@ def test_predict_logs_failed_subprocess_and_limits_concurrency(monkeypatch, tmp_
         stdout.flush()
         return FakeProc()
 
-    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 9999, 9999))
     monkeypatch.setattr(orchestrator.subprocess, "Popen", fake_popen)
     monkeypatch.setattr("time.sleep", lambda seconds: None)
@@ -621,7 +621,7 @@ def test_predict_default_concurrency_waits_for_active_process(monkeypatch, tmp_p
         max_active = max(max_active, active)
         return FakeProc()
 
-    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 9999, 9999))
     monkeypatch.setattr(orchestrator.subprocess, "Popen", fake_popen)
     monkeypatch.setattr("time.sleep", lambda seconds: None)
@@ -686,7 +686,7 @@ def test_predict_uses_relative_path_slug_for_duplicate_trial_names(monkeypatch, 
         (output_dir / f"{video_path.stem}.csv").write_text("predictions\n", encoding="utf-8")
         return FakeProc()
 
-    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 9999, 9999))
     monkeypatch.setattr(orchestrator.subprocess, "Popen", fake_popen)
     monkeypatch.setattr("time.sleep", lambda seconds: None)
@@ -749,7 +749,7 @@ def test_predict_mirrorside_fallback_saves_camera_named_csv(monkeypatch, tmp_pat
         (output_dir / f"{video_path.stem}.csv").write_text("predictions\n", encoding="utf-8")
         return FakeProc()
 
-    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 9999, 9999))
     monkeypatch.setattr(orchestrator.subprocess, "Popen", fake_popen)
     monkeypatch.setattr("time.sleep", lambda seconds: None)
@@ -963,7 +963,7 @@ def test_eks_selected_slots_writes_sidecars_and_resolved_provenance(monkeypatch,
 
     from behavior_pipeline.pipeline import eks_smoother
 
-    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr(eks_smoother, "smooth_ensemble_pose_csvs", fake_smooth_ensemble_pose_csvs)
     monkeypatch.setattr(eks_smoother, "PANINSKI_EKS_FUNCTION", "eks.singlecam_smoother.ensemble_kalman_smoother_singlecam")
 
@@ -1015,7 +1015,7 @@ def test_eks_fails_when_no_outputs_are_written(monkeypatch, tmp_path: Path):
     trial_dir.mkdir(parents=True)
     (trial_dir / "FaceCam.mp4").touch()
 
-    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
 
     cfg = {
         "paths": {"active_analysis_root": "default"},
@@ -1050,7 +1050,7 @@ def test_eks_succeeds_when_one_camera_smooths_and_another_skips(monkeypatch, tmp
 
     from behavior_pipeline.pipeline import eks_smoother
 
-    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr(eks_smoother, "smooth_ensemble_pose_csvs", fake_smooth_ensemble_pose_csvs)
 
     cfg = {
@@ -1124,7 +1124,7 @@ def test_triangulate_patches_config_and_accepts_per_trial_pose3d(monkeypatch, tm
         pose3d_dir.mkdir(parents=True)
         (pose3d_dir / "trial_01.csv").write_text("x,y,z\n1,2,3\n", encoding="utf-8")
 
-    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr(orchestrator.subprocess, "run", fake_run)
 
     cfg, paths = _triangulate_cfg_and_paths(tmp_path, anipose_project)
@@ -1148,7 +1148,7 @@ def test_triangulate_fails_without_per_trial_pose2d(monkeypatch, tmp_path: Path)
     trial_dir.mkdir(parents=True)
     (trial_dir / "FaceCam.mp4").touch()
 
-    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
 
     cfg, paths = _triangulate_cfg_and_paths(tmp_path, anipose_project)
 
@@ -1164,7 +1164,7 @@ def test_triangulate_fails_when_anipose_writes_no_pose3d(monkeypatch, tmp_path: 
     (trial_dir / "FaceCam.mp4").touch()
     (pose2d_dir / "FaceCam_eks.h5").touch()
 
-    monkeypatch.setattr(orchestrator, "_require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.core.env._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr(orchestrator.subprocess, "run", lambda cmd, cwd, check: None)
 
     cfg, paths = _triangulate_cfg_and_paths(tmp_path, anipose_project)

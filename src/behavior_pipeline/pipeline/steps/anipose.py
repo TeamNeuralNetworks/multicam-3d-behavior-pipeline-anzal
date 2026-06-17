@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Optional, List, Dict
 import shutil
 import subprocess
+from behavior_pipeline.core.env import _require_env
 from behavior_pipeline.core.utils import _write_metadata_sidecar
 
 logger = logging.getLogger(__name__)
@@ -30,7 +31,7 @@ def run_eks2anipose(cfg, analysis_root):
     return True
 
 def run_calibrate(cfg, calib_root):
-    orchestrator._require_env("anipose", "calibrate", "anipose")
+    _require_env("anipose", "calibrate", "anipose")
     from behavior_pipeline.utils.path_utils import find_sync_file
     if (calib_root / "calibration.toml").exists():
         logger.info("calibration.toml already exists – skipping.")
@@ -62,7 +63,7 @@ def run_calibrate(cfg, calib_root):
 
 
 def run_triangulate(cfg, analysis_root, calib_root):
-    orchestrator._require_env("anipose", "triangulate", "anipose")
+    _require_env("anipose", "triangulate", "anipose")
     from behavior_pipeline.utils.path_utils import get_trial_dirs
     
     # Auto-resolve calibration paths whether user points to AniposeProject or AniposeProject/calibration

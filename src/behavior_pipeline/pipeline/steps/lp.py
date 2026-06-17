@@ -1,5 +1,6 @@
 from behavior_pipeline.pipeline import orchestrator
 from behavior_pipeline.core import utils
+from behavior_pipeline.core.env import _require_env
 import logging
 import os
 import sys
@@ -98,7 +99,7 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg):
 
 
 def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode):
-    orchestrator._require_env("lightning_pose", "train", "lightning-pose")
+    _require_env("lightning_pose", "train", "lightning-pose")
     active_root = cfg.get("paths", {}).get("active_analysis_root", "")
     model_tag = cfg.get("paths", {}).get("model_tag", None)
     root_to_use = model_tag if model_tag is not None else active_root
@@ -332,7 +333,7 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode)
 
 
 def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, lp_cfg):
-    orchestrator._require_env("lightning_pose", "predict", "lightning-pose")
+    _require_env("lightning_pose", "predict", "lightning-pose")
     import shutil
     from behavior_pipeline.core.utils import _write_metadata_sidecar, _relative_path_slug
 
