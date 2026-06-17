@@ -225,6 +225,7 @@ def main():
     model_p.add_argument("--model-tag", type=str, default=None, help="Override model suffix.")
     model_p.add_argument("--multiview", dest="multiview", action="store_true", default=None, help="Enable 3D PCA multiview constraints")
     model_p.add_argument("--singleview", dest="multiview", action="store_false", help="Disable multiview constraints (train purely 2D)")
+    model_p.add_argument("--no-temporal", dest="no_temporal", action="store_true", help="Disable temporal video decoding for multiview training (much faster, but drops temporal smoothing)")
 
     viz_p = argparse.ArgumentParser(add_help=False)
     viz_p.add_argument("--parallel", action="store_true", default=None, help="[visualize-3d] Use multiprocessing rendering")
@@ -604,6 +605,23 @@ def main():
                     yaml.dump(raw_cfg, f, default_flow_style=False, sort_keys=False)
                 mode_str = "multiview (3D PCA)" if provided_multiview else "singleview (2D only)"
                 logger.info("Automatically updated config.yml lightning_pose.multiview to -> %s", mode_str)
+                
+        provided_no_temporal = getattr(args, "no_temporal", False)
+        if provided_no_temporal:
+            if "lightning_pose" not in cfg: cfg["lightning_pose"] = {}
+            if "multiview_overrides" not in cfg["lightning_pose"]: cfg["lightning_pose"]["multiview_overrides"] = {}
+            cfg["lightning_pose"]["multiview_overrides"]["losses_to_use"] = ["pca_multiview"]
+            
+            if hasattr(args, "config") and Path(args.config).exists():
+                import yaml
+                with open(args.config, "r") as f:
+                    raw_cfg = yaml.safe_load(f) or {}
+                if "lightning_pose" not in raw_cfg: raw_cfg["lightning_pose"] = {}
+                if "multiview_overrides" not in raw_cfg["lightning_pose"]: raw_cfg["lightning_pose"]["multiview_overrides"] = {}
+                raw_cfg["lightning_pose"]["multiview_overrides"]["losses_to_use"] = ["pca_multiview"]
+                with open(args.config, "w") as f:
+                    yaml.dump(raw_cfg, f, default_flow_style=False, sort_keys=False)
+                logger.info("Automatically updated config.yml multiview_overrides to disable temporal loss")
             
         paths = _orch.resolve_paths(cfg)
         if hasattr(args, "config"): paths["config_path"] = Path(args.config).resolve()

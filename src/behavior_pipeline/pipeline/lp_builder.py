@@ -688,8 +688,8 @@ def build_lp_from_dlc(
             "log_every_n_steps": 5,
             "check_val_every_n_epoch": 5,
             "ckpt_every_n_epochs": None,
-            "early_stopping": False,
-            "early_stop_patience": 3,
+            "early_stopping": training_overrides.get("early_stopping", True),
+            "early_stop_patience": training_overrides.get("early_stop_patience", 3),
             "rng_seed_data_pt": 0,
             "rng_seed_model_pt": 0,
             "optimizer": "Adam",
@@ -930,7 +930,7 @@ def scaffold_multiview_from_single_projects(
         "prob_threshold": 0.05,
     }
     model_cfg = mv_cfg.setdefault("model", {})
-    model_cfg["losses_to_use"] = ["pca_multiview", "temporal"]
+    model_cfg["losses_to_use"] = training_overrides.get("losses_to_use", ["pca_multiview", "temporal"])
     eval_cfg = mv_cfg.setdefault("eval", {})
     eval_cfg["test_videos_directory"] = str(videos_dir)
 

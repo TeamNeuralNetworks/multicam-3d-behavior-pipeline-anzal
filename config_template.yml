@@ -38,10 +38,14 @@ lightning_pose:
     train_batch_size: 4
     sequence_length: 32
     context_batch_size: 16
+    early_stopping: true
+    early_stop_patience: 3
   multiview_overrides:
     train_batch_size: 1
     sequence_length: 16
     context_batch_size: 4
+    early_stopping: true
+    early_stop_patience: 3
 bodyparts:
 - head_bar
 - left_paw
