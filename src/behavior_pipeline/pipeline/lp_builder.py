@@ -403,6 +403,7 @@ def build_lp_from_dlc(
     model_name: str = "test",
     multiview_training: bool = True,
     training_overrides: Optional[dict] = None,
+    active_bodyparts: Optional[List[str]] = None,
 ) -> Path:
     """Scaffold a ready-to-train Lightning Pose project from a single DLC project.
 
@@ -481,7 +482,10 @@ def build_lp_from_dlc(
     with dlc_config.open("r", encoding="utf-8") as fh:
         dlc_cfg = yaml.safe_load(fh)
 
-    bodyparts: List[str] = dlc_cfg.get("bodyparts", [])
+    if active_bodyparts is not None:
+        bodyparts: List[str] = active_bodyparts
+    else:
+        bodyparts: List[str] = dlc_cfg.get("bodyparts", [])
     if not bodyparts:
         raise ValueError(
             f"DLC config has no bodyparts defined: {dlc_config}\n"
@@ -580,7 +584,10 @@ def build_lp_from_dlc(
     converted_frames = []
     for _frame_dir, _frame_files, dlc_csv in frame_dir_records:
         df = _fmt._read_dlc_csv(dlc_csv)
-        keep = [coord.lower() != "likelihood" for (_, _, coord) in df.columns]
+        if active_bodyparts is not None:
+            keep = [bp in active_bodyparts and coord.lower() != "likelihood" for (_, bp, coord) in df.columns]
+        else:
+            keep = [coord.lower() != "likelihood" for (_, _, coord) in df.columns]
         df = df.loc[:, keep]
         if df.empty or df.shape[1] == 0:
             raise ValueError(

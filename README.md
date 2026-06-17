@@ -348,9 +348,11 @@ Uniform temporal frame sampling (e.g. "every 100th frame") will systematically o
 
 **Mitigation:** Manually curate extracted frames to ensure they span the full kinematic envelope of your protocol. Use the DLC GUI's "extract outlier frames" feature during active behavior segments. The `dlc-setup` command will now emit an explicit terminal warning if you attempt to proceed without acknowledging this requirement.
 
+## Auto-Cleanup of Unannotated Bodyparts
+
+If you leave certain bodyparts completely unlabelled (0 annotations across all cameras), the pipeline will automatically detect this during the Lightning Pose build phase and dynamically drop them from the pipeline. This ensures your models do not train on empty data or output random predictions for those missing keypoints. Because this runs entirely in-memory, it will not erase your original `config.yml` settings.
+
 ---
-
-
 
 ## Known Issues
 
@@ -375,6 +377,7 @@ Below is a complete glossary of all flags available in the `behavior-pipeline` t
 - `--model-dir`: Overrides the directory where Lightning Pose reads/writes heavy model weights. Expected to contain model folders. Saving behavior: Saves path permanently to config.
 - `--calibration-dir`: Overrides the directory where calibration outputs are stored/read from. Expected to contain `calibration.toml`. Saving behavior: Saves path permanently to config.
 - `--multiview` / `--singleview`: Forces the model training and subsequent tracking mode to use 3D PCA constraints (`multiview`) or purely independent 2D geometry (`singleview`). Automatically appends `_mv` or `_sv` to your `model-tag` to ensure physical model isolation. Saving behavior: Saves state permanently to config.
+- `--no-temporal`: Disables Lightning Pose's temporal video decoding entirely during training. This massively accelerates training on static frames by bypassing `dali` video readers, while preserving full 3D PCA geometric constraints.
 - `--n`: For `step train` only. Trains until this many model slots exist (up to 5), then stops.
 - `--training-mode`: For `step train` only. `parallel` (default) aggressively trains all queued models concurrently. `serial-slots` trains sequentially by slot, waiting for all cameras in `model_0` to finish before queuing `model_1`.
 - `--parallel` / `--no-parallel`: For `phase 3d` and `step visualize-3d` only. Enables/disables parallel rendering.

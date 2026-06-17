@@ -72,6 +72,18 @@ behavior-pipeline phase hpc --model-ensemble-size 3
 
 **GPU VRAM Squeezing**: If you run on a GPU with `<6000 MiB` VRAM, `train` will safely pause and offer to halve your training batch size to squeeze the model into memory. If declined or impossible, it will run on CPU.
 
+### Step 3.6: Training Accelerations and Optimizations
+
+**Early Stopping**: The pipeline's `config_template.yml` natively defaults to `early_stopping: true` and `early_stop_patience: 3`. This means Lightning Pose will monitor validation loss and dynamically halt training early if the model has reached a learning plateau, significantly reducing wasted GPU hours. You can adjust this threshold directly in your `config.yml` under `singleview_overrides` and `multiview_overrides`.
+
+**Disabling Temporal Video Decoding**:
+When running standard training, Lightning Pose relies on `dali` video readers to pull historical video frames for temporal loss calculation. This can be extremely slow on systems with single GPUs or limited IOPS.
+You can bypass this bottleneck entirely while preserving full 3D PCA geometry constraints by appending the `--no-temporal` flag:
+```bash
+behavior-pipeline step train --no-temporal
+```
+This forces the model to decode purely from static frames, accelerating your epochs significantly.
+
 ### Step 4: Compare Trajectories
 
 After training on both sets, you can evaluate the spatial differences in their predictions:
