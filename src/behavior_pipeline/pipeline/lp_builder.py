@@ -711,10 +711,9 @@ def build_lp_from_dlc(
             "uniform_heatmaps_for_nan_keypoints": True,
         },
         "model": {
-            "losses_to_use": (
-                ["pca_multiview", "temporal"]
-                if multiview_training
-                else ["pca_singleview"]
+            "losses_to_use": training_overrides.get(
+                "losses_to_use",
+                ["pca_multiview"] if multiview_training else ["pca_singleview"]
             ),
             "backbone": backbone,
             "model_type": "heatmap",
