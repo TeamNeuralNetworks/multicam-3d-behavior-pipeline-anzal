@@ -705,7 +705,8 @@ def _dispatch(
             summary_dir.mkdir(parents=True, exist_ok=True)
             plot_crop_statistics(crop_data, summary_dir)
             logger.info("Frame-loss scatter plot saved to %s", summary_dir)
-        return True
+        logger.info("--- [ingest] complete. Automatically running [preflight] sync validation ---")
+        return run_step("preflight", cfg, paths, state, repo_root, force=force)
 
     # ── preflight ─────────────────────────────────────────────────────────────
     if step == "preflight":

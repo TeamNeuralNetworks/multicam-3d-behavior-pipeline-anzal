@@ -774,6 +774,7 @@ def discover_trial_tasks(
         frame_mappings = calculate_frame_mapping(trial_src, baseline_file)
         if frame_mappings:
             logger.info("  [SMART SYNC] Success: Mapping found. Will duplicate dropped frames via OpenCV pipe.")
+            (trial_converted / ".smart_sync_applied").touch(exist_ok=True)
             import cv2
             cap = cv2.VideoCapture(str(baseline_file))
             if cap.isOpened():

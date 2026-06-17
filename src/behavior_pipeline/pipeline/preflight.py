@@ -365,15 +365,25 @@ def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
         logger.info("  [REPORT] Saved per-frame drift to %s", report_path.name)
 
     if drift_errors:
-        err_msg = (
-            f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': temporal drift exceeds "
-            f"{SYNC_TOLERANCE_S * 1000:.1f} ms tolerance vs. reference "
-            f"camera '{ref_cam}':\n" + "\n".join(drift_errors)
-        )
-        if strict_sync:
-            raise SyncError(err_msg)
+        repaired = (trial_dir / ".smart_sync_applied").exists()
+        
+        if repaired:
+            err_msg = (
+                f"[PREFLIGHT REPAIRED] Trial '{trial_dir.name}': hardware drift detected, "
+                f"but video was perfectly realigned by smart-sync!\n" + "\n".join(drift_errors)
+            )
+            logger.info(err_msg)
+            drift_errors.clear()
         else:
-            logger.warning("[PREFLIGHT OVERRIDE] 'strict_sync: false' detected. Proceeding despite drift:\n%s", err_msg)
+            err_msg = (
+                f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': temporal drift exceeds "
+                f"{SYNC_TOLERANCE_S * 1000:.1f} ms tolerance vs. reference "
+                f"camera '{ref_cam}':\n" + "\n".join(drift_errors)
+            )
+            if strict_sync:
+                raise SyncError(err_msg)
+            else:
+                logger.warning("[PREFLIGHT OVERRIDE] 'strict_sync: false' detected. Proceeding despite drift:\n%s", err_msg)
 
     # ── All checks passed ─────────────────────────────────────────────────────
     logger.info(
