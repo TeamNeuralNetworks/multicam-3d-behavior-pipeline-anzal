@@ -46,7 +46,11 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg):
                         valid_frames = bp_df.notna().any(axis=1).sum()
                         bodypart_counts[bp] += valid_frames
             except Exception as e:
-                logger.warning("Failed to read %s for auto-cleanup: %s", csv, e)
+                raise ValueError(
+                    f"\nCRITICAL ERROR: Trial '{csv.parent.name}' is corrupted or missing expected annotations. "
+                    f"Please manually delete this trial folder from the DLC project ({csv.parent.parent.name}) and re-run.\n"
+                    f"Underlying error: {e}"
+                ) from e
 
     active_bodyparts_list = [bp for bp, count in bodypart_counts.items() if count >= 2]
     
@@ -348,6 +352,16 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
     from behavior_pipeline.utils.path_utils import get_trial_dirs
     trial_dirs = get_trial_dirs(analysis_root)
 
+    if not model_root.exists():
+        opposite_kind = "single" if model_kind == "multiview" else "multiview"
+        opposite_root = outputs_base / tag / opposite_kind
+        if opposite_root.exists() and any(opposite_root.glob("model_*")):
+            raise RuntimeError(
+                f"\nERROR: You are attempting to predict using '{tracking_mode}' mode, but no models exist there. "
+                f"However, models DO exist in the '{opposite_kind}' folder under '{tag}'. "
+                f"Did you accidentally change the 'multiview' flag in config.yml since training?\n"
+            )
+            
     if not model_root.exists() and root_to_use:
         logger.info("No specific %s models found for '%s'. Falling back to default generic models.", tracking_mode, root_to_use)
         model_root = outputs_base / "default" / model_kind

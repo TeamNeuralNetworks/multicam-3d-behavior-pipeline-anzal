@@ -76,6 +76,24 @@ def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
                     }
                 )
 
+            if len(raw_sources) > 1:
+                import pandas as pd
+                base_columns = None
+                for src in raw_sources:
+                    try:
+                        df_cols = tuple(pd.read_csv(src, header=[0, 1, 2], nrows=0).columns)
+                        if base_columns is None:
+                            base_columns = df_cols
+                        elif df_cols != base_columns:
+                            raise ValueError(
+                                f"\nCRITICAL ERROR: {raw_sources[0].parent.name} and {src.parent.name} have different body parts or structures! "
+                                f"You likely changed config.yml or added a model after modifying body parts. "
+                                f"EKS cannot ensemble them. Please verify your model training configurations.\n"
+                            )
+                    except Exception as e:
+                        if isinstance(e, ValueError) and "CRITICAL ERROR" in str(e):
+                            raise e
+
             _eks.smooth_ensemble_pose_csvs(
                 input_csvs=raw_sources,
                 ensemble_raw_csv=raw_csv,
