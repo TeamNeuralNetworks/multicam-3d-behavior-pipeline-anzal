@@ -1,4 +1,5 @@
 from behavior_pipeline.pipeline import orchestrator
+from behavior_pipeline.core import utils
 import logging
 import os
 import sys
@@ -21,7 +22,7 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg):
     active_root = cfg.get("paths", {}).get("active_analysis_root", "default")
     model_tag = cfg.get("paths", {}).get("model_tag", None)
     root_to_use = model_tag if model_tag is not None else active_root
-    tracking_mode = orchestrator._tracking_mode_from_cfg(cfg)
+    tracking_mode = utils._tracking_mode_from_cfg(cfg)
 
     # ── Auto-cleanup: find globally unannotated bodyparts ──
     canonical_bodyparts = cfg.get("bodyparts", [])
@@ -98,7 +99,7 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode)
     model_tag = cfg.get("paths", {}).get("model_tag", None)
     root_to_use = model_tag if model_tag is not None else active_root
     tag = root_to_use if root_to_use else "default"
-    tracking_mode = orchestrator._tracking_mode_from_cfg(cfg)
+    tracking_mode = utils._tracking_mode_from_cfg(cfg)
     logger.info("Training mode resolved to %s for tag '%s'.", tracking_mode, tag)
 
     if tracking_mode == "multiview":
@@ -329,7 +330,7 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode)
 def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, lp_cfg):
     orchestrator._require_env("lightning_pose", "predict", "lightning-pose")
     import shutil
-    from behavior_pipeline.pipeline.orchestrator import _write_metadata_sidecar, _relative_path_slug
+    from behavior_pipeline.core.utils import _write_metadata_sidecar, _relative_path_slug
 
     max_slots = cfg.get("ensemble_size", 5)
     active_root = cfg.get("paths", {}).get("active_analysis_root", "")
@@ -339,7 +340,7 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
 
     outputs_base = paths.get("model_dir", projects_root.parent / "outputs")
     tag = root_to_use if root_to_use else "default"
-    tracking_mode = orchestrator._tracking_mode_from_cfg(cfg)
+    tracking_mode = utils._tracking_mode_from_cfg(cfg)
     model_kind = "multiview" if tracking_mode == "multiview" else "single"
     model_root = outputs_base / tag / model_kind
     logger.info("Prediction mode resolved to %s for tag '%s'.", tracking_mode, tag)
@@ -566,8 +567,8 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
             ]
 
             log_dir = outputs_root / "prediction_logs"
-            log_dir.mkdir(parents=True, exist_ok=True)
             log_path = log_dir / f"predict_{trial_slug}.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
             log_fh = log_path.open("w", encoding="utf-8")
 
             try:

@@ -7,6 +7,7 @@ from unittest.mock import patch, MagicMock
 
 import behavior_pipeline.pipeline as pipeline_pkg
 from behavior_pipeline.pipeline import orchestrator
+from behavior_pipeline.core import hardware, utils, state, env
 
 
 def test_gpu_squeeze_prompt_triggers_and_adjusts_batch_size(monkeypatch, tmp_path):

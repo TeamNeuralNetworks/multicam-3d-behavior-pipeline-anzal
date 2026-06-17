@@ -1,5 +1,5 @@
 import logging
-from behavior_pipeline.pipeline.orchestrator import _prediction_dir_name_from_cfg, _filename_token, _tracking_mode_from_cfg
+from behavior_pipeline.core.utils import _prediction_dir_name_from_cfg, _filename_token, _tracking_mode_from_cfg
 from behavior_pipeline.pipeline.steps.eks import _eks_ensemble_count, _eks_used_slot_labels
 
 logger = logging.getLogger(__name__)

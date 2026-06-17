@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from behavior_pipeline.pipeline import orchestrator
+from behavior_pipeline.core import hardware, utils, state, env
 
 
 def test_run_step_passes_force_to_dispatch(monkeypatch, tmp_path: Path):
@@ -60,18 +61,18 @@ def test_train_is_repeatable_even_when_state_done(monkeypatch, tmp_path: Path):
     ],
 )
 def test_parse_model_slots(raw, expected):
-    assert orchestrator._parse_model_slots(raw, 5) == expected
+    assert hardware._parse_model_slots(raw, 5) == expected
 
 
 def test_parse_model_slots_rejects_out_of_range():
     with pytest.raises(ValueError, match="outside the allowed range"):
-        orchestrator._parse_model_slots("5", 5)
+        hardware._parse_model_slots("5", 5)
 
 
 def test_tracking_mode_from_cfg_requires_explicit_multiview():
-    assert orchestrator._tracking_mode_from_cfg({"lightning_pose": {"multiview": True}}) == "multiview"
-    assert orchestrator._tracking_mode_from_cfg({"lightning_pose": {"multiview": False}}) == "singleview"
-    assert orchestrator._tracking_mode_from_cfg({}) == "singleview"
+    assert utils._tracking_mode_from_cfg({"lightning_pose": {"multiview": True}}) == "multiview"
+    assert utils._tracking_mode_from_cfg({"lightning_pose": {"multiview": False}}) == "singleview"
+    assert utils._tracking_mode_from_cfg({}) == "singleview"
 
 
 def test_run_step_passes_train_n_to_dispatch(monkeypatch, tmp_path: Path):
@@ -118,9 +119,11 @@ def test_select_training_slots_for_count_skips_complete_slots(monkeypatch, tmp_p
     def fake_complete(path: Path) -> bool:
         return path.parent.name == "model_0"
 
+    from behavior_pipeline.core import hardware
+    monkeypatch.setattr(hardware, "_is_training_complete", fake_complete)
     monkeypatch.setattr(orchestrator, "_is_training_complete", fake_complete)
 
-    assert orchestrator._select_training_slots_for_count(bases, 3, 5) == [1, 2]
+    assert hardware._select_training_slots_for_count(bases, 3, 5) == [1, 2]
 
 
 def test_select_training_slots_for_count_fills_partial_slots(monkeypatch, tmp_path: Path):
@@ -131,14 +134,16 @@ def test_select_training_slots_for_count_fills_partial_slots(monkeypatch, tmp_pa
     def fake_complete(path: Path) -> bool:
         return path.name == "FaceCam" and path.parent.name == "model_0"
 
+    from behavior_pipeline.core import hardware
+    monkeypatch.setattr(hardware, "_is_training_complete", fake_complete)
     monkeypatch.setattr(orchestrator, "_is_training_complete", fake_complete)
 
-    assert orchestrator._select_training_slots_for_count([face, side], 1, 5) == [0]
+    assert hardware._select_training_slots_for_count([face, side], 1, 5) == [0]
 
 
 def test_select_training_slots_for_count_rejects_out_of_range(tmp_path: Path):
     with pytest.raises(ValueError, match="--n must be between"):
-        orchestrator._select_training_slots_for_count([tmp_path / "LP_FaceCam_default"], 6, 5)
+        hardware._select_training_slots_for_count([tmp_path / "LP_FaceCam_default"], 6, 5)
 
 
 def test_training_complete_accepts_checkpoint_without_status(tmp_path: Path):
@@ -151,7 +156,7 @@ def test_training_complete_accepts_checkpoint_without_status(tmp_path: Path):
     metrics_csv = output_dir / "metrics.csv"
     metrics_csv.write_text("epoch\n0\n1\n", encoding="utf-8")
 
-    assert orchestrator._is_training_complete(output_dir) is True
+    assert hardware._is_training_complete(output_dir) is True
 
 
 def test_train_dispatch_resolves_litpose_without_shutil_scope_error(monkeypatch, tmp_path: Path):

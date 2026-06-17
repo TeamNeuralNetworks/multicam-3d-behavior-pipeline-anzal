@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Optional, List, Dict
 import shutil
 import subprocess
-from behavior_pipeline.pipeline.orchestrator import _write_metadata_sidecar
+from behavior_pipeline.core.utils import _write_metadata_sidecar
 
 logger = logging.getLogger(__name__)
 

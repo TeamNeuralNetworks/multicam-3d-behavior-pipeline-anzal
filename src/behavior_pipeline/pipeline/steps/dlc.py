@@ -11,7 +11,7 @@ from pathlib import Path
 import yaml
 
 from behavior_pipeline.utils.log_utils import run_summary
-from behavior_pipeline.pipeline.orchestrator import _require_env
+from behavior_pipeline.core.env import _require_env
 from behavior_pipeline.pipeline import dlc_builder as _dlc
 
 logger = logging.getLogger(__name__)

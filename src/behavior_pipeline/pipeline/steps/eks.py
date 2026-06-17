@@ -6,12 +6,12 @@ from pathlib import Path
 import shutil
 from pathlib import Path
 
-from behavior_pipeline.pipeline.orchestrator import (
-    _tracking_mode_from_cfg,
+from behavior_pipeline.core.utils import _tracking_mode_from_cfg
+from behavior_pipeline.core.hardware import (
     _parse_model_slots,
     _model_slot_label,
 )
-from behavior_pipeline.pipeline.orchestrator import _write_metadata_sidecar
+from behavior_pipeline.core.utils import _write_metadata_sidecar
 
 logger = logging.getLogger(__name__)
 
