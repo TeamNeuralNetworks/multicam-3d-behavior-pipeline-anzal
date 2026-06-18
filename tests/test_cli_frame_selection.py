@@ -23,6 +23,7 @@ def _patch_step_runtime(monkeypatch, seen: dict) -> None:
         visualize_3d_options=None,
     ):
         seen["step"] = step
+        seen["cfg"] = cfg
         seen["frame_selection"] = frame_selection
         return True
 
@@ -40,7 +41,8 @@ def test_step_accepts_frame_selection_dash(monkeypatch):
 
     cli.main()
 
-    assert seen == {"step": "dlc-setup", "frame_selection": "mixed"}
+    assert seen["step"] == "dlc-setup"
+    assert seen["frame_selection"] == "mixed"
 
 
 def test_step_accepts_frame_selection_kmean(monkeypatch):
@@ -54,7 +56,23 @@ def test_step_accepts_frame_selection_kmean(monkeypatch):
 
     cli.main()
 
-    assert seen == {"step": "dlc-setup", "frame_selection": "kmean"}
+    assert seen["step"] == "dlc-setup"
+    assert seen["frame_selection"] == "kmean"
+
+
+def test_step_defaults_to_singleview_when_config_does_not_set_multiview(monkeypatch):
+    seen = {}
+    _patch_step_runtime(monkeypatch, seen)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["behavior-pipeline", "step", "build-lp"],
+    )
+
+    cli.main()
+
+    assert seen["cfg"]["lightning_pose"]["multiview"] is False
+    assert seen["cfg"]["paths"]["model_tag"] == "default_sv"
 
 
 def test_ingest_accepts_multiple_dropzones(monkeypatch, tmp_path: Path):

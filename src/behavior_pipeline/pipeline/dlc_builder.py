@@ -52,6 +52,7 @@ PUBLIC API
 from __future__ import annotations
 
 import logging
+import copy
 from pathlib import Path
 from typing import List, Optional
 
@@ -65,6 +66,17 @@ logger = logging.getLogger(__name__)
 # ══════════════════════════════════════════════════════════════════════════════
 #  INTERNAL HELPERS
 # ══════════════════════════════════════════════════════════════════════════════
+
+def _merge_config(base: dict, override: dict) -> dict:
+    """Return base config with in-memory CLI/session overrides applied."""
+    merged = copy.deepcopy(base or {})
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_config(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
 
 def _load_config(config_path: Path) -> tuple[List[str], str]:
     """
@@ -585,6 +597,7 @@ def auto_build_dlc(
     config_path: Path,
     ref_camera: str,
     force: bool = False,
+    cfg: Optional[dict] = None,
 ) -> None:
     """
     Scaffold DLC projects for all non-reference cameras and synchronise frames.
@@ -651,7 +664,13 @@ def auto_build_dlc(
     logger.info("=" * 72)
 
     # ── Load config ───────────────────────────────────────────────────────────
-    cameras, cfg_ref_cam = _load_config(config_path)
+    with config_path.open("r", encoding="utf-8") as fh:
+        file_cfg = yaml.safe_load(fh) or {}
+    pipeline_cfg = _merge_config(file_cfg, cfg or {})
+
+    cameras = list(pipeline_cfg.get("cameras") or [])
+    if not cameras:
+        raise ValueError(f"No cameras configured in {config_path}")
 
     if ref_camera not in cameras:
         raise ValueError(
@@ -693,9 +712,6 @@ def auto_build_dlc(
     # ref_video_real.parent points to the DLC project's videos/ folder, not to
     # the actual trial.  Fall back to reconstructing trial_dir from the pipeline
     # config (active_analysis_root + labeling_date/experiment/trial).
-    with config_path.open("r", encoding="utf-8") as fh:
-        pipeline_cfg = yaml.safe_load(fh)
-
     _paths   = pipeline_cfg.get("paths", {})
     _roots   = _paths.get("analysis_roots", {})
     _active  = _paths.get("active_analysis_root", "")

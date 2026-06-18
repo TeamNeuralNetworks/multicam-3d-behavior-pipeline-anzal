@@ -545,7 +545,7 @@ def main():
         if "paths" not in cfg: cfg["paths"] = {}
         
         provided_multiview = getattr(args, "multiview", None)
-        eff_multiview = provided_multiview if provided_multiview is not None else cfg.get("lightning_pose", {}).get("multiview", True)
+        eff_multiview = provided_multiview if provided_multiview is not None else cfg.get("lightning_pose", {}).get("multiview", False)
         if "lightning_pose" not in cfg:
             cfg["lightning_pose"] = {}
         cfg["lightning_pose"]["multiview"] = eff_multiview

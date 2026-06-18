@@ -300,6 +300,7 @@ def run_build_secondary(analysis_root, projects_root, paths, ref_cam, cfg=None, 
         config_path   = paths.get("config_path") or (cfg or {}).get("paths", {}).get("config_path") or analysis_root / "config.yml",
         ref_camera    = ref_cam,
         force         = force,
+        cfg           = cfg,
     )
     return True
 

@@ -268,3 +268,4 @@ def test_build_secondary_uses_registered_dlc_env(monkeypatch, tmp_path: Path):
     assert orchestrator._dispatch("build-secondary", cfg, paths, tmp_path) is True
     assert calls[0] == ("deeplabcut", "build-secondary", "DEEPLABCUT")
     assert calls[1][0] == "auto_build_dlc"
+    assert calls[1][1]["cfg"] is cfg
