@@ -100,6 +100,55 @@ def _complete_label_rows(df):
     return df.loc[complete_mask]
 
 
+def _count_complete_bodypart_rows_in_df(df: pd.DataFrame, bodyparts: List[str]) -> Dict[str, int]:
+    """Count rows with complete x/y labels per requested bodypart."""
+    counts = {bp: 0 for bp in bodyparts}
+    if df.empty:
+        return counts
+    bodypart_level = 1 if df.columns.nlevels >= 2 else 0
+    coord_level = df.columns.nlevels - 1
+    img_mask = df.index.get_level_values(-1).astype(str).str.lower().str.endswith((".png", ".jpg", ".jpeg"))
+    df = df.loc[img_mask]
+    for bp in bodyparts:
+        bp_cols = [
+            col for col in df.columns
+            if col[bodypart_level] == bp and str(col[coord_level]).lower() in {"x", "y"}
+        ]
+        if not bp_cols:
+            continue
+        bp_df = df.loc[:, bp_cols].apply(pd.to_numeric, errors="coerce")
+        counts[bp] = int(bp_df.notna().all(axis=1).sum())
+    return counts
+
+
+def count_complete_bodypart_rows(csv_path: Path, bodyparts: List[str]) -> Dict[str, int]:
+    """Read a DLC CollectedData CSV and count complete x/y labels per bodypart."""
+    from . import format_utils as _fmt
+
+    return _count_complete_bodypart_rows_in_df(_fmt._read_dlc_csv(csv_path), bodyparts)
+
+
+def resolve_active_bodyparts_from_dlc_csvs(
+    csv_paths: List[Path],
+    bodyparts: List[str],
+    *,
+    min_complete_labels: int = 2,
+) -> tuple[List[str], Dict[str, int]]:
+    """
+    Return bodyparts with enough complete x/y labels across the supplied CSVs.
+
+    This never mutates DLC labels or source frame folders. It only decides which
+    bodypart columns generated LP datasets should retain.
+    """
+    counts = {bp: 0 for bp in bodyparts}
+    for csv_path in csv_paths:
+        csv_counts = count_complete_bodypart_rows(csv_path, bodyparts)
+        for bp, count in csv_counts.items():
+            counts[bp] += count
+    active = [bp for bp, count in counts.items() if count >= min_complete_labels]
+    return active, counts
+
+
 def _label_frame_key(index_value: object, cameras: List[str]) -> tuple[str, str]:
     """Map camera-specific LP image paths to a shared trial/frame key."""
     parts = Path(str(index_value)).parts
@@ -119,6 +168,22 @@ def _label_frame_key(index_value: object, cameras: List[str]) -> tuple[str, str]
                 folder = folder[: -len(suffix)].strip("_")
                 break
     return folder, frame
+
+
+def _lp_keypoint_names(df: pd.DataFrame) -> List[str]:
+    """Return keypoint names with x/y columns from an LP CollectedData CSV."""
+    names: List[str] = []
+    bodypart_level = 1 if df.columns.nlevels >= 2 else 0
+    coord_level = df.columns.nlevels - 1
+    for bodypart in df.columns.get_level_values(bodypart_level).unique():
+        coords = {
+            str(col[coord_level]).lower()
+            for col in df.columns
+            if col[bodypart_level] == bodypart
+        }
+        if {"x", "y"}.issubset(coords):
+            names.append(str(bodypart))
+    return names
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -579,6 +644,27 @@ def build_lp_from_dlc(
         total_frames,
     )
 
+    if active_bodyparts is None:
+        detected_bodyparts, bodypart_counts = resolve_active_bodyparts_from_dlc_csvs(
+            [record[2] for record in frame_dir_records],
+            bodyparts,
+        )
+        if not detected_bodyparts:
+            raise ValueError(
+                "No active bodyparts have at least 2 complete x/y labels. "
+                f"Counts: {bodypart_counts}. LP project generation aborted."
+            )
+        if detected_bodyparts != bodyparts:
+            dropped = set(bodyparts) - set(detected_bodyparts)
+            logger.warning(
+                "Auto-cleanup dropped bodyparts with fewer than 2 complete labels in %s: %s",
+                dlc_config.parent.name,
+                dropped,
+            )
+            bodyparts = detected_bodyparts
+    elif not active_bodyparts:
+        raise ValueError("active_bodyparts was empty. LP project generation aborted.")
+
     # ── Scaffold LP output directory ──────────────────────────────────────────
     lp_video_dir   = output_lp_dir / "videos"
     lp_video_dir.mkdir(parents=True, exist_ok=True)
@@ -590,10 +676,7 @@ def build_lp_from_dlc(
     converted_frames = []
     for _frame_dir, _frame_files, dlc_csv in frame_dir_records:
         df = _fmt._read_dlc_csv(dlc_csv)
-        if active_bodyparts is not None:
-            keep = [bp in active_bodyparts and coord.lower() != "likelihood" for (_, bp, coord) in df.columns]
-        else:
-            keep = [coord.lower() != "likelihood" for (_, _, coord) in df.columns]
+        keep = [bp in bodyparts and coord.lower() != "likelihood" for (_, bp, coord) in df.columns]
         df = df.loc[:, keep]
         if df.empty or df.shape[1] == 0:
             raise ValueError(
@@ -886,6 +969,7 @@ def scaffold_multiview_from_single_projects(
     source_csvs: Dict[str, Path] = {}
     source_dfs: Dict[str, pd.DataFrame] = {}
     source_frames = {}
+    source_keypoints: Dict[str, List[str]] = {}
     for cam in cameras:
         src_project = projects_root / f"LP_{cam}_{tag}"
         src_csv = src_project / f"CollectedData_{cam}.csv"
@@ -895,10 +979,23 @@ def scaffold_multiview_from_single_projects(
         csv_df = _complete_label_rows(csv_df)
         source_csvs[cam] = src_csv
         source_dfs[cam] = csv_df
+        source_keypoints[cam] = _lp_keypoint_names(csv_df)
         source_frames[cam] = {
             _label_frame_key(index_value, cameras)
             for index_value in csv_df.index
         }
+
+    keypoint_names = source_keypoints[cameras[0]] if cameras else []
+    mismatched_keypoints = {
+        cam: names
+        for cam, names in source_keypoints.items()
+        if names != keypoint_names
+    }
+    if mismatched_keypoints:
+        raise ValueError(
+            "Multiview LP CSVs have different keypoint sets after filtering: "
+            f"{mismatched_keypoints}. Rebuild/label all views with the same active bodyparts."
+        )
 
     common_frame_keys = set.intersection(*source_frames.values()) if source_frames else set()
     if not common_frame_keys:
@@ -989,7 +1086,10 @@ def scaffold_multiview_from_single_projects(
     data_cfg["video_dir"] = str(videos_dir)
     data_cfg["csv_file"] = csv_files
     data_cfg["view_names"] = view_names
-    num_keypoints = int(data_cfg.get("num_keypoints") or len(data_cfg.get("keypoint_names", [])))
+    data_cfg["keypoint_names"] = keypoint_names
+    data_cfg["num_keypoints"] = len(keypoint_names)
+    data_cfg["columns_for_singleview_pca"] = list(range(len(keypoint_names)))
+    num_keypoints = len(keypoint_names)
     data_cfg["mirrored_column_matches"] = list(range(num_keypoints))
     mv_cfg["cameras"] = camera_block
 

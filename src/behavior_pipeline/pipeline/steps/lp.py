@@ -16,6 +16,14 @@ from behavior_pipeline.utils.log_utils import run_summary
 
 logger = logging.getLogger(__name__)
 
+
+def _configured_bodyparts(cfg: dict) -> List[str]:
+    bodyparts = cfg.get("bodyparts")
+    if bodyparts is None:
+        bodyparts = cfg.get("annotation", {}).get("bodyparts", [])
+    return list(bodyparts or [])
+
+
 def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=False):
     from behavior_pipeline.pipeline import lp_builder as _lp
     from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
@@ -27,41 +35,39 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
     root_to_use = model_tag if model_tag is not None else active_root
     tracking_mode = utils._tracking_mode_from_cfg(cfg)
 
-    # ── Auto-cleanup: find globally unannotated bodyparts ──
-    canonical_bodyparts = cfg.get("bodyparts", [])
-    bodypart_counts = {bp: 0 for bp in canonical_bodyparts}
+    # ── Resolve active bodyparts once for all generated LP projects ──────────
+    canonical_bodyparts = _configured_bodyparts(cfg)
+    all_label_csvs = []
     
-    import pandas as pd
-    for cam in cameras:
-        dlc_cfg_path = next(dlc_root.glob(f"{cam}*/config.yaml"), None)
-        if not dlc_cfg_path: continue
-        labeled_csvs = list((dlc_cfg_path.parent / "labeled-data").rglob("CollectedData_*.csv"))
-        for csv in labeled_csvs:
-            try:
-                df = pd.read_csv(csv, header=[0,1,2], index_col=0)
-                keep = [coord.lower() != "likelihood" for (_, _, coord) in df.columns]
-                df_coords = df.loc[:, keep]
-                
-                for bp in canonical_bodyparts:
-                    if bp in df_coords.columns.get_level_values(1):
-                        bp_df = df_coords.xs(bp, level=1, axis=1)
-                        # A label is valid if it has at least one non-NaN coordinate (x or y)
-                        valid_frames = bp_df.notna().any(axis=1).sum()
-                        bodypart_counts[bp] += valid_frames
-            except Exception as e:
-                raise ValueError(
-                    f"\nCRITICAL ERROR: Trial '{csv.parent.name}' is corrupted or missing expected annotations. "
-                    f"Please manually delete this trial folder from the DLC project ({csv.parent.parent.name}) and re-run.\n"
-                    f"Underlying error: {e}"
-                ) from e
-
-    active_bodyparts_list = [bp for bp, count in bodypart_counts.items() if count >= 2]
-    
-    if len(active_bodyparts_list) < len(canonical_bodyparts):
-        dropped = set(canonical_bodyparts) - set(active_bodyparts_list)
-        logger.warning("Auto-cleanup dropped bodyparts with fewer than 2 global labels: %s", dropped)
-    else:
-        active_bodyparts_list = None
+    if canonical_bodyparts:
+        for cam in cameras:
+            dlc_cfg_path = next(dlc_root.glob(f"{cam}*/config.yaml"), None)
+            if not dlc_cfg_path: continue
+            all_label_csvs.extend((dlc_cfg_path.parent / "labeled-data").rglob("CollectedData_*.csv"))
+    active_bodyparts_list = None
+    if canonical_bodyparts:
+        try:
+            active_bodyparts_list, bodypart_counts = _lp.resolve_active_bodyparts_from_dlc_csvs(
+                list(all_label_csvs),
+                canonical_bodyparts,
+            )
+        except Exception as e:
+            raise ValueError(
+                "\nCRITICAL ERROR: Could not resolve active bodyparts from DLC labels. "
+                "Check for corrupted CollectedData CSV files before rebuilding LP.\n"
+                f"Underlying error: {e}"
+            ) from e
+        if not active_bodyparts_list:
+            raise ValueError(
+                "No active bodyparts have at least 2 complete x/y labels. "
+                f"Counts: {bodypart_counts}. LP project generation aborted."
+            )
+        if len(active_bodyparts_list) < len(canonical_bodyparts):
+            dropped = set(canonical_bodyparts) - set(active_bodyparts_list)
+            logger.warning(
+                "Auto-cleanup dropped bodyparts with fewer than 2 complete global labels: %s",
+                dropped,
+            )
 
     for cam in cameras:
         dlc_cfg_path = next(dlc_root.glob(f"{cam}*/config.yaml"), None)

@@ -1,8 +1,10 @@
 from pathlib import Path
 
 import pandas as pd
+import pytest
 import yaml
 
+from behavior_pipeline.pipeline.steps.lp import run_build_lp
 from behavior_pipeline.pipeline.lp_builder import (
     build_lp_from_dlc,
     scaffold_multiview_from_single_projects,
@@ -130,7 +132,65 @@ def test_build_lp_aggregates_multiple_dlc_trial_folders(tmp_path: Path):
     }
 
 
-def test_build_lp_drops_partially_labeled_frames(tmp_path: Path):
+def test_build_lp_drops_partially_labeled_frames_for_active_bodyparts(tmp_path: Path):
+    dlc_project = tmp_path / "FaceCam_dlc-auto_builder-2026-06-12"
+    frame_dir = dlc_project / "labeled-data" / "11-14-48_FaceCam"
+    frame_dir.mkdir(parents=True)
+    for frame_name in ("img00001.png", "img00002.png", "img00003.png"):
+        (frame_dir / frame_name).touch()
+
+    dlc_config = dlc_project / "config.yaml"
+    dlc_config.write_text(
+        yaml.safe_dump(
+            {
+                "Task": "FaceCam_dlc",
+                "scorer": "auto_builder",
+                "bodyparts": ["head_bar", "left_paw"],
+                "skeleton": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    (frame_dir / "CollectedData_auto_builder.csv").write_text(
+        "\n".join(
+            [
+                "scorer,Unnamed: 1_level_0,Unnamed: 2_level_0,auto_builder,auto_builder,auto_builder,auto_builder",
+                "bodyparts,Unnamed: 1_level_1,Unnamed: 2_level_1,head_bar,head_bar,left_paw,left_paw",
+                "coords,Unnamed: 1_level_2,Unnamed: 2_level_2,x,y,x,y",
+                "labeled-data,11-14-48_FaceCam,img00001.png,1.0,2.0,3.0,4.0",
+                "labeled-data,11-14-48_FaceCam,img00002.png,5.0,6.0,7.0,8.0",
+                "labeled-data,11-14-48_FaceCam,img00003.png,9.0,10.0,,",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    lp_dir = tmp_path / "LP_FaceCam_default"
+
+    build_lp_from_dlc(
+        dlc_config=dlc_config,
+        output_lp_dir=lp_dir,
+        video_dir=None,
+        max_epochs=1,
+        backbone="resnet50",
+        image_resize=(256, 256),
+        train_prob=0.8,
+        multiview_training=True,
+    )
+
+    df = pd.read_csv(lp_dir / "CollectedData_FaceCam.csv", header=[0, 1, 2], index_col=0)
+
+    assert list(df.index) == [
+        "labeled-data/11-14-48_FaceCam/img00001.png",
+        "labeled-data/11-14-48_FaceCam/img00002.png",
+    ]
+    assert (lp_dir / "labeled-data" / "11-14-48_FaceCam" / "img00001.png").exists()
+    assert (lp_dir / "labeled-data" / "11-14-48_FaceCam" / "img00002.png").exists()
+    assert not (lp_dir / "labeled-data" / "11-14-48_FaceCam" / "img00003.png").exists()
+
+
+def test_build_lp_drops_never_labeled_bodyparts_from_single_view_config(tmp_path: Path):
     dlc_project = tmp_path / "FaceCam_dlc-auto_builder-2026-06-12"
     frame_dir = dlc_project / "labeled-data" / "11-14-48_FaceCam"
     frame_dir.mkdir(parents=True)
@@ -156,8 +216,8 @@ def test_build_lp_drops_partially_labeled_frames(tmp_path: Path):
                 "scorer,Unnamed: 1_level_0,Unnamed: 2_level_0,auto_builder,auto_builder,auto_builder,auto_builder",
                 "bodyparts,Unnamed: 1_level_1,Unnamed: 2_level_1,head_bar,head_bar,left_paw,left_paw",
                 "coords,Unnamed: 1_level_2,Unnamed: 2_level_2,x,y,x,y",
-                "labeled-data,11-14-48_FaceCam,img00001.png,1.0,2.0,3.0,4.0",
-                "labeled-data,11-14-48_FaceCam,img00002.png,5.0,6.0,,",
+                "labeled-data,11-14-48_FaceCam,img00001.png,1.0,2.0,,",
+                "labeled-data,11-14-48_FaceCam,img00002.png,3.0,4.0,,",
             ]
         ),
         encoding="utf-8",
@@ -176,11 +236,72 @@ def test_build_lp_drops_partially_labeled_frames(tmp_path: Path):
         multiview_training=True,
     )
 
-    df = pd.read_csv(lp_dir / "CollectedData_FaceCam.csv", header=[0, 1, 2], index_col=0)
+    lp_config = yaml.safe_load((lp_dir / "config.yaml").read_text(encoding="utf-8"))
+    assert lp_config["data"]["keypoint_names"] == ["head_bar"]
+    assert lp_config["data"]["num_keypoints"] == 1
 
-    assert list(df.index) == ["labeled-data/11-14-48_FaceCam/img00001.png"]
-    assert (lp_dir / "labeled-data" / "11-14-48_FaceCam" / "img00001.png").exists()
-    assert not (lp_dir / "labeled-data" / "11-14-48_FaceCam" / "img00002.png").exists()
+
+def test_run_build_lp_drops_annotation_bodyparts_without_complete_labels(monkeypatch, tmp_path: Path):
+    projects_root = tmp_path / "projects"
+    analysis_root = tmp_path / "analysis"
+    trial_dir = analysis_root / "trial_01"
+    trial_dir.mkdir(parents=True)
+    (trial_dir / "FaceCam.mp4").touch()
+
+    dlc_project = projects_root / "FaceCam_dlc-auto_builder-2026-06-12"
+    frame_dir = dlc_project / "labeled-data" / "trial_01_FaceCam"
+    frame_dir.mkdir(parents=True)
+    (frame_dir / "img00001.png").touch()
+    (frame_dir / "img00002.png").touch()
+    (dlc_project / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "Task": "FaceCam_dlc",
+                "scorer": "auto_builder",
+                "bodyparts": ["head_bar", "left_paw"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (frame_dir / "CollectedData_auto_builder.csv").write_text(
+        "\n".join(
+            [
+                "scorer,Unnamed: 1_level_0,Unnamed: 2_level_0,auto_builder,auto_builder,auto_builder,auto_builder",
+                "bodyparts,Unnamed: 1_level_1,Unnamed: 2_level_1,head_bar,head_bar,left_paw,left_paw",
+                "coords,Unnamed: 1_level_2,Unnamed: 2_level_2,x,y,x,y",
+                "labeled-data,trial_01_FaceCam,img00001.png,1.0,2.0,,",
+                "labeled-data,trial_01_FaceCam,img00002.png,3.0,4.0,,",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    seen = {}
+
+    def fake_build_lp_from_dlc(**kwargs):
+        seen["active_bodyparts"] = kwargs["active_bodyparts"]
+        return kwargs["output_lp_dir"] / "config.yaml"
+
+    monkeypatch.setattr(
+        "behavior_pipeline.pipeline.lp_builder.build_lp_from_dlc",
+        fake_build_lp_from_dlc,
+    )
+
+    cfg = {
+        "annotation": {"bodyparts": ["head_bar", "left_paw"]},
+        "cameras": ["FaceCam"],
+        "reference_camera": "FaceCam",
+        "paths": {"active_analysis_root": "default"},
+        "lightning_pose": {"multiview": False},
+    }
+    paths = {
+        "analysis_root": analysis_root,
+        "projects_root": projects_root,
+        "dlc_projects_root": projects_root,
+    }
+
+    assert run_build_lp(cfg, paths, projects_root, ["FaceCam"], "FaceCam", {}, force=False) is True
+    assert seen["active_bodyparts"] == ["head_bar"]
 
 
 def test_scaffold_multiview_combines_single_view_projects(tmp_path: Path):
@@ -197,7 +318,7 @@ def test_scaffold_multiview_combines_single_view_projects(tmp_path: Path):
         if cam != "MirrorSideCam":
             (lp_dir / "videos" / f"{cam}.mp4").touch()
         (lp_dir / f"CollectedData_{cam}.csv").write_text(
-            "scorer,scorer\nbodyparts,paw\ncoords,x\nlabeled-data/trial_01/img00001.png,1\n",
+            "scorer,scorer,scorer\nbodyparts,paw,paw\ncoords,x,y\nlabeled-data/trial_01/img00001.png,1,2\n",
             encoding="utf-8",
         )
         (lp_dir / "config.yaml").write_text(
@@ -229,7 +350,9 @@ def test_scaffold_multiview_combines_single_view_projects(tmp_path: Path):
         "CollectedData_SideCam.csv",
     ]
     assert cfg["data"]["view_names"] == ["default_Face", "default_Mirror", "default_Side"]
-    assert cfg["data"]["mirrored_column_matches"] == []
+    assert cfg["data"]["keypoint_names"] == ["paw"]
+    assert cfg["data"]["num_keypoints"] == 1
+    assert cfg["data"]["mirrored_column_matches"] == [0]
     assert cfg["model"]["losses_to_use"] == ["pca_multiview", "temporal"]
     assert set(cfg["cameras"]) == {"FaceCam", "MirrorSideCam", "SideCam"}
     assert cfg["cameras"]["SideCam"]["is_reference"] is True
