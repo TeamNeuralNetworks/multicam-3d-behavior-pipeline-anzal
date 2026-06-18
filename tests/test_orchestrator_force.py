@@ -1331,6 +1331,75 @@ def test_triangulate_patches_config_and_accepts_per_trial_pose3d(monkeypatch, tm
     assert (paths["analysis_root"] / "calibration" / "calibration.toml").exists()
 
 
+def test_triangulate_applies_configured_score_threshold(monkeypatch, tmp_path: Path):
+    anipose_project = _make_anipose_project(tmp_path)
+    trial_dir = tmp_path / "run" / "trial_01"
+    pose2d_dir = trial_dir / "pose-2d"
+    pose2d_dir.mkdir(parents=True)
+    (trial_dir / "FaceCam.mp4").touch()
+    (pose2d_dir / "FaceCam_eks.h5").touch()
+
+    def fake_run(cmd, cwd, check):
+        pose3d_dir = Path(cwd) / "trial_01" / "pose-3d"
+        pose3d_dir.mkdir(parents=True)
+        (pose3d_dir / "trial_01.csv").write_text(
+            "head_bar_x,head_bar_y,head_bar_z\n1,2,3\n",
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.dlc._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.lp._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.eks._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.anipose._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orchestrator.subprocess, "run", fake_run)
+
+    cfg, paths = _triangulate_cfg_and_paths(tmp_path, anipose_project)
+    cfg["anipose"] = {"triangulation": {"score_threshold": 0.0001}}
+
+    assert orchestrator._dispatch("triangulate", cfg, paths, tmp_path, force=True) is True
+
+    from behavior_pipeline.pipeline.steps import anipose
+
+    target_config = anipose._load_toml_file(paths["analysis_root"] / "config.toml")
+    assert target_config["triangulation"]["score_threshold"] == 0.0001
+
+
+def test_triangulate_force_removes_stale_pose3d_before_anipose(monkeypatch, tmp_path: Path):
+    anipose_project = _make_anipose_project(tmp_path)
+    trial_dir = tmp_path / "run" / "trial_01"
+    pose2d_dir = trial_dir / "pose-2d"
+    pose3d_dir = trial_dir / "pose-3d"
+    pose2d_dir.mkdir(parents=True)
+    pose3d_dir.mkdir(parents=True)
+    (trial_dir / "FaceCam.mp4").touch()
+    (pose2d_dir / "FaceCam_eks.h5").touch()
+    stale_csv = pose3d_dir / "trial_01.csv"
+    stale_csv.write_text("head_bar_x,head_bar_y,head_bar_z\n,,\n", encoding="utf-8")
+    (pose3d_dir / "trial_01.metadata.json").write_text("{}", encoding="utf-8")
+
+    def fake_run(cmd, cwd, check):
+        fresh_csv = Path(cwd) / "trial_01" / "pose-3d" / "trial_01.csv"
+        assert not fresh_csv.exists()
+        assert not fresh_csv.with_name("trial_01.metadata.json").exists()
+        fresh_csv.parent.mkdir(parents=True, exist_ok=True)
+        fresh_csv.write_text(
+            "head_bar_x,head_bar_y,head_bar_z\n1,2,3\n",
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.dlc._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.lp._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.eks._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.anipose._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orchestrator.subprocess, "run", fake_run)
+
+    cfg, paths = _triangulate_cfg_and_paths(tmp_path, anipose_project)
+
+    assert orchestrator._dispatch("triangulate", cfg, paths, tmp_path, force=True) is True
+    assert "1,2,3" in stale_csv.read_text(encoding="utf-8")
+    assert (pose3d_dir / "trial_01.metadata.json").exists()
+
+
 def test_triangulate_fails_without_per_trial_pose2d(monkeypatch, tmp_path: Path):
     anipose_project = _make_anipose_project(tmp_path)
     trial_dir = tmp_path / "run" / "trial_01"

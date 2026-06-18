@@ -401,6 +401,7 @@ def main():
     )
     phase_p.add_argument("--model-ensemble-size", type=int, default=None, help="Override config.yml ensemble_size")
     phase_p.add_argument("--calibration-dir", type=str, default=None, help="Override and auto-save calibration_root in config.yml")
+    phase_p.add_argument("--score-threshold", type=float, default=None, help="Override and auto-save Anipose triangulation score_threshold")
 
     step_p = subparsers.add_parser("step", parents=[base_p, model_p, viz_p], help="Run a single orchestrator step.")
     step_p.add_argument("step_name", help="Step to run.")
@@ -412,6 +413,7 @@ def main():
     )
     step_p.add_argument("--model-ensemble-size", type=int, default=None, help="Override config.yml ensemble_size")
     step_p.add_argument("--calibration-dir", type=str, default=None, help="Override and auto-save calibration_root in config.yml")
+    step_p.add_argument("--score-threshold", type=float, default=None, help="For 'step triangulate': override and auto-save Anipose triangulation score_threshold")
     step_p.add_argument("--n", type=int, default=None, help="For 'step train': train until this many model slots exist, up to 5.")
     step_p.add_argument(
         "--training-mode",
@@ -600,6 +602,23 @@ def main():
                 with open(args.config, "w") as f:
                     yaml.dump(raw_cfg, f, default_flow_style=False, sort_keys=False)
                 logger.info("Automatically updated config.yml calibration_root to -> %s", provided_calib)
+
+        provided_score_threshold = getattr(args, "score_threshold", None)
+        if provided_score_threshold is not None:
+            if not 0.0 <= float(provided_score_threshold) <= 1.0:
+                raise ValueError("--score-threshold must be between 0 and 1.")
+            cfg.setdefault("anipose", {}).setdefault("triangulation", {})["score_threshold"] = float(provided_score_threshold)
+            if hasattr(args, "config") and Path(args.config).exists():
+                import yaml
+                with open(args.config, "r") as f:
+                    raw_cfg = yaml.safe_load(f) or {}
+                raw_cfg.setdefault("anipose", {}).setdefault("triangulation", {})["score_threshold"] = float(provided_score_threshold)
+                with open(args.config, "w") as f:
+                    yaml.dump(raw_cfg, f, default_flow_style=False, sort_keys=False)
+                logger.info(
+                    "Automatically updated config.yml anipose.triangulation.score_threshold to -> %s",
+                    provided_score_threshold,
+                )
                 
         provided_multiview = getattr(args, "multiview", None)
         if provided_multiview is not None:

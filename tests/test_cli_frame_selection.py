@@ -77,6 +77,38 @@ def test_step_defaults_to_singleview_when_config_does_not_set_multiview(monkeypa
     assert seen["cfg"]["paths"]["model_tag"] == "default_sv"
 
 
+def test_step_triangulate_accepts_and_persists_score_threshold(monkeypatch, tmp_path: Path):
+    seen = {}
+    config_path = tmp_path / "config.yml"
+    config_path.write_text(yaml.safe_dump({"paths": {}}), encoding="utf-8")
+    _patch_step_runtime(monkeypatch, seen)
+    monkeypatch.setattr(
+        cli._orch,
+        "load_config",
+        lambda path: yaml.safe_load(config_path.read_text(encoding="utf-8")),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "behavior-pipeline",
+            "step",
+            "triangulate",
+            "--config",
+            str(config_path),
+            "--score-threshold",
+            "0.0001",
+        ],
+    )
+
+    cli.main()
+
+    assert seen["step"] == "triangulate"
+    assert seen["cfg"]["anipose"]["triangulation"]["score_threshold"] == 0.0001
+    persisted = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    assert persisted["anipose"]["triangulation"]["score_threshold"] == 0.0001
+
+
 def test_step_accepts_configured_custom_camera_label_alias(monkeypatch, tmp_path: Path):
     seen = {}
     config_path = tmp_path / "config.yml"

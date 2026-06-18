@@ -298,7 +298,7 @@ def _dispatch(
 
     # ── Anipose 3D triangulation ───────────────────────────────────────────────
     if step == "triangulate":
-        return steps.run_triangulate(cfg, analysis_root, calib_root)
+        return steps.run_triangulate(cfg, analysis_root, calib_root, force=bool(force))
 
     # ── Overlay videos ─────────────────────────────────────────────────────────
     if step == "label-videos":

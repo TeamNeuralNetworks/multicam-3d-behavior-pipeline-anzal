@@ -79,6 +79,33 @@ def _pose3d_finite_summary(pose3d_outputs: List[Path]) -> tuple[int, str]:
             )
     return total_complete, "\n".join(lines)
 
+
+def _configured_triangulation_overrides(cfg: dict) -> dict:
+    """Return pipeline-owned Anipose triangulation config overrides."""
+    overrides: dict = {}
+    legacy = cfg.get("triangulation")
+    if isinstance(legacy, dict):
+        overrides.update(legacy)
+    anipose_cfg = cfg.get("anipose")
+    if isinstance(anipose_cfg, dict):
+        triangulation = anipose_cfg.get("triangulation")
+        if isinstance(triangulation, dict):
+            overrides.update(triangulation)
+    return overrides
+
+
+def _coerce_score_threshold(value) -> float:
+    try:
+        threshold = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid Anipose triangulation score_threshold: {value!r}") from exc
+    if not 0.0 <= threshold <= 1.0:
+        raise ValueError(
+            f"Invalid Anipose triangulation score_threshold {threshold}. "
+            "Expected a value between 0 and 1."
+        )
+    return threshold
+
 def run_eks2anipose(cfg, analysis_root):
     from behavior_pipeline.pipeline import format_utils as _fmt
     from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
@@ -132,7 +159,7 @@ def run_calibrate(cfg, calib_root, force=False):
     return True
 
 
-def run_triangulate(cfg, analysis_root, calib_root):
+def run_triangulate(cfg, analysis_root, calib_root, force=False):
     _require_env("anipose", "triangulate", "anipose")
     from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
     
@@ -181,6 +208,22 @@ def run_triangulate(cfg, analysis_root, calib_root):
         for trial_dir in trial_dirs
         for csv_file in (trial_dir / "pose-3d").glob("*.csv")
     }
+    if force:
+        removed = 0
+        for trial_dir in trial_dirs:
+            pose3d_dir = trial_dir / "pose-3d"
+            for csv_file in pose3d_dir.glob("*.csv"):
+                csv_file.unlink()
+                removed += 1
+                sidecar = csv_file.with_name(f"{csv_file.stem}.metadata.json")
+                if sidecar.exists():
+                    sidecar.unlink()
+        if removed:
+            logger.info(
+                "Force enabled: removed %d existing pose-3d CSV file(s) before rerunning Anipose.",
+                removed,
+            )
+        pose3d_before = {}
 
     # Synchronize Anipose project skeleton into the active analysis root
     target_config = analysis_root / "config.toml"
@@ -194,6 +237,16 @@ def run_triangulate(cfg, analysis_root, calib_root):
     pipeline_cfg["pose_3d"] = "pose-3d"
     pipeline_cfg["calibration_results"] = "calibration"
     pipeline_cfg["videos_raw"] = "."
+    triangulation_cfg = anipose_config_data.setdefault("triangulation", {})
+    tri_overrides = _configured_triangulation_overrides(cfg)
+    if "score_threshold" in tri_overrides:
+        triangulation_cfg["score_threshold"] = _coerce_score_threshold(
+            tri_overrides["score_threshold"]
+        )
+        logger.info(
+            "Using Anipose triangulation score_threshold from config.yml: %s",
+            triangulation_cfg["score_threshold"],
+        )
     _write_toml_file(anipose_config_data, target_config)
         
     target_calib_dir.mkdir(exist_ok=True)
@@ -225,14 +278,8 @@ def run_triangulate(cfg, analysis_root, calib_root):
         )
     total_complete_3d, pose3d_report = _pose3d_finite_summary(pose3d_outputs)
     if total_complete_3d == 0:
-        score_threshold = (
-            anipose_config_data.get("triangulation", {}).get("score_threshold", "Anipose default")
-        )
-        threshold_for_audit = (
-            float(score_threshold)
-            if isinstance(score_threshold, (int, float))
-            else 0.5
-        )
+        score_threshold = triangulation_cfg.get("score_threshold", "Anipose default")
+        threshold_for_audit = _coerce_score_threshold(score_threshold) if isinstance(score_threshold, (int, float, str)) and score_threshold != "Anipose default" else 0.5
         pose2d_report = _pose2d_likelihood_summary(pose2d_inputs, threshold_for_audit)
         raise RuntimeError(
             "Anipose triangulate produced pose-3d CSV files, but none contain "

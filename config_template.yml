@@ -46,6 +46,8 @@ lightning_pose:
     context_batch_size: 4
     early_stopping: true
     early_stop_patience: 3
+anipose:
+  triangulation: {}
 bodyparts:
 - head_bar
 - left_paw
