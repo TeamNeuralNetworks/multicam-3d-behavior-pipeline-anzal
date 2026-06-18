@@ -207,6 +207,8 @@ def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
     
     model_tag = cfg.get("paths", {}).get("model_tag", "generic")
     import datetime
+    success_count = 0
+    failure_count = 0
 
     for csv_path, out_dir in csv_jobs:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -223,6 +225,7 @@ def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
                 trail_len=trail_len,
             )
             logger.info("[visualize-3d] Done: %s", out_dir)
+            success_count += 1
             
             # Write metadata sidecar into the output directory
             _write_metadata_sidecar(
@@ -235,11 +238,22 @@ def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
             )
             
         except Exception as exc:
+            failure_count += 1
             logger.error(
                 "[visualize-3d] Failed for '%s': %s — continuing.",
                 csv_path.name, exc,
             )
 
+    if success_count == 0:
+        raise RuntimeError(
+            f"visualize-3d failed for all {failure_count} pose-3d CSV file(s)."
+        )
+    if failure_count:
+        logger.warning(
+            "[visualize-3d] Completed with %d success(es) and %d failure(s).",
+            success_count,
+            failure_count,
+        )
     return True
 
 def _load_toml_file(path: Path) -> dict:

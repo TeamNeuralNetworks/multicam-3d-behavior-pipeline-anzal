@@ -93,6 +93,20 @@ _FFMPEG_ENCODE_ARGS: List[str] = [
 # Data loading
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _available_bodyparts(df: pd.DataFrame) -> List[str]:
+    """Infer bodyparts with x/y/z columns from a flat Anipose pose-3d CSV."""
+    bodyparts: List[str] = []
+    columns = set(str(col) for col in df.columns)
+    for column in df.columns:
+        name = str(column)
+        if not name.endswith("_x"):
+            continue
+        bp = name[:-2]
+        if {f"{bp}_x", f"{bp}_y", f"{bp}_z"}.issubset(columns):
+            bodyparts.append(bp)
+    return bodyparts
+
+
 def _load_coords(input_csv: Path, bodyparts: List[str]) -> Tuple[Dict[str, np.ndarray], int]:
     """Load and forward-fill pose-3d CSV; return coords dict and frame count."""
     try:
@@ -102,12 +116,35 @@ def _load_coords(input_csv: Path, bodyparts: List[str]) -> Tuple[Dict[str, np.nd
     df = df.ffill().bfill()
     num_frames = len(df)
     coords: Dict[str, np.ndarray] = {}
+    available = _available_bodyparts(df)
+    missing = [bp for bp in bodyparts if bp not in available]
+    if missing:
+        raise ValueError(
+            f"Bodypart(s) missing from pose-3d CSV {input_csv.name}: {missing}. "
+            f"Available bodyparts: {available or 'none'}"
+        )
     for bp in bodyparts:
         x = df[f"{bp}_x"].values
         y = df[f"{bp}_y"].values
         z = df[f"{bp}_z"].values
         coords[bp] = np.stack([x, y, z], axis=1)   # shape (N, 3)
     return coords, num_frames
+
+
+def _infer_bodyparts(input_csv: Path) -> List[str]:
+    """Read a pose-3d header and return bodyparts available for plotting."""
+    try:
+        df = pd.read_csv(input_csv, nrows=0)
+    except pd.errors.EmptyDataError:
+        raise ValueError(f"Input CSV is empty: {input_csv}")
+    bodyparts = _available_bodyparts(df)
+    if not bodyparts:
+        raise ValueError(
+            f"No bodypart x/y/z triplets found in pose-3d CSV: {input_csv}"
+        )
+    preferred = [bp for bp in DEFAULT_BODYPARTS if bp in bodyparts]
+    extras = [bp for bp in bodyparts if bp not in preferred]
+    return preferred + extras
 
 
 def _compute_axis_limits(
@@ -117,11 +154,35 @@ def _compute_axis_limits(
     all_x = np.concatenate([coords[bp][:, 0] for bp in bodyparts])
     all_y = np.concatenate([coords[bp][:, 1] for bp in bodyparts])
     all_z = np.concatenate([coords[bp][:, 2] for bp in bodyparts])
+    if not (np.isfinite(all_x).any() and np.isfinite(all_y).any() and np.isfinite(all_z).any()):
+        raise ValueError("No finite 3D coordinates found in selected bodyparts.")
     return {
         "x": (float(np.nanmin(all_x)), float(np.nanmax(all_x))),
         "y": (float(np.nanmin(all_y)), float(np.nanmax(all_y))),
         "z": (float(np.nanmin(all_z)), float(np.nanmax(all_z))),
     }
+
+
+def _skeleton_edges(bodyparts: List[str]) -> List[Tuple[str, str]]:
+    """Return simple skeleton edges that are present in the selected bodyparts."""
+    preferred = [
+        ("head_bar", "left_paw"),
+        ("head_bar", "right_paw"),
+    ]
+    present = set(bodyparts)
+    edges = [edge for edge in preferred if edge[0] in present and edge[1] in present]
+    if edges:
+        return edges
+    return [
+        (bodyparts[i], bodyparts[i + 1])
+        for i in range(max(0, len(bodyparts) - 1))
+    ]
+
+
+def _trail_bodyparts(bodyparts: List[str]) -> List[str]:
+    """Return bodyparts to render motion trails for."""
+    preferred = [bp for bp in ("left_paw", "right_paw") if bp in bodyparts]
+    return preferred or bodyparts[: min(2, len(bodyparts))]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -187,13 +248,14 @@ def _render_serial(
         bp: ax.plot([], [], [], "o", color=_COLORS.get(bp, "gray"), label=bp)[0]
         for bp in bodyparts
     }
-    lines = [
-        ax.plot([], [], [], "-", color="gray", alpha=0.8)[0],
-        ax.plot([], [], [], "-", color="gray", alpha=0.8)[0],
-    ]
+    skeleton_edges = _skeleton_edges(bodyparts)
+    lines = {
+        edge: ax.plot([], [], [], "-", color="gray", alpha=0.8)[0]
+        for edge in skeleton_edges
+    }
     trails = {
-        "left_paw":  ax.plot([], [], [], "-", color="blue",  alpha=0.4, linewidth=2)[0],
-        "right_paw": ax.plot([], [], [], "-", color="green", alpha=0.4, linewidth=2)[0],
+        bp: ax.plot([], [], [], "-", color=_COLORS.get(bp, "gray"), alpha=0.4, linewidth=2)[0]
+        for bp in _trail_bodyparts(bodyparts)
     }
     ax.legend()
 
@@ -206,17 +268,14 @@ def _render_serial(
             scatters[bp].set_data(np.array([pt[0]]), np.array([pt[1]]))
             scatters[bp].set_3d_properties(np.array([pt[2]]))
 
-        h = coords["head_bar"][frame_idx]
-        l = coords["left_paw"][frame_idx]
-        r = coords["right_paw"][frame_idx]
-
-        lines[0].set_data(np.array([h[0], l[0]]), np.array([h[1], l[1]]))
-        lines[0].set_3d_properties(np.array([h[2], l[2]]))
-        lines[1].set_data(np.array([h[0], r[0]]), np.array([h[1], r[1]]))
-        lines[1].set_3d_properties(np.array([h[2], r[2]]))
+        for edge, line in lines.items():
+            a = coords[edge[0]][frame_idx]
+            b = coords[edge[1]][frame_idx]
+            line.set_data(np.array([a[0], b[0]]), np.array([a[1], b[1]]))
+            line.set_3d_properties(np.array([a[2], b[2]]))
 
         start_idx = max(0, frame_idx - trail_len)
-        for bp in ["left_paw", "right_paw"]:
+        for bp in trails:
             trail_pts = coords[bp][start_idx : frame_idx + 1]
             trails[bp].set_data(trail_pts[:, 0], trail_pts[:, 1])
             trails[bp].set_3d_properties(trail_pts[:, 2])
@@ -225,7 +284,7 @@ def _render_serial(
         if metadata and "model_tag" in metadata:
             title += f" | Model: {metadata['model_tag']}"
         ax.set_title(title)
-        return list(scatters.values()) + lines + list(trails.values())
+        return list(scatters.values()) + list(lines.values()) + list(trails.values())
 
     ani = animation.FuncAnimation(fig, _update, frames=num_frames, blit=False)
     out_vid = out_dir / "3d_trajectory.mp4"
@@ -257,13 +316,14 @@ def _render_chunk(args: tuple) -> int:
         bp: ax.plot([], [], [], "o", color=_COLORS.get(bp, "gray"), label=bp)[0]
         for bp in bps
     }
-    lines = [
-        ax.plot([], [], [], "-", color="gray", alpha=0.8)[0],
-        ax.plot([], [], [], "-", color="gray", alpha=0.8)[0],
-    ]
+    skeleton_edges = _skeleton_edges(bps)
+    lines = {
+        edge: ax.plot([], [], [], "-", color="gray", alpha=0.8)[0]
+        for edge in skeleton_edges
+    }
     trails = {
-        "left_paw":  ax.plot([], [], [], "-", color=_COLORS["left_paw"],  alpha=0.4, linewidth=2)[0],
-        "right_paw": ax.plot([], [], [], "-", color=_COLORS["right_paw"], alpha=0.4, linewidth=2)[0],
+        bp: ax.plot([], [], [], "-", color=_COLORS.get(bp, "gray"), alpha=0.4, linewidth=2)[0]
+        for bp in _trail_bodyparts(bps)
     }
 
     for frame_idx in range(start_frame, end_frame):
@@ -276,16 +336,14 @@ def _render_chunk(args: tuple) -> int:
             scatters[bp].set_data(np.array([pt[0]]), np.array([pt[1]]))
             scatters[bp].set_3d_properties(np.array([pt[2]]))
 
-        h = coords["head_bar"][frame_idx]
-        l = coords["left_paw"][frame_idx]
-        r = coords["right_paw"][frame_idx]
-        lines[0].set_data(np.array([h[0], l[0]]), np.array([h[1], l[1]]))
-        lines[0].set_3d_properties(np.array([h[2], l[2]]))
-        lines[1].set_data(np.array([h[0], r[0]]), np.array([h[1], r[1]]))
-        lines[1].set_3d_properties(np.array([h[2], r[2]]))
+        for edge, line in lines.items():
+            a = coords[edge[0]][frame_idx]
+            b = coords[edge[1]][frame_idx]
+            line.set_data(np.array([a[0], b[0]]), np.array([a[1], b[1]]))
+            line.set_3d_properties(np.array([a[2], b[2]]))
 
         start_idx = max(0, frame_idx - trail_len)
-        for bp in ["left_paw", "right_paw"]:
+        for bp in trails:
             trail_pts = coords[bp][start_idx : frame_idx + 1]
             trails[bp].set_data(trail_pts[:, 0], trail_pts[:, 1])
             trails[bp].set_3d_properties(trail_pts[:, 2])
@@ -442,7 +500,6 @@ def plot_3d_trajectory(
         Required when anipose_viz=True.
     """
     logging.basicConfig(level=logging.INFO)
-    _bps = bodyparts or DEFAULT_BODYPARTS
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -460,6 +517,8 @@ def plot_3d_trajectory(
     if not input_csv.exists():
         raise FileNotFoundError(f"Input CSV not found: {input_csv}")
 
+    _bps = bodyparts or _infer_bodyparts(input_csv)
+    logger.info("Plotting 3D bodyparts: %s", _bps)
     coords, num_frames = _load_coords(input_csv, _bps)
     logger.info(f"Loaded {num_frames} frames from {input_csv}")
 

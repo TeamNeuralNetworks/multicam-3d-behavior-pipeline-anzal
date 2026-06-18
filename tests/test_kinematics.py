@@ -64,6 +64,11 @@ class TestLoadCoords:
         coords, n = _load_coords(minimal_pose_csv_with_nans, ["head_bar"])
         assert not np.isnan(coords["head_bar"]).any()
 
+    def test_missing_requested_bodypart_raises_clear_error(self, minimal_pose_csv):
+        from behavior_pipeline.analytics.kinematics import _load_coords
+        with pytest.raises(ValueError, match="Bodypart.*missing.*left_paw_missing"):
+            _load_coords(minimal_pose_csv, ["head_bar", "left_paw_missing"])
+
 
 class TestComputeAxisLimits:
     def test_returns_correct_axes(self, minimal_pose_csv):
@@ -182,3 +187,31 @@ class TestPlot3DTrajectory:
             _, kwargs = mock_ser.call_args
             assert "metadata" in kwargs
             assert kwargs["metadata"] == {"model_tag": "test_metadata_tag"}
+
+    def test_infers_available_bodyparts_when_defaults_are_missing(self, tmp_path):
+        from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
+
+        n = 5
+        csv_path = tmp_path / "_eks.csv"
+        pd.DataFrame(
+            {
+                "head_bar_x": np.arange(n),
+                "head_bar_y": np.arange(n) + 1,
+                "head_bar_z": np.arange(n) + 2,
+                "right_paw_x": np.arange(n) + 3,
+                "right_paw_y": np.arange(n) + 4,
+                "right_paw_z": np.arange(n) + 5,
+                "fnum": np.arange(n),
+            }
+        ).to_csv(csv_path, index=False)
+
+        with patch("behavior_pipeline.analytics.kinematics._render_static_plot") as mock_static:
+            with patch("behavior_pipeline.analytics.kinematics._render_serial") as mock_serial:
+                plot_3d_trajectory(
+                    input_csv=csv_path,
+                    out_dir=tmp_path / "out",
+                    parallel=False,
+                )
+
+        assert mock_static.call_args.args[3] == ["head_bar", "right_paw"]
+        assert mock_serial.call_args.args[3] == ["head_bar", "right_paw"]
