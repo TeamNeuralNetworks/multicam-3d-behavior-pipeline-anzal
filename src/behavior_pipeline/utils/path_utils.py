@@ -5,7 +5,7 @@ Contains robust centralized logic for dynamically discovering trial directories
 and filtering out metadata/output folders.
 """
 from pathlib import Path
-from typing import List
+from typing import Iterable, List
 import logging
 import os
 
@@ -63,6 +63,113 @@ def get_trial_dirs(analysis_root: Path) -> List[Path]:
             trial_dirs.append(root_path)
             
     return sorted(trial_dirs)
+
+def _as_trial_selector_list(value) -> List[str]:
+    if value is None or value == "":
+        return []
+    if isinstance(value, (str, Path)):
+        return [
+            item.strip()
+            for item in str(value).replace(";", ",").split(",")
+            if item.strip()
+        ]
+    if isinstance(value, Iterable):
+        selectors: List[str] = []
+        for item in value:
+            selectors.extend(_as_trial_selector_list(item))
+        return selectors
+    return [str(value)]
+
+def configured_trial_selectors(cfg: dict | None) -> List[str]:
+    """Return trial selectors configured by the project, preserving order."""
+    if not cfg:
+        return []
+
+    selectors: List[str] = []
+    ann = cfg.get("annotation", {}) or {}
+    paths = cfg.get("paths", {}) or {}
+    for key in ("labeling_trials", "labeling_trial"):
+        selectors.extend(_as_trial_selector_list(ann.get(key)))
+    for key in ("selected_trials", "trial_names", "active_trials"):
+        selectors.extend(_as_trial_selector_list(paths.get(key)))
+
+    seen = set()
+    unique = []
+    for selector in selectors:
+        if selector not in seen:
+            unique.append(selector)
+            seen.add(selector)
+    return unique
+
+def get_configured_trial_dirs(
+    analysis_root: Path,
+    cfg: dict | None = None,
+    *,
+    strict: bool = True,
+) -> List[Path]:
+    """
+    Return discovered trial directories, restricted by config trial selectors.
+
+    Selectors may be trial folder names, paths relative to ``analysis_root``,
+    or absolute paths. With no selectors configured this is equivalent to
+    ``get_trial_dirs(analysis_root)``.
+    """
+    all_trials = get_trial_dirs(analysis_root)
+    selectors = configured_trial_selectors(cfg)
+    if not selectors:
+        return all_trials
+
+    by_name: dict[str, List[Path]] = {}
+    by_relative: dict[str, Path] = {}
+    by_absolute: dict[str, Path] = {}
+    root = Path(analysis_root).resolve()
+    for trial_dir in all_trials:
+        resolved = trial_dir.resolve()
+        by_name.setdefault(trial_dir.name, []).append(trial_dir)
+        by_absolute[str(resolved)] = trial_dir
+        try:
+            by_relative[resolved.relative_to(root).as_posix()] = trial_dir
+        except ValueError:
+            pass
+
+    selected: List[Path] = []
+    missing: List[str] = []
+    for selector in selectors:
+        selector_path = Path(selector).expanduser()
+        matches: List[Path] = []
+
+        if selector_path.is_absolute():
+            match = by_absolute.get(str(selector_path.resolve()))
+            if match is not None:
+                matches = [match]
+        else:
+            norm = selector_path.as_posix().strip("/")
+            if norm in by_relative:
+                matches = [by_relative[norm]]
+            elif selector in by_name:
+                matches = by_name[selector]
+
+        if not matches:
+            missing.append(selector)
+            continue
+        for match in matches:
+            if match not in selected:
+                selected.append(match)
+
+    if missing and strict:
+        available_labels = set()
+        for trial in all_trials:
+            try:
+                available_labels.add(trial.resolve().relative_to(root).as_posix())
+            except ValueError:
+                available_labels.add(trial.name)
+        available = ", ".join(sorted(available_labels))
+        raise FileNotFoundError(
+            "Configured trial selector(s) did not match any discovered trial: "
+            f"{missing}. Available trials: {available or 'none'}"
+        )
+
+    return selected
 
 def find_sync_file(trial_dir: Path, cam_name: str) -> Path:
     """

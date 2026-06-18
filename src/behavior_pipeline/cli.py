@@ -489,6 +489,7 @@ def main():
             yaml.dump(cfg_data, f, default_flow_style=False, sort_keys=False)
             
         logger.info("Automatically updated config.yml active_analysis_root to -> %s", run_name)
+        cfg_data["paths"]["config_path"] = str(config_path.resolve())
 
         logger.info("--- [ingest] complete. Automatically running [preflight] sync validation ---")
         from behavior_pipeline.core.state import load_state
@@ -519,6 +520,9 @@ def main():
                     logger.info("[Auto-CD] Found config at %s", candidates[0])
 
         cfg = _orch.load_config(getattr(args, "config", Path("config.yml"))) if hasattr(args, "config") else {}
+        if hasattr(args, "config"):
+            if "paths" not in cfg: cfg["paths"] = {}
+            cfg["paths"]["config_path"] = str(Path(args.config).resolve())
         
         # Apply CLI overrides if provided
         if getattr(args, "analysis_root", None):
@@ -729,6 +733,7 @@ def _handle_render(args, cfg) -> None:
     renderer = OverlayRenderer(
         projects_root=projects_root,
         analysis_root=analysis_root,
+        cfg=cfg,
         quality_set=args.quality,
         likelihood_threshold=args.likelihood_threshold,
         output_fps=args.output_fps,

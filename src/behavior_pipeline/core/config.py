@@ -85,6 +85,10 @@ def resolve_paths(cfg: dict) -> dict:
     p = cfg.get("paths") or {}
     from behavior_pipeline.utils.path_utils import robust_resolve
 
+    config_path = None
+    if p.get("config_path"):
+        config_path = robust_resolve(p["config_path"])
+
     # Handle analysis_root first to use for smart defaults
     analysis_root = None
     if "analysis_roots" in p and "active_analysis_root" in p:
@@ -135,27 +139,27 @@ def resolve_paths(cfg: dict) -> dict:
     exp      = ann.get("labeling_experiment",  "")
     trial    = ann.get("labeling_trial",       "")
 
-    labeling_trial_dir = None
-    if trial:
-        from behavior_pipeline.utils.path_utils import get_trial_dirs
-        all_trials = get_trial_dirs(analysis_root)
-        for tdir in all_trials:
-            if tdir.name == str(trial):
-                labeling_trial_dir = tdir
-                break
-        
-        # Fallback to the old logic if not found dynamically
-        if labeling_trial_dir is None and all([date, exp, trial]):
-            labeling_trial_dir = analysis_root / date / exp / trial
-    else:
-        from behavior_pipeline.utils.path_utils import get_trial_dirs
-        all_trials = get_trial_dirs(analysis_root)
-        if all_trials:
-            labeling_trial_dir = all_trials[0]
-        elif analysis_root.is_dir() and any(analysis_root.glob("*.mp4")):
+    from behavior_pipeline.utils.path_utils import (
+        configured_trial_selectors,
+        get_configured_trial_dirs,
+    )
+
+    selected_trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False)
+    labeling_trial_dir = selected_trial_dirs[0] if selected_trial_dirs else None
+
+    # Fallback to the old legacy date/experiment/trial path if a single
+    # labeling_trial was configured but did not match the discovered tree.
+    if labeling_trial_dir is None and isinstance(trial, str) and all([date, exp, trial]):
+        labeling_trial_dir = analysis_root / date / exp / str(trial)
+        selected_trial_dirs = [labeling_trial_dir]
+
+    if labeling_trial_dir is None and not configured_trial_selectors(cfg):
+        if analysis_root.is_dir() and any(analysis_root.glob("*.mp4")):
             labeling_trial_dir = analysis_root
+            selected_trial_dirs = [analysis_root]
         elif analysis_root.is_dir() and any(analysis_root.glob("*.avi")):
             labeling_trial_dir = analysis_root
+            selected_trial_dirs = [analysis_root]
 
     dlc_projects_root = Path(p.get("dlc_projects_root", projects_root)).resolve()
 
@@ -167,4 +171,6 @@ def resolve_paths(cfg: dict) -> dict:
         "dlc_projects_root": dlc_projects_root,
         "calibration_root":  calibration_root,
         "labeling_trial_dir": labeling_trial_dir,
+        "selected_trial_dirs": selected_trial_dirs,
+        "config_path":        config_path,
     }

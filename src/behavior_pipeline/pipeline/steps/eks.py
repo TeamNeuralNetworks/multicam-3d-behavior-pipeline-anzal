@@ -26,8 +26,8 @@ def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
     tracking_mode = _tracking_mode_from_cfg(cfg)
     selected_slots = None if force is True or force == [] else _parse_model_slots(force, cfg.get("ensemble_size", 5))
 
-    from behavior_pipeline.utils.path_utils import get_trial_dirs
-    trial_dirs = sorted(get_trial_dirs(analysis_root))
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+    trial_dirs = sorted(get_configured_trial_dirs(analysis_root, cfg))
     total_trials = len(trial_dirs)
     eks_outputs_written = 0
     for i, trial_dir in enumerate(trial_dirs, 1):
@@ -197,4 +197,3 @@ def _eks_used_slot_labels(pred_dir: Path, cam: str) -> List[str]:
         ),
         key=lambda label: int(label.rsplit("_", 1)[1]),
     )
-

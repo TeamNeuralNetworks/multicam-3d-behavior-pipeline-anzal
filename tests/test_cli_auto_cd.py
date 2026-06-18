@@ -77,3 +77,45 @@ def test_auto_cd_parent_directory(tmp_path):
                     
         assert args.config == config_file
         assert args.data_root == str(analysis_root.resolve())
+
+
+def test_ingest_auto_preflight_uses_parent_config(monkeypatch, tmp_path):
+    raw_root = tmp_path / "raw"
+    raw_root.mkdir()
+    output_root = tmp_path / "training"
+    seen = {}
+
+    monkeypatch.setattr(cli, "setup_logging", lambda: None)
+    monkeypatch.setattr(
+        "behavior_pipeline.pipeline.batch_convert.run_batch_ingestion",
+        lambda **kwargs: [],
+    )
+
+    def fake_run_step(step, cfg, paths, state, repo_root, force=False, **kwargs):
+        seen["step"] = step
+        seen["analysis_root"] = paths["analysis_root"]
+        seen["config_path"] = paths["config_path"]
+        return True
+
+    monkeypatch.setattr(
+        "behavior_pipeline.pipeline.orchestrator.run_step",
+        fake_run_step,
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "behavior-pipeline",
+            "ingest",
+            "--dropzone",
+            str(raw_root),
+            "--output",
+            str(output_root),
+        ],
+    )
+
+    cli.main()
+
+    assert seen["step"] == "preflight"
+    assert seen["analysis_root"].parent == output_root.resolve()
+    assert seen["config_path"] == (output_root / "config.yml").resolve()

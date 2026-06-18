@@ -17,9 +17,9 @@ from behavior_pipeline.pipeline import dlc_builder as _dlc
 logger = logging.getLogger(__name__)
 
 def run_dlc_setup(cfg, paths, ref_cam, projects_root, analysis_root, ann_cfg, frame_selection, add_frames):
-    from behavior_pipeline.utils.path_utils import get_trial_dirs
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
 
-    trial_dirs = get_trial_dirs(analysis_root)
+    trial_dirs = get_configured_trial_dirs(analysis_root, cfg)
     if not trial_dirs:
         raise FileNotFoundError("No trials found in analysis_root for dlc-setup.")
         
@@ -271,7 +271,7 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
             gui_env.setdefault("QT_OPENGL", "software")
             gui_env.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
             gui_env.setdefault("MESA_LOADER_DRIVER_OVERRIDE", "llvmpipe")
-            gui_env.setdefault("MPLCONFIGDIR", "/tmp/behavior_pipeline_matplotlib")
+            gui_env["MPLCONFIGDIR"] = "/tmp/behavior_pipeline_matplotlib"
             Path(gui_env["MPLCONFIGDIR"]).mkdir(parents=True, exist_ok=True)
 
             try:
@@ -290,13 +290,13 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
     return True
 
 
-def run_build_secondary(analysis_root, projects_root, paths, ref_cam):
+def run_build_secondary(analysis_root, projects_root, paths, ref_cam, cfg=None):
     _require_env("deeplabcut", "build-secondary", "DEEPLABCUT")
     from behavior_pipeline.pipeline import dlc_builder as _dlc
     _dlc.auto_build_dlc(
         analysis_root = analysis_root,
         projects_root = projects_root,
-        config_path   = paths.get("config_path", analysis_root / "config.yml"),
+        config_path   = paths.get("config_path") or (cfg or {}).get("paths", {}).get("config_path") or analysis_root / "config.yml",
         ref_camera    = ref_cam,
     )
     return True
@@ -498,4 +498,3 @@ def _extract_dlc_frames_by_video(
         full_cfg["video_sets"] = full_video_sets
         with config_path.open("w", encoding="utf-8") as fh:
             yaml.dump(full_cfg, fh, default_flow_style=False, sort_keys=False)
-

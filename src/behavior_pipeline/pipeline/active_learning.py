@@ -24,6 +24,36 @@ import cv2
 
 logger = logging.getLogger(__name__)
 
+def _prediction_csv_for_camera(trial_dir: Path, pred_dir_name: str, cam: str) -> Path | None:
+    pred_dir = trial_dir / "predictions" / pred_dir_name
+    top_level = pred_dir / f"{cam}.csv"
+    if top_level.exists():
+        return top_level
+
+    model_csvs = sorted(
+        slot_dir / f"{cam}.csv"
+        for slot_dir in pred_dir.glob("model_*")
+        if slot_dir.is_dir() and (slot_dir / f"{cam}.csv").exists()
+    )
+    if model_csvs:
+        return model_csvs[0]
+
+    legacy_csv = trial_dir / f"{cam}.csv"
+    return legacy_csv if legacy_csv.exists() else None
+
+def _frame_index_to_int(value) -> int | None:
+    import re
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    text = str(value)
+    match = re.search(r"img(\d+)", text, flags=re.IGNORECASE)
+    if match:
+        return int(match.group(1))
+    try:
+        return int(float(text))
+    except ValueError:
+        return None
+
 def extract_diverse_outliers(
     analysis_root: Path,
     cameras: List[str],
@@ -38,8 +68,8 @@ def extract_diverse_outliers(
     max_frames = cfg.get("outlier_max_frames", 50)
     jump_threshold = cfg.get("outlier_jump_threshold", 50.0)
     
-    from behavior_pipeline.utils.path_utils import get_trial_dirs
-    trial_dirs = get_trial_dirs(analysis_root)
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+    trial_dirs = get_configured_trial_dirs(analysis_root, cfg)
     
     active_root = cfg.get("paths", {}).get("active_analysis_root", "")
     model_tag = cfg.get("paths", {}).get("model_tag", None)
@@ -51,13 +81,9 @@ def extract_diverse_outliers(
         
         # Find low likelihood frames and high-confidence kinematic jumps
         for cam in cameras:
-            csv_path = trial_dir / "predictions" / pred_dir_name / f"{cam}.csv"
-            if not csv_path.exists():
-                legacy_csv = trial_dir / f"{cam}.csv"
-                if legacy_csv.exists():
-                    csv_path = legacy_csv
-                else:
-                    continue
+            csv_path = _prediction_csv_for_camera(trial_dir, pred_dir_name, cam)
+            if csv_path is None:
+                continue
             try:
                 df = pd.read_csv(csv_path, header=[0, 1, 2], index_col=0)
             except pd.errors.EmptyDataError:
@@ -94,8 +120,12 @@ def extract_diverse_outliers(
         logger.info("  Found %d total bad frames. Sampling %d max.", len(bad_frames), max_frames)
         
         # Diversity sampling using reference camera coordinates
-        ref_csv = trial_dir / f"{cfg.get('reference_camera', cameras[0])}.csv"
-        if ref_csv.exists() and len(bad_frames) > max_frames:
+        ref_csv = _prediction_csv_for_camera(
+            trial_dir,
+            pred_dir_name,
+            cfg.get("reference_camera", cameras[0]),
+        )
+        if ref_csv is not None and ref_csv.exists() and len(bad_frames) > max_frames:
             try:
                 df = pd.read_csv(ref_csv, header=[0, 1, 2], index_col=0)
             except pd.errors.EmptyDataError:
@@ -147,10 +177,14 @@ def extract_diverse_outliers(
             cap = cv2.VideoCapture(str(vid_path))
             extracted = 0
             for fidx in selected_frames:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, fidx)
+                frame_idx = _frame_index_to_int(fidx)
+                if frame_idx is None:
+                    logger.warning("  Could not parse frame index from %s; skipping.", fidx)
+                    continue
+                cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
                 ret, frame = cap.read()
                 if ret:
-                    cv2.imwrite(str(out_dir / f"img{fidx:05d}.png"), frame)
+                    cv2.imwrite(str(out_dir / f"img{frame_idx:05d}.png"), frame)
                     extracted += 1
             cap.release()
             logger.info("  Extracted %d frames for %s into %s", extracted, cam, out_dir.name)

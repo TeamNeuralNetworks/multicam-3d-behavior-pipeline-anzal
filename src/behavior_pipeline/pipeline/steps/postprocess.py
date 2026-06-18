@@ -10,8 +10,8 @@ def run_label_videos(cfg, analysis_root, cameras):
     model_token = _filename_token(pred_dir_name, fallback="generic")
     model_type_token = _tracking_mode_from_cfg(cfg)
 
-    from behavior_pipeline.utils.path_utils import get_trial_dirs
-    trial_dirs = sorted(get_trial_dirs(analysis_root))
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+    trial_dirs = sorted(get_configured_trial_dirs(analysis_root, cfg))
     total_trials = len(trial_dirs)
     rendered_count = 0
     

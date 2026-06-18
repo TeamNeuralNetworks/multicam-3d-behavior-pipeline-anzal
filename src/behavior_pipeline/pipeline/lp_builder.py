@@ -54,7 +54,7 @@ from __future__ import annotations
 import logging
 import shutil
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 import yaml
 
@@ -395,7 +395,7 @@ def auto_build_lp(
 def build_lp_from_dlc(
     dlc_config: Path,
     output_lp_dir: Path,
-    video_dir: Optional[Path] = None,
+    video_dir: Optional[Path | Sequence[Path]] = None,
     image_resize: tuple[int, int] = (256, 256),
     max_epochs: int = 300,
     train_prob: float = 0.8,
@@ -619,17 +619,24 @@ def build_lp_from_dlc(
 
     # ── Symlink video(s) into LP project ──────────────────────────────────────
     if video_dir is not None:
-        video_dir = Path(video_dir).resolve()
-        found_vids = sorted(video_dir.rglob(f"{cam_name}.mp4"))
+        if isinstance(video_dir, (str, Path)):
+            video_roots = [Path(video_dir).resolve()]
+        else:
+            video_roots = [Path(root).resolve() for root in video_dir]
+
+        found_vids = []
+        for video_root in video_roots:
+            found_vids.extend(sorted(video_root.rglob(f"{cam_name}.mp4")))
+
         if not found_vids:
             # Fallback: any mp4 whose name contains cam_name
             from behavior_pipeline.utils.path_utils import get_trial_dirs
-            trial_dirs = get_trial_dirs(video_dir)
-            found_vids = []
-            for td in trial_dirs:
-                for p in td.glob("*.mp4"):
-                    if cam_name.lower() in p.stem.lower():
-                        found_vids.append(p)
+            for video_root in video_roots:
+                trial_dirs = get_trial_dirs(video_root)
+                for td in trial_dirs:
+                    for p in td.glob("*.mp4"):
+                        if cam_name.lower() in p.stem.lower():
+                            found_vids.append(p)
         for src_vid in found_vids:
             dest_vid = lp_video_dir / src_vid.name
             if not dest_vid.exists():

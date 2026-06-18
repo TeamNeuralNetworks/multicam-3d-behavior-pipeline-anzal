@@ -214,9 +214,9 @@ def _dispatch(
     # ── preflight ─────────────────────────────────────────────────────────────
     if step == "preflight":
         from behavior_pipeline.pipeline import preflight as _pf
-        from behavior_pipeline.utils.path_utils import get_trial_dirs, find_sync_file
+        from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, find_sync_file
         errors = []
-        trial_dirs = get_trial_dirs(analysis_root)
+        trial_dirs = get_configured_trial_dirs(analysis_root, cfg)
         for trial_dir in trial_dirs:
             tsv = find_sync_file(trial_dir, ref_cam) if ref_cam else None
             # Some preflight tests might still work without a TSV, but if all TSVs are missing we could skip or error.
@@ -224,7 +224,12 @@ def _dispatch(
             if not tsvs:
                 continue
             try:
-                _pf.verify_trial_sync(trial_dir=trial_dir, config_path=paths.get("config_path", analysis_root / "config.yml"))
+                config_path = (
+                    paths.get("config_path")
+                    or cfg.get("paths", {}).get("config_path")
+                    or analysis_root / "config.yml"
+                )
+                _pf.verify_trial_sync(trial_dir=trial_dir, config_path=config_path)
             except _pf.SyncError as e:
                 logger.error("[preflight] %s", e)
                 errors.append(str(e))
@@ -254,7 +259,7 @@ def _dispatch(
 
     # ── build secondary DLC projects ─────────────────────────────────────────
     if step == "build-secondary":
-        return steps.run_build_secondary(analysis_root, projects_root, paths, ref_cam)
+        return steps.run_build_secondary(analysis_root, projects_root, paths, ref_cam, cfg)
 
     # ── build LP projects from all labeled DLC projects ───────────────────────
     if step == "build-lp":
@@ -298,4 +303,3 @@ def _dispatch(
         return steps.run_visualize_3d(cfg, analysis_root, visualize_3d_options)
 
     raise ValueError(f"Unknown step: {step!r}")
-

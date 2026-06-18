@@ -91,3 +91,37 @@ def test_extract_diverse_outliers(mock_cv2, mock_csv_data, tmp_path):
     filenames_written = [call[0][0] for call in calls]
     assert any("img00010.png" in f for f in filenames_written)
     assert any("img00020.png" in f for f in filenames_written)
+
+
+@patch("behavior_pipeline.pipeline.active_learning.cv2")
+def test_extract_diverse_outliers_reads_model_slot_predictions(mock_cv2, tmp_path):
+    cameras = ["SideCam"]
+    analysis_root = tmp_path / "run"
+    trial_dir = analysis_root / "trial_01"
+    pred_dir = trial_dir / "predictions" / "default" / "model_0"
+    pred_dir.mkdir(parents=True)
+    (trial_dir / "SideCam.mp4").touch()
+
+    columns = pd.MultiIndex.from_product(
+        [["scorer"], ["head_bar"], ["x", "y", "likelihood"]],
+        names=["scorer", "bodyparts", "coords"],
+    )
+    df = pd.DataFrame(np.ones((30, 3)), columns=columns)
+    df.loc[12, ("scorer", "head_bar", "likelihood")] = 0.1
+    df.to_csv(pred_dir / "SideCam.csv")
+
+    paths = {"projects_root": tmp_path / "projects"}
+    cfg = {
+        "paths": {"model_tag": "default"},
+        "outlier_threshold": 0.6,
+        "outlier_max_frames": 5,
+        "reference_camera": "SideCam",
+    }
+
+    mock_cap = MagicMock()
+    mock_cv2.VideoCapture.return_value = mock_cap
+    mock_cap.read.return_value = (True, np.zeros((10, 10, 3)))
+
+    assert active_learning.extract_diverse_outliers(analysis_root, cameras, paths, cfg) is True
+    assert mock_cv2.imwrite.called
+    assert any("img00012.png" in call[0][0] for call in mock_cv2.imwrite.call_args_list)

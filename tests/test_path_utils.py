@@ -1,6 +1,6 @@
 import pytest
 from pathlib import Path
-from behavior_pipeline.utils.path_utils import get_trial_dirs
+from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, get_trial_dirs
 from behavior_pipeline.pipeline.orchestrator import resolve_paths
 
 def test_get_trial_dirs_filtering(tmp_path: Path):
@@ -80,3 +80,65 @@ def test_resolve_paths_uses_flat_active_root_for_labeling(tmp_path: Path):
 
     assert paths["analysis_root"] == trial_dir.resolve()
     assert paths["labeling_trial_dir"] == trial_dir.resolve()
+
+
+def test_get_configured_trial_dirs_filters_selected_trials(tmp_path: Path):
+    analysis_root = tmp_path / "run"
+    selected_a = analysis_root / "mouse_a" / "trial_01"
+    selected_b = analysis_root / "mouse_b" / "trial_02"
+    skipped = analysis_root / "mouse_c" / "trial_03"
+    for trial_dir in (selected_a, selected_b, skipped):
+        trial_dir.mkdir(parents=True)
+        (trial_dir / "SideCam.mp4").touch()
+
+    cfg = {
+        "annotation": {
+            "labeling_trials": [
+                "mouse_a/trial_01",
+                "trial_02",
+            ]
+        }
+    }
+
+    assert get_configured_trial_dirs(analysis_root, cfg) == [selected_a, selected_b]
+
+
+def test_get_configured_trial_dirs_rejects_missing_selection(tmp_path: Path):
+    analysis_root = tmp_path / "run"
+    trial_dir = analysis_root / "trial_01"
+    trial_dir.mkdir(parents=True)
+    (trial_dir / "SideCam.mp4").touch()
+
+    cfg = {"paths": {"selected_trials": ["missing_trial"]}}
+
+    with pytest.raises(FileNotFoundError, match="missing_trial"):
+        get_configured_trial_dirs(analysis_root, cfg)
+
+
+def test_resolve_paths_exposes_multiple_selected_trials(tmp_path: Path):
+    analysis_root = tmp_path / "run"
+    trial_a = analysis_root / "trial_a"
+    trial_b = analysis_root / "trial_b"
+    trial_c = analysis_root / "trial_c"
+    for trial_dir in (trial_a, trial_b, trial_c):
+        trial_dir.mkdir(parents=True)
+        (trial_dir / "SideCam.mp4").touch()
+
+    cfg = {
+        "paths": {"analysis_root": str(analysis_root)},
+        "annotation": {"labeling_trial": ["trial_a", "trial_b"]},
+    }
+
+    paths = resolve_paths(cfg)
+
+    assert paths["labeling_trial_dir"] == trial_a.resolve()
+    assert paths["selected_trial_dirs"] == [trial_a, trial_b]
+
+
+def test_resolve_paths_carries_transient_config_path(tmp_path: Path):
+    config_path = tmp_path / "config.yml"
+    config_path.touch()
+
+    paths = resolve_paths({"paths": {"config_path": str(config_path)}})
+
+    assert paths["config_path"] == config_path.resolve()

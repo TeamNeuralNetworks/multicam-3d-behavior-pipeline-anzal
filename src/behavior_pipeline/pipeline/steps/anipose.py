@@ -11,8 +11,8 @@ logger = logging.getLogger(__name__)
 
 def run_eks2anipose(cfg, analysis_root):
     from behavior_pipeline.pipeline import format_utils as _fmt
-    from behavior_pipeline.utils.path_utils import get_trial_dirs
-    trial_dirs = sorted(get_trial_dirs(analysis_root))
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+    trial_dirs = sorted(get_configured_trial_dirs(analysis_root, cfg))
     total_trials = len(trial_dirs)
     model_tag = cfg.get("paths", {}).get("model_tag", "generic")
     for i, trial_dir in enumerate(trial_dirs, 1):
@@ -64,7 +64,7 @@ def run_calibrate(cfg, calib_root):
 
 def run_triangulate(cfg, analysis_root, calib_root):
     _require_env("anipose", "triangulate", "anipose")
-    from behavior_pipeline.utils.path_utils import get_trial_dirs
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
     
     # Auto-resolve calibration paths whether user points to AniposeProject or AniposeProject/calibration
     if (calib_root / "calibration.toml").exists():
@@ -92,7 +92,7 @@ def run_triangulate(cfg, analysis_root, calib_root):
             except Exception as e:
                 raise ValueError(f"Syntax error in TOML file {t_file}: {e}")
 
-    trial_dirs = sorted(get_trial_dirs(analysis_root))
+    trial_dirs = sorted(get_configured_trial_dirs(analysis_root, cfg))
     pose2d_dirs = [trial_dir / "pose-2d" for trial_dir in trial_dirs]
     pose2d_inputs = [
         pose_file
@@ -179,14 +179,14 @@ def run_triangulate(cfg, analysis_root, calib_root):
 
 def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
     from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
-    from behavior_pipeline.utils.path_utils import get_trial_dirs
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
 
     root_pose3d_dir = analysis_root / "pose-3d"
     csv_jobs = [
         (csv_path, analysis_root / "outputs" / "3d_triangulation" / csv_path.stem)
         for csv_path in sorted(root_pose3d_dir.glob("*.csv"))
     ]
-    for trial_dir in sorted(get_trial_dirs(analysis_root)):
+    for trial_dir in sorted(get_configured_trial_dirs(analysis_root, cfg)):
         csv_jobs.extend(
             (csv_path, trial_dir / "outputs" / "3d_triangulation" / csv_path.stem)
             for csv_path in sorted((trial_dir / "pose-3d").glob("*.csv"))
@@ -304,4 +304,3 @@ def _write_toml_file(data: dict, path: Path) -> None:
 
         for key, value in section_items:
             write_section((key,), value)
-

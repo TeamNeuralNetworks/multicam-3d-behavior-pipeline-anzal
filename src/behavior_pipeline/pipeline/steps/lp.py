@@ -18,7 +18,9 @@ logger = logging.getLogger(__name__)
 
 def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg):
     from behavior_pipeline.pipeline import lp_builder as _lp
-    trial_dir  = paths.get("labeling_trial_dir")
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+    trial_dirs = paths.get("selected_trial_dirs") or get_configured_trial_dirs(paths["analysis_root"], cfg)
+    trial_dir  = trial_dirs[0] if len(trial_dirs) == 1 else trial_dirs
     dlc_root = paths.get("dlc_projects_root", projects_root)
     active_root = cfg.get("paths", {}).get("active_analysis_root", "default")
     model_tag = cfg.get("paths", {}).get("model_tag", None)
@@ -350,8 +352,8 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
     model_root = outputs_base / tag / model_kind
     logger.info("Prediction mode resolved to %s for tag '%s'.", tracking_mode, tag)
 
-    from behavior_pipeline.utils.path_utils import get_trial_dirs
-    trial_dirs = get_trial_dirs(analysis_root)
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+    trial_dirs = get_configured_trial_dirs(analysis_root, cfg)
 
     if not model_root.exists():
         opposite_kind = "single" if model_kind == "multiview" else "multiview"

@@ -431,6 +431,7 @@ class OverlayRenderer:
         self,
         projects_root: Path,
         analysis_root: Path,
+        cfg: Optional[dict] = None,
         quality_set: Optional[str] = None,
         likelihood_threshold: float = 0.6,
         smooth_param: float = 1.0,
@@ -440,6 +441,7 @@ class OverlayRenderer:
     ) -> None:
         self.projects_root       = Path(projects_root)
         self.analysis_root       = Path(analysis_root)
+        self.cfg                 = cfg or {}
         self.likelihood_threshold = likelihood_threshold
         self.smooth_param        = smooth_param
         self.output_fps          = output_fps
@@ -471,11 +473,11 @@ class OverlayRenderer:
         """
         Scan analysis_root's trial_dir/predictions for available tags.
         """
-        from behavior_pipeline.utils.path_utils import get_trial_dirs
+        from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
         found: set = set()
         if not self.analysis_root.is_dir():
             return []
-        trial_dirs = get_trial_dirs(self.analysis_root)
+        trial_dirs = get_configured_trial_dirs(self.analysis_root, self.cfg)
         if not trial_dirs:
             return []
         
@@ -499,8 +501,8 @@ class OverlayRenderer:
         completed camera in the trials.
         Uses projects_root to store labeled videos output.
         """
-        from behavior_pipeline.utils.path_utils import get_trial_dirs
-        trial_dirs = get_trial_dirs(self.analysis_root)
+        from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+        trial_dirs = get_configured_trial_dirs(self.analysis_root, self.cfg)
         
         for trial_dir in trial_dirs:
             for cam in self.CAMERAS:

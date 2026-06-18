@@ -313,14 +313,14 @@ class CompressionEvaluator:
         self.analysis_roots  = self._cfg.get("paths", {}).get("analysis_roots", {})
         self.bodyparts       = self._cfg.get("annotation", {}).get("bodyparts", [])
 
-        from behavior_pipeline.utils.path_utils import get_trial_dirs
+        from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
         
         active_root_name = self._cfg.get("paths", {}).get("active_analysis_root")
         if not active_root_name:
             raise ValueError("No active_analysis_root set in config.")
         
         self.analysis_root = Path(self.analysis_roots[active_root_name])
-        self.trial_dirs = get_trial_dirs(self.analysis_root)
+        self.trial_dirs = get_configured_trial_dirs(self.analysis_root, self._cfg)
 
         available_tags = []
         if self.trial_dirs:
