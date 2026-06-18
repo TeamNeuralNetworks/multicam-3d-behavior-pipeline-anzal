@@ -1,6 +1,8 @@
 import sys
 from pathlib import Path
 
+import yaml
+
 from behavior_pipeline import cli
 
 
@@ -73,6 +75,37 @@ def test_step_defaults_to_singleview_when_config_does_not_set_multiview(monkeypa
 
     assert seen["cfg"]["lightning_pose"]["multiview"] is False
     assert seen["cfg"]["paths"]["model_tag"] == "default_sv"
+
+
+def test_step_accepts_configured_custom_camera_label_alias(monkeypatch, tmp_path: Path):
+    seen = {}
+    config_path = tmp_path / "config.yml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "cameras": ["SideCam", "Top View Cam"],
+                "reference_camera": "SideCam",
+                "paths": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    _patch_step_runtime(monkeypatch, seen)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "behavior-pipeline",
+            "step",
+            "label-top-view-cam",
+            "--config",
+            str(config_path),
+        ],
+    )
+
+    cli.main()
+
+    assert seen["step"] == "label-top-view-cam"
 
 
 def test_ingest_accepts_multiple_dropzones(monkeypatch, tmp_path: Path):

@@ -6,6 +6,7 @@ import pytest
 import yaml
 
 from behavior_pipeline.pipeline.dlc_builder import (
+    _complete_labeled_frame_names_from_dir,
     _labeled_frame_names_from_dir,
     _prune_unlabeled_frames,
     _read_dlc_csv,
@@ -172,6 +173,51 @@ def test_labeled_frame_names_fall_back_from_malformed_hdf_to_csv(tmp_path: Path,
     repaired = pd.read_hdf(h5_path)
     assert [idx[-1] for idx in repaired.index] == ["img00014.png", "img00020.png"]
     assert "HDF5 label index" in caplog.text
+
+
+def test_complete_labeled_frame_names_drop_globally_unlabeled_bodyparts(tmp_path: Path):
+    csv_path = tmp_path / "CollectedData_scorer.csv"
+    csv_path.write_text(
+        "\n".join(
+            [
+                "scorer,Unnamed: 1_level_0,Unnamed: 2_level_0,scorer,scorer,scorer,scorer",
+                "bodyparts,Unnamed: 1_level_1,Unnamed: 2_level_1,nose,nose,tail,tail",
+                "coords,Unnamed: 1_level_2,Unnamed: 2_level_2,x,y,x,y",
+                "labeled-data,SideCam,img00001.png,1.0,2.0,,",
+                "labeled-data,SideCam,img00002.png,3.0,4.0,,",
+                "labeled-data,SideCam,img00003.png,5.0,6.0,,",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    assert _complete_labeled_frame_names_from_dir(tmp_path) == [
+        "img00001.png",
+        "img00002.png",
+        "img00003.png",
+    ]
+
+
+def test_complete_labeled_frame_names_intersect_active_bodyparts(tmp_path: Path):
+    csv_path = tmp_path / "CollectedData_scorer.csv"
+    csv_path.write_text(
+        "\n".join(
+            [
+                "scorer,Unnamed: 1_level_0,Unnamed: 2_level_0,scorer,scorer,scorer,scorer",
+                "bodyparts,Unnamed: 1_level_1,Unnamed: 2_level_1,nose,nose,paw,paw",
+                "coords,Unnamed: 1_level_2,Unnamed: 2_level_2,x,y,x,y",
+                "labeled-data,SideCam,img00001.png,1.0,2.0,7.0,8.0",
+                "labeled-data,SideCam,img00002.png,3.0,4.0,9.0,10.0",
+                "labeled-data,SideCam,img00003.png,5.0,6.0,,",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    assert _complete_labeled_frame_names_from_dir(tmp_path) == [
+        "img00001.png",
+        "img00002.png",
+    ]
 
 
 def test_prune_unlabeled_frames_skips_when_no_labeled_rows(tmp_path: Path, caplog):

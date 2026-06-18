@@ -297,21 +297,41 @@ def _labeled_frame_basenames(df) -> set[str]:
     return labeled_basenames
 
 
-def _complete_labeled_frame_basenames(df) -> set[str]:
+def _complete_labeled_frame_basenames(df, min_bodypart_labels: int = 2) -> set[str]:
     """
-    Return image basenames for rows where every x/y coordinate is labeled.
+    Return image basenames complete across usable bodyparts.
+
+    Bodyparts with fewer than ``min_bodypart_labels`` complete x/y rows are
+    ignored, so one never-labelled bodypart does not erase all usable frames.
     """
     import pandas as pd
 
     if df.empty:
         return set()
 
-    coord_levels = df.columns.get_level_values(-1)
-    keep = [str(coord).lower() in {"x", "y"} for coord in coord_levels]
-    coord_df = df.loc[:, keep]
-    if coord_df.empty:
+    active_columns = []
+    bodypart_level = 1 if df.columns.nlevels >= 2 else 0
+    coord_level = df.columns.nlevels - 1
+    def _level_value(column, level):
+        return column[level] if isinstance(column, tuple) else column
+
+    for bodypart in df.columns.get_level_values(bodypart_level).unique():
+        bp_cols = [
+            col for col in df.columns
+            if _level_value(col, bodypart_level) == bodypart
+            and str(_level_value(col, coord_level)).lower() in {"x", "y"}
+        ]
+        if not bp_cols:
+            continue
+        bp_df = df.loc[:, bp_cols].apply(pd.to_numeric, errors="coerce")
+        complete_count = int(bp_df.notna().all(axis=1).sum())
+        if complete_count >= min_bodypart_labels:
+            active_columns.extend(bp_cols)
+
+    if not active_columns:
         return set()
 
+    coord_df = df.loc[:, active_columns]
     numeric_df = coord_df.apply(pd.to_numeric, errors="coerce")
     labeled_mask = numeric_df.notna().all(axis=1)
     labeled_rows = df[labeled_mask].index.tolist()
@@ -359,7 +379,7 @@ def _labeled_frame_names_from_dir(ref_frame_dir: Path) -> List[str]:
     return names
 
 
-def _complete_labeled_frame_names_from_dir(ref_frame_dir: Path) -> List[str]:
+def _complete_labeled_frame_names_from_dir(ref_frame_dir: Path, min_bodypart_labels: int = 2) -> List[str]:
     """
     Read fully labeled frame basenames from a DLC labeled-data directory.
     """
@@ -376,13 +396,13 @@ def _complete_labeled_frame_names_from_dir(ref_frame_dir: Path) -> List[str]:
         logger.warning("  Could not read label data from %s: %s", ref_frame_dir, exc)
         return []
 
-    names = sorted(_complete_labeled_frame_basenames(df))
+    names = sorted(_complete_labeled_frame_basenames(df, min_bodypart_labels=min_bodypart_labels))
     if names and all(name.lower().startswith("img") for name in names):
         return names
 
     if csv_fallback is not None and data_file.suffix == ".h5":
         csv_df = _read_dlc_csv(csv_fallback)
-        csv_names = sorted(_complete_labeled_frame_basenames(csv_df))
+        csv_names = sorted(_complete_labeled_frame_basenames(csv_df, min_bodypart_labels=min_bodypart_labels))
         if csv_names and all(name.lower().startswith("img") for name in csv_names):
             logger.warning(
                 "  HDF5 label index in %s does not contain complete image names; using CSV labels from %s.",

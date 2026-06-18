@@ -12,14 +12,34 @@ INTERACTIVE_STEPS: set = set()
 ALL_STEPS: List[str] = []
 REPEATABLE_STEPS: set = {"train", "predict", "eks"}
 
+def camera_label_step_names(camera: str) -> List[str]:
+    """Return accepted CLI label-step aliases for a configured camera."""
+    import re
+
+    raw = str(camera)
+    aliases = {
+        f"label-{raw.lower()}",
+        f"label-{re.sub(r'[^a-z0-9]+', '-', raw.lower()).strip('-')}",
+    }
+    if raw.endswith("Cam"):
+        stem = raw[:-3]
+        aliases.add(f"label-{stem.lower()}")
+        aliases.add(f"label-{re.sub(r'[^a-z0-9]+', '-', stem.lower()).strip('-')}")
+    legacy_map = {
+        "FaceCam": "label-face",
+        "FrontCam": "label-front",
+        "MirrorSideCam": "label-mirrorside",
+    }
+    if raw in legacy_map:
+        aliases.add(legacy_map[raw])
+    return sorted(alias for alias in aliases if alias and not alias.endswith("-"))
+
 def init_dynamic_steps(cfg: Optional[dict] = None) -> None:
     """Dynamically reconstruct CLI steps based on configured cameras."""
     global PHASE_STEPS, INTERACTIVE_STEPS, ALL_STEPS, REPEATABLE_STEPS
     
     cams = cfg.get("cameras", ["SideCam", "FaceCam", "FrontCam"]) if cfg else ["SideCam", "FaceCam", "FrontCam"]
     ref_cam = cfg.get("reference_camera", cams[0] if cams else "SideCam") if cfg else "SideCam"
-    
-    legacy_map = {"FaceCam": "label-face", "FrontCam": "label-front", "MirrorSideCam": "label-mirrorside"}
     
     local_steps = [
         "ingest",
@@ -33,9 +53,9 @@ def init_dynamic_steps(cfg: Optional[dict] = None) -> None:
     interactive_additions = []
     for c in cams:
         if c != ref_cam:
-            step_name = legacy_map.get(c, f"label-{c.lower()}")
-            local_steps.append(step_name)
-            interactive_additions.append(step_name)
+            step_names = camera_label_step_names(c)
+            local_steps.extend(step_names)
+            interactive_additions.extend(step_names)
             
     local_steps.append("build-lp")
 

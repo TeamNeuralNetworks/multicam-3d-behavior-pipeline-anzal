@@ -403,7 +403,7 @@ def main():
     phase_p.add_argument("--calibration-dir", type=str, default=None, help="Override and auto-save calibration_root in config.yml")
 
     step_p = subparsers.add_parser("step", parents=[base_p, model_p, viz_p], help="Run a single orchestrator step.")
-    step_p.add_argument("step_name", choices=_orch.ALL_STEPS + ["extract-outliers"], help="Step to run.")
+    step_p.add_argument("step_name", help="Step to run.")
     step_p.add_argument(
         "--force",
         nargs="*",

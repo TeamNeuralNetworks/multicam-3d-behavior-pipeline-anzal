@@ -12,6 +12,7 @@ import yaml
 
 from behavior_pipeline.utils.log_utils import run_summary
 from behavior_pipeline.core.env import _require_env
+from behavior_pipeline.core.config import camera_label_step_names
 from behavior_pipeline.pipeline import dlc_builder as _dlc
 
 logger = logging.getLogger(__name__)
@@ -171,8 +172,12 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
         prefix = cam
     else:
         # Dynamically reverse lookup camera from step name
-        dynamic_cam_map = {f"label-{c.lower()}": c for c in cameras if c != ref_cam}
-        dynamic_cam_map.update({"label-face": "FaceCam", "label-front": "FrontCam", "label-mirrorside": "MirrorSideCam"})
+        dynamic_cam_map = {
+            alias: c
+            for c in cameras
+            if c != ref_cam
+            for alias in camera_label_step_names(c)
+        }
         cam = dynamic_cam_map[step]
         prefix = cam
         

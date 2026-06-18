@@ -27,7 +27,7 @@ Phase definitions
 from __future__ import annotations
 
 from behavior_pipeline.core import config
-from behavior_pipeline.core.config import PHASE_STEPS, INTERACTIVE_STEPS, REPEATABLE_STEPS, ALL_STEPS, init_dynamic_steps, load_config, resolve_paths
+from behavior_pipeline.core.config import PHASE_STEPS, INTERACTIVE_STEPS, REPEATABLE_STEPS, ALL_STEPS, init_dynamic_steps, load_config, resolve_paths, camera_label_step_names
 from behavior_pipeline.core.state import step_done, mark_step, save_state, _sentinel_exists, load_state, print_state
 from behavior_pipeline.core.env import _require_env
 from behavior_pipeline.core.hardware import (
@@ -254,8 +254,12 @@ def _dispatch(
 
 
     # ── interactive DLC labeling steps ───────────────────────────────────────
-    camera_label_steps = {f"label-{c.lower()}" for c in cameras if c != ref_cam}
-    camera_label_steps.update({"label-face", "label-front", "label-mirrorside"})
+    camera_label_steps = {
+        alias
+        for c in cameras
+        if c != ref_cam
+        for alias in camera_label_step_names(c)
+    }
     if step == "dlc-label" or step in camera_label_steps:
         return steps.run_dlc_label(step, cameras, ref_cam, projects_root, cfg)
 
