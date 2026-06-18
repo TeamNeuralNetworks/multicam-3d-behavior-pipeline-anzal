@@ -215,3 +215,56 @@ class TestPlot3DTrajectory:
 
         assert mock_static.call_args.args[3] == ["head_bar", "right_paw"]
         assert mock_serial.call_args.args[3] == ["head_bar", "right_paw"]
+
+    def test_drops_bodyparts_with_no_finite_3d_rows_before_rendering(self, tmp_path):
+        from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
+
+        n = 5
+        csv_path = tmp_path / "_eks.csv"
+        pd.DataFrame(
+            {
+                "head_bar_x": np.arange(n),
+                "head_bar_y": np.arange(n) + 1,
+                "head_bar_z": np.arange(n) + 2,
+                "right_paw_x": np.arange(n) + 3,
+                "right_paw_y": np.arange(n) + 4,
+                "right_paw_z": [np.nan] * n,
+            }
+        ).to_csv(csv_path, index=False)
+
+        with patch("behavior_pipeline.analytics.kinematics._render_static_plot") as mock_static:
+            with patch("behavior_pipeline.analytics.kinematics._render_serial") as mock_serial:
+                plot_3d_trajectory(
+                    input_csv=csv_path,
+                    out_dir=tmp_path / "out",
+                    parallel=False,
+                )
+
+        assert mock_static.call_args.args[3] == ["head_bar"]
+        assert mock_serial.call_args.args[3] == ["head_bar"]
+
+    def test_all_nan_pose3d_fails_before_static_plot(self, tmp_path):
+        from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
+
+        n = 5
+        csv_path = tmp_path / "_eks.csv"
+        pd.DataFrame(
+            {
+                "head_bar_x": [np.nan] * n,
+                "head_bar_y": [np.nan] * n,
+                "head_bar_z": [np.nan] * n,
+                "right_paw_x": [np.nan] * n,
+                "right_paw_y": [np.nan] * n,
+                "right_paw_z": [np.nan] * n,
+            }
+        ).to_csv(csv_path, index=False)
+
+        with patch("behavior_pipeline.analytics.kinematics._render_static_plot") as mock_static:
+            with pytest.raises(ValueError, match="Finite row counts"):
+                plot_3d_trajectory(
+                    input_csv=csv_path,
+                    out_dir=tmp_path / "out",
+                    parallel=False,
+                )
+
+        mock_static.assert_not_called()

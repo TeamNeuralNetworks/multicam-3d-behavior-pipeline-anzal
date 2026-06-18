@@ -4,10 +4,80 @@ from pathlib import Path
 from typing import Optional, List, Dict
 import shutil
 import subprocess
+import numpy as np
+import pandas as pd
 from behavior_pipeline.core.env import _require_env
 from behavior_pipeline.core.utils import _write_metadata_sidecar
 
 logger = logging.getLogger(__name__)
+
+
+def _pose2d_likelihood_summary(pose2d_inputs: List[Path], threshold: float) -> str:
+    """Summarize how many pose-2d rows can survive Anipose score filtering."""
+    lines: List[str] = []
+    for pose_file in sorted(pose2d_inputs):
+        try:
+            df = pd.read_hdf(pose_file)
+        except Exception as exc:
+            lines.append(f"  - {pose_file}: could not read H5 ({exc})")
+            continue
+        if not isinstance(df.columns, pd.MultiIndex) or "likelihood" not in set(map(str, df.columns.get_level_values(-1))):
+            lines.append(f"  - {pose_file}: no MultiIndex likelihood columns found")
+            continue
+        for bp in sorted(set(map(str, df.columns.get_level_values(-2)))):
+            col = next(
+                (
+                    c for c in df.columns
+                    if str(c[-2]) == bp and str(c[-1]).lower() == "likelihood"
+                ),
+                None,
+            )
+            if col is None:
+                continue
+            likelihood = pd.to_numeric(df[col], errors="coerce")
+            finite = likelihood[np.isfinite(likelihood)]
+            if finite.empty:
+                lines.append(f"  - {pose_file.name}:{bp}: no finite likelihoods")
+                continue
+            lines.append(
+                "  - "
+                f"{pose_file.parent.parent.name}/{pose_file.name}:{bp}: "
+                f"mean={finite.mean():.4g}, max={finite.max():.4g}, "
+                f"rows>={threshold:g}={int((finite >= threshold).sum())}/{len(likelihood)}"
+            )
+    return "\n".join(lines)
+
+
+def _pose3d_finite_summary(pose3d_outputs: List[Path]) -> tuple[int, str]:
+    """Return total complete finite 3D rows across bodypart triplets and a report."""
+    total_complete = 0
+    lines: List[str] = []
+    for csv_file in sorted(pose3d_outputs):
+        try:
+            df = pd.read_csv(csv_file)
+        except Exception as exc:
+            lines.append(f"  - {csv_file}: could not read CSV ({exc})")
+            continue
+        bodyparts = sorted(
+            col[:-2]
+            for col in map(str, df.columns)
+            if col.endswith("_x")
+            and f"{col[:-2]}_y" in df.columns
+            and f"{col[:-2]}_z" in df.columns
+        )
+        if not bodyparts:
+            lines.append(f"  - {csv_file}: no bodypart x/y/z triplets found")
+            continue
+        for bp in bodyparts:
+            cols = [f"{bp}_{axis}" for axis in "xyz"]
+            arr = df[cols].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
+            complete = int(np.isfinite(arr).all(axis=1).sum())
+            total_complete += complete
+            lines.append(
+                f"  - {csv_file.parent.parent.name}/{csv_file.name}:{bp}: "
+                f"complete finite xyz rows={complete}/{len(df)}"
+            )
+    return total_complete, "\n".join(lines)
 
 def run_eks2anipose(cfg, analysis_root):
     from behavior_pipeline.pipeline import format_utils as _fmt
@@ -152,6 +222,31 @@ def run_triangulate(cfg, analysis_root, calib_root):
             "pose-3d CSV files. Check the active Anipose config.toml and camera "
             "names, then rerun `behavior-pipeline step triangulate --force`.\n"
             f"Expected pose-3d folders:\n{expected}"
+        )
+    total_complete_3d, pose3d_report = _pose3d_finite_summary(pose3d_outputs)
+    if total_complete_3d == 0:
+        score_threshold = (
+            anipose_config_data.get("triangulation", {}).get("score_threshold", "Anipose default")
+        )
+        threshold_for_audit = (
+            float(score_threshold)
+            if isinstance(score_threshold, (int, float))
+            else 0.5
+        )
+        pose2d_report = _pose2d_likelihood_summary(pose2d_inputs, threshold_for_audit)
+        raise RuntimeError(
+            "Anipose triangulate produced pose-3d CSV files, but none contain "
+            "complete finite bodypart x/y/z coordinates. This usually means the "
+            "pose-2d likelihoods are below Anipose's score_threshold, so all 2D "
+            "points were rejected before triangulation.\n"
+            f"score_threshold: {score_threshold}\n"
+            "Pose-3d finite-row audit:\n"
+            f"{pose3d_report or '  - no pose-3d bodypart rows found'}\n"
+            "Pose-2d likelihood audit:\n"
+            f"{pose2d_report or '  - no pose-2d likelihood rows found'}\n"
+            "Fix the upstream prediction quality or lower the Anipose "
+            "triangulation score_threshold deliberately, then rerun "
+            "`behavior-pipeline step triangulate --force`."
         )
     changed_outputs = [
         csv_file

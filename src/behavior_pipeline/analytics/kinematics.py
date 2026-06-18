@@ -124,11 +124,29 @@ def _load_coords(input_csv: Path, bodyparts: List[str]) -> Tuple[Dict[str, np.nd
             f"Available bodyparts: {available or 'none'}"
         )
     for bp in bodyparts:
-        x = df[f"{bp}_x"].values
-        y = df[f"{bp}_y"].values
-        z = df[f"{bp}_z"].values
+        x = pd.to_numeric(df[f"{bp}_x"], errors="coerce").values
+        y = pd.to_numeric(df[f"{bp}_y"], errors="coerce").values
+        z = pd.to_numeric(df[f"{bp}_z"], errors="coerce").values
         coords[bp] = np.stack([x, y, z], axis=1)   # shape (N, 3)
     return coords, num_frames
+
+
+def _finite_3d_counts(coords: Dict[str, np.ndarray], bodyparts: List[str]) -> Dict[str, int]:
+    """Count rows where each bodypart has finite x/y/z coordinates."""
+    return {
+        bp: int(np.isfinite(coords[bp]).all(axis=1).sum())
+        for bp in bodyparts
+    }
+
+
+def _select_finite_bodyparts(
+    coords: Dict[str, np.ndarray],
+    bodyparts: List[str],
+) -> Tuple[List[str], Dict[str, int]]:
+    """Keep bodyparts that have at least one complete finite 3D point."""
+    counts = _finite_3d_counts(coords, bodyparts)
+    usable = [bp for bp in bodyparts if counts[bp] > 0]
+    return usable, counts
 
 
 def _infer_bodyparts(input_csv: Path) -> List[str]:
@@ -151,6 +169,8 @@ def _compute_axis_limits(
     coords: Dict[str, np.ndarray], bodyparts: List[str]
 ) -> Dict[str, Tuple[float, float]]:
     """Return {axis: (min, max)} across all body-parts, NaN-safe."""
+    if not bodyparts:
+        raise ValueError("No bodyparts with finite complete 3D coordinates were selected.")
     all_x = np.concatenate([coords[bp][:, 0] for bp in bodyparts])
     all_y = np.concatenate([coords[bp][:, 1] for bp in bodyparts])
     all_z = np.concatenate([coords[bp][:, 2] for bp in bodyparts])
@@ -521,6 +541,23 @@ def plot_3d_trajectory(
     logger.info("Plotting 3D bodyparts: %s", _bps)
     coords, num_frames = _load_coords(input_csv, _bps)
     logger.info(f"Loaded {num_frames} frames from {input_csv}")
+    finite_bps, finite_counts = _select_finite_bodyparts(coords, _bps)
+    dropped_bps = [bp for bp in _bps if bp not in finite_bps]
+    if dropped_bps:
+        logger.warning(
+            "Dropping bodyparts with zero complete finite 3D rows in %s: %s. "
+            "Finite row counts: %s",
+            input_csv.name,
+            dropped_bps,
+            finite_counts,
+        )
+    if not finite_bps:
+        raise ValueError(
+            "No finite complete 3D coordinates found in selected bodyparts. "
+            f"Finite row counts: {finite_counts}. "
+            "Triangulation produced no usable x/y/z rows for this pose-3d CSV."
+        )
+    _bps = finite_bps
 
     # ── Load Metadata Sidecar ──────────────────────────────────────────────────
     import json

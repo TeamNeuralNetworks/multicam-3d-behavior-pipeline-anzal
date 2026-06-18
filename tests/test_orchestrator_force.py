@@ -1305,7 +1305,10 @@ def test_triangulate_patches_config_and_accepts_per_trial_pose3d(monkeypatch, tm
         assert cmd[-1] == "triangulate"
         pose3d_dir = Path(cwd) / "trial_01" / "pose-3d"
         pose3d_dir.mkdir(parents=True)
-        (pose3d_dir / "trial_01.csv").write_text("x,y,z\n1,2,3\n", encoding="utf-8")
+        (pose3d_dir / "trial_01.csv").write_text(
+            "head_bar_x,head_bar_y,head_bar_z\n1,2,3\n",
+            encoding="utf-8",
+        )
 
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.dlc._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.lp._require_env", lambda *args, **kwargs: None)
@@ -1362,6 +1365,48 @@ def test_triangulate_fails_when_anipose_writes_no_pose3d(monkeypatch, tmp_path: 
     cfg, paths = _triangulate_cfg_and_paths(tmp_path, anipose_project)
 
     with pytest.raises(RuntimeError, match="produced no per-trial pose-3d CSV"):
+        orchestrator._dispatch("triangulate", cfg, paths, tmp_path, force=True)
+
+
+def test_triangulate_fails_when_pose3d_has_no_finite_bodyparts(monkeypatch, tmp_path: Path):
+    import pandas as pd
+
+    anipose_project = _make_anipose_project(tmp_path)
+    trial_dir = tmp_path / "run" / "trial_01"
+    pose2d_dir = trial_dir / "pose-2d"
+    pose2d_dir.mkdir(parents=True)
+    (trial_dir / "FaceCam.mp4").touch()
+
+    cols = pd.MultiIndex.from_tuples(
+        [
+            ("RAW", "head_bar", "x"),
+            ("RAW", "head_bar", "y"),
+            ("RAW", "head_bar", "likelihood"),
+        ],
+        names=["scorer", "bodyparts", "coords"],
+    )
+    pd.DataFrame([[1.0, 2.0, 0.01], [3.0, 4.0, 0.02]], columns=cols).to_hdf(
+        pose2d_dir / "FaceCam_eks.h5",
+        key="df_with_missing",
+    )
+
+    def fake_run(cmd, cwd, check):
+        pose3d_dir = Path(cwd) / "trial_01" / "pose-3d"
+        pose3d_dir.mkdir(parents=True)
+        (pose3d_dir / "trial_01.csv").write_text(
+            "head_bar_x,head_bar_y,head_bar_z\n,,\n,,\n",
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.dlc._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.lp._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.eks._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.anipose._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orchestrator.subprocess, "run", fake_run)
+
+    cfg, paths = _triangulate_cfg_and_paths(tmp_path, anipose_project)
+
+    with pytest.raises(RuntimeError, match="none contain complete finite bodypart"):
         orchestrator._dispatch("triangulate", cfg, paths, tmp_path, force=True)
 
 
