@@ -113,6 +113,79 @@ def test_run_step_passes_frame_selection_to_dispatch(monkeypatch, tmp_path: Path
     assert seen["frame_selection"] == "mixed"
 
 
+def test_dispatch_passes_force_to_non_slot_build_steps(monkeypatch, tmp_path: Path):
+    from behavior_pipeline.pipeline import steps
+
+    seen = {}
+
+    def fake_dlc_setup(**kwargs):
+        seen["dlc-setup"] = kwargs["force"]
+        return True
+
+    def fake_build_secondary(analysis_root, projects_root, paths, ref_cam, cfg=None, force=False):
+        seen["build-secondary"] = force
+        return True
+
+    def fake_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=False):
+        seen["build-lp"] = force
+        return True
+
+    monkeypatch.setattr(steps, "run_dlc_setup", fake_dlc_setup)
+    monkeypatch.setattr(steps, "run_build_secondary", fake_build_secondary)
+    monkeypatch.setattr(steps, "run_build_lp", fake_build_lp)
+
+    cfg = {
+        "cameras": ["FaceCam", "SideCam"],
+        "reference_camera": "SideCam",
+        "lightning_pose": {},
+    }
+    paths = {
+        "analysis_root": tmp_path / "analysis",
+        "projects_root": tmp_path / "projects",
+        "raw_root": tmp_path / "raw",
+        "calibration_root": tmp_path / "calibration",
+    }
+
+    assert orchestrator._dispatch("dlc-setup", cfg, paths, tmp_path, force=True) is True
+    assert orchestrator._dispatch("build-secondary", cfg, paths, tmp_path, force=True) is True
+    assert orchestrator._dispatch("build-lp", cfg, paths, tmp_path, force=True) is True
+    assert seen == {
+        "dlc-setup": True,
+        "build-secondary": True,
+        "build-lp": True,
+    }
+
+
+def test_dispatch_passes_force_to_ingest_and_calibrate(monkeypatch, tmp_path: Path):
+    from behavior_pipeline.pipeline import batch_convert, steps
+
+    seen = {}
+
+    def fake_run_batch_ingestion(**kwargs):
+        seen["ingest"] = kwargs["force"]
+        return []
+
+    def fake_calibrate(cfg, calib_root, force=False):
+        seen["calibrate"] = force
+        return True
+
+    monkeypatch.setattr(batch_convert, "run_batch_ingestion", fake_run_batch_ingestion)
+    monkeypatch.setattr(steps, "run_calibrate", fake_calibrate)
+    monkeypatch.setattr(orchestrator, "run_step", lambda *args, **kwargs: True)
+
+    cfg = {"cameras": ["SideCam"], "reference_camera": "SideCam", "conversion": {}}
+    paths = {
+        "analysis_root": tmp_path / "analysis",
+        "projects_root": tmp_path / "projects",
+        "raw_root": tmp_path / "raw",
+        "calibration_root": tmp_path / "calibration",
+    }
+
+    assert orchestrator._dispatch("ingest", cfg, paths, tmp_path, force=True) is True
+    assert orchestrator._dispatch("calibrate", cfg, paths, tmp_path, force=True) is True
+    assert seen == {"ingest": True, "calibrate": True}
+
+
 def test_select_training_slots_for_count_skips_complete_slots(monkeypatch, tmp_path: Path):
     bases = [(tmp_path / "outputs" / "default" / "single", "FaceCam"), (tmp_path / "outputs" / "default" / "single", "SideCam")]
 

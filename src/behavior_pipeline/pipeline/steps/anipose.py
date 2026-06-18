@@ -30,10 +30,10 @@ def run_eks2anipose(cfg, analysis_root):
             )
     return True
 
-def run_calibrate(cfg, calib_root):
+def run_calibrate(cfg, calib_root, force=False):
     _require_env("anipose", "calibrate", "anipose")
     from behavior_pipeline.utils.path_utils import find_sync_file
-    if (calib_root / "calibration.toml").exists():
+    if (calib_root / "calibration.toml").exists() and not force:
         logger.info("calibration.toml already exists – skipping.")
         return True
 

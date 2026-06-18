@@ -130,6 +130,59 @@ def test_build_lp_aggregates_multiple_dlc_trial_folders(tmp_path: Path):
     }
 
 
+def test_build_lp_drops_partially_labeled_frames(tmp_path: Path):
+    dlc_project = tmp_path / "FaceCam_dlc-auto_builder-2026-06-12"
+    frame_dir = dlc_project / "labeled-data" / "11-14-48_FaceCam"
+    frame_dir.mkdir(parents=True)
+    for frame_name in ("img00001.png", "img00002.png"):
+        (frame_dir / frame_name).touch()
+
+    dlc_config = dlc_project / "config.yaml"
+    dlc_config.write_text(
+        yaml.safe_dump(
+            {
+                "Task": "FaceCam_dlc",
+                "scorer": "auto_builder",
+                "bodyparts": ["head_bar", "left_paw"],
+                "skeleton": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    (frame_dir / "CollectedData_auto_builder.csv").write_text(
+        "\n".join(
+            [
+                "scorer,Unnamed: 1_level_0,Unnamed: 2_level_0,auto_builder,auto_builder,auto_builder,auto_builder",
+                "bodyparts,Unnamed: 1_level_1,Unnamed: 2_level_1,head_bar,head_bar,left_paw,left_paw",
+                "coords,Unnamed: 1_level_2,Unnamed: 2_level_2,x,y,x,y",
+                "labeled-data,11-14-48_FaceCam,img00001.png,1.0,2.0,3.0,4.0",
+                "labeled-data,11-14-48_FaceCam,img00002.png,5.0,6.0,,",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    lp_dir = tmp_path / "LP_FaceCam_default"
+
+    build_lp_from_dlc(
+        dlc_config=dlc_config,
+        output_lp_dir=lp_dir,
+        video_dir=None,
+        max_epochs=1,
+        backbone="resnet50",
+        image_resize=(256, 256),
+        train_prob=0.8,
+        multiview_training=True,
+    )
+
+    df = pd.read_csv(lp_dir / "CollectedData_FaceCam.csv", header=[0, 1, 2], index_col=0)
+
+    assert list(df.index) == ["labeled-data/11-14-48_FaceCam/img00001.png"]
+    assert (lp_dir / "labeled-data" / "11-14-48_FaceCam" / "img00001.png").exists()
+    assert not (lp_dir / "labeled-data" / "11-14-48_FaceCam" / "img00002.png").exists()
+
+
 def test_scaffold_multiview_combines_single_view_projects(tmp_path: Path):
     projects_root = tmp_path / "projects"
     mv_videos = projects_root / "multiview" / "LP_Multiview_test1_mv" / "videos"
@@ -185,3 +238,56 @@ def test_scaffold_multiview_combines_single_view_projects(tmp_path: Path):
     assert (mv_dir / "videos" / "default_default_Face.mp4").exists()
     assert (mv_dir / "videos" / "default_default_Mirror.mp4").exists()
     assert (mv_dir / "videos" / "default_default_Side.mp4").exists()
+
+
+def test_scaffold_multiview_intersects_camera_frame_sets(tmp_path: Path):
+    projects_root = tmp_path / "projects"
+
+    for cam, frames in {
+        "FaceCam": ("img00001.png", "img00002.png"),
+        "SideCam": ("img00001.png",),
+    }.items():
+        lp_dir = projects_root / f"LP_{cam}_test1_mv"
+        frame_dir = lp_dir / "labeled-data" / f"trial_01_{cam}"
+        frame_dir.mkdir(parents=True)
+        for frame_name in frames:
+            (frame_dir / frame_name).touch()
+        (lp_dir / "videos").mkdir()
+        (lp_dir / "videos" / f"{cam}.mp4").touch()
+        rows = [
+            "scorer,scorer,scorer,scorer",
+            "bodyparts,paw,paw,nose",
+            "coords,x,y,x",
+        ]
+        rows.extend(
+            f"labeled-data/trial_01_{cam}/{frame_name},1,2,3"
+            for frame_name in frames
+        )
+        (lp_dir / f"CollectedData_{cam}.csv").write_text("\n".join(rows), encoding="utf-8")
+        (lp_dir / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "data": {"data_dir": str(lp_dir), "csv_file": f"CollectedData_{cam}.csv"},
+                    "model": {"losses_to_use": ["pca_singleview"]},
+                    "losses": {"pca_singleview": {"log_weight": 5.0}},
+                    "eval": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    config_path = scaffold_multiview_from_single_projects(
+        cameras=["FaceCam", "SideCam"],
+        tag="test1_mv",
+        projects_root=projects_root,
+        ref_camera="SideCam",
+    )
+
+    mv_dir = config_path.parent
+    face_df = pd.read_csv(mv_dir / "CollectedData_FaceCam.csv", header=[0, 1, 2], index_col=0)
+    side_df = pd.read_csv(mv_dir / "CollectedData_SideCam.csv", header=[0, 1, 2], index_col=0)
+
+    assert list(face_df.index) == ["labeled-data/trial_01_FaceCam/img00001.png"]
+    assert list(side_df.index) == ["labeled-data/trial_01_SideCam/img00001.png"]
+    assert (mv_dir / "labeled-data" / "trial_01_FaceCam" / "img00001.png").exists()
+    assert not (mv_dir / "labeled-data" / "trial_01_FaceCam" / "img00002.png").exists()

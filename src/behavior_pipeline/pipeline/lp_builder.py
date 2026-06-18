@@ -56,6 +56,7 @@ import shutil
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
+import pandas as pd
 import yaml
 
 logger = logging.getLogger(__name__)
@@ -88,6 +89,36 @@ def _multiview_session_stem(video_stem: str, camera: str) -> str:
             session = video_stem[: -len(suffix)].strip("_")
             return session or "default"
     return "default"
+
+
+def _complete_label_rows(df):
+    """Keep image rows where every retained x/y coordinate is present."""
+    if df.empty:
+        return df
+    numeric = df.apply(pd.to_numeric, errors="coerce")
+    complete_mask = numeric.notna().all(axis=1)
+    return df.loc[complete_mask]
+
+
+def _label_frame_key(index_value: object, cameras: List[str]) -> tuple[str, str]:
+    """Map camera-specific LP image paths to a shared trial/frame key."""
+    parts = Path(str(index_value)).parts
+    if len(parts) >= 3 and parts[0] == "labeled-data":
+        folder = parts[1]
+        frame = parts[-1]
+    elif len(parts) >= 2:
+        folder = parts[-2]
+        frame = parts[-1]
+    else:
+        folder = ""
+        frame = str(index_value)
+
+    for cam in sorted(cameras, key=len, reverse=True):
+        for suffix in (f"_{cam}", cam, f"_{cam.removesuffix('Cam')}", cam.removesuffix("Cam")):
+            if suffix and folder.endswith(suffix):
+                folder = folder[: -len(suffix)].strip("_")
+                break
+    return folder, frame
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -404,6 +435,7 @@ def build_lp_from_dlc(
     multiview_training: bool = True,
     training_overrides: Optional[dict] = None,
     active_bodyparts: Optional[List[str]] = None,
+    force: bool = False,
 ) -> Path:
     """Scaffold a ready-to-train Lightning Pose project from a single DLC project.
 
@@ -551,35 +583,9 @@ def build_lp_from_dlc(
     lp_video_dir   = output_lp_dir / "videos"
     lp_video_dir.mkdir(parents=True, exist_ok=True)
 
-    # ── Copy labeled frames into LP project ───────────────────────────────────
-    copied = 0
-    already_count = 0
-    import sys as _sys
-    for frame_dir, frame_files, _dlc_csv in frame_dir_records:
-        # Keep each DLC frame-folder name so LP CSV indices such as
-        # labeled-data/<trial>_<camera>/imgNNNNN.png resolve under data_dir.
-        lp_labeled_dir = output_lp_dir / "labeled-data" / frame_dir.name
-        lp_labeled_dir.mkdir(parents=True, exist_ok=True)
-        already = {f.name for f in lp_labeled_dir.glob("img*.png")}
-        already_count += len(already)
-        for src in frame_files:
-            dst = lp_labeled_dir / src.name
-            if src.name in already:
-                continue
-            if _sys.platform != "win32":
-                try:
-                    dst.symlink_to(src.resolve())
-                except OSError:
-                    shutil.copy2(src, dst)
-            else:
-                shutil.copy2(src, dst)
-            copied += 1
-    logger.info("  Frames copied/symlinked : %d (already present: %d)", copied, already_count)
-
     # ── Convert DLC CSV → LP CSV (x+y only, no likelihood) ───────────────────
     lp_csv_name = f"CollectedData_{cam_name}.csv"
     lp_csv_path = output_lp_dir / lp_csv_name
-    import pandas as pd
 
     converted_frames = []
     for _frame_dir, _frame_files, dlc_csv in frame_dir_records:
@@ -597,10 +603,11 @@ def build_lp_from_dlc(
         df = df.dropna(how="all")
         img_mask = df.index.get_level_values(-1).astype(str).str.lower().str.endswith((".png", ".jpg", ".jpeg"))
         df = df.loc[img_mask]
+        df = _complete_label_rows(df)
         if len(df) == 0:
             raise ValueError(
-                f"No labeled-frame rows found in {dlc_csv} after filtering. "
-                "Check that labeling was completed and saved from DLC."
+                f"No fully labeled-frame rows found in {dlc_csv} after filtering. "
+                "Check that every retained bodypart has x/y labels on at least one shared frame."
             )
         df.index = ["/".join(str(v) for v in idx) for idx in df.index]
         converted_frames.append(df)
@@ -608,6 +615,38 @@ def build_lp_from_dlc(
     lp_df = pd.concat(converted_frames, axis=0)
     lp_df = lp_df[~lp_df.index.duplicated(keep="first")]
     lp_csv_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # ── Copy only frames retained in the LP CSV ───────────────────────────────
+    kept_rel_paths = {Path(str(idx)).as_posix() for idx in lp_df.index}
+    copied = 0
+    already_count = 0
+    import sys as _sys
+    for frame_dir, frame_files, _dlc_csv in frame_dir_records:
+        lp_labeled_dir = output_lp_dir / "labeled-data" / frame_dir.name
+        lp_labeled_dir.mkdir(parents=True, exist_ok=True)
+        already = {f.name for f in lp_labeled_dir.glob("img*.png")}
+        already_count += len(already)
+        for src in frame_files:
+            rel_path = (Path("labeled-data") / frame_dir.name / src.name).as_posix()
+            dst = lp_labeled_dir / src.name
+            if rel_path not in kept_rel_paths:
+                if dst.exists():
+                    dst.unlink()
+                continue
+            if src.name in already and not force:
+                continue
+            if force and dst.exists():
+                dst.unlink()
+            if _sys.platform != "win32":
+                try:
+                    dst.symlink_to(src.resolve())
+                except OSError:
+                    shutil.copy2(src, dst)
+            else:
+                shutil.copy2(src, dst)
+            copied += 1
+    logger.info("  Frames copied/symlinked : %d (already present: %d)", copied, already_count)
+
     lp_df.to_csv(lp_csv_path)
     logger.info(
         "Written %d labeled frames, %d keypoints to %s",
@@ -639,6 +678,8 @@ def build_lp_from_dlc(
                             found_vids.append(p)
         for src_vid in found_vids:
             dest_vid = lp_video_dir / src_vid.name
+            if force and dest_vid.exists():
+                dest_vid.unlink()
             if not dest_vid.exists():
                 # Use symlink on POSIX (fast, space-saving) and copy on Windows
                 # (symlinks require elevated privileges or Developer Mode).
@@ -811,6 +852,7 @@ def scaffold_multiview_from_single_projects(
     projects_root: Path,
     ref_camera: str,
     training_overrides: Optional[dict] = None,
+    force: bool = False,
 ) -> Path:
     """
     Build a unified Lightning Pose multiview project from per-camera LP projects.
@@ -841,6 +883,30 @@ def scaffold_multiview_from_single_projects(
     with ref_config_path.open("r", encoding="utf-8") as fh:
         mv_cfg = yaml.safe_load(fh) or {}
 
+    source_csvs: Dict[str, Path] = {}
+    source_dfs: Dict[str, pd.DataFrame] = {}
+    source_frames = {}
+    for cam in cameras:
+        src_project = projects_root / f"LP_{cam}_{tag}"
+        src_csv = src_project / f"CollectedData_{cam}.csv"
+        if not src_csv.exists():
+            raise FileNotFoundError(f"LP CSV missing for multiview scaffold: {src_csv}")
+        csv_df = pd.read_csv(src_csv, header=[0, 1, 2], index_col=0)
+        csv_df = _complete_label_rows(csv_df)
+        source_csvs[cam] = src_csv
+        source_dfs[cam] = csv_df
+        source_frames[cam] = {
+            _label_frame_key(index_value, cameras)
+            for index_value in csv_df.index
+        }
+
+    common_frame_keys = set.intersection(*source_frames.values()) if source_frames else set()
+    if not common_frame_keys:
+        raise ValueError(
+            "No common fully labeled frames were found across camera LP CSVs. "
+            "Finish labels for the same frame numbers in every camera view before building multiview."
+        )
+
     csv_files: List[str] = []
     camera_block: Dict[str, Dict[str, object]] = {}
     view_names = [_multiview_view_name(cam) for cam in cameras]
@@ -852,12 +918,20 @@ def scaffold_multiview_from_single_projects(
                 f"Single-view LP project required for multiview scaffold is missing: {src_project}"
             )
 
-        src_csv = src_project / f"CollectedData_{cam}.csv"
-        if not src_csv.exists():
-            raise FileNotFoundError(f"LP CSV missing for multiview scaffold: {src_csv}")
+        src_csv = source_csvs[cam]
         dst_csv = mv_dir / src_csv.name
-        shutil.copy2(src_csv, dst_csv)
+        csv_df = source_dfs[cam]
+        keep_mask = [
+            _label_frame_key(index_value, cameras) in common_frame_keys
+            for index_value in csv_df.index
+        ]
+        kept_df = csv_df.loc[keep_mask]
+        kept_df.to_csv(dst_csv)
         csv_files.append(dst_csv.name)
+        kept_frame_paths = {
+            Path(str(index_value)).as_posix()
+            for index_value in kept_df.index
+        }
 
         src_labeled_root = src_project / "labeled-data"
         labeled_dirs: List[str] = []
@@ -871,8 +945,15 @@ def scaffold_multiview_from_single_projects(
             dst_dir.mkdir(parents=True, exist_ok=True)
             for src_frame in sorted(src_dir.glob("img*.png")):
                 dst_frame = dst_dir / src_frame.name
-                if dst_frame.exists():
+                rel_path = (Path("labeled-data") / src_dir.name / src_frame.name).as_posix()
+                if rel_path not in kept_frame_paths:
+                    if dst_frame.exists():
+                        dst_frame.unlink()
                     continue
+                if dst_frame.exists() and not force:
+                    continue
+                if force and dst_frame.exists():
+                    dst_frame.unlink()
                 try:
                     dst_frame.symlink_to(src_frame.resolve())
                 except OSError:
@@ -888,6 +969,8 @@ def scaffold_multiview_from_single_projects(
         for src_video in source_videos:
             session_stem = _multiview_session_stem(src_video.stem, cam)
             dst_video = videos_dir / f"{session_stem}_{view_name}{src_video.suffix}"
+            if force and dst_video.exists():
+                dst_video.unlink()
             if not dst_video.exists():
                 try:
                     dst_video.symlink_to(src_video.resolve())

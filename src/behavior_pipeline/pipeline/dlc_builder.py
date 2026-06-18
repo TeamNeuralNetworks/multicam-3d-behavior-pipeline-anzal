@@ -285,6 +285,33 @@ def _labeled_frame_basenames(df) -> set[str]:
     return labeled_basenames
 
 
+def _complete_labeled_frame_basenames(df) -> set[str]:
+    """
+    Return image basenames for rows where every x/y coordinate is labeled.
+    """
+    import pandas as pd
+
+    if df.empty:
+        return set()
+
+    coord_levels = df.columns.get_level_values(-1)
+    keep = [str(coord).lower() in {"x", "y"} for coord in coord_levels]
+    coord_df = df.loc[:, keep]
+    if coord_df.empty:
+        return set()
+
+    numeric_df = coord_df.apply(pd.to_numeric, errors="coerce")
+    labeled_mask = numeric_df.notna().all(axis=1)
+    labeled_rows = df[labeled_mask].index.tolist()
+
+    labeled_basenames = set()
+    for row in labeled_rows:
+        if isinstance(row, tuple):
+            row = row[-1]
+        labeled_basenames.add(Path(str(row)).name)
+    return labeled_basenames
+
+
 def _labeled_frame_names_from_dir(ref_frame_dir: Path) -> List[str]:
     """
     Read labeled frame basenames from a DLC labeled-data directory.
@@ -312,6 +339,41 @@ def _labeled_frame_names_from_dir(ref_frame_dir: Path) -> List[str]:
         if csv_names and all(name.lower().startswith("img") for name in csv_names):
             logger.warning(
                 "  HDF5 label index in %s does not contain image names; using CSV labels from %s.",
+                data_file,
+                csv_fallback,
+            )
+            return csv_names
+
+    return names
+
+
+def _complete_labeled_frame_names_from_dir(ref_frame_dir: Path) -> List[str]:
+    """
+    Read fully labeled frame basenames from a DLC labeled-data directory.
+    """
+    csv_files = list(ref_frame_dir.glob("CollectedData_*.csv"))
+    h5_files = list(ref_frame_dir.glob("CollectedData_*.h5"))
+    if not csv_files and not h5_files:
+        return []
+
+    data_file = h5_files[0] if h5_files else csv_files[0]
+    csv_fallback = csv_files[0] if csv_files else None
+    try:
+        df, _ = _read_dlc_collected_data(data_file, csv_fallback)
+    except Exception as exc:
+        logger.warning("  Could not read label data from %s: %s", ref_frame_dir, exc)
+        return []
+
+    names = sorted(_complete_labeled_frame_basenames(df))
+    if names and all(name.lower().startswith("img") for name in names):
+        return names
+
+    if csv_fallback is not None and data_file.suffix == ".h5":
+        csv_df = _read_dlc_csv(csv_fallback)
+        csv_names = sorted(_complete_labeled_frame_basenames(csv_df))
+        if csv_names and all(name.lower().startswith("img") for name in csv_names):
+            logger.warning(
+                "  HDF5 label index in %s does not contain complete image names; using CSV labels from %s.",
                 data_file,
                 csv_fallback,
             )
@@ -522,6 +584,7 @@ def auto_build_dlc(
     projects_root: Path,
     config_path: Path,
     ref_camera: str,
+    force: bool = False,
 ) -> None:
     """
     Scaffold DLC projects for all non-reference cameras and synchronise frames.
@@ -819,17 +882,16 @@ def auto_build_dlc(
             frame_names   = [f.name for f in frame_files]
             
             # Auto-Trim Enforcement: skip trial unless all frames are labeled
-            labeled_frame_names = _labeled_frame_names_from_dir(rfd)
+            labeled_frame_names = _complete_labeled_frame_names_from_dir(rfd)
             if not labeled_frame_names:
-                logger.warning("  Skipping %s: No labels found.", target_folder_name)
+                logger.warning("  Skipping %s: No fully labeled frames found.", target_folder_name)
                 continue
             if frame_names and set(labeled_frame_names) != set(frame_names):
                 logger.warning(
-                    "  Skipping %s: Labeling incomplete or mismatched (%d/%d frames labeled). "
-                    "Finish all labels for this trial before secondary extraction kicks in.",
+                    "  Trimming %s to fully labeled frames only (%d/%d frames complete).",
                     target_folder_name, len(labeled_frame_names), len(frame_names)
                 )
-                continue
+                frame_names = labeled_frame_names
             
             if not frame_names:
                 frame_names = labeled_frame_names
@@ -867,13 +929,20 @@ def auto_build_dlc(
                     (sec_labeled_dir / old_img).unlink()
 
             to_extract = [
-                (num, name) for num, name in zip(frame_numbers, frame_names) if name not in already
+                (num, name) for num, name in zip(frame_numbers, frame_names)
+                if force or name not in already
             ]
 
             if not to_extract:
                 logger.info("  %s: All %d frames already extracted.", target_folder_name, len(frame_names))
                 camera_has_synced_frames = bool(frame_names)
             else:
+                if force:
+                    logger.info(
+                        "  %s: Force-refreshing %d synced frame(s).",
+                        target_folder_name,
+                        len(to_extract),
+                    )
                 try:
                     import cv2  # type: ignore
                 except ImportError as exc:

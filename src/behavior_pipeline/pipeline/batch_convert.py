@@ -1031,7 +1031,7 @@ def run_batch_ingestion(
         if total == 0:
             logger.info("Nothing to do. Exiting.")
             ledger.stop()
-            return
+            return []
 
         # ── Phase 2: Collect results ──────────────────────────────────────────
         for future in as_completed(future_to_label):

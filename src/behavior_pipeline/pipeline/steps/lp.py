@@ -16,7 +16,7 @@ from behavior_pipeline.utils.log_utils import run_summary
 
 logger = logging.getLogger(__name__)
 
-def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg):
+def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=False):
     from behavior_pipeline.pipeline import lp_builder as _lp
     from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
     trial_dirs = paths.get("selected_trial_dirs") or get_configured_trial_dirs(paths["analysis_root"], cfg)
@@ -88,6 +88,7 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg):
             multiview_training = False,
             training_overrides = lp_cfg.get("singleview_overrides", {}),
             active_bodyparts   = active_bodyparts_list,
+            force              = force,
         )
     if tracking_mode == "multiview":
         _lp.scaffold_multiview_from_single_projects(
@@ -96,6 +97,7 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg):
             projects_root=projects_root,
             ref_camera=ref_cam,
             training_overrides = lp_cfg.get("multiview_overrides", {}),
+            force=force,
         )
     return True
 

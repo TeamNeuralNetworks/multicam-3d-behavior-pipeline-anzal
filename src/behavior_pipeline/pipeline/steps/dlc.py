@@ -16,7 +16,7 @@ from behavior_pipeline.pipeline import dlc_builder as _dlc
 
 logger = logging.getLogger(__name__)
 
-def run_dlc_setup(cfg, paths, ref_cam, projects_root, analysis_root, ann_cfg, frame_selection, add_frames):
+def run_dlc_setup(cfg, paths, ref_cam, projects_root, analysis_root, ann_cfg, frame_selection, add_frames, force=False):
     from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
 
     trial_dirs = get_configured_trial_dirs(analysis_root, cfg)
@@ -97,10 +97,11 @@ def run_dlc_setup(cfg, paths, ref_cam, projects_root, analysis_root, ann_cfg, fr
         frames_to_pick = add_frames if add_frames > 0 else frames_per_video
         missing_trial_frames = [
             d for d in expected_dirs
-            if add_frames > 0 or not any(d.glob("img*.png"))
+            if force or add_frames > 0 or not any(d.glob("img*.png"))
         ]
         if missing_trial_frames:
-            logger.info("%s %d frame(s) per trial in existing DLC project: %s", "Adding" if add_frames > 0 else "Extracting", frames_to_pick, existing)
+            action = "Force-refreshing" if force and add_frames <= 0 else "Adding" if add_frames > 0 else "Extracting"
+            logger.info("%s %d frame(s) per trial in existing DLC project: %s", action, frames_to_pick, existing)
             run_summary.add_custom_metric("Action", f"{'Added' if add_frames > 0 else 'Extracted'} {frames_to_pick} frames per trial")
             run_summary.add_custom_metric("Project", str(existing.parent.name))
             _require_env("deeplabcut", "dlc-setup", "DEEPLABCUT")
@@ -290,7 +291,7 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
     return True
 
 
-def run_build_secondary(analysis_root, projects_root, paths, ref_cam, cfg=None):
+def run_build_secondary(analysis_root, projects_root, paths, ref_cam, cfg=None, force=False):
     _require_env("deeplabcut", "build-secondary", "DEEPLABCUT")
     from behavior_pipeline.pipeline import dlc_builder as _dlc
     _dlc.auto_build_dlc(
@@ -298,6 +299,7 @@ def run_build_secondary(analysis_root, projects_root, paths, ref_cam, cfg=None):
         projects_root = projects_root,
         config_path   = paths.get("config_path") or (cfg or {}).get("paths", {}).get("config_path") or analysis_root / "config.yml",
         ref_camera    = ref_cam,
+        force         = force,
     )
     return True
 

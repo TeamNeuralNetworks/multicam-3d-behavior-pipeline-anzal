@@ -200,6 +200,7 @@ def _dispatch(
             crf           = conv.get("archive_crf", 15),   # blueprint mandates CRF 15
             gop           = conv.get("archive_gop", 1),
             preset        = conv.get("archive_preset", "slow"),
+            force         = bool(force),
             smart_sync    = conv.get("smart_sync", True),
         )
         # Generate frame-loss diagnostic scatter plot if any crops occurred
@@ -209,7 +210,7 @@ def _dispatch(
             plot_crop_statistics(crop_data, summary_dir)
             logger.info("Frame-loss scatter plot saved to %s", summary_dir)
         logger.info("--- [ingest] complete. Automatically running [preflight] sync validation ---")
-        return run_step("preflight", cfg, paths, state, repo_root, force=force)
+        return _dispatch("preflight", cfg, paths, repo_root, force=force)
 
     # ── preflight ─────────────────────────────────────────────────────────────
     if step == "preflight":
@@ -247,7 +248,8 @@ def _dispatch(
             analysis_root=analysis_root,
             ann_cfg=ann_cfg,
             frame_selection=frame_selection,
-            add_frames=add_frames
+            add_frames=add_frames,
+            force=bool(force),
         )
 
 
@@ -259,11 +261,11 @@ def _dispatch(
 
     # ── build secondary DLC projects ─────────────────────────────────────────
     if step == "build-secondary":
-        return steps.run_build_secondary(analysis_root, projects_root, paths, ref_cam, cfg)
+        return steps.run_build_secondary(analysis_root, projects_root, paths, ref_cam, cfg, force=bool(force))
 
     # ── build LP projects from all labeled DLC projects ───────────────────────
     if step == "build-lp":
-        return steps.run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg)
+        return steps.run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=bool(force))
 
     # ── LP training ───────────────────────────────────────────────────────────
     if step == "train":
@@ -288,7 +290,7 @@ def _dispatch(
 
     # ── Anipose calibration ────────────────────────────────────────────────────
     if step == "calibrate":
-        return steps.run_calibrate(cfg, calib_root)
+        return steps.run_calibrate(cfg, calib_root, force=bool(force))
 
     # ── Anipose 3D triangulation ───────────────────────────────────────────────
     if step == "triangulate":
