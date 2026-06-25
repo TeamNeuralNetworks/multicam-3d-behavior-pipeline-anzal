@@ -22,7 +22,7 @@ behavior-pipeline ingest --dropzone /media/lab/Raw_Data_Monday /media/lab/Raw_Da
 1. It scans your dropzone folder, or all supplied dropzone folders, for any new `.avi` files.
 2. It generates a brand new folder called `/home/user/processed_data/run_YYYYMMDD_HHMMSS` (timestamped exactly when you hit enter).
 3. It spins up parallel FFmpeg workers to compress all `.avi` files to H.264 `.mp4` and drops them perfectly into the new timestamped folder.
-4. **The Magic:** It silently opens your `config.yml` file and automatically rewrites the `active_analysis_root` variable to point to `run_YYYYMMDD_HHMMSS`. You don't have to touch anything.
+4. **The Magic:** It silently opens your `config.yml` file, registers the new folder under `paths.analysis_roots`, and sets `paths.active_analysis_root` to `run_YYYYMMDD_HHMMSS`. You don't have to touch anything.
 
 You can then run `behavior-pipeline step preflight` to verify that the cameras were synchronized properly without any temporal drift.
 
@@ -42,8 +42,9 @@ behavior-pipeline step eks
 
 **What the code does under the hood:**
 1. **Prediction Fallback:** It iterates over all your cameras. When it looks for `MirrorSideCam.mp4` and sees you only have a combined `SideCam.mp4`, it doesn't crash! It automatically falls back and runs the prediction on the full combined sensor.
-2. It reads the model weights from your newly decoupled `outputs/` folder.
-3. It outputs the raw `.csv` coordinate predictions **directly into the decoupled outputs directory**, safely separate from your training data.
+2. It reads the model weights from your decoupled `outputs/` folder.
+3. It writes per-slot raw predictions into each trial under `predictions/<tag>/model_<slot>/`.
+4. `eks` writes the ensemble mean and smoothed CSVs into `predictions/<tag>/`.
 
 ### Active Learning (Optional within Phase 2)
 
@@ -59,7 +60,19 @@ behavior-pipeline step extract-outliers --threshold 0.6 --max-frames 50 --jump-t
 2. It mathematically calculates the pixel-distance every body part moves between frames. If it jumps more than 50 pixels (physically impossible) and the model was confident, it flags it as an error.
 3. It also flags frames where the likelihood drops below `0.6`.
 4. It groups these errors and uses a K-Means diversity algorithm to extract exactly 50 distinct failure frames across all cameras and drops them into your DeepLabCut folders.
-5. You can then run `behavior-pipeline step dlc-label` to fix these mistakes in the GUI, and run `behavior-pipeline step train` to fine-tune your model via Transfer Learning!
+5. You can then run `behavior-pipeline step dlc-label --force` to fix these mistakes in the GUI.
+6. After relabeling, run `build-lp --force` before retraining so the LP project sees the corrected labels.
+
+```bash
+behavior-pipeline step dlc-label --force
+behavior-pipeline step build-lp --singleview --force
+behavior-pipeline step train --singleview --force 0,1,2,3
+behavior-pipeline step predict --singleview --force
+behavior-pipeline step eks --singleview --force
+behavior-pipeline step label-videos --singleview --force
+```
+
+`build-lp` updates `projects/LP_<Cam>_<tag>/...`. Old files under `outputs/` and old videos under `labeled_videos/` are previous downstream artifacts until you regenerate them.
 
 ---
 

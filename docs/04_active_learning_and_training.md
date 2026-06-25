@@ -30,7 +30,7 @@ behavior-pipeline ingest \
   --crf 17 --gop 30
 ```
 
-*(Note: Every time you run `ingest`, it automatically updates your `config.yml`'s `data_root` to point to the newest folder).*
+*(Note: Every time you run `ingest`, it registers the new `run_...` folder under `paths.analysis_roots` and updates `paths.active_analysis_root` in `config.yml`.)*
 
 ### Step 2: Extract and Label Frames
 
@@ -56,33 +56,59 @@ behavior-pipeline step train --analysis-root /home/user/data/cfr_15_gop_30/run_Y
 # (You may want to override --projects-root as well so it saves to a separate models folder)
 behavior-pipeline step build-lp \
   --analysis-root /home/user/data/cfr_17_gop_30/run_YYYYMMDD \
-  --projects-root model_weights/projects_crf17
+  --projects-root /home/user/projects_crf17
   
 behavior-pipeline step train \
   --analysis-root /home/user/data/cfr_17_gop_30/run_YYYYMMDD \
-  --projects-root model_weights/projects_crf17
+  --projects-root /home/user/projects_crf17
 ```
 
 ### Step 3.5: Managing Hardware and Ensemble Sizes
 
-**Ensemble Scaling**: By default, the `train` step generates a 5-model ensemble for smoothing. You can control this count dynamically on the HPC without mutating your configs:
+**Ensemble Scaling**: The pipeline supports up to five bounded model slots, `model_0` through `model_4`. A plain `behavior-pipeline step train` ensures one complete slot exists. Use `--n` when you want a larger ensemble:
+
+```bash
+behavior-pipeline step train --n 3
+```
+
+If one slot is already complete, `--n 3` trains only the additional incomplete slots needed to reach three complete models. You can also change the maximum ensemble size used by predict/EKS:
+
 ```bash
 behavior-pipeline phase hpc --model-ensemble-size 3
 ```
 
-**GPU VRAM Squeezing**: If you run on a GPU with `<6000 MiB` VRAM, `train` will safely pause and offer to halve your training batch size to squeeze the model into memory. If declined or impossible, it will run on CPU.
+**Force Retraining Specific Slots**: Once slots exist, use `--force` with slot IDs to retrain exact slots:
+
+```bash
+behavior-pipeline step train --force 0
+behavior-pipeline step train --force 0,1,2,3
+```
+
+A bare `--force` on `train` targets slot `0`. Be explicit when you intend to retrain several models.
+
+**GPU VRAM Squeezing**: Training waits for a GPU with at least 6000 MiB free VRAM. If the GPU's total VRAM is below that threshold, the command can halve the training batch size. In non-interactive terminals this halving happens automatically; in an interactive terminal you are prompted. If no GPU is detected, training fails rather than silently falling back to CPU.
 
 ### Step 3.6: Training Accelerations and Optimizations
 
 **Early Stopping**: The pipeline's `config_template.yml` natively defaults to `early_stopping: true` and `early_stop_patience: 3`. This means Lightning Pose will monitor validation loss and dynamically halt training early if the model has reached a learning plateau, significantly reducing wasted GPU hours. You can adjust this threshold directly in your `config.yml` under `singleview_overrides` and `multiview_overrides`.
 
-**Disabling Temporal Video Decoding**:
-When running standard training, Lightning Pose relies on `dali` video readers to pull historical video frames for temporal loss calculation. This can be extremely slow on systems with single GPUs or limited IOPS.
-You can bypass this bottleneck entirely while preserving full 3D PCA geometry constraints by appending the `--no-temporal` flag:
+**Enabling Temporal Loss**:
+By default, the template uses static-frame singleview PCA for single-view and multiview PCA for multiview. To explicitly add Lightning Pose's temporal loss during multiview training, append `--use-temporal`:
+
 ```bash
-behavior-pipeline step train --no-temporal
+behavior-pipeline step train --multiview --use-temporal
 ```
-This forces the model to decode purely from static frames, accelerating your epochs significantly.
+
+This writes `["pca_multiview", "temporal"]` into `lightning_pose.multiview_overrides.losses_to_use` in `config.yml`.
+
+**Persistent Training Seeds**:
+Each model slot receives a random but persisted pair of Lightning Pose seeds:
+
+```text
+outputs/<tag>/<mode>/training_seeds.json
+```
+
+The manifest stores `rng_seed_data_pt` and `rng_seed_model_pt` per slot. Retraining the same slot reuses its stored seeds, which keeps a forced rerun reproducible. New slots receive distinct seed values so ensemble members do not all share the same data/model initialization.
 
 ### Step 4: Compare Trajectories
 
@@ -104,14 +130,14 @@ Because all paths are dynamically resolved, you can easily shift workloads to th
 1. **On Windows**: Run ingestion, `dlc-setup`, and labeling.
 2. **Copy to HPC**:
    ```bash
-   scp -r model_weights/projects/ user@hpc:/work/user/model_weights/projects/
+   scp -r projects/ user@hpc:/work/user/projects/
    scp config.yml user@hpc:/work/user/
    ```
 3. **On HPC**: Use the CLI overrides to tell the pipeline where the data lives on the Linux scratch drive!
     ```bash
     behavior-pipeline step train \
       --analysis-root /scratch/user/converted_videos/run_YYYYMMDD \
-      --projects-root /work/user/model_weights/projects
+      --projects-root /work/user/projects
     ```
 
 ### Multi-OS Sync
@@ -128,12 +154,19 @@ You never need to edit your code; just pass the paths via `--analysis-root` or u
 
 ## Predicting on Novel Runs (Generic Base Models)
 
-By default, when you train a model on a specific run (e.g. `run_YYYYMMDD`), the pipeline saves the heavy network checkpoints under that specific tag: `outputs/run_YYYYMMDD/single/model_0/FaceCam`.
+By default, when you train a model on a specific run (e.g. `run_YYYYMMDD`), the pipeline resolves an active model tag and appends the tracking mode suffix. In single-view mode, `default` becomes `default_sv`; in multiview mode, it becomes `default_mv`.
+
+Heavy checkpoints are saved under:
+
+```text
+outputs/<tag>_sv/single/model_<slot>/<Cam>/
+outputs/<tag>_mv/multiview/model_<slot>/
+```
 
 When you want to run predictions on a **new, unseen run**, the pipeline will:
-1. Search for a model specifically trained on that run (e.g., `outputs/run_NEW/single/model_0/FaceCam`).
+1. Search for a model specifically trained on that active tag and tracking mode.
 2. If it does not find one, it will log: `Falling back to default generic models.`
-3. It will then search for models inside `outputs/default/single/`.
+3. It will then search for models inside `outputs/default_sv/single/` or `outputs/default_mv/multiview/`.
 
 ### Smart Tagging with `--model-tag`
 Instead of manually renaming folders to set defaults, you can use the `--model-tag` CLI override to forcibly set or strip the model suffix during any pipeline step.
@@ -143,10 +176,11 @@ Instead of manually renaming folders to set defaults, you can use the `--model-t
 behavior-pipeline step build-lp --model-tag ""
 behavior-pipeline step train --model-tag ""
 ```
-*(Passing an empty string defaults the model generation to the `default` tag).*
+*(Passing an empty string uses the `default` base tag; the CLI still appends `_sv` or `_mv` according to the tracking mode.)*
 
 **To predict using a specific historical model or decoupled model folder:**
-If you already have a model named `LP_FaceCam_v2_model`, you can force the prediction step to find and use it natively. Furthermore, if you want to pull models from a completely different directory (e.g. a centralized model server or separate outputs drive), you can use the `--model-dir` flag:
+If you already have a model tag such as `v2_model_sv`, you can force the prediction step to use it. If you pass `--model-tag v2_model` in single-view mode, the CLI resolves it to `v2_model_sv`. Furthermore, if you want to pull models from a completely different directory (e.g. a centralized model server or separate outputs drive), you can use the `--model-dir` flag:
+
 ```bash
 behavior-pipeline step predict --model-tag v2_model --model-dir /path/to/my/models
 ```
@@ -172,14 +206,28 @@ When you run this command, the pipeline performs a 3-part heuristic check:
 3. **K-Means Diversity:** It passes all flagged frames into a physical K-Means coordinate clustering algorithm to pick out exactly `--max-frames` (50) diverse postures.
 
 ### Transfer Learning & Decoupled Outputs
-After extracting the outliers, simply open DeepLabCut (`behavior-pipeline step dlc-label`), fix the bad labels, and re-run your training pipeline:
+After extracting the outliers, open DeepLabCut, fix the bad labels, rebuild LP, and then regenerate only the downstream artifacts you need:
+
 ```bash
-behavior-pipeline step build-lp
-behavior-pipeline step train
+behavior-pipeline step dlc-label --force
+behavior-pipeline step build-lp --singleview --force
+behavior-pipeline step train --singleview --force 0,1,2,3
+behavior-pipeline step predict --singleview --force
+behavior-pipeline step eks --singleview --force
+behavior-pipeline step label-videos --singleview --force
 ```
 
-*Note: The `build-lp` step will automatically scan your `outputs/` directory for the latest `.ckpt` file and configure PyTorch Lightning to resume training from those weights instead of starting from scratch!*
+For multiview, rebuild and retrain the multiview project as well:
+
+```bash
+behavior-pipeline step build-lp --multiview --force
+behavior-pipeline step train --multiview --force 0,1,2,3
+```
+
+`build-lp` updates the LP projects under `projects/`; it does not update old training output copies, prediction CSVs, EKS CSVs, or labeled videos. This is deliberate provenance isolation.
 
 **Data Decoupling**: Lightning Pose requires two different directories. The orchestrator cleanly separates them:
-- `model_weights/projects/LP_SideCam_default`: Contains ONLY the raw training images, `CollectedData.csv`, and your configuration files.
-- `model_weights/outputs/default/single/model_0/SideCam`: Contains your heavy `.ckpt` weights, training logs, and metrics tracking. You never have to manually sort these.
+- `projects/LP_SideCam_default_sv`: Contains training images, collision-safe video symlinks, `CollectedData_SideCam.csv`, and the LP config.
+- `outputs/default_sv/single/model_0/SideCam`: Contains heavy `.ckpt` weights, copied training config/data for that training run, logs, `train_status.json`, and metrics tracking.
+
+If you are checking whether relabeling propagated, inspect the LP project under `projects/`, not an old `outputs/.../model_<slot>/...` copy.

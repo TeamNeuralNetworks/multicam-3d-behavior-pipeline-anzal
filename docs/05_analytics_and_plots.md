@@ -12,7 +12,7 @@ These plots are generated automatically during the `ingest` step.
 
 ### `frame_loss_scatter.png`
 * **Trigger:** Runs automatically during `behavior-pipeline ingest` if any hardware frame drops or inter-camera timing mismatches are detected.
-* **Output Location:** Inside the root of your converted `analysis-root` directory.
+* **Output Location:** For the top-level `behavior-pipeline ingest` command, the plot is written under the repository `outputs/summary/` directory. When ingest is dispatched as an orchestrator step, the plot is written under `<analysis_root>/outputs/hardware_analysis/`.
 * **What it plots:** A jittered scatter plot. The X-axis represents your different recording trials (e.g., `11-14-48`). The Y-axis represents the number of frames dropped. Each colored dot represents a specific camera.
 * **How to read it:** If you see points high up on the Y-axis for a specific camera across multiple trials, it means that hardware camera is consistently failing to record at your target framerate and is corrupting the 3D synchronization. 
 

@@ -51,7 +51,9 @@ PUBLIC API
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import re
 import shutil
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
@@ -89,6 +91,40 @@ def _multiview_session_stem(video_stem: str, camera: str) -> str:
             session = video_stem[: -len(suffix)].strip("_")
             return session or "default"
     return "default"
+
+
+def _lp_video_destinations(video_paths: Sequence[Path], camera: str) -> Dict[Path, str]:
+    """Return collision-safe LP video names that retain the camera suffix.
+
+    Trial videos conventionally share a basename such as ``SideCam.mp4``.
+    Copying them into one LP ``videos`` directory by basename silently kept
+    only the first trial.  Prefix the camera basename with its session folder,
+    and add a stable path digest only when session folder names also collide.
+    Keeping ``_<camera>`` at the end of the stem is required by Lightning
+    Pose's multiview session matching.
+    """
+    unique_sources = {
+        path.resolve(): path.resolve()
+        for path in video_paths
+    }
+    sources = sorted(unique_sources.values(), key=lambda path: str(path))
+    session_names = {
+        source: re.sub(r"[^A-Za-z0-9._-]+", "_", source.parent.name).strip("._")
+        or "session"
+        for source in sources
+    }
+    session_counts: Dict[str, int] = {}
+    for session in session_names.values():
+        session_counts[session] = session_counts.get(session, 0) + 1
+
+    destinations: Dict[Path, str] = {}
+    for source in sources:
+        session = session_names[source]
+        if session_counts[session] > 1:
+            digest = hashlib.sha1(str(source).encode("utf-8")).hexdigest()[:8]
+            session = f"{session}_{digest}"
+        destinations[source] = f"{session}_{camera}{source.suffix.lower()}"
+    return destinations
 
 
 def _complete_label_rows(df):
@@ -759,11 +795,30 @@ def build_lp_from_dlc(
                     for p in td.glob("*.mp4"):
                         if cam_name.lower() in p.stem.lower():
                             found_vids.append(p)
-        for src_vid in found_vids:
-            dest_vid = lp_video_dir / src_vid.name
-            if force and dest_vid.exists():
+        video_destinations = _lp_video_destinations(found_vids, cam_name)
+        desired_names = set(video_destinations.values())
+
+        # The LP videos directory is generated content. Remove links left by
+        # the old basename-only scheme (or trials no longer selected), so a
+        # rebuild cannot silently train on an extra/stale video.
+        for stale_video in lp_video_dir.glob("*.mp4"):
+            if stale_video.name not in desired_names:
+                stale_video.unlink()
+                logger.info("  Removed stale LP video: %s", stale_video.name)
+
+        for src_vid, dest_name in video_destinations.items():
+            dest_vid = lp_video_dir / dest_name
+            destination_present = dest_vid.exists() or dest_vid.is_symlink()
+            points_to_source = (
+                dest_vid.is_symlink()
+                and dest_vid.resolve() == src_vid.resolve()
+            )
+            if destination_present and (
+                force or (dest_vid.is_symlink() and not points_to_source)
+            ):
                 dest_vid.unlink()
-            if not dest_vid.exists():
+                destination_present = False
+            if not destination_present:
                 # Use symlink on POSIX (fast, space-saving) and copy on Windows
                 # (symlinks require elevated privileges or Developer Mode).
                 import sys as _sys

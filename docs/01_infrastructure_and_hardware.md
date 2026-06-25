@@ -163,39 +163,33 @@ Because software decoding inherently supports `yuvj420p`, the stream is cleanly 
 
 ## 5. GPU VRAM Allocation — Lightning Pose
 
-### Dynamic Batch Size
+### Current Scheduler Behavior
 
-Lightning Pose's memory consumption scales approximately as:
+Training and prediction both query `nvidia-smi` and pick the GPU with the most free VRAM. The selected GPU is isolated for the child Lightning Pose process with `CUDA_VISIBLE_DEVICES`.
 
-```
-VRAM (GB) ≈ 0.3 × batch_size × num_views
-```
+The current thresholds are deliberately conservative:
 
-For a 4-view multiview model:
-- `batch_size=8` → ~9.6 GB (exceeds most consumer GPUs)
-- `batch_size=4` → ~4.8 GB (safe on RTX 3080 / A5000)
-- `batch_size=2` → ~2.4 GB (safe on GTX 1080 Ti)
+| Step | Required free VRAM | Behavior below threshold |
+|---|---:|---|
+| `train` | 6000 MiB | Waits and retries every 15 seconds |
+| `predict` | 3000 MiB | Waits and retries every 15 seconds |
 
-The pipeline reads available VRAM at startup and adjusts `batch_size` in the LP config:
+If no GPU is detected, training and prediction fail with a clear error. They do not silently fall back to CPU.
 
-```python
-import torch
-total_vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
-num_views = len(cfg.get("cameras", []))
-safe_batch = max(2, int((total_vram_gb * 0.8) / (0.3 * num_views)))
-```
+### Small-GPU Batch Squeezing
 
-This value is written into `lp_project/config.yaml` under `training.batch_size` before training starts.
+If a GPU exists but its total VRAM is below 6000 MiB, `train` can halve the configured training batch size. In an interactive terminal, the pipeline asks before squeezing. In a non-interactive terminal, it applies the reduction automatically.
 
-### VRAM Budget Reference Table
+The base batch sizes still come from the generated LP config and your `lightning_pose.singleview_overrides` / `lightning_pose.multiview_overrides` block. The scheduler does not use a continuous formula to rewrite batch size from total VRAM.
 
-| GPU | VRAM | Max safe batch (4-view) | Max safe batch (single-view) |
-|---|---|---|---|
-| GTX 1080 Ti | 11 GB | 7 | 29 |
-| RTX 3080 | 10 GB | 6 | 26 |
-| RTX 3090 | 24 GB | 16 | 64 |
-| A100 (HPC) | 40 GB | 26 | 106 |
-| A100 80G (HPC) | 80 GB | 53 | 213 |
+### Practical VRAM Notes
+
+| Situation | Recommended action |
+|---|---|
+| One modest GPU | Use `--training-mode serial-slots` to avoid stacking multiple slots at once |
+| Multiview OOM | Lower `lightning_pose.multiview_overrides.train_batch_size` |
+| Prediction queue stalls | Lower `lightning_pose.max_concurrent_predictions` or wait for GPU memory to free |
+| Reproducible retraining | Retrain the same slot; its seed pair is reused from `training_seeds.json` |
 
 ### Slurm / SGE Job Templates
 

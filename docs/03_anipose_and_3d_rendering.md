@@ -289,7 +289,7 @@ Computed only for frames where both `likelihood_baseline > 0.6` AND `likelihood_
 
 **What a good result looks like:** Error below 2 pixels for all qualities → the CRF 15 / GOP 1 encoding is not affecting pose accuracy. Error increasing monotonically with compression → higher CRF causes detectable pose drift.
 
-### 5.3 3D Trajectory Visualization (`behavior-pipeline visualize-3d`)
+### 5.3 3D Trajectory Visualization (`behavior-pipeline step visualize-3d` / `behavior-pipeline visualize-3d`)
 
 **Purpose:** Visually inspect triangulated 3D kinematics for biological plausibility.
 
@@ -305,6 +305,11 @@ Computed only for frames where both `likelihood_baseline > 0.6` AND `likelihood_
 | Parallel (default) | Standard operation, long recordings, batch processing | 4–8× (CPU bound) |
 | `--no-parallel` | Short recordings (< 5000 frames), interactive inspection, debugging | 1× |
 | `--anipose-viz` | Multi-view side-by-side + 3D panel; uses calibration context | Fastest end-to-end |
+
+There are two user-facing entry points:
+
+- `behavior-pipeline step visualize-3d` is the pipeline step. It uses the active analysis root and auto-discovers the relevant Anipose output.
+- `behavior-pipeline visualize-3d --input path/to/pose-3d.csv` is the standalone renderer. It requires an explicit input CSV.
 
 **`--anipose-viz` vs. custom matplotlib:**
 

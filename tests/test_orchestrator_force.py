@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -232,6 +233,32 @@ def test_training_complete_accepts_checkpoint_without_status(tmp_path: Path):
     assert hardware._is_training_complete(output_dir) is True
 
 
+def test_training_seeds_are_distinct_persisted_and_reused(monkeypatch, tmp_path: Path):
+    from behavior_pipeline.pipeline.steps import lp as lp_steps
+
+    random_values = iter([10, 20, 30, 40])
+    monkeypatch.setattr(lp_steps.secrets, "randbelow", lambda upper: next(random_values))
+
+    model_root = tmp_path / "outputs" / "default" / "single"
+    slot_0 = lp_steps._load_or_create_slot_training_seeds(model_root, 0)
+    slot_1 = lp_steps._load_or_create_slot_training_seeds(model_root, 1)
+    reused_slot_0 = lp_steps._load_or_create_slot_training_seeds(model_root, 0)
+
+    assert slot_0 == {"rng_seed_data_pt": 11, "rng_seed_model_pt": 21}
+    assert slot_1 == {"rng_seed_data_pt": 31, "rng_seed_model_pt": 41}
+    assert reused_slot_0 == slot_0
+    assert set(slot_0.values()).isdisjoint(slot_1.values())
+
+    manifest = json.loads((model_root / "training_seeds.json").read_text(encoding="utf-8"))
+    assert manifest == {
+        "version": 1,
+        "slots": {
+            "model_0": slot_0,
+            "model_1": slot_1,
+        },
+    }
+
+
 def test_train_dispatch_resolves_litpose_without_shutil_scope_error(monkeypatch, tmp_path: Path):
     projects_root = tmp_path / "projects"
     lp_project = projects_root / "LP_FaceCam_default"
@@ -291,6 +318,14 @@ def test_train_dispatch_resolves_litpose_without_shutil_scope_error(monkeypatch,
     assert "--overrides" in popen_calls[0]
     assert "eval.predict_vids_after_training=false" in popen_calls[0]
     assert "eval.save_vids_after_training=false" in popen_calls[0]
+    seed_manifest = json.loads(
+        (tmp_path / "outputs" / "default" / "single" / "training_seeds.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    seeds = seed_manifest["slots"]["model_0"]
+    assert f"training.rng_seed_data_pt={seeds['rng_seed_data_pt']}" in popen_calls[0]
+    assert f"training.rng_seed_model_pt={seeds['rng_seed_model_pt']}" in popen_calls[0]
 
 
 def test_train_multiview_uses_unified_project_and_model_root(monkeypatch, tmp_path: Path):

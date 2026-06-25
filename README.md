@@ -34,11 +34,11 @@ If your local machine has a dedicated NVIDIA GPU and a display, you can run the 
 
 ```bash
 git clone <repository_url>
-cd multicam_tracking
+cd <repository_folder>
 pip install -e .[dev]
 behavior-pipeline setup-envs   # maps conda envs for DLC / Lightning Pose / Anipose
 ```
-> `behavior-pipeline setup-envs` is an interactive script. If you haven't built your sub-environments yet, simply type `n` when prompted and it will automatically create and install isolated Conda environments for DeepLabCut, Lightning Pose, and Anipose. It then maps their python paths into an internal registry so the pipeline can switch between them automatically behind the scenes. For detailed specifications, see [environments.md](file:///home2020/home/inci/akannamk/multicam_tracking/docs/environments.md).
+> `behavior-pipeline setup-envs` is an interactive script. If you haven't built your sub-environments yet, simply type `n` when prompted and it will automatically create and install isolated Conda environments for DeepLabCut, Lightning Pose, and Anipose. It then maps their python paths into an internal registry so the pipeline can switch between them automatically behind the scenes. For detailed specifications, see [`docs/environments.md`](docs/environments.md).
 
 #### Option B: Split Local / HPC Workflow
 If you don't have a strong local GPU, you can split the workflow across two systems.
@@ -51,7 +51,7 @@ Run this on your HPC **login node** (no GPU or display required for setup):
 
 ```bash
 git clone <repository_url>
-cd multicam_tracking
+cd <repository_folder>
 # (Make sure your behavior-pipeline conda environment is activated!)
 pip install -e .[dev]
 behavior-pipeline setup-envs
@@ -67,7 +67,7 @@ If you already have a trained model and simply want to run a new batch of videos
 
 > **What is a "Run"?** A "Run" (or Analysis Root) is simply a dedicated folder containing the synchronized outputs of a single `ingest` batch (e.g. `run_20260609`). The pipeline isolates configurations, predictions, and state logic within each run so different experiments never cross-contaminate.
 
-> **Model Selection & Fallbacks**: If your models were trained on a different video set, you can force the pipeline to use them by passing the `--model-tag` flag (e.g. `--model-tag v2_model`). To use the generic master models from `outputs/default/single/`, use `--model-tag ""` to strip all suffixes. See [Predicting on Novel Runs](docs/04_active_learning_and_training.md#smart-tagging-with---model-tag) for exact folder naming and selection instructions.
+> **Model Selection & Fallbacks**: If your models were trained on a different video set, you can force the pipeline to use them by passing the `--model-tag` flag (e.g. `--model-tag v2_model`). The CLI automatically appends `_sv` or `_mv` according to `--singleview` / `--multiview`, so `v2_model` becomes `v2_model_sv` in single-view mode. To train or use generic master models, pass `--model-tag ""`; the resulting folders use the `default_sv` or `default_mv` tags. See [Predicting on Novel Runs](docs/04_active_learning_and_training.md#predicting-on-novel-runs-generic-base-models) for exact folder naming and selection instructions.
 >
 > **Inference-Only Auto-CD**: You do not need to pass rigorous `--analysis-root` paths! Simply `cd` into your trial folder (e.g. `run_20260609`) or your master `Exp1/` folder. The pipeline will intelligently Auto-Discover your `.mp4` videos and `config.yml`. Furthermore, for pure inference machines, you only need to copy your models! You can point the pipeline to them using the `--model-dir` flag (e.g. `--model-dir /path/to/my_inference_models`). The pipeline will automatically save this path in your `config.yml` so you don't need to specify it again!
 >
@@ -100,7 +100,7 @@ behavior-pipeline step triangulate --calibration-dir /path/to/your/calibration_f
 behavior-pipeline step visualize-3d
 ```
 
-*Note: You can also just run `behavior-pipeline phase hpc` and `behavior-pipeline phase 3d`. If the orchestrator detects your models are already fully trained, it will safely skip the `train` step and immediately begin prediction!*
+*Note: You can also run `behavior-pipeline phase hpc` and `behavior-pipeline phase 3d`. If the requested model slots are already complete, `train` skips them and prediction begins.*
 
 ---
 
@@ -154,16 +154,18 @@ behavior-pipeline step preflight
 
 ```bash
 behavior-pipeline step dlc-setup
-behavior-pipeline step dlc-label         
+behavior-pipeline step dlc-label
 behavior-pipeline step build-secondary
-behavior-pipeline step label-face        
-behavior-pipeline step label-front       
-behavior-pipeline step label-mirrorside  
+behavior-pipeline step label-face
+behavior-pipeline step label-front
+behavior-pipeline step label-mirrorside
 ```
+
+The secondary camera label commands are generated from your configured camera names. The legacy aliases above work for the template cameras, but a custom camera such as `TopViewCam` also gets aliases such as `label-topviewcam` and `label-top-view`.
 
 **Detailed Step Breakdown:**
 - `dlc-setup`: Creates the primary reference camera DeepLabCut project structure.
-- `dlc-label`: Opens the DeepLabCut GUI. You will manually draw and label keypoints on extracted frames for the reference camera to establish ground truth for the model.
+- `dlc-label`: Opens the DeepLabCut GUI. For multi-trial projects, the pipeline opens one trial folder at a time and restores the full DLC config after the GUI closes.
 - `build-secondary`: Maps the exact frame numbers you just labeled from the primary camera to the other secondary cameras. It creates DLC project folders for every other camera, extracts the temporally corresponding frames, and copies over your body part lists. This is critical to ensure multi-view synchronization in Lightning Pose later.
 - `label-*`: Opens the DLC GUI for each secondary camera. The frames are already extracted to precisely match the timestamps of your primary camera; you just need to click the body parts to complete the 3D ground truth.
 
@@ -195,11 +197,26 @@ behavior-pipeline step extract-outliers --threshold 0.6 --max-frames 50
 
 - **Time:** Not computationally heavy
 - **Environment:** Activates `bp_lightning-pose-eks`
-- **Under the Hood:** Parses the DLC HDF5 annotations and reformats them into standard CSV-based Lightning Pose datasets, configuring the required multi-view PCA losses.
+- **Under the Hood:** Parses the DLC `CollectedData_*.csv` annotations and reformats them into Lightning Pose datasets. Incomplete rows are dropped, so a frame is kept only when every retained bodypart has complete x/y labels.
 
 ```bash
-behavior-pipeline step build-lp
+behavior-pipeline step build-lp --singleview
 ```
+
+Use `--multiview` when you also want to refresh the unified multiview Lightning Pose project:
+
+```bash
+behavior-pipeline step build-lp --multiview
+```
+
+If you correct labels after an earlier build, force the rebuild:
+
+```bash
+behavior-pipeline step build-lp --singleview --force
+behavior-pipeline step build-lp --multiview --force
+```
+
+`build-lp` updates the LP project under `projects/`. It does not update old model-output copies under `outputs/`, old predictions, EKS files, or labeled videos. Regenerate those downstream artifacts explicitly if you need them to reflect new labels.
 
 ---
 
@@ -217,22 +234,25 @@ behavior-pipeline step build-lp
 behavior-pipeline step train
 ```
 
-Each call fills the next available bounded model slot (`model_0` … `model_4`) under `outputs/<tag>/single/model_<slot>/<camera>/`. Use `--n` to train until a target number of complete model slots exists; for example, if one slot is already complete, `--n 3` trains only the two remaining slots needed to reach three models. Once all five slots are complete, use `--force <slot-list>` to retrain specific slots:
+By default, `train` ensures one complete model slot exists. Use `--n` to train until a target number of complete model slots exists; for example, if one slot is already complete, `--n 3` trains only the two remaining slots needed to reach three models. Slots are bounded as `model_0` … `model_4` under `outputs/<tag>/single/model_<slot>/<camera>/` for single-view and `outputs/<tag>/multiview/model_<slot>/` for multiview. Use `--force <slot-list>` to retrain specific slots:
 
 ```bash
 behavior-pipeline step train --n 3
 behavior-pipeline step train --force 0
-behavior-pipeline step train --force [1, 2, 4]
+behavior-pipeline step train --force 1,2,4
 behavior-pipeline step train --training-mode serial-slots
 ```
 *(Tip: Use `--model-tag ""` to train a master generic model.)*
 
 **Training Flags:**
 - `--training-mode`: Controls ensemble scheduling. `parallel` (default) aggressively queues all models for all cameras concurrently across available VRAM. `serial-slots` enforces a hard barrier, guaranteeing `model_0` completely finishes for all cameras before starting `model_1` (useful for debugging early epochs without exhausting VRAM across ensemble layers).
+- `--use-temporal`: Enables Lightning Pose temporal loss for multiview training by adding the temporal loss to the multiview loss list.
 
 **Path Flags:**
 - `--model-ensemble-size N`: Dynamically override the training ensemble slot count.
-- `--projects-root <path>`: Override the location where Lightning Pose stores training project files. Saves to config. Expects a directory where `projects/` will be generated.
+- `--projects-root <path>`: Override the location where DLC and Lightning Pose project files are stored for the current run.
+
+Training seeds are random per model slot and are persisted so they can be reused. The manifest is written under `outputs/<tag>/<mode>/training_seeds.json`.
 
 ### Step 2 · Run Inference & Smooth (EKS)
 
@@ -250,8 +270,8 @@ behavior-pipeline step eks --force 0,2
 
 **Path Flags:**
 - `--model-dir`: The path pointing to your pre-trained model directory. The pipeline expects to find `LP_<cam>` subfolders here containing weights. The pipeline will automatically save this path to your `config.yml` so it persists for future steps.
-- `--analysis-root`: Overrides the folder of `.mp4` videos you want to predict on. Saves to config. Expected to be a run folder containing a `config.yml` and `.mp4`s.
-- `--model-tag`: Allows you to use a historical model (e.g. `v2_model`) or a master model (e.g. `""`). Saves to config.
+- `--analysis-root`: Overrides the folder of `.mp4` videos you want to predict on for this command. Expected to be a run folder or a trial folder discoverable by the pipeline.
+- `--model-tag`: Allows you to use a historical model (e.g. `v2_model`) or a master model (e.g. `""`). The active tag is saved to config for downstream steps.
 
 ### Step 3 · Render Overlay Videos
 
@@ -262,6 +282,8 @@ behavior-pipeline step eks --force 0,2
 ```bash
 behavior-pipeline step label-videos
 ```
+
+The rendered diagnostic video is saved inside each trial's `labeled_videos/` folder and includes the model tag, tracking mode, and ensemble size in the filename.
 
 ---
 
@@ -306,16 +328,31 @@ behavior-pipeline step visualize-3d
 ## Output Directory Structure
 
 ```
+projects/
+├── <Cam>_DLC-.../                         # Source DLC projects and labels
+│   └── labeled-data/<trial>_<Cam>/
+│       └── CollectedData_<scorer>.csv
+├── LP_<Cam>_<tag>/                        # Single-view LP training datasets
+│   ├── CollectedData_<Cam>.csv
+│   ├── labeled-data/<trial>_<Cam>/        # Symlinks/copies to retained frames
+│   └── videos/<trial>_<Cam>.mp4           # Collision-safe trial video names
+└── multiview/
+    └── LP_Multiview_<tag>/                # Unified multiview LP project
+
 outputs/
-├── <tag>/                                 # Your active model tag or run name
-│   └── single/
-│       ├── model_0/                       # Ensemble slot 0
-│       │   ├── FaceCam/
-│       │   │   ├── tb_logs/               # TensorBoard training logs and .ckpt weights
-│       │   │   ├── metrics.csv            # Training state tracking
-│       │   │   └── config.yaml
-│       │   └── SideCam/
-│       └── model_1/
+├── <tag>/                                 # e.g. default_sv or default_mv
+│   ├── single/
+│   │   ├── training_seeds.json            # Persistent per-slot training seeds
+│   │   ├── model_0/                       # Ensemble slot 0
+│   │   │   ├── FaceCam/
+│   │   │   │   ├── tb_logs/               # TensorBoard training logs and .ckpt weights
+│   │   │   │   ├── metrics.csv            # Training state tracking
+│   │   │   │   └── config.yaml
+│   │   │   └── SideCam/
+│   │   └── model_1/
+│   └── multiview/
+│       ├── training_seeds.json
+│       └── model_0/
 ├── evaluation/
 │   ├── {cam}_{mode}_error_plot.png        # per-camera raincloud
 │   ├── summary_{mode}_error_plot.png      # camera-comparison summary
@@ -327,11 +364,14 @@ outputs/
 pose-3d/
 └── trial_.csv                             # Anipose triangulated output
 
-model_weights/
-└── projects/
-    ├── LP_{cam}_{quality}/                # ONLY training configs, images, and labeled CSVs
-    └── multiview/
-        └── LP_Multiview_{quality}/
+<trial>/predictions/<tag>/
+├── model_0/<Cam>.csv                      # Per-slot raw predictions
+├── <Cam>.csv                              # EKS ensemble mean input/output
+├── <Cam>_eks.csv                          # Smoothed EKS output
+└── <Cam>.metadata.json                    # Provenance sidecar
+
+<trial>/labeled_videos/
+└── <Cam>_eks_raw_models_labeled_<tag>_<mode>_ens<N>.mp4
 ```
 
 ---
@@ -352,6 +392,28 @@ Uniform temporal frame sampling (e.g. "every 100th frame") will systematically o
 
 If you leave certain bodyparts completely unlabelled (0 annotations across all cameras), the pipeline will automatically detect this during the Lightning Pose build phase and dynamically drop them from the pipeline. This ensures your models do not train on empty data or output random predictions for those missing keypoints. Because this runs entirely in-memory, it will not erase your original `config.yml` settings.
 
+## Relabeling Existing Projects
+
+When you fix labels after a first training attempt, run the steps in this order:
+
+```bash
+behavior-pipeline step dlc-label --force
+behavior-pipeline step build-lp --singleview --force
+behavior-pipeline step train --singleview --force 0,1,2,3
+behavior-pipeline step predict --singleview --force
+behavior-pipeline step eks --singleview --force
+behavior-pipeline step label-videos --singleview --force
+```
+
+If you use multiview, rebuild and retrain the multiview project too:
+
+```bash
+behavior-pipeline step build-lp --multiview --force
+behavior-pipeline step train --multiview --force 0,1,2,3
+```
+
+Checking labels immediately after `build-lp` should be done in `projects/LP_<Cam>_<tag>/CollectedData_<Cam>.csv` or `projects/multiview/LP_Multiview_<tag>/CollectedData_<Cam>.csv`. Old files under `outputs/` are previous training artifacts and are not refreshed by `build-lp`.
+
 ---
 
 ## Known Issues
@@ -370,14 +432,14 @@ Below is a complete glossary of all flags available in the `behavior-pipeline` t
 ### Global / Orchestrator Flags (`behavior-pipeline step` and `behavior-pipeline phase`)
 - `--config`: Path to the project configuration file (default: `config.yml`).
 - `--force`: Force re-run a completed step. For training and inference, you can specify slot numbers (e.g. `--force 0,2` or `--force [0, 2]`) to strictly target specific models.
-- `--analysis-root`: Overrides the folder containing `.mp4` videos the pipeline should analyze. Expected to be a folder of mp4s. Saving behavior: Saves path permanently to `active_analysis_root` in config.
-- `--projects-root`: Overrides the directory where Lightning Pose datasets and configs are stored. Saving behavior: Saves path permanently to config.
+- `--analysis-root`: Overrides the folder containing `.mp4` videos the pipeline should analyze for the current command. Expected to be a run folder or trial folder.
+- `--projects-root`: Overrides the directory where DLC and Lightning Pose project datasets/configs are stored for the current command.
 - `--model-tag`: Overrides the model suffix. Use `""` to specify generic master models. Saving behavior: Saves tag permanently to config.
 - `--model-ensemble-size`: Dynamically changes the target number of models in an ensemble.
 - `--model-dir`: Overrides the directory where Lightning Pose reads/writes heavy model weights. Expected to contain model folders. Saving behavior: Saves path permanently to config.
 - `--calibration-dir`: Overrides the directory where calibration outputs are stored/read from. Expected to contain `calibration.toml`. Saving behavior: Saves path permanently to config.
 - `--multiview` / `--singleview`: Forces the model training and subsequent tracking mode to use 3D PCA constraints (`multiview`) or purely independent 2D geometry (`singleview`). Automatically appends `_mv` or `_sv` to your `model-tag` to ensure physical model isolation. Saving behavior: Saves state permanently to config.
-- `--no-temporal`: Disables Lightning Pose's temporal video decoding entirely during training. This massively accelerates training on static frames by bypassing `dali` video readers, while preserving full 3D PCA geometric constraints.
+- `--use-temporal`: Enables Lightning Pose temporal loss for multiview training.
 - `--n`: For `step train` only. Trains until this many model slots exist (up to 5), then stops.
 - `--training-mode`: For `step train` only. `parallel` (default) aggressively trains all queued models concurrently. `serial-slots` trains sequentially by slot, waiting for all cameras in `model_0` to finish before queuing `model_1`.
 - `--parallel` / `--no-parallel`: For `phase 3d` and `step visualize-3d` only. Enables/disables parallel rendering.
@@ -392,7 +454,7 @@ Below is a complete glossary of all flags available in the `behavior-pipeline` t
 - `--gop`: The keyframe interval length (default: 1).
 - `--preset`: The FFmpeg CPU preset (default: `slow`).
 - `--force`: Force overwrite existing `.mp4` files.
-- `--smart-sync`: Explicitly duplicate missing frames dropped by hardware using exact hardware TSV timestamps.
+- `--smart-sync` / `--no-smart-sync`: Enable or disable hardware timestamp based frame repair. Smart sync is enabled by default.
 
 ### Outlier Extraction Flags (`behavior-pipeline step extract-outliers`)
 - `--threshold`: The minimum confidence required. Predictions below this are flagged as errors (default: 0.6).

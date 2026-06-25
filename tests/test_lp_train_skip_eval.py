@@ -24,7 +24,15 @@ def test_lp_train_launcher_skips_evaluation(monkeypatch, tmp_path: Path):
 
     fake_hydra = types.SimpleNamespace(
         initialize_config_dir=lambda version_base, config_dir: FakeHydraContext(),
-        compose=lambda config_name, overrides: {"config_name": config_name, "overrides": overrides},
+        compose=lambda config_name, overrides: {
+            "config_name": config_name,
+            "overrides": overrides,
+            "training": {
+                "max_epochs": 1,
+                "rng_seed_data_pt": 123,
+                "rng_seed_model_pt": 456,
+            },
+        },
     )
 
     def fake_train(cfg, model_dir, skip_evaluation):
@@ -58,3 +66,7 @@ def test_lp_train_launcher_skips_evaluation(monkeypatch, tmp_path: Path):
     status = json.loads((output_dir / "train_status.json").read_text(encoding="utf-8"))
     assert status["status"] == "COMPLETED"
     assert status["skip_evaluation"] is True
+    assert status["training_seeds"] == {
+        "rng_seed_data_pt": 123,
+        "rng_seed_model_pt": 456,
+    }

@@ -44,16 +44,23 @@ def main() -> int:
     os.chdir(output_dir)
     train(cfg, model_dir=output_dir, skip_evaluation=True)
     status_file = output_dir / "train_status.json"
-    max_epochs = int(cfg.get("training", {}).get("max_epochs", 0))
+    training_cfg = cfg.get("training", {})
+    max_epochs = int(training_cfg.get("max_epochs", 0))
+    status = {
+        "status": "COMPLETED",
+        "progress": {"completed": max_epochs, "total": max_epochs},
+        "skip_evaluation": True,
+    }
+    if all(
+        training_cfg.get(key) is not None
+        for key in ("rng_seed_data_pt", "rng_seed_model_pt")
+    ):
+        status["training_seeds"] = {
+            "rng_seed_data_pt": int(training_cfg["rng_seed_data_pt"]),
+            "rng_seed_model_pt": int(training_cfg["rng_seed_model_pt"]),
+        }
     status_file.write_text(
-        json.dumps(
-            {
-                "status": "COMPLETED",
-                "progress": {"completed": max_epochs, "total": max_epochs},
-                "skip_evaluation": True,
-            },
-            indent=2,
-        ),
+        json.dumps(status, indent=2),
         encoding="utf-8",
     )
     return 0

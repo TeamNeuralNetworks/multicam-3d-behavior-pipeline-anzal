@@ -3,6 +3,7 @@ from behavior_pipeline.core import utils
 from behavior_pipeline.core.env import _require_env
 import logging
 import os
+import secrets
 import sys
 import time
 import json
@@ -15,6 +16,87 @@ from behavior_pipeline.utils.log_utils import run_summary
 from behavior_pipeline.utils.log_utils import run_summary
 
 logger = logging.getLogger(__name__)
+
+_TRAINING_SEED_MANIFEST = "training_seeds.json"
+_MAX_TORCH_SEED = 2**31 - 1
+
+
+def _load_or_create_slot_training_seeds(model_root: Path, slot: int) -> dict[str, int]:
+    """Return a persistent, distinct random seed pair for a model slot."""
+    model_root = Path(model_root)
+    model_root.mkdir(parents=True, exist_ok=True)
+    manifest_path = model_root / _TRAINING_SEED_MANIFEST
+
+    if manifest_path.exists():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Invalid training seed manifest: {manifest_path}") from exc
+    else:
+        manifest = {"version": 1, "slots": {}}
+
+    slots = manifest.get("slots")
+    if not isinstance(slots, dict):
+        raise ValueError(
+            f"Invalid training seed manifest (missing slots mapping): {manifest_path}"
+        )
+
+    slot_label = orchestrator._model_slot_label(slot)
+    existing = slots.get(slot_label)
+    required_keys = ("rng_seed_data_pt", "rng_seed_model_pt")
+    if existing is not None:
+        if not isinstance(existing, dict) or any(
+            not isinstance(existing.get(key), int)
+            or not 0 < existing[key] <= _MAX_TORCH_SEED
+            for key in required_keys
+        ):
+            raise ValueError(
+                f"Invalid persisted seeds for {slot_label} in {manifest_path}"
+            )
+        logger.info(
+            "Reusing persisted training seeds for %s: data=%d, model=%d",
+            slot_label,
+            existing["rng_seed_data_pt"],
+            existing["rng_seed_model_pt"],
+        )
+        return {key: existing[key] for key in required_keys}
+
+    used_seeds = {
+        value
+        for seed_pair in slots.values()
+        if isinstance(seed_pair, dict)
+        for key in required_keys
+        if isinstance((value := seed_pair.get(key)), int)
+    }
+
+    def new_seed() -> int:
+        while True:
+            candidate = secrets.randbelow(_MAX_TORCH_SEED) + 1
+            if candidate not in used_seeds:
+                used_seeds.add(candidate)
+                return candidate
+
+    seed_pair = {
+        "rng_seed_data_pt": new_seed(),
+        "rng_seed_model_pt": new_seed(),
+    }
+    slots[slot_label] = seed_pair
+    manifest["version"] = 1
+
+    temp_path = manifest_path.with_suffix(".json.tmp")
+    temp_path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    temp_path.replace(manifest_path)
+    logger.info(
+        "Generated and persisted training seeds for %s: data=%d, model=%d (%s)",
+        slot_label,
+        seed_pair["rng_seed_data_pt"],
+        seed_pair["rng_seed_model_pt"],
+        manifest_path,
+    )
+    return seed_pair
 
 
 def _configured_bodyparts(cfg: dict) -> List[str]:
@@ -265,6 +347,7 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode)
                 time.sleep(15)
 
             train_env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpu_idx}
+            training_seeds = _load_or_create_slot_training_seeds(base_model_dir[0], slot)
 
             logger.info("=" * 60)
             logger.info(
@@ -289,6 +372,8 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode)
                 "--overrides",
                 "eval.predict_vids_after_training=false",
                 "eval.save_vids_after_training=false",
+                f"training.rng_seed_data_pt={training_seeds['rng_seed_data_pt']}",
+                f"training.rng_seed_model_pt={training_seeds['rng_seed_model_pt']}",
             ]
             if batch_size_divisor > 1:
                 # Dynamically halve batch size via Hydra override

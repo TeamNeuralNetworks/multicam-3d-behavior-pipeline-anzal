@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
     _require_env("lightning_pose", "eks", "lightning-pose")
     from behavior_pipeline.pipeline import eks_smoother as _eks
-    smooth_param = lp_cfg.get("smooth_param", 1e-2)
+    smooth_param = lp_cfg.get("smooth_param", 10.0)
     active_root = cfg.get("paths", {}).get("active_analysis_root", "")
     model_tag = cfg.get("paths", {}).get("model_tag", None)
     pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"

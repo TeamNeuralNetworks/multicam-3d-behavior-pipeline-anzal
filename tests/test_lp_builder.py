@@ -132,6 +132,69 @@ def test_build_lp_aggregates_multiple_dlc_trial_folders(tmp_path: Path):
     }
 
 
+def test_build_lp_keeps_same_camera_video_from_every_trial(tmp_path: Path):
+    dlc_project = tmp_path / "FaceCam_dlc-auto_builder-2026-06-12"
+    frame_dir = dlc_project / "labeled-data" / "trial_01_FaceCam"
+    frame_dir.mkdir(parents=True)
+    (frame_dir / "img00001.png").touch()
+    (frame_dir / "img00002.png").touch()
+    (dlc_project / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "Task": "FaceCam_dlc",
+                "scorer": "auto_builder",
+                "bodyparts": ["head_bar"],
+                "skeleton": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (frame_dir / "CollectedData_auto_builder.csv").write_text(
+        "\n".join(
+            [
+                "scorer,Unnamed: 1_level_0,Unnamed: 2_level_0,auto_builder,auto_builder",
+                "bodyparts,Unnamed: 1_level_1,Unnamed: 2_level_1,head_bar,head_bar",
+                "coords,Unnamed: 1_level_2,Unnamed: 2_level_2,x,y",
+                "labeled-data,trial_01_FaceCam,img00001.png,1.0,2.0",
+                "labeled-data,trial_01_FaceCam,img00002.png,3.0,4.0",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    trial_01 = tmp_path / "analysis" / "trial_01"
+    trial_02 = tmp_path / "analysis" / "trial_02"
+    trial_01.mkdir(parents=True)
+    trial_02.mkdir(parents=True)
+    (trial_01 / "FaceCam.mp4").write_bytes(b"trial one")
+    (trial_02 / "FaceCam.mp4").write_bytes(b"trial two")
+
+    lp_dir = tmp_path / "LP_FaceCam_default"
+    videos_dir = lp_dir / "videos"
+    videos_dir.mkdir(parents=True)
+    (videos_dir / "FaceCam.mp4").write_bytes(b"stale basename-only video")
+
+    build_lp_from_dlc(
+        dlc_config=dlc_project / "config.yaml",
+        output_lp_dir=lp_dir,
+        video_dir=[trial_01, trial_02],
+        max_epochs=1,
+        backbone="resnet50",
+        image_resize=(256, 256),
+        train_prob=0.8,
+        multiview_training=False,
+        force=True,
+    )
+
+    assert sorted(path.name for path in videos_dir.glob("*.mp4")) == [
+        "trial_01_FaceCam.mp4",
+        "trial_02_FaceCam.mp4",
+    ]
+    assert (videos_dir / "trial_01_FaceCam.mp4").read_bytes() == b"trial one"
+    assert (videos_dir / "trial_02_FaceCam.mp4").read_bytes() == b"trial two"
+    assert not (videos_dir / "FaceCam.mp4").exists()
+
+
 def test_build_lp_drops_partially_labeled_frames_for_active_bodyparts(tmp_path: Path):
     dlc_project = tmp_path / "FaceCam_dlc-auto_builder-2026-06-12"
     frame_dir = dlc_project / "labeled-data" / "11-14-48_FaceCam"
