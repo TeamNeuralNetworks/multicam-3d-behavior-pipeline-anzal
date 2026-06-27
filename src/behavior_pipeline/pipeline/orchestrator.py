@@ -231,7 +231,7 @@ def _dispatch(
                     or analysis_root / "config.yml"
                 )
                 _pf.verify_trial_sync(trial_dir=trial_dir, config_path=config_path)
-            except _pf.SyncError as e:
+            except (_pf.SyncError, _pf.IngestError) as e:
                 logger.error("[preflight] %s", e)
                 errors.append(str(e))
             except Exception as e:

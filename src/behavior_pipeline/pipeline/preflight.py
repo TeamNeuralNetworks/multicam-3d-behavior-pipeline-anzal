@@ -78,6 +78,9 @@ class SyncError(RuntimeError):
         drift value.
     """
 
+class IngestError(RuntimeError):
+    """Raised when one or more camera MP4s are missing, unreadable, or truncated."""
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  INTERNAL HELPERS
@@ -256,6 +259,39 @@ def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
     cameras, ref_cam, strict_sync = _load_config(config_path)
     logger.debug("  Cameras: %s  |  Reference: %s  |  Strict: %s", cameras, ref_cam, strict_sync)
 
+    # ── Step 1b: MP4 integrity check ─────────────────────────────────────────
+    # Verify each camera MP4 exists and is readable before doing sync checks.
+    # Frame-count comparison against TSV happens after TSVs are loaded (Step 4b).
+    try:
+        from behavior_pipeline.pipeline.batch_convert import count_frames as _count_frames
+        _mp4_frame_counts: dict = {}
+        _mp4_issues: list = []
+        for _cam in cameras:
+            _mp4 = trial_dir / f"{_cam}.mp4"
+            if not _mp4.exists():
+                _mp4_issues.append(f"  {_cam}: MP4 missing — re-run ingest")
+                _mp4_frame_counts[_cam] = -1
+            else:
+                _n = _count_frames(_mp4)
+                _mp4_frame_counts[_cam] = _n
+                if _n < 0:
+                    _mp4_issues.append(f"  {_cam}: MP4 unreadable (ffprobe failed) — likely corrupt, re-run ingest")
+        if _mp4_issues:
+            _msg = (
+                f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': ingest incomplete or corrupt:\n"
+                + "\n".join(_mp4_issues)
+            )
+            try:
+                (trial_dir / ".preflight_failed").touch()
+            except OSError:
+                pass
+            raise IngestError(_msg)
+    except IngestError:
+        raise
+    except Exception as _e:
+        logger.warning("  [MP4 CHECK] Could not validate MP4s: %s", _e)
+        _mp4_frame_counts = {}
+
     # ── Step 2 & 3: locate and parse TSV files ────────────────────────────────
     data: Dict[str, pd.DataFrame] = {}
     missing: List[str] = []
@@ -317,6 +353,31 @@ def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
             "[PREFLIGHT] Hardware frame count mismatch in TSVs (likely tail frames). "
             "This is expected and is automatically handled by the ingest auto-crop:\n" + "\n".join(frame_count_errors)
         )
+
+    # ── Step 4b: MP4 vs TSV frame-count cross-check ───────────────────────────
+    if _mp4_frame_counts:
+        _truncation_issues = []
+        for _cam, _mp4_n in _mp4_frame_counts.items():
+            if _mp4_n < 0:
+                continue  # already flagged above
+            _tsv_max = int(data[_cam]["frame_index"].max()) if _cam in data else ref_max_frame
+            # Allow up to 5% fewer frames in MP4 (auto-crop trims tail frames for sync)
+            _threshold = int(_tsv_max * 0.95)
+            if _mp4_n < _threshold:
+                _truncation_issues.append(
+                    f"  {_cam}: MP4 has {_mp4_n} frames but TSV shows {_tsv_max} "
+                    f"(>{(_tsv_max - _mp4_n)} frames short) — likely truncated, re-run ingest"
+                )
+        if _truncation_issues:
+            _msg = (
+                f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': MP4(s) appear truncated:\n"
+                + "\n".join(_truncation_issues)
+            )
+            try:
+                (trial_dir / ".preflight_failed").touch()
+            except OSError:
+                pass
+            raise IngestError(_msg)
 
     # ── Step 5: temporal drift assertion ─────────────────────────────────────
     # Align DataFrames on frame_index before computing per-frame drift
