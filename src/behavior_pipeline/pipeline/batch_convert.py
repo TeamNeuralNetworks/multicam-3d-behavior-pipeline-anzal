@@ -398,16 +398,22 @@ def size_mb(path: Path) -> float:
 
 def mirror_aux_files(trial_src: Path, trial_dst: Path) -> None:
     """
-    Copy all .txt and .mat files from *trial_src* into *trial_dst* using
-    shutil.copy2 so that original access / modification timestamps are preserved.
+    Copy all .txt and .mat files from *trial_src* into *trial_dst*.
     Files that already exist in the destination are silently skipped.
+
+    Uses shutil.copyfile (content only) rather than shutil.copy2 because
+    metadata preservation fails on WSL→Windows NTFS mounts with
+    OSError: [Errno 22] Invalid argument.
     """
     for pattern in ("*.txt", "*.mat"):
         for aux_file in trial_src.glob(pattern):
             dst_path = trial_dst / aux_file.name
             if not dst_path.exists():
-                shutil.copy2(aux_file, dst_path)
-                logger.info("    [AUX]  Copied %s → %s", aux_file.name, trial_dst)
+                try:
+                    shutil.copyfile(aux_file, dst_path)
+                    logger.info("    [AUX]  Copied %s → %s", aux_file.name, trial_dst)
+                except OSError as exc:
+                    logger.error("    [AUX]  Failed to copy %s: %s", aux_file.name, exc)
 
 
 def derive_camera_name(stem: str) -> str:

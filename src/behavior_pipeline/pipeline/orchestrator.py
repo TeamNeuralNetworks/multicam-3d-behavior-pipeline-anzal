@@ -209,8 +209,11 @@ def _dispatch(
         if crop_data:
             summary_dir = analysis_root / "outputs" / "hardware_analysis"
             summary_dir.mkdir(parents=True, exist_ok=True)
-            plot_crop_statistics(crop_data, summary_dir)
-            logger.info("Frame-loss scatter plot saved to %s", summary_dir)
+            try:
+                plot_crop_statistics(crop_data, summary_dir)
+                logger.info("Frame-loss scatter plot saved to %s", summary_dir)
+            except Exception as _plot_exc:
+                logger.warning("Frame-loss plot failed (non-fatal): %s", _plot_exc)
         logger.info("--- [ingest] complete. Automatically running [preflight] sync validation ---")
         return _dispatch("preflight", cfg, paths, repo_root, force=force)
 

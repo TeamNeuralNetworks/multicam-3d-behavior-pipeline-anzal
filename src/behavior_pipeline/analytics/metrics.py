@@ -440,7 +440,7 @@ class CompressionEvaluator:
         fig.suptitle(f"{cam} — Compression Error  ({self.mode})", fontsize=12, y=1.01)
         out_path = self.outdir / f"{cam}_{self.mode}_error_plot.png"
         plt.savefig(out_path, dpi=150, bbox_inches="tight")
-        plt.close()
+        plt.close(fig)
         print(f"  Saved: {out_path}")
 
     # ── Camera-comparison summary figure ───────────────────────────────────
@@ -513,7 +513,7 @@ class CompressionEvaluator:
         plt.tight_layout()
         out_path = self.outdir / f"summary_{self.mode}_error_plot.png"
         plt.savefig(out_path, dpi=150, bbox_inches="tight")
-        plt.close()
+        plt.close(fig)
         print(f"  Saved summary: {out_path}")
 
     # ── Model-comparison figure ─────────────────────────────────────────────
@@ -637,7 +637,7 @@ class CompressionEvaluator:
         plt.tight_layout()
         out_path = self.outdir / f"model_comparison_{self.mode}_error_plot.png"
         plt.savefig(out_path, dpi=150, bbox_inches="tight")
-        plt.close()
+        plt.close(fig)
         print(f"  Saved: {out_path}")
 
 
@@ -708,7 +708,7 @@ def generate_static_gradient_plot(
     ax.invert_xaxis()
     out_file = out_dir / "3d_trajectory_static.png"
     plt.savefig(out_file, dpi=300)
-    plt.close()
+    plt.close(fig)
     print(f"Static plot saved to {out_file}")
 
 

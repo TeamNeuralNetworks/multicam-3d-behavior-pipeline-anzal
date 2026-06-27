@@ -15,6 +15,12 @@ import argparse
 import sys
 import os
 from pathlib import Path
+
+# Force the non-interactive Agg backend before any matplotlib import happens.
+# Must be set as an env var here so it takes effect even if a transitive import
+# (DLC, LP, scipy) pulls in matplotlib.pyplot before our own modules do.
+# In WSL without $DISPLAY this prevents TclError / Qt xcb platform failures.
+os.environ.setdefault("MPLBACKEND", "Agg")
 from behavior_pipeline.utils.log_utils import setup_logging
 import logging
 
