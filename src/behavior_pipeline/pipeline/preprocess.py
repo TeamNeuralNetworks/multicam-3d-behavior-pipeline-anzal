@@ -543,7 +543,7 @@ def extract_synchronized_frames(
         for src_dir, out_dir in zip(all_src_dirs, output_dirs):
             src_file = src_dir / filename
             dst_file = out_dir / filename
-            shutil.copy2(src_file, dst_file)
+            shutil.copyfile(src_file, dst_file)
 
         n_kept += 1
 

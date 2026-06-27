@@ -251,7 +251,7 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
         
     target_calib_dir.mkdir(exist_ok=True)
     if target_calib_toml.resolve() != calib_toml.resolve():
-        shutil.copy2(calib_toml, target_calib_toml)
+        shutil.copyfile(calib_toml, target_calib_toml)
 
     # Validate target TOMLs just in case user edited them manually and broke them
     for t_file in [target_config, target_calib_toml]:

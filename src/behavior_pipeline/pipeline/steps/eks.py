@@ -68,7 +68,7 @@ def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
                 sidecar_path = None
                 if slot_label.startswith("model_"):
                     sidecar_path = raw_source.with_name(f"{cam}_eks_input.csv")
-                    shutil.copy2(raw_source, sidecar_path)
+                    shutil.copyfile(raw_source, sidecar_path)
                 source_records.append(
                     {
                         "slot": slot_label,

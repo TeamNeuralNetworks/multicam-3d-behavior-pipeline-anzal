@@ -483,7 +483,7 @@ def auto_build_lp(
         if dst.exists():
             logger.debug("  [SKIP] Video already exists: %s", dst.name)
         else:
-            shutil.copy2(mp4, dst)
+            shutil.copyfile(mp4, dst)
             logger.info("  [VIDEO]  %s  →  video/%s", mp4.name, mp4.name)
 
     # ── Copy LP CSVs ──────────────────────────────────────────────────────────
@@ -492,7 +492,7 @@ def auto_build_lp(
         if dst.exists():
             logger.debug("  [SKIP] CSV already exists: %s", dst.name)
         else:
-            shutil.copy2(csv_path, dst)
+            shutil.copyfile(csv_path, dst)
             logger.info("  [CSV]    %s  →  labeled_data/%s", csv_path.name, csv_path.name)
 
     # ── Generate LP config.yaml ───────────────────────────────────────────────
@@ -760,9 +760,9 @@ def build_lp_from_dlc(
                 try:
                     dst.symlink_to(src.resolve())
                 except OSError:
-                    shutil.copy2(src, dst)
+                    shutil.copyfile(src, dst)
             else:
-                shutil.copy2(src, dst)
+                shutil.copyfile(src, dst)
             copied += 1
     logger.info("  Frames copied/symlinked : %d (already present: %d)", copied, already_count)
 
@@ -827,10 +827,10 @@ def build_lp_from_dlc(
                         dest_vid.symlink_to(src_vid)
                         logger.info("  Video symlink : %s → %s", dest_vid.name, src_vid)
                     except OSError:
-                        shutil.copy2(src_vid, dest_vid)
+                        shutil.copyfile(src_vid, dest_vid)
                         logger.info("  Video copy    : %s ← %s", dest_vid.name, src_vid)
                 else:
-                    shutil.copy2(src_vid, dest_vid)
+                    shutil.copyfile(src_vid, dest_vid)
                     logger.info("  Video copy    : %s ← %s", dest_vid.name, src_vid)
 
     # ── Generate LP Hydra config.yaml ─────────────────────────────────────────
@@ -1109,7 +1109,7 @@ def scaffold_multiview_from_single_projects(
                 try:
                     dst_frame.symlink_to(src_frame.resolve())
                 except OSError:
-                    shutil.copy2(src_frame, dst_frame)
+                    shutil.copyfile(src_frame, dst_frame)
             labeled_dirs.append(f"labeled-data/{src_dir.name}")
 
         src_video_root = src_project / "videos"
@@ -1127,7 +1127,7 @@ def scaffold_multiview_from_single_projects(
                 try:
                     dst_video.symlink_to(src_video.resolve())
                 except OSError:
-                    shutil.copy2(src_video, dst_video)
+                    shutil.copyfile(src_video, dst_video)
             video_names.append(dst_video.name)
 
         camera_block[cam] = {

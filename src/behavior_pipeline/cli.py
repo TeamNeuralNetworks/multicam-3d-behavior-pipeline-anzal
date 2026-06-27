@@ -476,7 +476,7 @@ def main():
         config_path = args.output / "config.yml"
         if not config_path.exists():
             import shutil
-            shutil.copy2(REPO_ROOT / "config_template.yml", config_path)
+            shutil.copyfile(REPO_ROOT / "config_template.yml", config_path)
             logger.info("Bootstrapped new config.yml to -> %s", config_path)
             
         import yaml
