@@ -69,8 +69,9 @@ def run_dlc_setup(cfg, paths, ref_cam, projects_root, analysis_root, ann_cfg, fr
     elif remainder != 0:
         actual_total = frames_per_video * n_videos
         logger.warning(
-            "[dlc-setup] You selected %d trials and wanted %d frames. Falling back to %d frames total.",
-            n_videos, num_frames, actual_total
+            "[dlc-setup] %d frames across %d trials does not divide evenly; "
+            "adjusted to %d frames total (%d per trial).",
+            num_frames, n_videos, actual_total, frames_per_video,
         )
     else:
         logger.info("[dlc-setup] Extracting %d frames per video across %d trials.", frames_per_video, n_videos)
@@ -85,7 +86,7 @@ def run_dlc_setup(cfg, paths, ref_cam, projects_root, analysis_root, ann_cfg, fr
         _validate_dlc_bodyparts(existing_cfg, bodyparts, existing)
         existing_cfg.update({
             "bodyparts":      bodyparts,
-            "skeleton":       [[bodyparts[0], bodyparts[1]]] if len(bodyparts) >= 2 else [],
+            "skeleton":       [[bodyparts[i], bodyparts[i + 1]] for i in range(len(bodyparts) - 1)] if len(bodyparts) >= 2 else [],
             "numframes2pick": frames_per_video,
             "dotsize":        8,
             "Task":           f"{ref_cam}_DLC",
@@ -150,7 +151,7 @@ def run_dlc_setup(cfg, paths, ref_cam, projects_root, analysis_root, ann_cfg, fr
         dlc_cfg = yaml.safe_load(fh) or {}
     dlc_cfg.update({
         "bodyparts":      bodyparts,
-        "skeleton":       [[bodyparts[0], bodyparts[1]]] if len(bodyparts) >= 2 else [],
+        "skeleton":       [[bodyparts[i], bodyparts[i + 1]] for i in range(len(bodyparts) - 1)] if len(bodyparts) >= 2 else [],
         "numframes2pick": frames_per_video,
         "dotsize":        8,
         "Task":           f"{ref_cam}_DLC",
@@ -249,7 +250,11 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
         logger.warning("Ignoring stale DLC labeled-data folder during GUI loop: %s", stale_folder)
 
     logger.info("Starting Multi-Session Sandbox loop for %d trials...", len(all_folders))
-    
+
+    total_folders = len(all_folders)
+    completed_count = 0
+    failed_count = 0
+
     try:
         for active_folder in sorted(all_folders):
             vid_path = folder_to_vid.get(active_folder.name)
@@ -282,8 +287,10 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
 
             try:
                 subprocess.run([sys.executable, "-c", script], check=True, env=gui_env)
+                completed_count += 1
             except subprocess.CalledProcessError as e:
-                logger.error("Napari GUI exited with error code %d", e.returncode)
+                logger.error("Napari GUI exited with error code %d for folder %s", e.returncode, active_folder.name)
+                failed_count += 1
                 break
     except KeyboardInterrupt:
         logger.warning("Labeling aborted by user (Ctrl+C).")
@@ -292,7 +299,22 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
         dlc_cfg["video_sets"] = original_video_sets
         with open(dlc_cfg_path, "w", encoding="utf-8") as fh:
             yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
-        logger.info("Restored master config.")
+        if completed_count > 0 or failed_count > 0:
+            logger.info("Restored master config.")
+
+    if failed_count > 0 and completed_count == 0:
+        logger.error(
+            "All %d GUI session(s) failed to launch or exited with errors. "
+            "No labeling was completed — check napari/DLC installation.",
+            total_folders,
+        )
+        return False
+    if failed_count > 0:
+        logger.warning(
+            "%d/%d GUI session(s) exited with errors. "
+            "Check labels for affected trials before proceeding.",
+            failed_count, total_folders,
+        )
     return True
 
 

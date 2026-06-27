@@ -13,7 +13,6 @@ from typing import List, Optional
 import yaml
 
 from behavior_pipeline.utils.log_utils import run_summary
-from behavior_pipeline.utils.log_utils import run_summary
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +109,7 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
     from behavior_pipeline.pipeline import lp_builder as _lp
     from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
     trial_dirs = paths.get("selected_trial_dirs") or get_configured_trial_dirs(paths["analysis_root"], cfg)
-    trial_dir  = trial_dirs[0] if len(trial_dirs) == 1 else trial_dirs
+    # Always pass the full list so build_lp_from_dlc handles single- and multi-trial setups uniformly.
     dlc_root = paths.get("dlc_projects_root", projects_root)
     active_root = cfg.get("paths", {}).get("active_analysis_root", "default")
     model_tag = cfg.get("paths", {}).get("model_tag", None)
@@ -151,6 +150,7 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
                 dropped,
             )
 
+    lp_projects_built = 0
     for cam in cameras:
         dlc_cfg_path = next(dlc_root.glob(f"{cam}*/config.yaml"), None)
         if dlc_cfg_path is None:
@@ -168,7 +168,7 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
         _lp.build_lp_from_dlc(
             dlc_config    = dlc_cfg_path,
             output_lp_dir = lp_out,
-            video_dir     = trial_dir,
+            video_dir     = trial_dirs,
             max_epochs    = lp_cfg.get("max_epochs",   750),
             backbone      = lp_cfg.get("backbone",     "resnet50_animal_ap10k"),
             image_resize  = (lp_cfg.get("image_height", 256), lp_cfg.get("image_width", 256)),
@@ -177,6 +177,13 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
             training_overrides = lp_cfg.get("singleview_overrides", {}),
             active_bodyparts   = active_bodyparts_list,
             force              = force,
+        )
+        lp_projects_built += 1
+    if lp_projects_built == 0:
+        raise RuntimeError(
+            "No LP projects were built — every camera either lacked a DLC project "
+            "or had no labeled data. Label frames with dlc-label / label-{camera} "
+            "before running build-lp."
         )
     if tracking_mode == "multiview":
         _lp.scaffold_multiview_from_single_projects(
@@ -229,8 +236,9 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode)
             except Exception:
                 pass
 
-    run_summary.tags_used.add(root_to_use)
-    
+    lp_cfg = cfg.get("lightning_pose", {})
+    max_vram_wait_s = lp_cfg.get("max_vram_wait_minutes", 30) * 60
+
     selected_slots = orchestrator._parse_model_slots(force, orchestrator.MAX_MODEL_SLOTS)
     explicit_slot_selection = selected_slots is not None
     if selected_slots is None:
@@ -304,7 +312,8 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode)
             # Wait for available VRAM
             batch_size_divisor = 1
             prompted_for_squeeze = False
-            
+            vram_wait_start = time.time()
+
             while True:
                 # Clean up finished processes and check for silent failures!
                 active_procs = []
@@ -345,6 +354,15 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode)
 
                 logger.info("Waiting for >6000 MiB VRAM. Active trainings: %d. Max free VRAM: %s MiB", len(procs), free_vram)
                 time.sleep(15)
+
+                elapsed = time.time() - vram_wait_start
+                if elapsed > max_vram_wait_s:
+                    raise RuntimeError(
+                        f"Timed out waiting for >{6000} MiB free VRAM after "
+                        f"{max_vram_wait_s / 60:.0f} minutes. "
+                        "Other training jobs may still be holding the GPU. "
+                        "Set lightning_pose.max_vram_wait_minutes in config.yml to change the limit."
+                    )
 
             train_env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpu_idx}
             training_seeds = _load_or_create_slot_training_seeds(base_model_dir[0], slot)
@@ -413,6 +431,10 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode)
                         run_summary.model_epochs_completed[label] = completed
                 except Exception:
                     pass
+
+        run_summary.model_tag = tag
+        run_summary.slots_trained = [orchestrator._model_slot_label(s) for s in selected_slots]
+        run_summary.mark_populated()
 
     finally:
         # Prevent zombie PyTorch processes! If the orchestrator crashes (e.g. from a CalledProcessError),

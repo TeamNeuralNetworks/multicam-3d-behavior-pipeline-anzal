@@ -6,20 +6,20 @@ def setup_logging(log_file: Path = Path("pipeline_run.log")):
     # Prevent adding multiple handlers if setup is called multiple times
     if logging.getLogger().hasHandlers():
         return
-        
+
     logging.getLogger().setLevel(logging.DEBUG)
-    
+
     # Console Handler (INFO)
     console_handler = logging.StreamHandler()
     console_handler.setLevel(logging.INFO)
     console_formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s', datefmt='%H:%M:%S')
     console_handler.setFormatter(console_formatter)
-    
+
     # File Handler (DEBUG)
     try:
         log_file.parent.mkdir(parents=True, exist_ok=True)
     except Exception:
-        pass  
+        pass
 
     try:
         file_handler = logging.FileHandler(log_file, mode='a')
@@ -36,61 +36,115 @@ def setup_logging(log_file: Path = Path("pipeline_run.log")):
     file_handler.setLevel(logging.DEBUG)
     file_formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
     file_handler.setFormatter(file_formatter)
-    
+
     logging.getLogger().addHandler(console_handler)
     logging.getLogger().addHandler(file_handler)
 
 
 class RunSummary:
-    """Collects pipeline execution metrics and failures for a final summary report."""
+    """Collects pipeline execution metrics for a final per-step summary report.
+
+    Call reset(step_name) at the start of each step so the summary always
+    reflects the current step only.  print_summary() is idempotent — calling
+    it a second time after it has already printed is a no-op.
+    """
+
     def __init__(self):
-        self.corrupted_files_skipped = []
-        self.models_used = 0
-        self.tags_used = set()
-        self.cameras = set()
-        self.epochs = 0
-        self.total_trials = 0
-        self.failed_trials = set()
+        self._reset_internal()
+
+    def _reset_internal(self):
+        self._populated = False
+        self._printed = False
         self.step_name = ""
-        self.model_epochs_completed = {}
-        self.custom_metrics = []
+        # Train-specific fields
+        self.model_tag = ""
+        self.cameras: set = set()
+        self.slots_trained: list = []
+        self.epochs: int = 0
+        self.models_used: int = 0
+        self.model_epochs_completed: dict = {}   # {label: completed_int}
+        # Kept for legacy compatibility with format_utils / eks_smoother
+        self.tags_used: set = set()
+        # Generic fields
+        self.corrupted_files_skipped: list = []
+        self.failed_trials: set = set()
+        self.custom_metrics: list = []
 
-    def add_custom_metric(self, name: str, value: str):
+    def reset(self, step_name: str = "") -> None:
+        self._reset_internal()
+        self.step_name = step_name
+
+    def mark_populated(self) -> None:
+        self._populated = True
+
+    def add_custom_metric(self, name: str, value: str) -> None:
         self.custom_metrics.append((name, value))
+        self._populated = True
 
-    def add_corrupted_file(self, filename: str, reason: str, trial_name: str = ""):
+    def add_corrupted_file(self, filename: str, reason: str, trial_name: str = "") -> None:
         self.corrupted_files_skipped.append((filename, reason, trial_name))
         if trial_name:
             self.failed_trials.add(trial_name)
 
-    def print_summary(self):
-        step_title = f" (Step: {self.step_name})" if self.step_name else ""
-        print("\n" + "="*72)
-        print(f"  PIPELINE RUN SUMMARY{step_title}")
-        print("="*72)
-        print(f"Models Used:   {self.models_used}")
-        print(f"Tags Used:     {', '.join(self.tags_used) if self.tags_used else 'None'}")
-        print(f"Cameras:       {', '.join(self.cameras) if self.cameras else 'None'}")
-        if self.epochs > 0:
-            print(f"Max Epochs:    {self.epochs}")
-            
-        for name, val in self.custom_metrics:
-            print(f"{name+':':<14} {val}")
-            
-        if self.model_epochs_completed:
-            print("\n  Epochs Completed Per Model:")
-            for m, e in self.model_epochs_completed.items():
-                print(f"    - {m}: {e} epochs")
-            
+    def print_summary(self) -> None:
+        if self._printed:
+            return
+        is_train = self.step_name in ("train", "step: train")
+        has_data = (
+            self._populated
+            or bool(self.model_epochs_completed)
+            or bool(self.corrupted_files_skipped)
+        )
+        if not has_data:
+            return
+
+        self._printed = True
+        step_label = self.step_name if self.step_name else "pipeline"
+        tag_str = f"  (tag: {self.model_tag})" if self.model_tag else ""
+
+        print(f"\n{'=' * 72}")
+        print(f"  COMPLETE — {step_label}{tag_str}")
+        print("=" * 72)
+
+        if is_train and (self.cameras or self.model_epochs_completed):
+            if self.cameras:
+                print(f"  Cameras:       {', '.join(sorted(self.cameras))}")
+            if self.slots_trained:
+                slots_str = ", ".join(self.slots_trained)
+                print(f"  Slots trained: {len(self.slots_trained)}  ({slots_str})")
+            if self.epochs:
+                print(f"  Target epochs: {self.epochs}")
+            if self.model_epochs_completed:
+                print()
+                print(f"  {'Camera / Slot':<32} {'Epochs':>10}  Status")
+                print("  " + "─" * 56)
+                target = self.epochs
+                for label, completed in sorted(self.model_epochs_completed.items()):
+                    epoch_str = f"{completed}/{target}" if target else str(completed)
+                    if target and completed >= target:
+                        status = "converged"
+                    elif completed > 0:
+                        status = "early stopped"
+                    else:
+                        status = "not started"
+                    print(f"  {label:<32} {epoch_str:>10}  {status}")
+        else:
+            for name, val in self.custom_metrics:
+                print(f"  {name + ':':<22} {val}")
+
         if self.corrupted_files_skipped:
-            print("\n  ⚠ CORRUPTED / SKIPPED FILES:")
+            print()
+            print("  SKIPPED / CORRUPTED FILES:")
             for f, reason, t in self.corrupted_files_skipped:
                 t_str = f" [Trial: {t}]" if t else ""
                 print(f"    - {f}{t_str}: {reason}")
-            print(f"\n  Note: {len(self.failed_trials)} trial(s) had missing/corrupted camera predictions but other components may have succeeded.")
-        else:
-            print("\n  ✓ Data Integrity: All processed files were healthy.")
-        print("="*72 + "\n")
+            if self.failed_trials:
+                print(f"  {len(self.failed_trials)} trial(s) had issues.")
+        elif has_data:
+            print()
+            print("  All processed files were healthy.")
+        print("=" * 72 + "\n")
+
 
 # Global singleton for tracking state across modules during a single run
 run_summary = RunSummary()

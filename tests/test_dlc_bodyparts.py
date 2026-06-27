@@ -62,7 +62,7 @@ def test_dlc_setup_uses_top_level_bodyparts(monkeypatch, tmp_path: Path):
     dlc_cfg = yaml.safe_load(dlc_cfg_path.read_text(encoding="utf-8"))
 
     assert dlc_cfg["bodyparts"] == ["head_bar", "left_paw", "right_paw"]
-    assert dlc_cfg["skeleton"] == [["head_bar", "left_paw"]]
+    assert dlc_cfg["skeleton"] == [["head_bar", "left_paw"], ["left_paw", "right_paw"]]
     assert extract_calls[0][1]["algo"] == "uniform"
 
 

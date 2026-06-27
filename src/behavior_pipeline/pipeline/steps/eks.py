@@ -13,6 +13,7 @@ from behavior_pipeline.core.hardware import (
     _model_slot_label,
 )
 from behavior_pipeline.core.utils import _write_metadata_sidecar
+from behavior_pipeline.utils.log_utils import run_summary
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +31,8 @@ def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
     trial_dirs = sorted(get_configured_trial_dirs(analysis_root, cfg))
     total_trials = len(trial_dirs)
     eks_outputs_written = 0
+    skipped_cam_trials = 0
+    cameras_smoothed: set = set()
     for i, trial_dir in enumerate(trial_dirs, 1):
         logger.info("Smoothing trial %d/%d: %s", i, total_trials, trial_dir.name)
         pred_dir = trial_dir / "predictions" / pred_dir_name
@@ -58,6 +61,11 @@ def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
                     raw_sources = [legacy_csv]
 
             if not raw_sources:
+                logger.debug(
+                    "[eks] No prediction CSVs for camera '%s' in trial '%s' — skipping.",
+                    cam, trial_dir.name,
+                )
+                skipped_cam_trials += 1
                 continue
 
             raw_csv = pred_dir / f"{cam}.csv"
@@ -143,12 +151,26 @@ def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
             )
             logger.info("EKS written: %s (%d model prediction(s))", eks_csv, len(raw_sources))
             eks_outputs_written += 1
+            cameras_smoothed.add(cam)
+    if skipped_cam_trials:
+        logger.warning(
+            "[eks] Skipped %d camera/trial combination(s) with no prediction CSVs.",
+            skipped_cam_trials,
+        )
     if eks_outputs_written == 0:
         raise RuntimeError(
             "EKS did not produce any smoothed outputs. Run `behavior-pipeline step predict` "
             "first and verify per-slot prediction CSVs exist under "
             f"trial/predictions/{pred_dir_name}/model_<slot>/<camera>.csv."
         )
+    run_summary.add_custom_metric("Trials processed", str(total_trials))
+    run_summary.add_custom_metric(
+        "Cameras smoothed",
+        f"{len(cameras_smoothed)}  ({', '.join(sorted(cameras_smoothed))})" if cameras_smoothed else "0",
+    )
+    run_summary.add_custom_metric("EKS outputs written", str(eks_outputs_written))
+    if skipped_cam_trials:
+        run_summary.add_custom_metric("Camera/trial skips", str(skipped_cam_trials))
     return True
 
 def _eks_ensemble_count(pred_dir: Path, cam: str) -> int:

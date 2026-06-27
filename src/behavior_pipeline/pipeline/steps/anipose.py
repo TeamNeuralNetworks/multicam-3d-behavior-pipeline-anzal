@@ -109,12 +109,18 @@ def _coerce_score_threshold(value) -> float:
 def run_eks2anipose(cfg, analysis_root):
     from behavior_pipeline.pipeline import format_utils as _fmt
     from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+    from behavior_pipeline.utils.log_utils import run_summary
     trial_dirs = sorted(get_configured_trial_dirs(analysis_root, cfg))
     total_trials = len(trial_dirs)
+    if total_trials == 0:
+        logger.warning("[eks2anipose] No trial dirs found — nothing was converted.")
+        return True
     model_tag = cfg.get("paths", {}).get("model_tag", "generic")
+    h5_written = 0
     for i, trial_dir in enumerate(trial_dirs, 1):
         logger.info("Formatting trial %d/%d for Anipose: %s", i, total_trials, trial_dir.name)
         h5_files = _fmt.process_trial_eks2anipose(trial_dir=trial_dir, scorer="RAW", cfg=cfg)
+        h5_written += len(h5_files)
         import datetime
         for h5_file in h5_files:
             _write_metadata_sidecar(
@@ -125,11 +131,12 @@ def run_eks2anipose(cfg, analysis_root):
                     "timestamp": datetime.datetime.now().isoformat() + "Z"
                 }
             )
+    run_summary.add_custom_metric("Trials processed", str(total_trials))
+    run_summary.add_custom_metric("HDF5 files written", str(h5_written))
     return True
 
 def run_calibrate(cfg, calib_root, force=False):
     _require_env("anipose", "calibrate", "anipose")
-    from behavior_pipeline.utils.path_utils import find_sync_file
     if (calib_root / "calibration.toml").exists() and not force:
         logger.info("calibration.toml already exists – skipping.")
         return True
@@ -150,11 +157,23 @@ def run_calibrate(cfg, calib_root, force=False):
                     mirror_coords=m,
                     flip_mirror=f
                 )
-                shutil.move(str(sidecam_vid.with_name("SideCam_cropped.mp4")), str(sidecam_vid))
+                # Preserve the original combined video instead of overwriting it.
+                # Rename SideCam.mp4 → SideCam_combined.mp4 (idempotent on re-run),
+                # then rename the cropped output to SideCam.mp4.
+                combined_backup = sidecam_vid.with_name("SideCam_combined.mp4")
+                if not combined_backup.exists():
+                    sidecam_vid.rename(combined_backup)
+                    logger.info("Preserved original combined video as %s", combined_backup.name)
+                sidecam_vid.with_name("SideCam_cropped.mp4").rename(sidecam_vid)
             except Exception as e:
                 logger.warning("Failed to auto-split calibration video: %s", e)
 
-    anipose_bin = shutil.which("anipose") or shutil.which("anipose.exe") or "anipose"
+    anipose_bin = shutil.which("anipose") or shutil.which("anipose.exe")
+    if not anipose_bin:
+        raise RuntimeError(
+            "The 'anipose' binary was not found on PATH. "
+            "Activate the anipose conda environment before running calibrate."
+        )
     subprocess.run([anipose_bin, "calibrate"], cwd=str(calib_root), check=True)
     return True
 
@@ -371,7 +390,7 @@ def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
             
             # Write metadata sidecar into the output directory
             _write_metadata_sidecar(
-                target_filepath=out_dir / f"{csv_path.stem}.tmp",
+                target_filepath=out_dir / f"{csv_path.stem}.visualization",
                 metadata={
                     "model_tag": model_tag,
                     "pipeline_step": "visualize-3d",

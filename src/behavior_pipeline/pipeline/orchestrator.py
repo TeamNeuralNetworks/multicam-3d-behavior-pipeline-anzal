@@ -102,6 +102,9 @@ def run_step(
     Non-interactive steps import the relevant pipeline module directly and
     call its public API.
     """
+    # Reset the summary for this step so the printed box reflects only this step.
+    run_summary.reset(step)
+
     if step not in REPEATABLE_STEPS and not force and step_done(state, step):
         logger.info("[SKIP] %s — already done (use --force to re-run)", step)
         return True
@@ -142,6 +145,7 @@ def run_step(
         logger.error("[FAIL] %s: %s", step, exc)
         mark_step(state, step, "failed")
         save_state(state, target_root)
+        run_summary.print_summary()
         return False
 
     if success:
@@ -151,6 +155,7 @@ def run_step(
         mark_step(state, step, "failed")
         logger.error("[FAIL] %s — failed to complete.", step)
     save_state(state, target_root)
+    run_summary.print_summary()
     return success
 
 
@@ -221,22 +226,42 @@ def _dispatch(
     # ── preflight ─────────────────────────────────────────────────────────────
     if step == "preflight":
         from behavior_pipeline.pipeline import preflight as _pf
-        from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, find_sync_file
-        probe_write_access(analysis_root)
+        from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
         errors = []
+        skipped = 0
         trial_dirs = get_configured_trial_dirs(analysis_root, cfg)
+        if not trial_dirs:
+            logger.warning("[preflight] No trial dirs found — nothing was validated.")
+            return True
+        config_path = (
+            paths.get("config_path")
+            or cfg.get("paths", {}).get("config_path")
+            or analysis_root / "config.yml"
+        )
         for trial_dir in trial_dirs:
-            tsv = find_sync_file(trial_dir, ref_cam) if ref_cam else None
-            # Some preflight tests might still work without a TSV, but if all TSVs are missing we could skip or error.
+            # Check for H7 sentinel — TSV copy failed during ingest
+            failed_sentinel = trial_dir / ".preflight_failed"
+            if failed_sentinel.exists():
+                sentinel_msg = failed_sentinel.read_text(encoding="utf-8", errors="replace").strip()
+                logger.error(
+                    "[preflight] Trial '%s' has .preflight_failed from ingest: %s",
+                    trial_dir.name, sentinel_msg,
+                )
+                errors.append(
+                    f"Trial '{trial_dir.name}': ingest TSV copy failure "
+                    f"(see .preflight_failed — fix the underlying error and re-run ingest)"
+                )
+                skipped += 1
+                continue
             tsvs = list(trial_dir.glob("*-relative times.txt"))
             if not tsvs:
+                logger.warning(
+                    "[preflight] Trial '%s' has no sync TSV files — skipping.",
+                    trial_dir.name,
+                )
+                skipped += 1
                 continue
             try:
-                config_path = (
-                    paths.get("config_path")
-                    or cfg.get("paths", {}).get("config_path")
-                    or analysis_root / "config.yml"
-                )
                 _pf.verify_trial_sync(trial_dir=trial_dir, config_path=config_path)
             except (_pf.SyncError, _pf.IngestError) as e:
                 logger.error("[preflight] %s", e)
@@ -248,6 +273,11 @@ def _dispatch(
                 except OSError:
                     pass
                 errors.append(f"Trial '{trial_dir.name}': {e}")
+        if skipped:
+            logger.warning(
+                "[preflight] Skipped %d/%d trial(s) with missing or failed TSVs.",
+                skipped, len(trial_dirs),
+            )
         if errors:
             raise RuntimeError(f"Preflight failed for {len(errors)} trial(s).")
         return True

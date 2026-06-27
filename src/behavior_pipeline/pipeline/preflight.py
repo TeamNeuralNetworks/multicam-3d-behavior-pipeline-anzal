@@ -323,10 +323,11 @@ def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
 
     # Ensure the reference camera has a TSV — fall back to first available
     if ref_cam not in data:
+        original_ref_cam = ref_cam
         ref_cam = next(iter(data))
         logger.warning(
             "  Reference camera '%s' has no TSV; falling back to '%s'.",
-            ref_cam, ref_cam,
+            original_ref_cam, ref_cam,
         )
 
     ref_df = data[ref_cam]
