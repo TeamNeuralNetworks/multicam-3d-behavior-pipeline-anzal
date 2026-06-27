@@ -488,7 +488,7 @@ class LedgerWriter:
                     fh.flush()
             except OSError as e:
                 logger.warning("LedgerWriter: could not write row for %s (%s) — ledger entry skipped",
-                               item.get("src_filename", "?"), e)
+                               item.get("Source_AVI", "?"), e)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -575,7 +575,13 @@ def process_one_avi(
     tmp_path = Path(tmp_path_str)
     try:
         convert_avi_to_mp4(src_avi, tmp_path, crf, gop, "yuv420p", preset, end_frame, frame_mapping=frame_mapping, target_fps=target_fps)
-        shutil.move(str(tmp_path), str(dst_mp4))
+        # Cross-filesystem safe move: rename is atomic on same FS; fall back to
+        # a plain content copy (no metadata) for WSL→Windows NTFS mounts where
+        # shutil.copy2/move's metadata ops raise OSError (Errno 22).
+        try:
+            tmp_path.rename(dst_mp4)
+        except OSError:
+            shutil.copyfile(str(tmp_path), str(dst_mp4))
         mp4_ok = True
         logger.info("  [CV✓]  %s  done", dst_mp4.name)
     except subprocess.CalledProcessError as exc:

@@ -355,29 +355,21 @@ def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
         )
 
     # ── Step 4b: MP4 vs TSV frame-count cross-check ───────────────────────────
+    # NOTE: ingest auto-crop intentionally trims cameras to the shortest peer's
+    # frame count, so MP4 frames < TSV max is expected and correct behaviour.
+    # We only log a warning here; the readability check in Step 1b already
+    # catches truly corrupt files via count_frames() returning -1.
     if _mp4_frame_counts:
-        _truncation_issues = []
         for _cam, _mp4_n in _mp4_frame_counts.items():
             if _mp4_n < 0:
-                continue  # already flagged above
+                continue  # already flagged in Step 1b
             _tsv_max = int(data[_cam]["frame_index"].max()) if _cam in data else ref_max_frame
-            # Allow up to 5% fewer frames in MP4 (auto-crop trims tail frames for sync)
-            _threshold = int(_tsv_max * 0.95)
-            if _mp4_n < _threshold:
-                _truncation_issues.append(
-                    f"  {_cam}: MP4 has {_mp4_n} frames but TSV shows {_tsv_max} "
-                    f"(>{(_tsv_max - _mp4_n)} frames short) — likely truncated, re-run ingest"
+            if _mp4_n < _tsv_max:
+                logger.info(
+                    "  [MP4/TSV] %s: MP4=%d frames, TSV max=%d — delta of %d frame(s) "
+                    "(expected if auto-crop was applied for sync)",
+                    _cam, _mp4_n, _tsv_max, _tsv_max - _mp4_n,
                 )
-        if _truncation_issues:
-            _msg = (
-                f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': MP4(s) appear truncated:\n"
-                + "\n".join(_truncation_issues)
-            )
-            try:
-                (trial_dir / ".preflight_failed").touch()
-            except OSError:
-                pass
-            raise IngestError(_msg)
 
     # ── Step 5: temporal drift assertion ─────────────────────────────────────
     # Align DataFrames on frame_index before computing per-frame drift
