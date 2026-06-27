@@ -3,6 +3,77 @@
 This file tracks code and test changes made by Codex in this conversation.
 Update this file whenever Codex modifies the repository.
 
+## 2026-06-28
+
+### WSL → Windows NTFS Reliability Fixes
+
+**`src/behavior_pipeline/core/utils.py`**
+- Added `probe_write_access(directory)` — performs a real write probe (write + delete a sentinel file) before any pipeline step that writes to disk. Replaces the unreliable `os.access()` check, which cannot detect Windows Defender Controlled Folder Access blocks, OneDrive sync locks, or Windows ACL restrictions from WSL. On failure, prints an actionable bordered error message and exits with code 1.
+
+**`src/behavior_pipeline/pipeline/orchestrator.py`**
+- Added `probe_write_access(analysis_root)` call before both `ingest` and `preflight` dispatch.
+- Wrapped `plot_crop_statistics()` call in try/except so a plot failure after successful conversion does not abort the ingest step.
+
+**`src/behavior_pipeline/pipeline/batch_convert.py`**
+- `mirror_aux_files`: replaced `shutil.copy2` with `shutil.copyfile` and added per-file OSError handling. `copy2` raises `OSError: [Errno 22] Invalid argument` on WSL → Windows NTFS mounts when trying to preserve file metadata. The fix prevents entire trials from being skipped when auxiliary TSV/MAT files fail to copy.
+- Cross-filesystem move after FFmpeg encode: replaced `shutil.move` with `Path.rename` + `shutil.copyfile` fallback. `shutil.move` internally calls `copystat()` which fails on NTFS for the same reason.
+
+**`src/behavior_pipeline/cli.py`**, **`src/behavior_pipeline/pipeline/lp_builder.py`**, **`src/behavior_pipeline/pipeline/preprocess.py`**, **`src/behavior_pipeline/pipeline/steps/eks.py`**, **`src/behavior_pipeline/pipeline/steps/anipose.py`**
+- Replaced every remaining `shutil.copy2` call with `shutil.copyfile` across the pipeline. Metadata/timestamp preservation is never required for pipeline-internal copies and causes `OSError` on NTFS mounts from WSL.
+
+---
+
+### SSIM Extracted to Standalone Audit Module
+
+**`src/behavior_pipeline/analytics/ssim_audit.py`** *(new)*
+- New standalone module: `compute_ssim(avi, mp4)`, `run_ssim_audit(raw_root, analysis_root, output_csv, max_workers)`.
+- Pairs every `.avi` in `raw_root` with its `.mp4` in `analysis_root` by relative path (same subfolder structure, extension swapped).
+- Computes FFmpeg SSIM (grayscale, `All:` score) for each pair in parallel using `ThreadPoolExecutor`.
+- Writes a CSV report with columns: `Source_AVI`, `Converted_MP4`, `Trial`, `Camera`, `SSIM`, `Status`.
+- On completion logs a summary: count of OK / failed / timed-out, and min / mean / max score for successful pairs.
+
+**`src/behavior_pipeline/analytics/__init__.py`**
+- Exported `run_ssim_audit` and `compute_ssim`.
+
+**`src/behavior_pipeline/pipeline/batch_convert.py`**
+- Removed `calculate_ssim()` function.
+- Removed `SSIM` column from `LEDGER_COLUMNS`.
+- Removed SSIM computation block from `process_one_avi()`. Conversion workers no longer run a second FFmpeg pass per file, roughly halving wall-clock time on large batches.
+
+**`src/behavior_pipeline/cli.py`**
+- Added `ssim-audit` subcommand with `--raw`, `--converted`, `--output`, `--workers` arguments.
+
+---
+
+### Matplotlib Backend Fix (WSL headless)
+
+**`src/behavior_pipeline/cli.py`**
+- Added `os.environ.setdefault("MPLBACKEND", "Agg")` before any imports. Forces the non-interactive file-only backend regardless of import order. Prevents `TclError: no display name` and `xcb` platform plugin crashes in WSL sessions without `$DISPLAY`. All plots are still saved to disk — behaviour is unchanged.
+
+**`src/behavior_pipeline/analytics/metrics.py`**
+- Fixed four bare `plt.close()` calls to `plt.close(fig)`. Bare `plt.close()` closes matplotlib's internal "current" figure pointer, which may not be the figure just created. In loops this caused silent figure accumulation until the 20-figure `RuntimeWarning` fired.
+
+---
+
+### Preflight False-Positive Fix
+
+**`src/behavior_pipeline/pipeline/preflight.py`**
+- Removed the hard-fail truncation check that raised `IngestError` when `MP4_Frames < TSV_max_frame`. After auto-crop sync, MP4 frames will always be less than or equal to the raw TSV frame count — this is expected behaviour, not truncation. The check now logs an info message only.
+
+**`tests/test_preflight_sentinels.py`**
+- Updated `test_ingest_error_on_truncated_mp4` → `test_mp4_frame_count_below_tsv_logs_not_raises` to reflect correct behaviour.
+- Removed stale `calculate_ssim` monkeypatches from two `process_one_avi` tests.
+
+---
+
+### Documentation
+
+- `docs/05_analytics_and_plots.md`: Added §1b SSIM Quality Audit — command, flags, output columns, score interpretation table, how the pairing and grayscale comparison work.
+- `docs/known_issues.md`: Added §11 WSL → Windows Write Permission Failures (CFA / OneDrive / ACLs) and §12 Matplotlib crashes in WSL headless sessions.
+- `docs/02_data_conversions_and_mapping.md`: Added write-access probe explanation, conversion ledger column reference table, and SSIM-is-separate note.
+- `docs/daily_lab_routine.md`: Added optional SSIM audit step with example command and score guidance.
+- `README.md`: Added `ssim-audit` to quick-start command sequence and added Step 1b walkthrough block.
+
 ## 2026-06-16
 
 ### `src/behavior_pipeline/pipeline/orchestrator.py`

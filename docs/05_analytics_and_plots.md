@@ -14,7 +14,61 @@ These plots are generated automatically during the `ingest` step.
 * **Trigger:** Runs automatically during `behavior-pipeline ingest` if any hardware frame drops or inter-camera timing mismatches are detected.
 * **Output Location:** For the top-level `behavior-pipeline ingest` command, the plot is written under the repository `outputs/summary/` directory. When ingest is dispatched as an orchestrator step, the plot is written under `<analysis_root>/outputs/hardware_analysis/`.
 * **What it plots:** A jittered scatter plot. The X-axis represents your different recording trials (e.g., `11-14-48`). The Y-axis represents the number of frames dropped. Each colored dot represents a specific camera.
-* **How to read it:** If you see points high up on the Y-axis for a specific camera across multiple trials, it means that hardware camera is consistently failing to record at your target framerate and is corrupting the 3D synchronization. 
+* **How to read it:** If you see points high up on the Y-axis for a specific camera across multiple trials, it means that hardware camera is consistently failing to record at your target framerate and is corrupting the 3D synchronization.
+
+---
+
+## 1b. SSIM Quality Audit (`behavior-pipeline ssim-audit`)
+
+SSIM (Structural Similarity Index) measures how faithfully the H.264 `.mp4` conversion preserved the visual content of the original `.avi` source. It is **not** run during conversion — conversion is intentionally kept as fast as possible. Run the audit separately after ingest when you want to verify compression quality.
+
+### When to run it
+
+- After your first ingest on a new camera rig or new CRF setting, to confirm the chosen quality level is acceptable.
+- After any hardware or FFmpeg configuration change.
+- Spot-checking a batch where you suspect encoding artifacts.
+- You do **not** need to run it every day — CRF 15 (the pipeline default) produces scores ≥ 0.99 on MJPEG sources under normal conditions.
+
+### Command
+
+```bash
+behavior-pipeline ssim-audit \
+    --raw       /mnt/c/Data/raw_recordings \
+    --converted /mnt/c/Data/analysis       \
+    --output    /mnt/c/Data/ssim_report.csv \
+    --workers   2
+```
+
+**Flags:**
+- `--raw`: Root directory containing the original `.avi` files (your dropzone).
+- `--converted`: Root directory containing the converted `.mp4` files (the analysis root). Must mirror the subfolder structure of `--raw`.
+- `--output`: Path for the CSV report. Defaults to `<converted>/outputs/ssim_report.csv` if omitted.
+- `--workers`: Number of parallel FFmpeg processes (default: 2). Each SSIM pass is CPU-bound — keep this at 2–3 to avoid saturating the machine.
+
+### Output CSV columns
+
+| Column | Meaning |
+|---|---|
+| `Source_AVI` | Full path to the original `.avi` file |
+| `Converted_MP4` | Full path to the corresponding `.mp4` |
+| `Trial` | Trial folder name (second-to-last path component) |
+| `Camera` | Camera stem (e.g. `SideCam`) |
+| `SSIM` | SSIM score 0–1, or `ERROR` / `TIMEOUT` on failure |
+| `Status` | `OK`, `ERROR`, or `TIMEOUT` |
+
+### How to read the scores
+
+| Score range | Meaning |
+|---|---|
+| ≥ 0.98 | Excellent — compression is visually transparent; pose estimation unaffected |
+| 0.95 – 0.98 | Acceptable — minor compression artifacts; re-check CRF if pose errors increase |
+| < 0.95 | Poor — visually degraded; consider lowering CRF or checking source video integrity |
+
+A `TIMEOUT` status means the SSIM pass took longer than 2 hours, which usually indicates a corrupt or extremely long source file. An `ERROR` means FFmpeg could not read one of the files — check that both the AVI and MP4 exist and are not truncated.
+
+### Under the hood
+
+The audit pairs each `.avi` in `--raw` with its `.mp4` in `--converted` by matching relative path (same subfolder structure, extension swapped). Both video streams are forced to grayscale before comparison so colour-space differences between the MJPEG source (`yuvj420p`) and the H.264 output (`yuv420p`) do not inflate the error. The `All:` score from FFmpeg's `ssim` lavfi filter is reported.
 
 ---
 

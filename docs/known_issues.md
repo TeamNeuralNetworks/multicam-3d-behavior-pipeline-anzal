@@ -169,3 +169,59 @@ behavior-pipeline step build-lp --singleview --force
 ```
 
 The current builder writes trial-scoped names such as `09-46-10_SideCam.mp4` and removes obsolete basename-only generated videos.
+
+---
+
+## 11. WSL → Windows Write Permission Failures (CFA / OneDrive / ACLs)
+
+**Symptom:**
+The pipeline exits immediately before any conversion or preflight work with a message like:
+
+```
+╔══ WRITE PERMISSION ERROR ════════════════════════════════════╗
+║  Cannot write files to:                                      ║
+║    /mnt/c/Users/.../Documents/analysis                       ║
+║  Error: [Errno 13] Permission denied: '.bp_write_probe'      ║
+...
+╚═══════════════════════════════════════════════════════════════╝
+```
+
+**Cause:**
+The pipeline performs a real write-probe (writes and deletes a tiny sentinel file) before starting any file operations. This catches three distinct Windows permission problems that `os.access()` cannot detect:
+
+1. **Windows Defender Controlled Folder Access (CFA)** is enabled and blocks WSL processes from writing to protected folders (Documents, Desktop, Pictures). CFA is common on managed lab machines.
+2. **OneDrive sync** has an exclusive lock on the folder while syncing. WSL cannot write into a folder another process has locked.
+3. **Windows ACLs** deny write access to the WSL Linux user even though the POSIX permission bits look fine.
+
+**Fix (choose one):**
+- **Easiest:** Move `analysis_root` outside the protected tree — e.g. `C:\data\analysis` (maps to `/mnt/c/data/analysis` in WSL). Documents, Desktop, and OneDrive-managed folders are the most common CFA targets.
+- **CFA:** Settings → Virus & threat protection → Manage Controlled Folder Access → Add an allowed app → select `python.exe` (the WSL Python binary) or `wsl.exe`.
+- **OneDrive:** Pause OneDrive sync, run the pipeline, then resume. Or configure OneDrive to exclude the analysis folder from sync.
+- **ACLs:** Right-click the folder in Windows Explorer → Properties → Security → Edit → grant your Windows user Full Control, then re-mount in WSL.
+
+---
+
+## 12. Matplotlib Crashes in WSL (`TclError` / `xcb` Platform Error)
+
+**Symptom:**
+Any pipeline step that generates a plot (frame-loss scatter, SSIM report, evaluation raincloud) crashes with one of:
+
+```
+_tkinter.TclError: no display name and no $DISPLAY environment variable
+qt.qpa.plugin: Could not load the Qt platform plugin "xcb"
+```
+
+**Cause:**
+Matplotlib's default backends (`TkAgg`, `Qt5Agg`) require a live graphical display. WSL sessions typically have no `$DISPLAY` set. If any transitive import (DLC, Lightning Pose, scipy) pulls in `matplotlib.pyplot` before the pipeline sets the backend explicitly, all subsequent `plt.figure()` calls fail.
+
+**Fix (already applied in the pipeline):**
+The CLI sets `MPLBACKEND=Agg` as an environment variable before any imports, which forces the non-interactive file-only backend regardless of import order. This is transparent — all plots are saved to disk exactly as before; nothing changes visually.
+
+If you are calling pipeline analytics functions from your own script or Jupyter notebook and hit this error, add the following at the very top of your file before any other imports:
+
+```python
+import os
+os.environ["MPLBACKEND"] = "Agg"
+```
+
+Or equivalently, call `matplotlib.use("Agg")` before the first `import matplotlib.pyplot` statement.

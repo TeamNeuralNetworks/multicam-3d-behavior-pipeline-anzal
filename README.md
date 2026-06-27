@@ -81,6 +81,9 @@ behavior-pipeline ingest --dropzone <path/to/raw/data> --output <path/to/output>
 cd <path/to/output> # (Auto-CD will detect your location from here!)
 behavior-pipeline step preflight
 
+# Optional: verify compression quality (run once after a new rig or CRF change)
+behavior-pipeline ssim-audit --raw <path/to/raw/data> --converted <path/to/output>/run_...  --workers 2
+
 # 2. Predict and smooth (skips training)
 # (Pass --model-dir to point to pre-trained models. Auto-saved for future steps!)
 behavior-pipeline step predict --model-tag <tag> --model-dir /path/to/inference/models
@@ -134,6 +137,22 @@ When multiple dropzones are supplied, each source folder is mirrored under the n
 > **Important**: The `ingest` command creates your `config.yml` in your `<path/to/output>` directory. You must `cd` into that directory (or pass `--config`) before running any subsequent `step` commands!
 >
 > **Smart Auto-Tracking**: Every time you run `ingest`, it automatically updates your `config.yml` to save the newly created folder as the `active_analysis_root`. All downstream steps (`preflight`, `dlc-setup`, `predict`) will automatically process this latest folder. You never need to manually pass `--analysis-root` unless you want to explicitly process a historical dataset!
+
+### Step 1b · SSIM Quality Audit *(Optional)*
+
+- **Time:** Long (CPU-bound FFmpeg pass per file) — run overnight or on a subset
+- **Environment:** Base Python Environment
+- **Under the Hood:** Pairs every source `.avi` with its converted `.mp4` by relative path, runs FFmpeg's built-in SSIM filter on each pair in parallel, and writes a CSV report. Not run during ingest — conversion is kept fast deliberately.
+- **When to use:** Run once after setting up a new camera rig, after changing the CRF value, or whenever you want to confirm that your H.264 conversion is visually transparent. You do not need to run this every session — CRF 15 (the default) consistently scores ≥ 0.99 on MJPEG sources. See [`docs/05_analytics_and_plots.md`](docs/05_analytics_and_plots.md) for score interpretation.
+
+```bash
+behavior-pipeline ssim-audit \
+    --raw       <path/to/raw/data> \
+    --converted <path/to/output>/run_YYYYMMDD_HHMMSS \
+    --workers   2
+```
+
+Output defaults to `<converted>/outputs/ssim_report.csv`.
 
 ### Step 2 · Preflight Sync Check
 

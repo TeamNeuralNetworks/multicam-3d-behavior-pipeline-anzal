@@ -67,6 +67,34 @@ It uses a nearest-neighbor algorithm to perfectly map the target camera timestam
 
 Use `--no-smart-sync` only when you explicitly want pure FFmpeg conversion without timestamp-based frame repair.
 
+### Write-Access Pre-Flight Probe
+
+Before any conversion work begins, `ingest` writes and immediately deletes a tiny sentinel file (`.bp_write_probe`) in the output directory. This confirms the pipeline can actually write to the destination path.
+
+`os.access()` is unreliable on WSL → Windows NTFS mounts — it checks POSIX permission bits, which do not reflect Windows Defender Controlled Folder Access (CFA) blocks, OneDrive sync locks, or Windows ACL restrictions. The real write probe catches all three before any conversion starts, rather than partway through a multi-hour batch.
+
+If the probe fails, the pipeline prints a formatted error box naming the exact cause and exits immediately. See [Known Issues §11](known_issues.md#11-wsl--windows-write-permission-failures-cfa--onedrive--acls) for the fix.
+
+### Conversion Ledger (`conversion_ledger.csv`)
+
+Every converted file produces one row in `<analysis_root>/outputs/hardware_analysis/conversion_ledger.csv`. Columns:
+
+| Column | Content |
+|---|---|
+| `Source_AVI` | Absolute path to the source `.avi` |
+| `Converted_MP4` | Absolute path to the output `.mp4` |
+| `Camera_Name` | Camera identifier extracted from the filename |
+| `AVI_Frames` | Frame count of the source (or `ERROR` if ffprobe failed) |
+| `MP4_Frames` | Frame count of the output (or `ERROR`) |
+| `Frame_Mismatch` | `AVI_Frames − MP4_Frames` — should be 0 or equal to frames cropped for sync |
+| `Trial_Cam_Mismatch` | This camera's frame count minus the baseline camera's frame count |
+| `AVI_Size_MB` | Source file size |
+| `MP4_Size_MB` | Output file size |
+| `Total_Process_Time_Seconds` | Wall-clock time for this file's conversion |
+| `CRF` | CRF value used |
+
+> **Note on SSIM:** Structural Similarity (SSIM) is **not** in the conversion ledger. It is computed separately as a post-ingest audit step to keep conversion fast. See `behavior-pipeline ssim-audit` and [`docs/05_analytics_and_plots.md`](05_analytics_and_plots.md#1b-ssim-quality-audit-behavior-pipeline-ssim-audit).
+
 ---
 
 ## 2. Temporal Synchronization (`behavior-pipeline step preflight`)

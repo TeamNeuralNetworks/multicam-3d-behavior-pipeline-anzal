@@ -26,6 +26,18 @@ behavior-pipeline ingest --dropzone /media/lab/Raw_Data_Monday /media/lab/Raw_Da
 
 You can then run `behavior-pipeline step preflight` to verify that the cameras were synchronized properly without any temporal drift.
 
+**Optional — SSIM quality check:**
+You do not need to do this every day, but it is worth running once when you set up a new camera rig, change the CRF compression setting, or suspect encoding artifacts. It pairs each original `.avi` with its converted `.mp4` and measures how faithfully the content was preserved:
+
+```bash
+behavior-pipeline ssim-audit \
+    --raw       /media/lab/Raw_Data_Monday \
+    --converted /home/user/processed_data/run_YYYYMMDD_HHMMSS \
+    --workers   2
+```
+
+The report is written to `run_.../outputs/ssim_report.csv`. A score ≥ 0.98 means the compression is visually transparent for pose estimation. If scores fall below 0.95, lower the CRF value in `config.yml` (e.g. from 15 to 12) and re-ingest.
+
 ---
 
 ## Phase 2: Inference & Prediction (HPC Cluster)
