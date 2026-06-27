@@ -469,21 +469,24 @@ def process_one_avi(
     force: bool = False,
     frame_mapping: Optional[List[int]] = None,
     target_fps: Optional[float] = None,
+    avi_frame_count: int = -1,
 ) -> str:
     """
     Convert one source .avi to H.264 MP4.
 
     Parameters
     ----------
-    src_avi         : absolute path to the source MJPEG .avi
-    dst_mp4         : absolute path for the H.264 .mp4 output
-    baseline_frames : frame count of the reference camera in this trial
-    ledger          : shared LedgerWriter instance (thread-safe)
-    crf             : H.264 CRF; 15 = high quality, noticeably smaller than MJPEG
-    gop             : H.264 GOP; 1 = all-keyframe (no B-frame temporal smearing)
-    preset          : H.264 preset; "slow" = better compression at cost of CPU time
-    end_frame       : if set, encode only this many frames (auto-crop for sync)
-    target_fps      : if set, forcefully override output FPS
+    src_avi          : absolute path to the source MJPEG .avi
+    dst_mp4          : absolute path for the H.264 .mp4 output
+    baseline_frames  : frame count of the reference camera in this trial
+    ledger           : shared LedgerWriter instance (thread-safe)
+    crf              : H.264 CRF; 15 = high quality, noticeably smaller than MJPEG
+    gop              : H.264 GOP; 1 = all-keyframe (no B-frame temporal smearing)
+    preset           : H.264 preset; "slow" = better compression at cost of CPU time
+    end_frame        : if set, encode only this many frames (auto-crop for sync)
+    target_fps       : if set, forcefully override output FPS
+    avi_frame_count  : pre-probed frame count of the source AVI (-1 = unknown);
+                       used by the smart skip check to validate existing MP4s
 
     Returns
     -------
@@ -492,11 +495,32 @@ def process_one_avi(
     cam_name = derive_camera_name(src_avi.stem)
     label    = f"{src_avi.parent.name}/{src_avi.name}"
 
-    # ── Resume / skip check ───────────────────────────────────────────────────
-    if not force and dst_mp4.exists() and dst_mp4.stat().st_size > 0:
-        if count_frames(dst_mp4) > 0:
-            return f"[SKIP] {label}  →  already complete"
-        logger.warning("  [CORRUPT] %s exists but ffprobe cannot read it — re-converting", dst_mp4.name)
+    # ── Smart skip / frame-count validation ──────────────────────────────────
+    # expected: the exact frame count the output MP4 should contain.
+    #   - end_frame        if this trial was auto-cropped for sync alignment
+    #   - avi_frame_count  if no crop was applied (pre-probed in discover_trial_tasks)
+    #
+    # Re-encode only when something is actually wrong with the existing file.
+    # A matching frame count means the file is good — preserve it even when
+    # --force was requested.  This protects fully-functional videos from being
+    # needlessly re-encoded during partial-failure re-runs.
+    if dst_mp4.exists() and dst_mp4.stat().st_size > 0:
+        mp4_n    = count_frames(dst_mp4)
+        expected = end_frame if end_frame is not None else avi_frame_count
+
+        if mp4_n <= 0:
+            logger.warning(
+                "  [CORRUPT] %s — ffprobe returned %d frames (unreadable) — re-converting",
+                dst_mp4.name, mp4_n,
+            )
+        elif expected > 0 and mp4_n != expected:
+            logger.warning(
+                "  [STALE]  %s — MP4 has %d frames, expected %d — re-converting",
+                dst_mp4.name, mp4_n, expected,
+            )
+        else:
+            tag = " (force-verified)" if force else ""
+            return f"[SKIP] {label}  →  already complete ({mp4_n} frames){tag}"
 
     # ── Pre-conversion: count source frames and measure file size ─────────────
     logger.info("  [PROBE] Counting frames: %s …", src_avi.name)
@@ -776,6 +800,7 @@ def discover_trial_tasks(
             "dst_mp4":         dst_mp4,
             "baseline_frames": baseline_frames,
             "end_frame":       min_frames if needs_crop else None,
+            "avi_frames":      n_frames,        # pre-probed; drives smart skip check
             "frame_mapping":   frame_mappings.get(avi),
             "target_fps":      master_fps,
             # Crop-tracking fields returned to the caller for the diagnostic plot
@@ -1001,6 +1026,7 @@ def run_batch_ingestion(
                         force=force,
                         frame_mapping=task.get("frame_mapping"),
                         target_fps=task.get("target_fps"),
+                        avi_frame_count=task.get("avi_frames", -1),
                     )
                     future_to_label[future] = task["src_avi"].name
 
