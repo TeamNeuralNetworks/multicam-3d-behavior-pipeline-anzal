@@ -49,6 +49,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -476,14 +477,18 @@ class LedgerWriter:
 
     def _writer_loop(self) -> None:
         """Consume rows from the queue and append them to the CSV file."""
-        with self._path.open("a", newline="", encoding="utf-8") as fh:
-            writer = csv.DictWriter(fh, fieldnames=LEDGER_COLUMNS)
-            while True:
-                item = self._queue.get()
-                if item is _LEDGER_POISON:
-                    break
-                writer.writerow(item)
-                fh.flush()
+        while True:
+            item = self._queue.get()
+            if item is _LEDGER_POISON:
+                break
+            try:
+                with self._path.open("a", newline="", encoding="utf-8") as fh:
+                    writer = csv.DictWriter(fh, fieldnames=LEDGER_COLUMNS)
+                    writer.writerow(item)
+                    fh.flush()
+            except OSError as e:
+                logger.warning("LedgerWriter: could not write row for %s (%s) — ledger entry skipped",
+                               item.get("src_filename", "?"), e)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -561,8 +566,16 @@ def process_one_avi(
     crop_tag = f" [CROPPED to {end_frame} frames]" if end_frame is not None else ""
     logger.info("  [CV]   %s  →  %s  (H.264 CRF %d)%s …",
                 src_avi.name, dst_mp4.name, crf, crop_tag)
+
+    # Write to a temp file on the native Linux filesystem first so FFmpeg never
+    # touches the /mnt/c/ mount mid-encode. Only move to dst_mp4 on success,
+    # keeping the destination clean if anything goes wrong.
+    tmp_fd, tmp_path_str = tempfile.mkstemp(suffix=".mp4", prefix="bp_conv_")
+    os.close(tmp_fd)
+    tmp_path = Path(tmp_path_str)
     try:
-        convert_avi_to_mp4(src_avi, dst_mp4, crf, gop, "yuv420p", preset, end_frame, frame_mapping=frame_mapping, target_fps=target_fps)
+        convert_avi_to_mp4(src_avi, tmp_path, crf, gop, "yuv420p", preset, end_frame, frame_mapping=frame_mapping, target_fps=target_fps)
+        shutil.move(str(tmp_path), str(dst_mp4))
         mp4_ok = True
         logger.info("  [CV✓]  %s  done", dst_mp4.name)
     except subprocess.CalledProcessError as exc:
@@ -575,6 +588,11 @@ def process_one_avi(
         import traceback
         error_msg = f"Unexpected error: {exc}\n{traceback.format_exc()}"
         logger.error("  [CV✗]  %s: %s", label, error_msg)
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     elapsed = time.perf_counter() - t_start
 
