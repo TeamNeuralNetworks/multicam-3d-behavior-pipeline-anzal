@@ -3,7 +3,42 @@
 This file tracks code and test changes made by Codex in this conversation.
 Update this file whenever Codex modifies the repository.
 
-## 2026-06-28
+## 2026-06-28 (continued)
+
+### Smart Force-Rerun: Frame-Count Validation
+
+**`src/behavior_pipeline/pipeline/batch_convert.py`**
+- `process_one_avi()`: replaced the old `if not force and dst_mp4.exists()` skip guard with frame-count validation. When an existing MP4 is found the worker now checks:
+  - `mp4_n <= 0` → file is unreadable or empty → re-encode, log `[CORRUPT]`
+  - `mp4_n != expected` (where `expected = end_frame` if the trial was auto-cropped, else the pre-probed AVI frame count) → frame count mismatch → re-encode, log `[STALE]`
+  - `mp4_n == expected` → file is good → skip it and log `[SKIP] … already complete (N frames)`, even when `--force` is given (logs `force-verified` tag instead)
+- `discover_trial_tasks()`: added `"avi_frames": n_frames` to every task dict so the pre-probed frame count travels to the worker without an extra ffprobe call.
+- `run_batch_ingestion()`: passes `avi_frame_count=task.get("avi_frames", -1)` to every `pool.submit()` call.
+
+This means `--force` no longer blindly re-encodes fully-functional MP4s alongside broken ones. Only actually corrupt or stale files are re-encoded in a partial-failure re-run.
+
+---
+
+### Reliability Fixes (C1 / C2 / H4 / H5 / H6 / H7)
+
+**`src/behavior_pipeline/pipeline/batch_convert.py`**
+- **C1** `calculate_frame_mapping()`: now logs the exact missing TSV filename before returning `{}`. Previously the function returned an empty dict silently, giving no indication of which camera's sync file was absent.
+- **C2** `discover_trial_tasks()`: accepts an optional `ref_cam` parameter (camera name string from config). Baseline camera is selected by substring match against `ref_cam` rather than the `cam[-_]?0` regex, which never matched real lab camera names (`SideCam`, `FrontCam`, `MirrorSideCam`). Falls back to alphabetically-first AVI when `ref_cam` is not set.
+- `run_batch_ingestion()`: accepts and forwards `ref_cam` to `discover_trial_tasks()`.
+- **H4** `LedgerWriter`: added `_dropped` counter, incremented in `_writer_loop()` on every `OSError`. `stop()` logs a single `WARNING` with the total dropped count if non-zero, so operators have a clear signal that `conversion_ledger.csv` is incomplete.
+- **H5** Ingest sentinel: `run_batch_ingestion()` now writes `outputs/hardware_analysis/.ingest_complete` at the end of a zero-failures run. `_sentinel_exists("ingest")` in `state.py` now checks this file instead of `conversion_ledger.csv`. The ledger CSV exists even after a mid-run crash, so it gave a false "ingest done" signal on pipeline resume — `.ingest_complete` is written only on clean completion.
+- **H7** `mirror_aux_files()`: if copying any `*-relative times.txt` (hardware sync TSV) raises `OSError`, a `.preflight_failed` sentinel is immediately written to the destination trial directory. The preflight step can detect this sentinel rather than proceeding silently on a trial whose sync data is incomplete.
+
+**`src/behavior_pipeline/core/state.py`**
+- **H6** `save_state()`: now writes atomically. Serialises JSON to a sibling temp file via `tempfile.mkstemp()`, then renames it over the real `pipeline_state.json`. Previously `open("w")` truncated the file before writing; a kill/crash mid-serialise left a zero-byte (invalid JSON) state file that broke all subsequent pipeline state reads on resume.
+
+**`src/behavior_pipeline/pipeline/orchestrator.py`**
+- Passes `ref_cam=ref_cam` (from `cfg["reference_camera"]`) into `run_batch_ingestion()` so the baseline camera selection uses the config value consistently.
+
+**`tests/test_batch_convert.py`**
+- Updated two `fake_discover` stubs to accept the new `ref_cam=None` keyword argument.
+
+---
 
 ### WSL → Windows NTFS Reliability Fixes
 

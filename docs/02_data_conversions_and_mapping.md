@@ -59,6 +59,38 @@ The explicit `-pix_fmt yuv420p` flag strips the range annotation and outputs a c
 Because hardware cameras often take varying amounts of time to process a "stop recording" trigger, raw `.avi` files in the same trial frequently have slightly different frame counts (usually trailing frames at the end). 
 To prevent downstream alignment failures, `ingest` probes all cameras in a trial to find the minimum frame count, and automatically applies a tail-crop (`-vframes N`) to all H.264 outputs so they are exactly identical in length.
 
+### Baseline Camera Selection
+
+During the per-trial scan, one camera is designated the **baseline**: its frame count is used as the reference when computing the sync-crop target. The baseline is selected by matching `reference_camera` from `config.yml` against the AVI filenames (case-insensitive substring match). If no match is found, the first AVI alphabetically is used.
+
+This replaces an older regex (`cam[-_]?0`) that only matched generic names like `cam0` or `cam-0` and never matched real lab camera names such as `SideCam`, `FrontCam`, or `MirrorSideCam`.
+
+To configure:
+```yaml
+# config.yml
+reference_camera: SideCam   # substring-matched against AVI stems at ingest time
+```
+
+### Smart Skip and Force Re-run
+
+Every conversion worker validates existing MP4s before deciding whether to re-encode. This prevents `--force` from blindly overwriting fully-functional files alongside broken ones during a partial-failure re-run.
+
+**Validation logic (applied whenever `dst_mp4` already exists and is non-empty):**
+
+| Condition | Action | Log tag |
+|---|---|---|
+| `ffprobe` returns 0 or −1 frames | Re-encode — file is unreadable or empty | `[CORRUPT]` |
+| Frame count differs from expected | Re-encode — file is truncated or has extra frames | `[STALE]` |
+| Frame count matches expected | Preserve the file — skip re-encoding | `[SKIP]` |
+| Frame count matches and `--force` was passed | Still skip — file is already correct | `[SKIP] (force-verified)` |
+
+**How "expected frames" is determined:**
+
+- If the trial was auto-cropped for sync: `expected = end_frame` (the shortest-camera count)
+- If no crop was applied: `expected = avi_frame_count` (pre-probed during `discover_trial_tasks()` — no extra ffprobe call at skip time)
+
+A re-run after a partial failure (e.g. three cameras converted successfully, one crashed) will therefore only re-encode the one broken file. Everything previously completed is untouched.
+
 ### Smart Sync (Hardware Frame Duplication)
 
 If a camera drops a frame in the middle of a recording due to a missed hardware trigger, tail-cropping alone will not fix the misalignment.
@@ -94,6 +126,17 @@ Every converted file produces one row in `<analysis_root>/outputs/hardware_analy
 | `CRF` | CRF value used |
 
 > **Note on SSIM:** Structural Similarity (SSIM) is **not** in the conversion ledger. It is computed separately as a post-ingest audit step to keep conversion fast. See `behavior-pipeline ssim-audit` and [`docs/05_analytics_and_plots.md`](05_analytics_and_plots.md#1b-ssim-quality-audit-behavior-pipeline-ssim-audit).
+
+### Completion Sentinels
+
+Two sentinel files communicate ingest and preflight health to the pipeline state machine:
+
+| File | Location | Meaning |
+|---|---|---|
+| `.ingest_complete` | `<analysis_root>/outputs/hardware_analysis/` | Written at the end of a zero-failures `ingest` run. The pipeline state check reads this file (not `conversion_ledger.csv`, which exists even after a mid-run crash). |
+| `.preflight_failed` | `<trial_converted>/` (per trial) | Written by `mirror_aux_files()` if any `*-relative times.txt` hardware sync TSV fails to copy. The preflight step checks for this sentinel and refuses to validate a trial whose sync data is known to be incomplete. |
+
+If you need to force the pipeline to re-run ingest from scratch (for example after recovering from a disk-full crash), delete `.ingest_complete` from the `outputs/hardware_analysis/` directory. The ledger CSV can remain — conversion workers will validate existing MP4s via frame-count checks before re-encoding.
 
 ---
 
