@@ -1,7 +1,59 @@
 import logging
+import sys
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+
+def probe_write_access(directory: Path) -> None:
+    """
+    Confirm *directory* is actually writable by doing a real write probe.
+
+    ``os.access(dir, os.W_OK)`` only checks POSIX permission bits, which are
+    unreliable on WSL→Windows NTFS mounts: mkdir can succeed even when Windows
+    Controlled Folder Access (CFA) or OneDrive locks are blocking file writes.
+
+    This function writes a small sentinel file, then deletes it.  If either
+    step fails it logs a clear, actionable error and calls ``sys.exit(1)``
+    so the pipeline stops before any file operations begin.
+
+    Call this from the orchestrator before every step that writes to a
+    Windows-mounted path.
+    """
+    directory = Path(directory)
+    probe = directory / ".bp_write_probe"
+    try:
+        probe.write_bytes(b"ok")
+        probe.unlink()
+    except OSError as exc:
+        logger.critical(
+            "\n"
+            "  ╔══ WRITE PERMISSION ERROR ════════════════════════════════════╗\n"
+            "  ║  Cannot write files to:                                      ║\n"
+            "  ║    %-58s  ║\n"
+            "  ║  Error: %-53s  ║\n"
+            "  ║                                                               ║\n"
+            "  ║  Common causes on WSL + Windows paths:                       ║\n"
+            "  ║  1. Windows Defender Controlled Folder Access (CFA) is ON.   ║\n"
+            "  ║     Fix: Settings → Virus & threat protection →              ║\n"
+            "  ║          Manage Controlled Folder Access →                   ║\n"
+            "  ║          Add an allowed app → pick python.exe / wsl.exe.     ║\n"
+            "  ║     Or turn CFA off for this folder.                         ║\n"
+            "  ║  2. OneDrive is syncing the folder and has a file lock.      ║\n"
+            "  ║     Fix: Pause OneDrive sync or move analysis_root outside   ║\n"
+            "  ║          the OneDrive-managed tree.                          ║\n"
+            "  ║  3. Windows ACLs deny the WSL Linux user write access.       ║\n"
+            "  ║     Fix: right-click folder in Explorer → Properties →       ║\n"
+            "  ║          Security → grant your account Full Control.         ║\n"
+            "  ║                                                               ║\n"
+            "  ║  Quickest fix: set analysis_root to a path outside           ║\n"
+            "  ║  Documents, e.g. C:\\data\\analysis                            ║\n"
+            "  ║  (maps to /mnt/c/data/analysis in WSL).                      ║\n"
+            "  ╚═══════════════════════════════════════════════════════════════╝",
+            str(directory),
+            str(exc),
+        )
+        sys.exit(1)
 
 def _filename_token(value: object, fallback: str = "unknown") -> str:
     if value is None:

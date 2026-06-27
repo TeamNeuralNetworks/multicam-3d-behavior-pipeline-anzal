@@ -35,7 +35,7 @@ from behavior_pipeline.core.hardware import (
     _available_model_slots, _select_next_training_slot, _complete_training_slots,
     _select_free_gpu, _select_training_slots_for_count
 )
-from behavior_pipeline.core.utils import _filename_token, _prediction_dir_name_from_cfg, _tracking_mode_from_cfg, _relative_path_slug, _write_metadata_sidecar
+from behavior_pipeline.core.utils import _filename_token, _prediction_dir_name_from_cfg, _tracking_mode_from_cfg, _relative_path_slug, _write_metadata_sidecar, probe_write_access
 
 __all__ = [
     'run_step', '_dispatch', '_write_metadata_sidecar', '_require_env',
@@ -192,6 +192,8 @@ def _dispatch(
     if step == "ingest":
         from behavior_pipeline.pipeline import batch_convert as _bc
         from behavior_pipeline.analytics.metrics import plot_crop_statistics
+        analysis_root.mkdir(parents=True, exist_ok=True)
+        probe_write_access(analysis_root)
         conv = cfg.get("conversion", {})
         crop_data = _bc.run_batch_ingestion(
             source_root   = raw_root,
@@ -216,6 +218,7 @@ def _dispatch(
     if step == "preflight":
         from behavior_pipeline.pipeline import preflight as _pf
         from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, find_sync_file
+        probe_write_access(analysis_root)
         errors = []
         trial_dirs = get_configured_trial_dirs(analysis_root, cfg)
         for trial_dir in trial_dirs:
