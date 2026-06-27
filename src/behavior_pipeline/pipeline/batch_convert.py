@@ -83,7 +83,6 @@ LEDGER_COLUMNS: list[str] = [
     "MP4_Size_MB",
     "Total_Process_Time_Seconds",
     "CRF",
-    "SSIM",                        # structural similarity vs source AVI (0–1); ≥ 0.98 = excellent
 ]
 
 # Sentinel object that signals the CSV writer thread to shut down cleanly
@@ -340,49 +339,6 @@ def convert_avi_to_mp4(
 
 
 
-def calculate_ssim(avi_path: Path, mp4_path: Path) -> float:
-    """
-    Compute SSIM between *avi_path* (source) and *mp4_path* (converted) using
-    FFmpeg's built-in ``ssim`` lavfi filter.
-
-    Both streams are explicitly converted to ``gray`` before comparison so that
-    a colour source (e.g. ``yuvj420p``) and a grayscale output can be evaluated
-    on equal footing.
-
-    Returns
-    -------
-    float
-        The ``All:`` SSIM value reported by FFmpeg (range 0–1), or ``-1.0``
-        if the computation fails for any reason.
-    """
-    cmd = [
-        FFMPEG,
-        "-y",
-        "-i", str(avi_path),
-        "-i", str(mp4_path),
-        "-lavfi", "[0:v]format=gray[ref];[1:v]format=gray[dist];[ref][dist]ssim",
-        "-f", "null",
-        "-",
-    ]
-    try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=7200,
-            **_POPEN_FLAGS,
-        )
-        match = re.search(r"All:([0-9.]+)", result.stderr)
-        if match:
-            return float(match.group(1))
-        logger.warning("SSIM: no 'All:' value found in FFmpeg output for %s", avi_path.name)
-        return -1.0
-    except Exception as exc:
-        logger.warning("SSIM computation failed for %s: %s", avi_path.name, exc)
-        return -1.0
-
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  UTILITY HELPERS
@@ -613,13 +569,6 @@ def process_one_avi(
     frame_mismatch = (avi_frames - mp4_frames) if (mp4_ok and avi_frames >= 0 and mp4_frames >= 0) else -1
     mp4_size       = size_mb(dst_mp4) if mp4_ok else -1.0
 
-    # ── SSIM: structural similarity vs source ────────────────────────────────
-    if mp4_ok:
-        logger.info("  [SSIM] Computing structural similarity for %s …", dst_mp4.name)
-    ssim_val = calculate_ssim(src_avi, dst_mp4) if mp4_ok else -1.0
-    if mp4_ok:
-        logger.info("  [SSIM] %s  All=%.6f", dst_mp4.name, ssim_val if ssim_val >= 0 else float("nan"))
-
     # ── Build and submit the ledger row ───────────────────────────────────────
     def _fmt_size(v: float) -> str:
         return f"{v:.3f}" if v >= 0 else "ERROR"
@@ -636,7 +585,6 @@ def process_one_avi(
         "MP4_Size_MB":                _fmt_size(mp4_size),
         "Total_Process_Time_Seconds": f"{elapsed:.2f}",
         "CRF":                        crf,
-        "SSIM":                       f"{ssim_val:.6f}" if ssim_val >= 0 else "ERROR",
     }
     ledger.submit(row)
 

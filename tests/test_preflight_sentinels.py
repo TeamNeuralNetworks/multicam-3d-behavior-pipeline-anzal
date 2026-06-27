@@ -290,10 +290,6 @@ def test_process_one_avi_dst_not_written_on_ffmpeg_failure(tmp_path, monkeypatch
         "behavior_pipeline.pipeline.batch_convert.convert_avi_to_mp4",
         MagicMock(side_effect=RuntimeError("FFmpeg failed")),
     )
-    monkeypatch.setattr(
-        "behavior_pipeline.pipeline.batch_convert.calculate_ssim",
-        lambda *a, **k: -1.0,
-    )
 
     ledger = LedgerWriter(ledger_path)
     process_one_avi(src, dst, baseline_frames=100, ledger=ledger, crf=15, gop=1)
@@ -318,10 +314,6 @@ def test_process_one_avi_temp_file_cleaned_up_on_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "behavior_pipeline.pipeline.batch_convert.convert_avi_to_mp4",
         MagicMock(side_effect=RuntimeError("FFmpeg failed")),
-    )
-    monkeypatch.setattr(
-        "behavior_pipeline.pipeline.batch_convert.calculate_ssim",
-        lambda *a, **k: -1.0,
     )
 
     ledger = LedgerWriter(ledger_path)

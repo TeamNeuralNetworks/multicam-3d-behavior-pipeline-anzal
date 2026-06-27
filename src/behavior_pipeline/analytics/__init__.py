@@ -18,9 +18,12 @@ generate_static_gradient_plot
 
 from behavior_pipeline.analytics.metrics import CompressionEvaluator, generate_static_gradient_plot
 from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
+from behavior_pipeline.analytics.ssim_audit import run_ssim_audit, compute_ssim
 
 __all__ = [
     "CompressionEvaluator",
     "generate_static_gradient_plot",
     "plot_3d_trajectory",
+    "run_ssim_audit",
+    "compute_ssim",
 ]

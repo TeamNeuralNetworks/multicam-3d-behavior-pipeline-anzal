@@ -441,12 +441,55 @@ def main():
 
     status_p = subparsers.add_parser("status", help="Print current pipeline step states.")
 
+    # ── SSIM Audit ───────────────────────────────────────────────────────────
+    ssim_p = subparsers.add_parser(
+        "ssim-audit",
+        help="Compute SSIM quality scores between original AVIs and converted MP4s.",
+        description=(
+            "Pair every .avi in --raw with its matching .mp4 in --converted "
+            "(same relative path, extension swapped), compute FFmpeg SSIM for each "
+            "pair in parallel, and write a CSV report.\n\n"
+            "Run this separately after ingest — SSIM is not computed during conversion."
+        ),
+    )
+    ssim_p.add_argument(
+        "--raw", type=Path, required=True, metavar="DIR",
+        help="Root directory containing original .avi recordings (the raw dropzone).",
+    )
+    ssim_p.add_argument(
+        "--converted", type=Path, required=True, metavar="DIR",
+        help="Root directory containing converted .mp4 files (the analysis root).",
+    )
+    ssim_p.add_argument(
+        "--output", type=Path, default=None, metavar="CSV",
+        help=(
+            "Path for the output CSV report.  "
+            "Defaults to <converted>/outputs/ssim_report.csv."
+        ),
+    )
+    ssim_p.add_argument(
+        "--workers", type=int, default=2, metavar="N",
+        help="Parallel FFmpeg workers (default: 2).  Each is CPU-bound — keep low.",
+    )
+
     # ── Dispatch ──────────────────────────────────────────────────────────────
     args = parser.parse_args()
     REPO_ROOT = Path(__file__).resolve().parents[2]
 
     if args.command == "setup-envs":
         _se.main()
+
+    elif args.command == "ssim-audit":
+        from behavior_pipeline.analytics.ssim_audit import run_ssim_audit
+        raw       = args.raw.resolve()
+        converted = args.converted.resolve()
+        output    = args.output or converted / "outputs" / "ssim_report.csv"
+        run_ssim_audit(
+            raw_root=raw,
+            analysis_root=converted,
+            output_csv=output,
+            max_workers=args.workers,
+        )
 
     elif args.command == "ingest":
         import datetime
