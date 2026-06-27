@@ -1,4 +1,5 @@
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -1349,6 +1350,7 @@ def test_triangulate_patches_config_and_accepts_per_trial_pose3d(monkeypatch, tm
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.lp._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.eks._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.anipose._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/fake/{name}")
     monkeypatch.setattr(orchestrator.subprocess, "run", fake_run)
 
     cfg, paths = _triangulate_cfg_and_paths(tmp_path, anipose_project)
@@ -1386,6 +1388,7 @@ def test_triangulate_applies_configured_score_threshold(monkeypatch, tmp_path: P
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.lp._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.eks._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.anipose._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/fake/{name}")
     monkeypatch.setattr(orchestrator.subprocess, "run", fake_run)
 
     cfg, paths = _triangulate_cfg_and_paths(tmp_path, anipose_project)
@@ -1426,6 +1429,7 @@ def test_triangulate_force_removes_stale_pose3d_before_anipose(monkeypatch, tmp_
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.lp._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.eks._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.anipose._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/fake/{name}")
     monkeypatch.setattr(orchestrator.subprocess, "run", fake_run)
 
     cfg, paths = _triangulate_cfg_and_paths(tmp_path, anipose_project)
@@ -1464,6 +1468,7 @@ def test_triangulate_fails_when_anipose_writes_no_pose3d(monkeypatch, tmp_path: 
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.lp._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.eks._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.anipose._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/fake/{name}")
     monkeypatch.setattr(orchestrator.subprocess, "run", lambda cmd, cwd, check: None)
 
     cfg, paths = _triangulate_cfg_and_paths(tmp_path, anipose_project)
@@ -1506,6 +1511,7 @@ def test_triangulate_fails_when_pose3d_has_no_finite_bodyparts(monkeypatch, tmp_
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.lp._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.eks._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.anipose._require_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/fake/{name}")
     monkeypatch.setattr(orchestrator.subprocess, "run", fake_run)
 
     cfg, paths = _triangulate_cfg_and_paths(tmp_path, anipose_project)

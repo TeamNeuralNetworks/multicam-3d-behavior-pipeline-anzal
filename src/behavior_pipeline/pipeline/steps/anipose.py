@@ -141,9 +141,13 @@ def run_calibrate(cfg, calib_root, force=False):
         logger.info("calibration.toml already exists – skipping.")
         return True
 
-    # Auto-crop calibration videos if needed
+    # Auto-crop calibration videos if needed.
+    # Search only at the top level and one level deep (e.g. calibration_root/calibration/SideCam.mp4).
+    # rglob is intentionally avoided so we don't accidentally touch trial-directory SideCam.mp4 files
+    # if the user misconfigures calibration_root to point at analysis_root.
     from behavior_pipeline.pipeline import preprocess
-    for sidecam_vid in calib_root.rglob("SideCam.mp4"):
+    _sidecam_candidates = list(calib_root.glob("SideCam.mp4")) + list(calib_root.glob("*/SideCam.mp4"))
+    for sidecam_vid in _sidecam_candidates:
         mirror_vid = sidecam_vid.with_name("MirrorSideCam.mp4")
         if not mirror_vid.exists():
             logger.info("Auto-splitting %s for calibration", sidecam_vid)
@@ -280,7 +284,12 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
             except Exception as e:
                 raise ValueError(f"Syntax error in target TOML file {t_file}: {e}")
 
-    anipose_bin = shutil.which("anipose") or shutil.which("anipose.exe") or "anipose"
+    anipose_bin = shutil.which("anipose") or shutil.which("anipose.exe")
+    if not anipose_bin:
+        raise RuntimeError(
+            "The 'anipose' binary was not found on PATH. "
+            "Activate the anipose conda environment before running triangulate."
+        )
     subprocess.run([anipose_bin, "triangulate"], cwd=str(analysis_root), check=True)
     pose3d_outputs = [
         csv_file

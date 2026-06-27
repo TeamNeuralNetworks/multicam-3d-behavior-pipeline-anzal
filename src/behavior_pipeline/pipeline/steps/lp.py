@@ -150,6 +150,14 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
                 dropped,
             )
 
+    # Accept image_resize as [h, w] list OR as image_height / image_width keys.
+    _ir = lp_cfg.get("image_resize")
+    if isinstance(_ir, (list, tuple)) and len(_ir) >= 2:
+        image_resize = (int(_ir[0]), int(_ir[1]))
+    else:
+        image_resize = (int(lp_cfg.get("image_height", 256)), int(lp_cfg.get("image_width", 256)))
+
+    suffix = f"_{root_to_use}" if root_to_use else ""
     lp_projects_built = 0
     for cam in cameras:
         dlc_cfg_path = next(dlc_root.glob(f"{cam}*/config.yaml"), None)
@@ -162,7 +170,6 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
             continue
         # Include analysis root in the LP project name so each quality
         # set gets its own directory (LP_FaceCam_cfr_15_GOP_30, etc.)
-        suffix = f"_{root_to_use}" if root_to_use else ""
         lp_out = projects_root / f"LP_{cam}{suffix}"
         logger.info("Building LP project for %s → %s", cam, lp_out)
         _lp.build_lp_from_dlc(
@@ -171,7 +178,7 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
             video_dir     = trial_dirs,
             max_epochs    = lp_cfg.get("max_epochs",   750),
             backbone      = lp_cfg.get("backbone",     "resnet50_animal_ap10k"),
-            image_resize  = (lp_cfg.get("image_height", 256), lp_cfg.get("image_width", 256)),
+            image_resize  = image_resize,
             train_prob    = lp_cfg.get("train_prob",   0.8),
             multiview_training = False,
             training_overrides = lp_cfg.get("singleview_overrides", {}),
@@ -186,14 +193,26 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
             "before running build-lp."
         )
     if tracking_mode == "multiview":
-        _lp.scaffold_multiview_from_single_projects(
-            cameras=cameras,
-            tag=root_to_use if root_to_use else "default",
-            projects_root=projects_root,
-            ref_camera=ref_cam,
-            training_overrides = lp_cfg.get("multiview_overrides", {}),
-            force=force,
-        )
+        # All cameras must have LP projects for a valid multiview scaffold.
+        missing_for_mv = [
+            cam for cam in cameras
+            if not (projects_root / f"LP_{cam}{suffix}").exists()
+        ]
+        if missing_for_mv:
+            logger.warning(
+                "Skipping multiview scaffold — LP projects are missing for: %s. "
+                "All cameras need LP projects before multiview training can be scaffolded.",
+                missing_for_mv,
+            )
+        else:
+            _lp.scaffold_multiview_from_single_projects(
+                cameras=cameras,
+                tag=root_to_use if root_to_use else "default",
+                projects_root=projects_root,
+                ref_camera=ref_cam,
+                training_overrides = lp_cfg.get("multiview_overrides", {}),
+                force=force,
+            )
     return True
 
 
@@ -350,7 +369,6 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode)
                         logger.warning("GPU %s only has %s MiB total VRAM. Automatically halving batch size.", gpu_idx, total_vram)
                         batch_size_divisor = 2
                         break
-                    prompted_for_squeeze = True
 
                 logger.info("Waiting for >6000 MiB VRAM. Active trainings: %d. Max free VRAM: %s MiB", len(procs), free_vram)
                 time.sleep(15)
@@ -722,6 +740,15 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
             _finish_prediction_process(
                 cam, slot, p, outputs_root, trial_dir, v_preds, source_stem, log_fh, log_path
             )
+
+        cameras_predicted = {cam for cam, *_ in tasks}
+        trials_predicted = {trial_dir for _, _, _, _, trial_dir, *_ in tasks}
+        run_summary.add_custom_metric("Tasks completed", str(len(tasks)))
+        run_summary.add_custom_metric("Trials predicted", str(len(trials_predicted)))
+        run_summary.add_custom_metric(
+            "Cameras",
+            f"{len(cameras_predicted)}  ({', '.join(sorted(cameras_predicted))})",
+        )
 
     finally:
         for c, slot, p, out_dir, t_dir, v_preds, source_stem, log_fh, log_path in procs:

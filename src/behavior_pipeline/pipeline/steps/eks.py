@@ -61,7 +61,7 @@ def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
                     raw_sources = [legacy_csv]
 
             if not raw_sources:
-                logger.debug(
+                logger.warning(
                     "[eks] No prediction CSVs for camera '%s' in trial '%s' — skipping.",
                     cam, trial_dir.name,
                 )

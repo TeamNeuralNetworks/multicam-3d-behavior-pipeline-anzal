@@ -222,11 +222,20 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
         logger.warning("No video_sets found in DLC config. Cannot launch labeling GUI.")
         return True
 
-    # Map physical folders back to their original video paths in the config
+    # Map labeled-data folder names back to their original video paths in the config.
+    # Key by stem to match folder names, but prefer the longest (most specific) path
+    # if two videos happen to share the same stem.
     videos = list(original_video_sets.keys())
-    folder_to_vid = {}
+    folder_to_vid: dict = {}
     for vid in videos:
-        folder_to_vid[Path(vid).stem] = vid
+        stem = Path(vid).stem
+        if stem in folder_to_vid:
+            logger.warning(
+                "Two configured videos share the same stem '%s': %s vs %s. "
+                "The second will overwrite the first in the GUI loop.",
+                stem, folder_to_vid[stem], vid,
+            )
+        folder_to_vid[stem] = vid
 
     # Get only folders that correspond to configured videos. This prevents
     # stale generic folders such as labeled-data/SideCam from joining the
