@@ -526,9 +526,10 @@ def process_one_avi(
     label    = f"{src_avi.parent.name}/{src_avi.name}"
 
     # ── Resume / skip check ───────────────────────────────────────────────────
-    mp4_done = dst_mp4.exists() and dst_mp4.stat().st_size > 0
-    if mp4_done and not force:
-        return f"[SKIP] {label}  →  already complete"
+    if not force and dst_mp4.exists() and dst_mp4.stat().st_size > 0:
+        if count_frames(dst_mp4) > 0:
+            return f"[SKIP] {label}  →  already complete"
+        logger.warning("  [CORRUPT] %s exists but ffprobe cannot read it — re-converting", dst_mp4.name)
 
     # ── Pre-conversion: count source frames and measure file size ─────────────
     logger.info("  [PROBE] Counting frames: %s …", src_avi.name)
