@@ -90,7 +90,7 @@ def test_run_batch_ingestion_keeps_single_dropzone_layout(monkeypatch, tmp_path)
 
     monkeypatch.setattr(batch_convert, "_check_fftools", lambda: None)
 
-    def fake_discover(trial_dir, trial_converted, smart_sync=False):
+    def fake_discover(trial_dir, trial_converted, smart_sync=False, ref_cam=None):
         seen.append((trial_dir, trial_converted))
         return []
 
@@ -119,7 +119,7 @@ def test_run_batch_ingestion_namespaces_multiple_dropzones(monkeypatch, tmp_path
 
     monkeypatch.setattr(batch_convert, "_check_fftools", lambda: None)
 
-    def fake_discover(trial_dir, trial_converted, smart_sync=False):
+    def fake_discover(trial_dir, trial_converted, smart_sync=False, ref_cam=None):
         seen.append((trial_dir, trial_converted))
         return []
 

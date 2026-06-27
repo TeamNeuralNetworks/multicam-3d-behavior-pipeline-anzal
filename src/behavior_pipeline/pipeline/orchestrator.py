@@ -204,6 +204,7 @@ def _dispatch(
             preset        = conv.get("archive_preset", "slow"),
             force         = bool(force),
             smart_sync    = conv.get("smart_sync", True),
+            ref_cam       = ref_cam,
         )
         # Generate frame-loss diagnostic scatter plot if any crops occurred
         if crop_data:

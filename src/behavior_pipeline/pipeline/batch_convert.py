@@ -360,6 +360,11 @@ def mirror_aux_files(trial_src: Path, trial_dst: Path) -> None:
     Uses shutil.copyfile (content only) rather than shutil.copy2 because
     metadata preservation fails on WSL→Windows NTFS mounts with
     OSError: [Errno 22] Invalid argument.
+
+    If any ``*-relative times.txt`` file (hardware sync TSV) fails to copy,
+    a ``.preflight_failed`` sentinel is written to *trial_dst* so that the
+    preflight step can detect the gap instead of silently continuing on
+    incomplete data.
     """
     for pattern in ("*.txt", "*.mat"):
         for aux_file in trial_src.glob(pattern):
@@ -370,6 +375,18 @@ def mirror_aux_files(trial_src: Path, trial_dst: Path) -> None:
                     logger.info("    [AUX]  Copied %s → %s", aux_file.name, trial_dst)
                 except OSError as exc:
                     logger.error("    [AUX]  Failed to copy %s: %s", aux_file.name, exc)
+                    if aux_file.name.endswith("-relative times.txt"):
+                        sentinel = trial_dst / ".preflight_failed"
+                        try:
+                            sentinel.write_text(
+                                f"mirror_aux_files failed to copy {aux_file.name}: {exc}\n"
+                            )
+                        except OSError:
+                            pass
+                        logger.error(
+                            "    [AUX]  Hardware sync TSV missing in destination — "
+                            "wrote .preflight_failed to %s", trial_dst
+                        )
 
 
 def derive_camera_name(stem: str) -> str:
@@ -410,6 +427,7 @@ class LedgerWriter:
         self._path = ledger_path
         self._queue: queue.Queue = queue.Queue()
         self._thread: Optional[threading.Thread] = None
+        self._dropped: int = 0
 
     def start(self) -> None:
         """Initialise the ledger file and launch the writer thread."""
@@ -436,6 +454,12 @@ class LedgerWriter:
         self._queue.put(_LEDGER_POISON)
         if self._thread is not None:
             self._thread.join()
+        if self._dropped:
+            logger.warning(
+                "LedgerWriter: %d ledger row(s) were dropped due to write errors — "
+                "conversion_ledger.csv may be incomplete",
+                self._dropped,
+            )
 
     def _writer_loop(self) -> None:
         """Consume rows from the queue and append them to the CSV file."""
@@ -449,6 +473,7 @@ class LedgerWriter:
                     writer.writerow(item)
                     fh.flush()
             except OSError as e:
+                self._dropped += 1
                 logger.warning("LedgerWriter: could not write row for %s (%s) — ledger entry skipped",
                                item.get("Source_AVI", "?"), e)
 
@@ -645,6 +670,10 @@ def calculate_frame_mapping(trial_src: Path, baseline_file: Path) -> Dict[Path, 
     baseline_cam = derive_camera_name(baseline_file.stem)
     baseline_tsv = trial_src / f"{baseline_cam}-relative times.txt"
     if not baseline_tsv.exists():
+        logger.warning(
+            "[SMART SYNC] Baseline TSV missing: %s — cannot build frame mapping for trial %s",
+            baseline_tsv.name, trial_src.name,
+        )
         return {}
 
     try:
@@ -664,6 +693,10 @@ def calculate_frame_mapping(trial_src: Path, baseline_file: Path) -> Dict[Path, 
         cam = derive_camera_name(avi.stem)
         tsv_path = trial_src / f"{cam}-relative times.txt"
         if not tsv_path.exists():
+            logger.warning(
+                "[SMART SYNC] TSV missing for camera '%s': %s — cannot build frame mapping for trial %s",
+                cam, tsv_path.name, trial_src.name,
+            )
             return {}
             
         try:
@@ -695,6 +728,7 @@ def discover_trial_tasks(
     trial_src: Path,
     trial_converted: Path,
     smart_sync: bool = False,
+    ref_cam: Optional[str] = None,
 ) -> list[dict]:
     """
     Inspect one Trial folder and return a list of conversion task descriptors.
@@ -719,11 +753,16 @@ def discover_trial_tasks(
 
     logger.info("\n[TRIAL] %s  (%d .avi file(s))", trial_src, len(avi_files))
 
-    # Identify the baseline (first cam, or cam-0 if present)
-    baseline_file: Path = next(
-        (f for f in avi_files if re.search(r"cam[-_]?0", f.stem, re.IGNORECASE)),
-        avi_files[0],
-    )
+    # Identify the baseline camera: prefer ref_cam from config, then fall back to
+    # the first file alphabetically (the old cam[-_]?0 regex only matched generic
+    # camera names and never found SideCam/FrontCam/MirrorSideCam).
+    if ref_cam:
+        baseline_file = next(
+            (f for f in avi_files if ref_cam.lower() in f.stem.lower()),
+            avi_files[0],
+        )
+    else:
+        baseline_file = avi_files[0]
     logger.info("  Baseline camera: %s", baseline_file.name)
 
     # Sequential pre-flight probe for inter-camera mismatch detection
@@ -870,6 +909,7 @@ def run_batch_ingestion(
     preset: str = "slow",
     force: bool = False,
     smart_sync: bool = False,
+    ref_cam: Optional[str] = None,
 ) -> List[dict]:
     """
     Walk *source_root* and convert every .avi found under the expected
@@ -994,7 +1034,7 @@ def run_batch_ingestion(
                 )
                 try:
                     tasks = discover_trial_tasks(
-                        trial_dir, trial_converted, smart_sync=smart_sync
+                        trial_dir, trial_converted, smart_sync=smart_sync, ref_cam=ref_cam
                     )
                 except Exception as exc:
                     logger.error(
@@ -1071,5 +1111,18 @@ def run_batch_ingestion(
     logger.info("  Wall-clock time       : %02dh %02dm %02ds", hours, minutes, secs)
     logger.info("  Ledger                : %s", ledger_path)
     logger.info("=" * 72)
+
+    # Write a sentinel so the pipeline state check has a reliable, atomic signal
+    # that ingest fully completed (ledger CSV alone is ambiguous — it exists even
+    # on a partial run that was interrupted mid-conversion).
+    if failed == 0:
+        sentinel = ledger_dir / ".ingest_complete"
+        try:
+            sentinel.write_text(
+                f"completed={completed} total={total} wall={wall_elapsed:.1f}s\n"
+            )
+            logger.info("Ingest sentinel written: %s", sentinel)
+        except OSError as exc:
+            logger.warning("Could not write ingest sentinel: %s", exc)
 
     return all_crop_data

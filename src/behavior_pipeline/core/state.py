@@ -1,5 +1,7 @@
 import json
 import logging
+import os
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict
@@ -38,8 +40,21 @@ def _blank_state() -> dict:
 
 def save_state(state: dict, repo_root: Path) -> None:
     path = _state_path(repo_root)
-    with path.open("w", encoding="utf-8") as fh:
-        json.dump(state, fh, indent=2)
+    # Write atomically: serialise to a sibling temp file then rename over the
+    # real path.  A plain open("w") truncates before writing, so a kill/crash
+    # mid-write leaves a zero-byte (invalid JSON) state file.  rename() is
+    # atomic on POSIX; on Windows it replaces atomically from Python 3.3+.
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".state_tmp_", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2)
+        Path(tmp).replace(path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 def mark_step(state: dict, step: str, status: str) -> None:
     state["steps"].setdefault(step, {})["status"] = status
@@ -67,7 +82,7 @@ def _sentinel_exists(step: str, paths: dict, cfg: dict) -> bool:
     ref_cam  = cfg.get("reference_camera", cameras[0] if cameras else "SideCam")
 
     sentinels: Dict[str, Path | None] = {
-        "ingest":          analysis / "outputs" / "hardware_analysis" / "conversion_ledger.csv",
+        "ingest":          analysis / "outputs" / "hardware_analysis" / ".ingest_complete",
         "preflight":       None,          # no output file; re-run is cheap
         "dlc-setup":       None,          # designed to safely append frames to existing global projects
         "dlc-label":       None,          # interactive; state file governs
