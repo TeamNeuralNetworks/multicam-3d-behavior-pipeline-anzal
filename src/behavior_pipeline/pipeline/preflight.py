@@ -243,6 +243,13 @@ def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
     trial_dir   = Path(trial_dir).resolve()
     config_path = Path(config_path).resolve()
 
+    # Clear stale sentinels from any previous run so the result is always fresh
+    for _sentinel in (".preflight_ok", ".preflight_failed"):
+        try:
+            (trial_dir / _sentinel).unlink(missing_ok=True)
+        except OSError:
+            pass
+
     logger.info("[PREFLIGHT] Verifying sync for trial: %s", trial_dir.name)
 
     # ── Step 1: load config ───────────────────────────────────────────────────
@@ -264,6 +271,10 @@ def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
             missing.append(cam)
 
     if len(data) < 2:
+        try:
+            (trial_dir / ".preflight_failed").touch()
+        except OSError:
+            pass
         raise SyncError(
             f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': fewer than 2 camera TSV files "
             f"found (missing: {missing}).  Cannot validate synchronisation."
@@ -326,6 +337,10 @@ def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
         }).dropna()
 
         if aligned.empty:
+            try:
+                (trial_dir / ".preflight_failed").touch()
+            except OSError:
+                pass
             raise SyncError(
                 f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': no overlapping "
                 f"frame indices between '{ref_cam}' and '{cam}'."
@@ -361,8 +376,11 @@ def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
     if drift_records:
         drift_df = pd.DataFrame(drift_records)
         report_path = trial_dir / "sync_drift_report.csv"
-        drift_df.to_csv(report_path, index=False)
-        logger.info("  [REPORT] Saved per-frame drift to %s", report_path.name)
+        try:
+            drift_df.to_csv(report_path, index=False)
+            logger.info("  [REPORT] Saved per-frame drift to %s", report_path.name)
+        except OSError as e:
+            logger.warning("  [REPORT] Could not save drift report (I/O error): %s", e)
 
     if drift_errors:
         repaired = (trial_dir / ".smart_sync_applied").exists()
@@ -381,6 +399,10 @@ def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
                 f"camera '{ref_cam}':\n" + "\n".join(drift_errors)
             )
             if strict_sync:
+                try:
+                    (trial_dir / ".preflight_failed").touch()
+                except OSError:
+                    pass
                 raise SyncError(err_msg)
             else:
                 logger.warning("[PREFLIGHT OVERRIDE] 'strict_sync: false' detected. Proceeding despite drift:\n%s", err_msg)
@@ -395,3 +417,7 @@ def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
         ref_max_frame,
         SYNC_TOLERANCE_S * 1000,
     )
+    try:
+        (trial_dir / ".preflight_ok").touch()
+    except OSError:
+        pass

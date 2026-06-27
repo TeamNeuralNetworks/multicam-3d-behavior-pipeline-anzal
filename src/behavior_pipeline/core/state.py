@@ -18,12 +18,16 @@ def load_state(repo_root: Path) -> dict:
     """Load or initialise the step-state manifest."""
     path = _state_path(repo_root)
     if path.exists():
-        with path.open(encoding="utf-8") as fh:
-            data = json.load(fh)
-        if data.get("version") != STATE_VERSION:
-            logger.warning("State file version mismatch – reinitialising.")
+        try:
+            with path.open(encoding="utf-8") as fh:
+                data = json.load(fh)
+            if data.get("version") != STATE_VERSION:
+                logger.warning("State file version mismatch – reinitialising.")
+                return _blank_state()
+            return data
+        except (json.JSONDecodeError, OSError) as e:
+            logger.warning("State file unreadable (%s) – reinitialising.", e)
             return _blank_state()
-        return data
     return _blank_state()
 
 def _blank_state() -> dict:

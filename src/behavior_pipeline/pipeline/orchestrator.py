@@ -234,6 +234,13 @@ def _dispatch(
             except _pf.SyncError as e:
                 logger.error("[preflight] %s", e)
                 errors.append(str(e))
+            except Exception as e:
+                logger.error("[preflight] Unexpected error for trial '%s': %s", trial_dir.name, e)
+                try:
+                    (trial_dir / ".preflight_failed").touch()
+                except OSError:
+                    pass
+                errors.append(f"Trial '{trial_dir.name}': {e}")
         if errors:
             raise RuntimeError(f"Preflight failed for {len(errors)} trial(s).")
         return True

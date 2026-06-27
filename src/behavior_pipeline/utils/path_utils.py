@@ -113,8 +113,17 @@ def get_configured_trial_dirs(
     Selectors may be trial folder names, paths relative to ``analysis_root``,
     or absolute paths. With no selectors configured this is equivalent to
     ``get_trial_dirs(analysis_root)``.
+
+    Trials marked with a ``.preflight_failed`` sentinel are always excluded.
     """
     all_trials = get_trial_dirs(analysis_root)
+
+    # Exclude any trial that preflight has explicitly marked as failed
+    failed = [t for t in all_trials if (t / ".preflight_failed").exists()]
+    if failed:
+        for t in failed:
+            logger.warning("[preflight] Excluding trial '%s' — preflight validation failed.", t.name)
+        all_trials = [t for t in all_trials if t not in failed]
     selectors = configured_trial_selectors(cfg)
     if not selectors:
         return all_trials
