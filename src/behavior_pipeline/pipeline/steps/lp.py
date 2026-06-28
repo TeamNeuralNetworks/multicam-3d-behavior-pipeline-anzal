@@ -231,10 +231,13 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
             if not (projects_root / f"LP_{cam}{suffix}").exists()
         ]
         if missing_for_mv:
-            logger.warning(
-                "Skipping multiview scaffold — LP projects are missing for: %s. "
-                "All cameras need LP projects before multiview training can be scaffolded.",
-                missing_for_mv,
+            raise RuntimeError(
+                f"Multiview scaffold failed — LP projects are missing for: {missing_for_mv}.\n"
+                "All cameras need labeled data before multiview training can be scaffolded.\n"
+                "Options:\n"
+                f"  1. Label the missing cameras and re-run build-lp.\n"
+                f"  2. Set lightning_pose.multiview: false in config.yml to train singleview "
+                f"instead (the {lp_projects_built} singleview LP project(s) already built are ready to use)."
             )
         else:
             _lp.scaffold_multiview_from_single_projects(
