@@ -16,6 +16,10 @@ REPEATABLE_STEPS: set = {"train", "predict", "eks"}
 # Switching tags silently skips these if state is keyed by step name alone.
 TAG_STEPS: set = {"build-lp", "eks2anipose", "label-videos", "triangulate", "visualize-3d"}
 
+# Steps that actually consume the model tag (for directory naming / LP project lookup).
+# Only these need the Smart Model Tag Resolution block to run.
+MODEL_TAG_STEPS: set = {"build-lp", "train", "predict", "eks", "eks2anipose", "label-videos", "triangulate", "visualize-3d"}
+
 def camera_label_step_names(camera: str) -> List[str]:
     """Return accepted CLI label-step aliases for a configured camera."""
     import re

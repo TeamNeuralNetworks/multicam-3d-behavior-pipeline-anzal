@@ -510,7 +510,7 @@ def main():
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         run_output = args.output / f"run_{timestamp}"
         import behavior_pipeline.pipeline.batch_convert as _bc
-        crop_data = _bc.run_batch_ingestion(
+        crop_data, ingest_stats = _bc.run_batch_ingestion(
             source_root=args.dropzone,
             analysis_root=run_output,
             max_workers=args.workers,
@@ -520,13 +520,18 @@ def main():
             force=args.force,
             smart_sync=args.smart_sync
         )
-        
+
         if crop_data:
             from behavior_pipeline.analytics.metrics import plot_crop_statistics
             summary_dir = REPO_ROOT / "outputs" / "summary"
             summary_dir.mkdir(parents=True, exist_ok=True)
             plot_crop_statistics(crop_data, summary_dir)
             logger.info("Frame-loss scatter plot saved to %s", summary_dir)
+
+        # Print ingest summary box now; preflight will print its own box after.
+        run_summary.reset("ingest")
+        _orch._add_ingest_metrics(run_summary, ingest_stats, crop_data)
+        run_summary.print_summary()
         
         config_path = args.output / "config.yml"
         if not config_path.exists():
@@ -603,46 +608,53 @@ def main():
             
         if getattr(args, "model_ensemble_size", None):
             cfg["ensemble_size"] = int(args.model_ensemble_size)
-            
-        # --- Smart Model Tag Resolution ---
-        if "paths" not in cfg: cfg["paths"] = {}
-        
-        provided_multiview = getattr(args, "multiview", None)
-        eff_multiview = provided_multiview if provided_multiview is not None else cfg.get("lightning_pose", {}).get("multiview", False)
-        if "lightning_pose" not in cfg:
-            cfg["lightning_pose"] = {}
-        cfg["lightning_pose"]["multiview"] = eff_multiview
-        view_suffix = "_mv" if eff_multiview else "_sv"
-        
-        def _strip_view_suffix(tag: str) -> str:
-            """Remove _sv/_mv suffix so we always store the base tag in config."""
-            for sfx in ("_mv", "_sv"):
-                if tag.endswith(sfx):
-                    return tag[: -len(sfx)]
-            return tag
 
-        provided_tag = getattr(args, "model_tag", None)
-        if provided_tag is not None:
-            base_tag = _strip_view_suffix(provided_tag)
-            full_tag = f"{base_tag}{view_suffix}"
-            cfg["paths"]["model_tag"] = full_tag
-            # Save the BASE tag (no suffix) so switching multiview re-derives the suffix correctly
-            if hasattr(args, "config") and Path(args.config).exists():
-                import yaml
-                with open(args.config, "r") as f:
-                    raw_cfg = yaml.safe_load(f) or {}
-                if "paths" not in raw_cfg: raw_cfg["paths"] = {}
-                raw_cfg["paths"]["active_model_tag"] = base_tag
-                with open(args.config, "w") as f:
-                    yaml.dump(raw_cfg, f, default_flow_style=False, sort_keys=False)
-                logger.info("Automatically updated config.yml active_model_tag to -> %s", base_tag)
-        else:
-            # Fetch last used base tag from config (strip suffix for backward compat with old configs
-            # that had the suffix baked in), then re-derive the correct suffix from current multiview flag.
-            saved_tag = cfg.get("paths", {}).get("active_model_tag", "default")
-            saved_tag = f"{_strip_view_suffix(saved_tag)}{view_suffix}"
-            cfg["paths"]["model_tag"] = saved_tag
-            logger.info("[Auto-Tag] Using active_model_tag: %s", saved_tag)
+        # --- Smart Model Tag Resolution ---
+        # Only run for commands/steps that actually use the model tag.
+        from behavior_pipeline.core.config import MODEL_TAG_STEPS
+        _needs_tag = (
+            args.command in ("phase", "render", "evaluate", "visualize-3d")
+            or (args.command == "step" and getattr(args, "step_name", None) in MODEL_TAG_STEPS)
+        )
+
+        if _needs_tag:
+            if "paths" not in cfg: cfg["paths"] = {}
+
+            provided_multiview = getattr(args, "multiview", None)
+            eff_multiview = provided_multiview if provided_multiview is not None else cfg.get("lightning_pose", {}).get("multiview", False)
+            if "lightning_pose" not in cfg:
+                cfg["lightning_pose"] = {}
+            cfg["lightning_pose"]["multiview"] = eff_multiview
+            view_suffix = "_mv" if eff_multiview else "_sv"
+
+            def _strip_view_suffix(tag: str) -> str:
+                for sfx in ("_mv", "_sv"):
+                    if tag.endswith(sfx):
+                        return tag[: -len(sfx)]
+                return tag
+
+            provided_tag = getattr(args, "model_tag", None)
+            if provided_tag is not None:
+                base_tag = _strip_view_suffix(provided_tag)
+                full_tag = f"{base_tag}{view_suffix}"
+                cfg["paths"]["model_tag"] = full_tag
+                # Save the BASE tag (no suffix) so switching multiview re-derives the suffix correctly
+                if hasattr(args, "config") and Path(args.config).exists():
+                    import yaml
+                    with open(args.config, "r") as f:
+                        raw_cfg = yaml.safe_load(f) or {}
+                    if "paths" not in raw_cfg: raw_cfg["paths"] = {}
+                    raw_cfg["paths"]["active_model_tag"] = base_tag
+                    with open(args.config, "w") as f:
+                        yaml.dump(raw_cfg, f, default_flow_style=False, sort_keys=False)
+                    logger.info("Automatically updated config.yml active_model_tag to -> %s", base_tag)
+            else:
+                # Fetch last used base tag from config (strip suffix for backward compat with old configs
+                # that had the suffix baked in), then re-derive the correct suffix from current multiview flag.
+                saved_tag = cfg.get("paths", {}).get("active_model_tag", "default")
+                saved_tag = f"{_strip_view_suffix(saved_tag)}{view_suffix}"
+                cfg["paths"]["model_tag"] = saved_tag
+                logger.info("[Auto-Tag] Using active_model_tag: %s", saved_tag)
             
         provided_model = getattr(args, "model_dir", None)
         if provided_model is not None:

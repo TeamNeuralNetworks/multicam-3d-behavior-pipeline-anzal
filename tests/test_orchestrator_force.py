@@ -165,7 +165,7 @@ def test_dispatch_passes_force_to_ingest_and_calibrate(monkeypatch, tmp_path: Pa
 
     def fake_run_batch_ingestion(**kwargs):
         seen["ingest"] = kwargs["force"]
-        return []
+        return [], {}
 
     def fake_calibrate(cfg, calib_root, force=False):
         seen["calibrate"] = force

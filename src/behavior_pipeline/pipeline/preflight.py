@@ -260,13 +260,19 @@ def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
     logger.debug("  Cameras: %s  |  Reference: %s  |  Strict: %s", cameras, ref_cam, strict_sync)
 
     # ── Step 1b: MP4 integrity check ─────────────────────────────────────────
-    # Verify each camera MP4 exists and is readable before doing sync checks.
-    # Frame-count comparison against TSV happens after TSVs are loaded (Step 4b).
+    # Only check cameras that have a source TSV file — cameras without a TSV
+    # (e.g. MirrorSideCam, which is cropped from SideCam by the calibrate step)
+    # are derived and won't have a source MP4 at preflight time.  All downstream
+    # steps already have their own SideCam fallback for MirrorSideCam.
     try:
         from behavior_pipeline.pipeline.batch_convert import count_frames as _count_frames
         _mp4_frame_counts: dict = {}
         _mp4_issues: list = []
         for _cam in cameras:
+            _tsv = trial_dir / f"{_cam}-relative times.txt"
+            if not _tsv.exists():
+                logger.debug("  [MP4 CHECK] Skipping %s — no source TSV (derived camera).", _cam)
+                continue
             _mp4 = trial_dir / f"{_cam}.mp4"
             if not _mp4.exists():
                 _mp4_issues.append(f"  {_cam}: MP4 missing — re-run ingest")

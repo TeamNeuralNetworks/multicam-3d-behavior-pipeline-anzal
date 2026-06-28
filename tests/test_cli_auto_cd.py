@@ -88,7 +88,7 @@ def test_ingest_auto_preflight_uses_parent_config(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "setup_logging", lambda: None)
     monkeypatch.setattr(
         "behavior_pipeline.pipeline.batch_convert.run_batch_ingestion",
-        lambda **kwargs: [],
+        lambda **kwargs: ([], {}),
     )
 
     def fake_run_step(step, cfg, paths, state, repo_root, force=False, **kwargs):

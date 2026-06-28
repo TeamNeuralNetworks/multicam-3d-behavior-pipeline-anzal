@@ -955,7 +955,7 @@ def run_batch_ingestion(
     force: bool = False,
     smart_sync: bool = False,
     ref_cam: Optional[str] = None,
-) -> List[dict]:
+) -> tuple:
     """
     Walk *source_root* and convert every .avi found under the expected
     ``YYYY-MM-DD / Experiment_Name / Trial_Name`` hierarchy to H.264 MP4.
@@ -987,13 +987,17 @@ def run_batch_ingestion(
 
     Returns
     -------
-    list[dict]
-        One record per camera-trial where frames were auto-cropped for
-        synchronisation.  Each record contains:
-        ``{trial_name, camera_name, lost_frames}``.
-        An empty list is returned when all cameras in all trials had matching
-        frame counts (no cropping needed).  The caller (orchestrator) uses this
-        list to generate the frame-loss diagnostic scatter plot.
+    tuple[list[dict], dict]
+        A 2-tuple: ``(crop_data, stats)``.
+
+        ``crop_data`` — one record per camera-trial where frames were
+        auto-cropped for synchronisation.  Each record:
+        ``{trial_name, camera_name, lost_frames}``.  Empty list when no
+        cropping was needed.
+
+        ``stats`` — conversion summary:
+        ``{total, completed, failed, wall_elapsed, per_cam_files}`` where
+        ``per_cam_files`` is ``{camera_name: file_count}``.
 
     Raises
     ------
@@ -1045,6 +1049,8 @@ def run_batch_ingestion(
 
     # Accumulates crop records across all trials for the diagnostic plot
     all_crop_data: List[dict] = []
+    # Per-camera file count (how many AVIs submitted per camera)
+    per_cam_files: Dict[str, int] = {}
 
     # ─────────────────────────────────────────────────────────────────────────
     # Streaming design: the ThreadPoolExecutor is opened BEFORE the directory
@@ -1108,6 +1114,8 @@ def run_batch_ingestion(
 
                 # Submit immediately — workers start while scan continues
                 for task in tasks:
+                    cam = task.get("camera_name", "unknown")
+                    per_cam_files[cam] = per_cam_files.get(cam, 0) + 1
                     future = pool.submit(
                         process_one_avi,
                         task["src_avi"],
@@ -1131,7 +1139,7 @@ def run_batch_ingestion(
         if total == 0:
             logger.info("Nothing to do. Exiting.")
             ledger.stop()
-            return []
+            return [], {}
 
         # ── Phase 2: Collect results ──────────────────────────────────────────
         for future in as_completed(future_to_label):
@@ -1193,4 +1201,10 @@ def run_batch_ingestion(
         except OSError as exc:
             logger.warning("Could not write ingest sentinel: %s", exc)
 
-    return all_crop_data
+    return all_crop_data, {
+        "total":         total,
+        "completed":     completed,
+        "failed":        failed,
+        "wall_elapsed":  wall_elapsed,
+        "per_cam_files": per_cam_files,
+    }

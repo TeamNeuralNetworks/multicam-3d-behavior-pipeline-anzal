@@ -65,6 +65,38 @@ from behavior_pipeline.utils.log_utils import run_summary
 
 logger = logging.getLogger(__name__)
 
+
+def _add_ingest_metrics(summary, ingest_stats: dict, crop_data: list) -> None:
+    """Populate run_summary with per-camera ingest counts and crop breakdown."""
+    from collections import Counter
+    total     = ingest_stats.get("total", 0)
+    completed = ingest_stats.get("completed", 0)
+    failed    = ingest_stats.get("failed", 0)
+    elapsed   = ingest_stats.get("wall_elapsed", 0)
+    per_cam   = ingest_stats.get("per_cam_files", {})
+
+    if per_cam:
+        cam_str = "  " + ",  ".join(f"{c}: {n}" for c, n in sorted(per_cam.items()))
+        summary.add_custom_metric("Files converted", f"{completed}/{total}\n{cam_str}")
+    elif total:
+        summary.add_custom_metric("Files converted", f"{completed}/{total}")
+
+    if failed:
+        summary.add_custom_metric("Failed / skipped", str(failed))
+
+    if crop_data:
+        by_cam = Counter(r["camera_name"] for r in crop_data)
+        crop_str = ",  ".join(f"{c}: {n} trial(s)" for c, n in sorted(by_cam.items()))
+        summary.add_custom_metric("Auto-cropped", f"{len(crop_data)} total  ({crop_str})")
+
+    if elapsed:
+        h, rem = divmod(int(elapsed), 3600)
+        m, s   = divmod(rem, 60)
+        summary.add_custom_metric("Wall time", f"{h:02d}h {m:02d}m {s:02d}s")
+
+    summary.mark_populated()
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Constants
 # ─────────────────────────────────────────────────────────────────────────────
@@ -205,7 +237,7 @@ def _dispatch(
         analysis_root.mkdir(parents=True, exist_ok=True)
         probe_write_access(analysis_root)
         conv = cfg.get("conversion", {})
-        crop_data = _bc.run_batch_ingestion(
+        crop_data, ingest_stats = _bc.run_batch_ingestion(
             source_root   = raw_root,
             analysis_root = analysis_root,
             max_workers   = conv.get("workers", 3),
@@ -225,9 +257,7 @@ def _dispatch(
                 logger.info("Frame-loss scatter plot saved to %s", summary_dir)
             except Exception as _plot_exc:
                 logger.warning("Frame-loss plot failed (non-fatal): %s", _plot_exc)
-        crop_count = len(crop_data) if crop_data else 0
-        if crop_count:
-            run_summary.add_custom_metric("Auto-cropped cameras", str(crop_count))
+        _add_ingest_metrics(run_summary, ingest_stats, crop_data)
         logger.info("--- [ingest] complete. Automatically running [preflight] sync validation ---")
         return _dispatch("preflight", cfg, paths, repo_root, force=force)
 
