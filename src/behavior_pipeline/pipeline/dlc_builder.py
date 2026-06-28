@@ -797,8 +797,16 @@ def auto_build_dlc(
     working_dir = ref_project_dir.parent
 
     # ── Create DLC projects and extract synced frames per secondary camera ────
-    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, get_trial_dirs
     all_trial_dirs = get_configured_trial_dirs(analysis_root, pipeline_cfg)
+    if not all_trial_dirs:
+        all_trial_dirs = get_trial_dirs(analysis_root)
+        if all_trial_dirs:
+            logger.warning(
+                "[build-secondary] Configured trial selectors returned no trials "
+                "— falling back to all %d discovered trial(s) under %s.",
+                len(all_trial_dirs), analysis_root,
+            )
     built_secondary_cameras = set()
 
     for sec_cam in secondary_cameras:

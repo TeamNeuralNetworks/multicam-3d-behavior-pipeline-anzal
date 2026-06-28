@@ -264,9 +264,15 @@ def _dispatch(
     # ── preflight ─────────────────────────────────────────────────────────────
     if step == "preflight":
         from behavior_pipeline.pipeline import preflight as _pf
-        from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+        from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, get_trial_dirs
         errors = []
         skipped = 0
+        if force:
+            for _t in get_trial_dirs(analysis_root):
+                try:
+                    (_t / ".preflight_failed").unlink(missing_ok=True)
+                except OSError:
+                    pass
         trial_dirs = get_configured_trial_dirs(analysis_root, cfg)
         if not trial_dirs:
             logger.warning("[preflight] No trial dirs found — nothing was validated.")

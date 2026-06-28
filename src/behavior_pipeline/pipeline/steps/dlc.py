@@ -184,6 +184,16 @@ def run_dlc_setup(cfg, paths, ref_cam, projects_root, analysis_root, ann_cfg, fr
     )
     return True
 
+def _count_labeled_frames(csv_path: Path) -> int:
+    """Return number of labeled frames in a DLC CollectedData CSV (3-row header)."""
+    try:
+        with csv_path.open("r", encoding="utf-8") as fh:
+            lines = [l for l in fh if l.strip()]
+        return max(0, len(lines) - 3)
+    except Exception:
+        return 0
+
+
 def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
     if step == "dlc-label":
         cam = ref_cam
@@ -280,6 +290,7 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
     total_folders = len(all_folders)
     completed_count = 0
     failed_count = 0
+    total_frames_labeled = 0
 
     try:
         for active_folder in sorted(all_folders):
@@ -311,9 +322,10 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
             gui_env["MPLCONFIGDIR"] = "/tmp/behavior_pipeline_matplotlib"
             Path(gui_env["MPLCONFIGDIR"]).mkdir(parents=True, exist_ok=True)
 
-            # Record CollectedData mtime before opening GUI so we can detect unsaved sessions.
+            # Record CollectedData mtime and frame count before opening GUI.
             csv_before = list(active_folder.glob("CollectedData_*.csv"))
             mtime_before = csv_before[0].stat().st_mtime if csv_before else None
+            count_before = _count_labeled_frames(csv_before[0]) if csv_before else 0
 
             try:
                 subprocess.run([sys.executable, "-c", script], check=True, env=gui_env)
@@ -337,6 +349,13 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
                     "labels may not have been saved. Re-run dlc-label to add labels.",
                     active_folder.name,
                 )
+            count_after = _count_labeled_frames(csv_after[0]) if csv_after else 0
+            delta = count_after - count_before
+            total_frames_labeled += count_after
+            logger.info(
+                "[dlc-label] (%d/%d) %s — %d frame(s) total in CSV, %d added this session",
+                completed_count, total_folders, active_folder.name, count_after, delta,
+            )
     except KeyboardInterrupt:
         logger.warning("Labeling aborted by user (Ctrl+C).")
     finally:
@@ -361,6 +380,7 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
             failed_count, total_folders,
         )
     run_summary.add_custom_metric("Trials labeled", str(completed_count))
+    run_summary.add_custom_metric("Frames labeled", str(total_frames_labeled))
     if failed_count:
         run_summary.add_custom_metric("GUI failures", str(failed_count))
     return True
