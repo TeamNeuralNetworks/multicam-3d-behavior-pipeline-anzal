@@ -1,6 +1,8 @@
 from behavior_pipeline.pipeline import orchestrator
 from behavior_pipeline.core import utils
+from behavior_pipeline.core.utils import _prediction_dir_name_from_cfg
 from behavior_pipeline.core.env import _require_env
+from behavior_pipeline.utils.path_utils import trial_slot_pred_dir
 import logging
 import os
 import secrets
@@ -480,10 +482,9 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
     from behavior_pipeline.core.utils import _write_metadata_sidecar, _relative_path_slug
 
     max_slots = cfg.get("ensemble_size", 5)
-    active_root = cfg.get("paths", {}).get("active_analysis_root", "")
-    model_tag = cfg.get("paths", {}).get("model_tag", None)
-    root_to_use = model_tag if model_tag is not None else active_root
-    pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
+    pred_dir_name = _prediction_dir_name_from_cfg(cfg)
+    # root_to_use drives model-directory lookup (falls back to "" not "generic")
+    root_to_use = cfg.get("paths", {}).get("model_tag") or cfg.get("paths", {}).get("active_analysis_root", "")
 
     outputs_base = paths.get("model_dir", projects_root.parent / "outputs")
     tag = root_to_use if root_to_use else "default"
@@ -635,7 +636,7 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                 f"was not created: {raw_csv}. Prediction log: {log_path}"
             )
 
-        pred_dir = t_dir / "predictions" / pred_dir_name / orchestrator._model_slot_label(proc_slot)
+        pred_dir = trial_slot_pred_dir(t_dir, pred_dir_name, orchestrator._model_slot_label(proc_slot))
         pred_dir.mkdir(parents=True, exist_ok=True)
         dest_csv = pred_dir / f"{cam}.csv"
         shutil.move(str(raw_csv), str(dest_csv))

@@ -1,5 +1,6 @@
 import logging
 from behavior_pipeline.core.utils import _prediction_dir_name_from_cfg, _filename_token, _tracking_mode_from_cfg
+from behavior_pipeline.utils.path_utils import trial_pred_dir
 from behavior_pipeline.pipeline.steps.eks import _eks_ensemble_count, _eks_used_slot_labels
 from behavior_pipeline.utils.log_utils import run_summary
 
@@ -23,7 +24,7 @@ def run_label_videos(cfg, analysis_root, cameras):
         logger.info("Labeling trial %d/%d: %s", i, total_trials, trial_dir.name)
         out_dir = trial_dir / "labeled_videos"
         out_dir.mkdir(exist_ok=True)
-        pred_dir = trial_dir / "predictions" / pred_dir_name
+        pred_dir = trial_pred_dir(trial_dir, pred_dir_name)
         for cam in cameras:
             video_src = trial_dir / f"{cam}.mp4"
             if not video_src.exists():

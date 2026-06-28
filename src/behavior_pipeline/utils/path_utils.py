@@ -188,6 +188,36 @@ def find_sync_file(trial_dir: Path, cam_name: str) -> Path:
     if not candidates:
         return None
     return candidates[0]
+
+
+# ── Per-trial canonical path builders ──────────────────────────────────────
+#
+# Every pipeline step that reads or writes into a trial directory should use
+# these functions instead of constructing paths inline.  The tag argument is
+# the value returned by `_prediction_dir_name_from_cfg(cfg)` from core.utils.
+# Centralising the layout here means a single edit propagates everywhere.
+
+def trial_pred_dir(trial_dir: Path, tag: str) -> Path:
+    """Return  trial/predictions/<tag>/"""
+    return trial_dir / "predictions" / tag
+
+def trial_slot_pred_dir(trial_dir: Path, tag: str, slot_label: str) -> Path:
+    """Return  trial/predictions/<tag>/<slot_label>/  (e.g. model_0)."""
+    return trial_pred_dir(trial_dir, tag) / slot_label
+
+def trial_pose2d_dir(trial_dir: Path, tag: str) -> Path:
+    """Return  trial/pose-2d/<tag>/"""
+    return trial_dir / "pose-2d" / tag
+
+def trial_pose3d_dir(trial_dir: Path, tag: str) -> Path:
+    """Return  trial/pose-3d/<tag>/"""
+    return trial_dir / "pose-3d" / tag
+
+def trial_output_3d_dir(trial_dir: Path, tag: str, stem: str) -> Path:
+    """Return  trial/outputs/3d_triangulation/<tag>/<stem>/"""
+    return trial_dir / "outputs" / "3d_triangulation" / tag / stem
+
+
 import os
 from pathlib import Path
 

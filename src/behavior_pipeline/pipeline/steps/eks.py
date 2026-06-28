@@ -6,7 +6,8 @@ from pathlib import Path
 import shutil
 from pathlib import Path
 
-from behavior_pipeline.core.utils import _tracking_mode_from_cfg
+from behavior_pipeline.core.utils import _tracking_mode_from_cfg, _prediction_dir_name_from_cfg
+from behavior_pipeline.utils.path_utils import trial_pred_dir
 from behavior_pipeline.core.env import _require_env
 from behavior_pipeline.core.hardware import (
     _parse_model_slots,
@@ -21,9 +22,7 @@ def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
     _require_env("lightning_pose", "eks", "lightning-pose")
     from behavior_pipeline.pipeline import eks_smoother as _eks
     smooth_param = lp_cfg.get("smooth_param", 10.0)
-    active_root = cfg.get("paths", {}).get("active_analysis_root", "")
-    model_tag = cfg.get("paths", {}).get("model_tag", None)
-    pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
+    pred_dir_name = _prediction_dir_name_from_cfg(cfg)
     tracking_mode = _tracking_mode_from_cfg(cfg)
     selected_slots = None if force is True or force == [] else _parse_model_slots(force, cfg.get("ensemble_size", 5))
 
@@ -36,7 +35,7 @@ def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
     trials_with_output: set = set()
     for i, trial_dir in enumerate(trial_dirs, 1):
         logger.info("Smoothing trial %d/%d: %s", i, total_trials, trial_dir.name)
-        pred_dir = trial_dir / "predictions" / pred_dir_name
+        pred_dir = trial_pred_dir(trial_dir, pred_dir_name)
         for cam in cameras:
             slot_dirs = sorted(
                 d for d in pred_dir.glob("model_*")

@@ -7,8 +7,13 @@ import subprocess
 import numpy as np
 import pandas as pd
 from behavior_pipeline.core.env import _require_env
-from behavior_pipeline.core.utils import _write_metadata_sidecar
+from behavior_pipeline.core.utils import _write_metadata_sidecar, _prediction_dir_name_from_cfg
 from behavior_pipeline.utils.log_utils import run_summary
+from behavior_pipeline.utils.path_utils import (
+    trial_pose2d_dir,
+    trial_pose3d_dir,
+    trial_output_3d_dir,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -116,7 +121,7 @@ def run_eks2anipose(cfg, analysis_root):
     if total_trials == 0:
         logger.warning("[eks2anipose] No trial dirs found — nothing was converted.")
         return True
-    model_tag = cfg.get("paths", {}).get("model_tag", "generic")
+    tag = _prediction_dir_name_from_cfg(cfg)
     h5_written = 0
     trials_converted = 0
     trials_no_output = []
@@ -131,7 +136,7 @@ def run_eks2anipose(cfg, analysis_root):
                 _write_metadata_sidecar(
                     target_filepath=h5_file,
                     metadata={
-                        "model_tag": model_tag,
+                        "model_tag": tag,
                         "pipeline_step": "eks2anipose",
                         "timestamp": datetime.datetime.now().isoformat() + "Z"
                     }
@@ -248,12 +253,10 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
             except Exception as e:
                 raise ValueError(f"Syntax error in TOML file {t_file}: {e}")
 
-    active_root = cfg.get("paths", {}).get("active_analysis_root", "")
-    model_tag = cfg.get("paths", {}).get("model_tag", None)
-    pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
+    pred_dir_name = _prediction_dir_name_from_cfg(cfg)
 
     trial_dirs = sorted(get_configured_trial_dirs(analysis_root, cfg))
-    pose2d_dirs = [trial_dir / "pose-2d" / pred_dir_name for trial_dir in trial_dirs]
+    pose2d_dirs = [trial_pose2d_dir(trial_dir, pred_dir_name) for trial_dir in trial_dirs]
     pose2d_inputs = [
         pose_file
         for pose_dir in pose2d_dirs
@@ -269,12 +272,12 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
     pose3d_before = {
         csv_file.resolve(): csv_file.stat().st_mtime_ns
         for trial_dir in trial_dirs
-        for csv_file in (trial_dir / "pose-3d" / pred_dir_name).glob("*.csv")
+        for csv_file in trial_pose3d_dir(trial_dir, pred_dir_name).glob("*.csv")
     }
     if force:
         removed = 0
         for trial_dir in trial_dirs:
-            pose3d_dir = trial_dir / "pose-3d" / pred_dir_name
+            pose3d_dir = trial_pose3d_dir(trial_dir, pred_dir_name)
             for csv_file in pose3d_dir.glob("*.csv"):
                 csv_file.unlink()
                 removed += 1
@@ -334,10 +337,10 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
     pose3d_outputs = [
         csv_file
         for trial_dir in trial_dirs
-        for csv_file in (trial_dir / "pose-3d" / pred_dir_name).glob("*.csv")
+        for csv_file in trial_pose3d_dir(trial_dir, pred_dir_name).glob("*.csv")
     ]
     if not pose3d_outputs:
-        expected = "\n".join(f"  - {trial_dir / 'pose-3d' / pred_dir_name}" for trial_dir in trial_dirs)
+        expected = "\n".join(f"  - {trial_pose3d_dir(trial_dir, pred_dir_name)}" for trial_dir in trial_dirs)
         raise RuntimeError(
             f"Anipose triangulate exited successfully but produced no per-trial "
             f"pose-3d CSV files for model tag '{pred_dir_name}'. Check the active "
@@ -374,13 +377,12 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
         len(pose3d_outputs),
         len(changed_outputs),
     )
-    model_tag = cfg.get("paths", {}).get("model_tag", "generic")
     import datetime
     for csv_file in changed_outputs:
         _write_metadata_sidecar(
             target_filepath=csv_file,
             metadata={
-                "model_tag": model_tag,
+                "model_tag": pred_dir_name,
                 "pipeline_step": "triangulate",
                 "timestamp": datetime.datetime.now().isoformat() + "Z"
             }
@@ -395,9 +397,7 @@ def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
     from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
     from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
 
-    active_root = cfg.get("paths", {}).get("active_analysis_root", "")
-    model_tag = cfg.get("paths", {}).get("model_tag", None)
-    pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
+    pred_dir_name = _prediction_dir_name_from_cfg(cfg)
 
     root_pose3d_dir = analysis_root / "pose-3d"
     csv_jobs = [
@@ -406,8 +406,8 @@ def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
     ]
     for trial_dir in sorted(get_configured_trial_dirs(analysis_root, cfg)):
         csv_jobs.extend(
-            (csv_path, trial_dir / "outputs" / "3d_triangulation" / pred_dir_name / csv_path.stem)
-            for csv_path in sorted((trial_dir / "pose-3d" / pred_dir_name).glob("*.csv"))
+            (csv_path, trial_output_3d_dir(trial_dir, pred_dir_name, csv_path.stem))
+            for csv_path in sorted(trial_pose3d_dir(trial_dir, pred_dir_name).glob("*.csv"))
         )
 
     if not csv_jobs:
@@ -422,8 +422,6 @@ def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
         parallel = True
     n_workers = viz_opts.get("n_workers")
     trail_len = viz_opts.get("trail_len", 230)
-    
-    model_tag = cfg.get("paths", {}).get("model_tag", "generic")
     import datetime
     success_count = 0
     failure_count = 0
@@ -449,7 +447,7 @@ def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
             _write_metadata_sidecar(
                 target_filepath=out_dir / f"{csv_path.stem}.visualization",
                 metadata={
-                    "model_tag": model_tag,
+                    "model_tag": pred_dir_name,
                     "pipeline_step": "visualize-3d",
                     "timestamp": datetime.datetime.now().isoformat() + "Z"
                 }

@@ -37,6 +37,8 @@ import numpy as np
 import pandas as pd
 
 from behavior_pipeline.utils.log_utils import run_summary
+from behavior_pipeline.core.utils import _prediction_dir_name_from_cfg
+from behavior_pipeline.utils.path_utils import trial_pred_dir, trial_pose2d_dir
 
 logger = logging.getLogger(__name__)
 
@@ -532,11 +534,9 @@ def process_trial_eks2anipose(trial_dir: Path, scorer: str = "EKS", cfg: Optiona
     if not trial_dir.exists():
         raise FileNotFoundError(f"Trial directory not found: {trial_dir}")
         
-    active_root = cfg.get("paths", {}).get("active_analysis_root", "") if cfg else ""
-    model_tag = cfg.get("paths", {}).get("model_tag", None) if cfg else None
-    pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
+    pred_dir_name = _prediction_dir_name_from_cfg(cfg) if cfg else "generic"
 
-    pred_dir = trial_dir / "predictions" / pred_dir_name
+    pred_dir = trial_pred_dir(trial_dir, pred_dir_name)
     if not pred_dir.exists():
         logger.warning(
             "[eks2anipose] Prediction directory not found for tag '%s': %s — "
@@ -563,7 +563,7 @@ def process_trial_eks2anipose(trial_dir: Path, scorer: str = "EKS", cfg: Optiona
 
     # Create tag-scoped pose-2d output subdirectory so H5 files from different
     # model tags never accumulate in the same directory and get mixed by triangulate.
-    pose2d_dir = trial_dir / "pose-2d" / pred_dir_name
+    pose2d_dir = trial_pose2d_dir(trial_dir, pred_dir_name)
     pose2d_dir.mkdir(parents=True, exist_ok=True)
     logger.info("Output directory: %s", pose2d_dir)
 
