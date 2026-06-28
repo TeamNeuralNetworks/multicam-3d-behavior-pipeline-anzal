@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 from behavior_pipeline.core.env import _require_env
 from behavior_pipeline.core.utils import _write_metadata_sidecar
+from behavior_pipeline.utils.log_utils import run_summary
 
 logger = logging.getLogger(__name__)
 
@@ -117,22 +118,47 @@ def run_eks2anipose(cfg, analysis_root):
         return True
     model_tag = cfg.get("paths", {}).get("model_tag", "generic")
     h5_written = 0
+    trials_converted = 0
+    trials_no_output = []
+    import datetime
     for i, trial_dir in enumerate(trial_dirs, 1):
         logger.info("Formatting trial %d/%d for Anipose: %s", i, total_trials, trial_dir.name)
         h5_files = _fmt.process_trial_eks2anipose(trial_dir=trial_dir, scorer="RAW", cfg=cfg)
-        h5_written += len(h5_files)
-        import datetime
-        for h5_file in h5_files:
-            _write_metadata_sidecar(
-                target_filepath=h5_file,
-                metadata={
-                    "model_tag": model_tag,
-                    "pipeline_step": "eks2anipose",
-                    "timestamp": datetime.datetime.now().isoformat() + "Z"
-                }
+        if h5_files:
+            trials_converted += 1
+            h5_written += len(h5_files)
+            for h5_file in h5_files:
+                _write_metadata_sidecar(
+                    target_filepath=h5_file,
+                    metadata={
+                        "model_tag": model_tag,
+                        "pipeline_step": "eks2anipose",
+                        "timestamp": datetime.datetime.now().isoformat() + "Z"
+                    }
+                )
+        else:
+            trials_no_output.append(trial_dir.name)
+            logger.warning(
+                "[eks2anipose] Trial '%s' produced 0 HDF5 files — no EKS CSVs found. "
+                "Run `behavior-pipeline step eks` for this trial first.",
+                trial_dir.name,
             )
-    run_summary.add_custom_metric("Trials processed", str(total_trials))
+    run_summary.add_custom_metric(
+        "Trials converted",
+        f"{trials_converted}/{total_trials}",
+    )
     run_summary.add_custom_metric("HDF5 files written", str(h5_written))
+    if trials_no_output:
+        run_summary.add_custom_metric(
+            "Trials with no EKS CSVs",
+            f"{len(trials_no_output)}: {', '.join(trials_no_output)}",
+        )
+    if h5_written == 0:
+        raise RuntimeError(
+            "eks2anipose produced 0 HDF5 files across all trials. "
+            "Run `behavior-pipeline step eks` first so EKS CSVs exist under "
+            "trial/predictions/<tag>/."
+        )
     return True
 
 def run_calibrate(cfg, calib_root, force=False):
@@ -179,6 +205,16 @@ def run_calibrate(cfg, calib_root, force=False):
             "Activate the anipose conda environment before running calibrate."
         )
     subprocess.run([anipose_bin, "calibrate"], cwd=str(calib_root), check=True)
+    calib_toml = calib_root / "calibration.toml"
+    if not calib_toml.exists():
+        raise RuntimeError(
+            "Anipose calibrate exited successfully but did not produce calibration.toml. "
+            "This usually means too few checkerboard corners were detected across cameras. "
+            f"Check calibration videos in {calib_root} and ensure the checkerboard pattern "
+            "is clearly visible and consistently detected from all camera views."
+        )
+    run_summary.add_custom_metric("Calibration root", str(calib_root))
+    run_summary.add_custom_metric("Calibration file", str(calib_toml))
     return True
 
 
@@ -212,29 +248,33 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
             except Exception as e:
                 raise ValueError(f"Syntax error in TOML file {t_file}: {e}")
 
+    active_root = cfg.get("paths", {}).get("active_analysis_root", "")
+    model_tag = cfg.get("paths", {}).get("model_tag", None)
+    pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
+
     trial_dirs = sorted(get_configured_trial_dirs(analysis_root, cfg))
-    pose2d_dirs = [trial_dir / "pose-2d" for trial_dir in trial_dirs]
+    pose2d_dirs = [trial_dir / "pose-2d" / pred_dir_name for trial_dir in trial_dirs]
     pose2d_inputs = [
         pose_file
         for pose_dir in pose2d_dirs
         for pose_file in pose_dir.glob("*.h5")
     ]
     if not pose2d_inputs:
-        expected = "\n".join(f"  - {pose_dir}" for pose_dir in pose2d_dirs) or f"  - {analysis_root}/<trial>/pose-2d"
+        expected = "\n".join(f"  - {pose_dir}" for pose_dir in pose2d_dirs) or f"  - {analysis_root}/<trial>/pose-2d/{pred_dir_name}"
         raise RuntimeError(
-            "No per-trial Anipose pose-2d HDF5 files were found. "
+            f"No per-trial Anipose pose-2d HDF5 files were found for model tag '{pred_dir_name}'. "
             "Run `behavior-pipeline step eks2anipose` before `triangulate`.\n"
             f"Expected pose-2d folders:\n{expected}"
         )
     pose3d_before = {
         csv_file.resolve(): csv_file.stat().st_mtime_ns
         for trial_dir in trial_dirs
-        for csv_file in (trial_dir / "pose-3d").glob("*.csv")
+        for csv_file in (trial_dir / "pose-3d" / pred_dir_name).glob("*.csv")
     }
     if force:
         removed = 0
         for trial_dir in trial_dirs:
-            pose3d_dir = trial_dir / "pose-3d"
+            pose3d_dir = trial_dir / "pose-3d" / pred_dir_name
             for csv_file in pose3d_dir.glob("*.csv"):
                 csv_file.unlink()
                 removed += 1
@@ -256,8 +296,8 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
     anipose_config_data = _load_toml_file(anipose_config)
     anipose_config_data["nesting"] = 1
     pipeline_cfg = anipose_config_data.setdefault("pipeline", {})
-    pipeline_cfg["pose_2d"] = "pose-2d"
-    pipeline_cfg["pose_3d"] = "pose-3d"
+    pipeline_cfg["pose_2d"] = f"pose-2d/{pred_dir_name}"
+    pipeline_cfg["pose_3d"] = f"pose-3d/{pred_dir_name}"
     pipeline_cfg["calibration_results"] = "calibration"
     pipeline_cfg["videos_raw"] = "."
     triangulation_cfg = anipose_config_data.setdefault("triangulation", {})
@@ -294,14 +334,15 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
     pose3d_outputs = [
         csv_file
         for trial_dir in trial_dirs
-        for csv_file in (trial_dir / "pose-3d").glob("*.csv")
+        for csv_file in (trial_dir / "pose-3d" / pred_dir_name).glob("*.csv")
     ]
     if not pose3d_outputs:
-        expected = "\n".join(f"  - {trial_dir / 'pose-3d'}" for trial_dir in trial_dirs)
+        expected = "\n".join(f"  - {trial_dir / 'pose-3d' / pred_dir_name}" for trial_dir in trial_dirs)
         raise RuntimeError(
-            "Anipose triangulate exited successfully but produced no per-trial "
-            "pose-3d CSV files. Check the active Anipose config.toml and camera "
-            "names, then rerun `behavior-pipeline step triangulate --force`.\n"
+            f"Anipose triangulate exited successfully but produced no per-trial "
+            f"pose-3d CSV files for model tag '{pred_dir_name}'. Check the active "
+            "Anipose config.toml and camera names, then rerun "
+            "`behavior-pipeline step triangulate --force`.\n"
             f"Expected pose-3d folders:\n{expected}"
         )
     total_complete_3d, pose3d_report = _pose3d_finite_summary(pose3d_outputs)
@@ -344,12 +385,19 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
                 "timestamp": datetime.datetime.now().isoformat() + "Z"
             }
         )
+    run_summary.add_custom_metric("Trials triangulated", str(len(trial_dirs)))
+    run_summary.add_custom_metric("Pose-3d CSVs new/updated", str(len(changed_outputs)))
+    run_summary.add_custom_metric("Complete finite 3D rows", str(total_complete_3d))
     return True
 
 
 def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
     from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
     from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+
+    active_root = cfg.get("paths", {}).get("active_analysis_root", "")
+    model_tag = cfg.get("paths", {}).get("model_tag", None)
+    pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
 
     root_pose3d_dir = analysis_root / "pose-3d"
     csv_jobs = [
@@ -358,8 +406,8 @@ def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
     ]
     for trial_dir in sorted(get_configured_trial_dirs(analysis_root, cfg)):
         csv_jobs.extend(
-            (csv_path, trial_dir / "outputs" / "3d_triangulation" / csv_path.stem)
-            for csv_path in sorted((trial_dir / "pose-3d").glob("*.csv"))
+            (csv_path, trial_dir / "outputs" / "3d_triangulation" / pred_dir_name / csv_path.stem)
+            for csv_path in sorted((trial_dir / "pose-3d" / pred_dir_name).glob("*.csv"))
         )
 
     if not csv_jobs:
@@ -424,6 +472,9 @@ def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
             success_count,
             failure_count,
         )
+    run_summary.add_custom_metric("CSVs visualized", str(success_count))
+    if failure_count:
+        run_summary.add_custom_metric("Failures", str(failure_count))
     return True
 
 def _load_toml_file(path: Path) -> dict:

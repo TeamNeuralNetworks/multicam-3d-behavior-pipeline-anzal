@@ -46,48 +46,58 @@ def mock_csv_data(tmp_path):
 def test_extract_diverse_outliers(mock_cv2, mock_csv_data, tmp_path):
     trial_dir, cameras = mock_csv_data
     analysis_root = tmp_path / "run_test"
-    
+
+    projects_dir = tmp_path / "projects"
+    # Create realistic DLC project directories so the glob finds them.
+    # The code looks for {cam}*/config.yaml — name must start with the camera name.
+    dlc_proj_paths = {}
+    for cam in cameras:
+        dlc_proj = projects_dir / f"{cam}_DLC-scorer-20240101"
+        dlc_proj.mkdir(parents=True)
+        (dlc_proj / "config.yaml").touch()
+        (dlc_proj / "labeled-data").mkdir()
+        dlc_proj_paths[cam] = dlc_proj
+
     paths = {
-        "projects_root": tmp_path / "projects"
+        "projects_root": projects_dir
     }
-    
+
     cfg = {
         "outlier_threshold": 0.6,
         "outlier_max_frames": 5,
         "reference_camera": "SideCam"
     }
-    
+
     # Mock cv2.VideoCapture and imwrite so it doesn't crash reading empty mp4s
     mock_cap = MagicMock()
     mock_cv2.VideoCapture.return_value = mock_cap
     mock_cap.read.return_value = (True, np.zeros((10, 10, 3)))
-    
+
     success = active_learning.extract_diverse_outliers(
         analysis_root=analysis_root,
         cameras=cameras,
         paths=paths,
         cfg=cfg
     )
-    
+
     assert success is True
-    
-    # Verify that it tried to write PNGs to the projects_root
+
+    # Verify that it tried to write PNGs
     assert mock_cv2.imwrite.called
-    
-    # Verify it created the timestamped labeled-data folders
-    projects_dir = paths["projects_root"]
-    sidecam_labeled = projects_dir / "SideCam_DLC" / "labeled-data"
+
+    # Verify it created the outliers folder inside the actual DLC project
+    sidecam_labeled = dlc_proj_paths["SideCam"] / "labeled-data"
     assert sidecam_labeled.exists()
-    
+
     # Find the outliers folder
     outlier_folders = list(sidecam_labeled.glob("outliers_*"))
     assert len(outlier_folders) == 1
-    
+
     # Since we mocked imwrite, no actual PNGs are there, but we can verify the cv2 calls
     calls = mock_cv2.imwrite.call_args_list
     # Should extract frame 10 and 20 for both cameras (4 writes total)
     assert len(calls) == 4
-    
+
     filenames_written = [call[0][0] for call in calls]
     assert any("img00010.png" in f for f in filenames_written)
     assert any("img00020.png" in f for f in filenames_written)
@@ -110,7 +120,14 @@ def test_extract_diverse_outliers_reads_model_slot_predictions(mock_cv2, tmp_pat
     df.loc[12, ("scorer", "head_bar", "likelihood")] = 0.1
     df.to_csv(pred_dir / "SideCam.csv")
 
-    paths = {"projects_root": tmp_path / "projects"}
+    projects_dir = tmp_path / "projects"
+    # Create mock DLC project so the glob finds it when depositing outlier frames
+    sidecam_dlc = projects_dir / "SideCam_DLC-scorer-20240101"
+    sidecam_dlc.mkdir(parents=True)
+    (sidecam_dlc / "config.yaml").touch()
+    (sidecam_dlc / "labeled-data").mkdir()
+
+    paths = {"projects_root": projects_dir}
     cfg = {
         "paths": {"model_tag": "default"},
         "outlier_threshold": 0.6,

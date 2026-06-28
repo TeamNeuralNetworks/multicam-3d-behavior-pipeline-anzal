@@ -378,8 +378,11 @@ def eks_to_anipose_h5(
                 logger.warning("Failed to apply crop shift: %s", e)
     # ----------------------------------------------
 
-    # Write HDF5 using the same key that DLC / Anipose expect.
-    data.to_hdf(str(output_h5), key="df_with_missing", mode="w", complevel=5, complib="blosc")
+    # Write HDF5 atomically: write to a temp file then rename so a killed
+    # process never leaves a half-written H5 at the real output path.
+    tmp_h5 = output_h5.with_suffix(".h5.tmp")
+    data.to_hdf(str(tmp_h5), key="df_with_missing", mode="w", complevel=5, complib="blosc")
+    tmp_h5.replace(output_h5)
     logger.info("Written %d rows × %d columns to %s", len(data), len(data.columns), output_h5)
     return output_h5
 
@@ -469,9 +472,11 @@ def align_csv_dimensions(csv_file_paths: List[str | Path]) -> int:
             logger.error("Skipping alignment for completely empty file: %s", rp.name)
             run_summary.add_corrupted_file(rp.name, "Completely empty file (EmptyDataError)")
             continue
-            
+
         df_trimmed = df.iloc[:min_rows]
-        df_trimmed.to_csv(str(rp))
+        tmp_rp = rp.with_suffix(".csv.trim_tmp")
+        df_trimmed.to_csv(str(tmp_rp))
+        tmp_rp.replace(rp)
         logger.info("  Trimmed and saved: %s", rp.name)
 
     logger.info(
@@ -530,26 +535,35 @@ def process_trial_eks2anipose(trial_dir: Path, scorer: str = "EKS", cfg: Optiona
     active_root = cfg.get("paths", {}).get("active_analysis_root", "") if cfg else ""
     model_tag = cfg.get("paths", {}).get("model_tag", None) if cfg else None
     pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
-    
+
     pred_dir = trial_dir / "predictions" / pred_dir_name
-    search_dir = pred_dir if pred_dir.exists() else trial_dir
+    if not pred_dir.exists():
+        logger.warning(
+            "[eks2anipose] Prediction directory not found for tag '%s': %s — "
+            "run `behavior-pipeline step eks` with the same tag first.",
+            pred_dir_name, pred_dir,
+        )
+        return []
 
     # Prioritize _eks.csv if available, otherwise grab all CSVs
-    csv_files: List[Path] = sorted(search_dir.glob("*_eks.csv"))
+    csv_files: List[Path] = sorted(pred_dir.glob("*_eks.csv"))
     if not csv_files:
-        csv_files = sorted(search_dir.glob("*.csv"))
+        csv_files = sorted(pred_dir.glob("*.csv"))
+        # Exclude per-slot subdirectory CSVs — only grab files directly in pred_dir
+        csv_files = [f for f in csv_files if f.parent == pred_dir]
 
     if not csv_files:
-        logger.warning("No .csv files found in directory: %s", search_dir)
+        logger.warning("[eks2anipose] No EKS CSVs found in '%s'.", pred_dir)
         return []
 
     logger.info(
-        "[TRIAL eks2anipose] %s  (%d CSV file(s))",
-        trial_dir, len(csv_files),
+        "[TRIAL eks2anipose] %s  (%d CSV file(s) from %s)",
+        trial_dir.name, len(csv_files), pred_dir_name,
     )
 
-    # Create pose-2d output subdirectory
-    pose2d_dir = trial_dir / "pose-2d"
+    # Create tag-scoped pose-2d output subdirectory so H5 files from different
+    # model tags never accumulate in the same directory and get mixed by triangulate.
+    pose2d_dir = trial_dir / "pose-2d" / pred_dir_name
     pose2d_dir.mkdir(parents=True, exist_ok=True)
     logger.info("Output directory: %s", pose2d_dir)
 

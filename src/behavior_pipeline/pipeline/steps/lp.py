@@ -192,6 +192,13 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
             "or had no labeled data. Label frames with dlc-label / label-{camera} "
             "before running build-lp."
         )
+    built_cams = [cam for cam in cameras if (projects_root / f"LP_{cam}{suffix}").exists()]
+    run_summary.add_custom_metric("LP projects built", str(lp_projects_built))
+    if built_cams:
+        run_summary.add_custom_metric(
+            "Cameras",
+            f"{len(built_cams)}  ({', '.join(built_cams)})",
+        )
     if tracking_mode == "multiview":
         # All cameras must have LP projects for a valid multiview scaffold.
         missing_for_mv = [
@@ -499,8 +506,16 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
             )
             
     if not model_root.exists() and root_to_use:
-        logger.info("No specific %s models found for '%s'. Falling back to default generic models.", tracking_mode, root_to_use)
+        logger.warning(
+            "[predict] No models found for tag '%s' (%s). Falling back to 'default' models — "
+            "verify this is the correct model for your data.",
+            root_to_use, model_root,
+        )
         model_root = outputs_base / "default" / model_kind
+        run_summary.add_custom_metric(
+            "Model source",
+            f"FALLBACK: '{root_to_use}' not found → using 'default' ({model_root})",
+        )
 
     selected_slots = None if force is True or force == [] else orchestrator._parse_model_slots(force, max_slots)
 
@@ -640,13 +655,18 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
         )
 
         provenance_file = pred_dir / f"{cam}_model_provenance.txt"
-        provenance_file.write_text(
-            f"Model Directory: {cam}\n"
-            f"Model Slot: {orchestrator._model_slot_label(proc_slot)}\n"
-            f"Absolute Path: {out_dir.resolve()}\n"
-            f"Prediction Log: {log_path.resolve()}\n"
-        )
+        try:
+            provenance_file.write_text(
+                f"Model Directory: {cam}\n"
+                f"Model Slot: {orchestrator._model_slot_label(proc_slot)}\n"
+                f"Absolute Path: {out_dir.resolve()}\n"
+                f"Prediction Log: {log_path.resolve()}\n"
+            )
+        except OSError as _prov_err:
+            logger.warning("[predict] Could not write provenance file %s: %s", provenance_file, _prov_err)
         shutil.rmtree(v_preds)
+
+    max_vram_wait_s = lp_cfg.get("max_vram_wait_minutes", 30) * 60
 
     procs = []
     try:
@@ -667,6 +687,7 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
             if unique_vid_preds.exists():
                 shutil.rmtree(unique_vid_preds)
 
+            vram_wait_start = time.time()
             while True:
                 active_procs = []
                 for c, proc_slot, p, out_dir, t_dir, v_preds, source_stem, log_fh, log_path in procs:
@@ -692,9 +713,18 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
 
                 if free_vram >= 3000:
                     break
-                    
+
                 if total_vram == 0:
                     raise RuntimeError("No GPU detected or nvidia-smi failed. Lightning Pose prediction requires a GPU.")
+
+                elapsed = time.time() - vram_wait_start
+                if elapsed > max_vram_wait_s:
+                    raise RuntimeError(
+                        f"Timed out waiting for >3000 MiB free VRAM after "
+                        f"{max_vram_wait_s / 60:.0f} minutes. "
+                        "Other processes may still be holding the GPU. "
+                        "Set lightning_pose.max_vram_wait_minutes in config.yml to change the limit."
+                    )
 
                 logger.info("Waiting for >3000 MiB VRAM. Active predictions: %d. Max free VRAM: %s MiB", len(procs), free_vram)
                 time.sleep(15)

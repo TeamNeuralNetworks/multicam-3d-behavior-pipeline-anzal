@@ -1332,14 +1332,14 @@ def _triangulate_cfg_and_paths(tmp_path: Path, calibration_root: Path) -> tuple[
 def test_triangulate_patches_config_and_accepts_per_trial_pose3d(monkeypatch, tmp_path: Path):
     anipose_project = _make_anipose_project(tmp_path)
     trial_dir = tmp_path / "run" / "trial_01"
-    pose2d_dir = trial_dir / "pose-2d"
+    pose2d_dir = trial_dir / "pose-2d" / "default"
     pose2d_dir.mkdir(parents=True)
     (trial_dir / "FaceCam.mp4").touch()
     (pose2d_dir / "FaceCam_eks.h5").touch()
 
     def fake_run(cmd, cwd, check):
         assert cmd[-1] == "triangulate"
-        pose3d_dir = Path(cwd) / "trial_01" / "pose-3d"
+        pose3d_dir = Path(cwd) / "trial_01" / "pose-3d" / "default"
         pose3d_dir.mkdir(parents=True)
         (pose3d_dir / "trial_01.csv").write_text(
             "head_bar_x,head_bar_y,head_bar_z\n1,2,3\n",
@@ -1360,8 +1360,8 @@ def test_triangulate_patches_config_and_accepts_per_trial_pose3d(monkeypatch, tm
     from behavior_pipeline.pipeline.steps import anipose
     target_config = anipose._load_toml_file(paths["analysis_root"] / "config.toml")
     assert target_config["nesting"] == 1
-    assert target_config["pipeline"]["pose_2d"] == "pose-2d"
-    assert target_config["pipeline"]["pose_3d"] == "pose-3d"
+    assert target_config["pipeline"]["pose_2d"] == "pose-2d/default"
+    assert target_config["pipeline"]["pose_3d"] == "pose-3d/default"
     assert target_config["pipeline"]["calibration_results"] == "calibration"
     assert target_config["pipeline"]["videos_raw"] == "."
     assert target_config["triangulation"]["cam_regex"] == "(FaceCam|FrontCam|SideCam|MirrorSideCam)"
@@ -1371,13 +1371,13 @@ def test_triangulate_patches_config_and_accepts_per_trial_pose3d(monkeypatch, tm
 def test_triangulate_applies_configured_score_threshold(monkeypatch, tmp_path: Path):
     anipose_project = _make_anipose_project(tmp_path)
     trial_dir = tmp_path / "run" / "trial_01"
-    pose2d_dir = trial_dir / "pose-2d"
+    pose2d_dir = trial_dir / "pose-2d" / "default"
     pose2d_dir.mkdir(parents=True)
     (trial_dir / "FaceCam.mp4").touch()
     (pose2d_dir / "FaceCam_eks.h5").touch()
 
     def fake_run(cmd, cwd, check):
-        pose3d_dir = Path(cwd) / "trial_01" / "pose-3d"
+        pose3d_dir = Path(cwd) / "trial_01" / "pose-3d" / "default"
         pose3d_dir.mkdir(parents=True)
         (pose3d_dir / "trial_01.csv").write_text(
             "head_bar_x,head_bar_y,head_bar_z\n1,2,3\n",
@@ -1405,8 +1405,8 @@ def test_triangulate_applies_configured_score_threshold(monkeypatch, tmp_path: P
 def test_triangulate_force_removes_stale_pose3d_before_anipose(monkeypatch, tmp_path: Path):
     anipose_project = _make_anipose_project(tmp_path)
     trial_dir = tmp_path / "run" / "trial_01"
-    pose2d_dir = trial_dir / "pose-2d"
-    pose3d_dir = trial_dir / "pose-3d"
+    pose2d_dir = trial_dir / "pose-2d" / "default"
+    pose3d_dir = trial_dir / "pose-3d" / "default"
     pose2d_dir.mkdir(parents=True)
     pose3d_dir.mkdir(parents=True)
     (trial_dir / "FaceCam.mp4").touch()
@@ -1416,7 +1416,7 @@ def test_triangulate_force_removes_stale_pose3d_before_anipose(monkeypatch, tmp_
     (pose3d_dir / "trial_01.metadata.json").write_text("{}", encoding="utf-8")
 
     def fake_run(cmd, cwd, check):
-        fresh_csv = Path(cwd) / "trial_01" / "pose-3d" / "trial_01.csv"
+        fresh_csv = Path(cwd) / "trial_01" / "pose-3d" / "default" / "trial_01.csv"
         assert not fresh_csv.exists()
         assert not fresh_csv.with_name("trial_01.metadata.json").exists()
         fresh_csv.parent.mkdir(parents=True, exist_ok=True)
@@ -1459,7 +1459,7 @@ def test_triangulate_fails_without_per_trial_pose2d(monkeypatch, tmp_path: Path)
 def test_triangulate_fails_when_anipose_writes_no_pose3d(monkeypatch, tmp_path: Path):
     anipose_project = _make_anipose_project(tmp_path)
     trial_dir = tmp_path / "run" / "trial_01"
-    pose2d_dir = trial_dir / "pose-2d"
+    pose2d_dir = trial_dir / "pose-2d" / "default"
     pose2d_dir.mkdir(parents=True)
     (trial_dir / "FaceCam.mp4").touch()
     (pose2d_dir / "FaceCam_eks.h5").touch()
@@ -1482,7 +1482,7 @@ def test_triangulate_fails_when_pose3d_has_no_finite_bodyparts(monkeypatch, tmp_
 
     anipose_project = _make_anipose_project(tmp_path)
     trial_dir = tmp_path / "run" / "trial_01"
-    pose2d_dir = trial_dir / "pose-2d"
+    pose2d_dir = trial_dir / "pose-2d" / "default"
     pose2d_dir.mkdir(parents=True)
     (trial_dir / "FaceCam.mp4").touch()
 
@@ -1500,7 +1500,7 @@ def test_triangulate_fails_when_pose3d_has_no_finite_bodyparts(monkeypatch, tmp_
     )
 
     def fake_run(cmd, cwd, check):
-        pose3d_dir = Path(cwd) / "trial_01" / "pose-3d"
+        pose3d_dir = Path(cwd) / "trial_01" / "pose-3d" / "default"
         pose3d_dir.mkdir(parents=True)
         (pose3d_dir / "trial_01.csv").write_text(
             "head_bar_x,head_bar_y,head_bar_z\n,,\n,,\n",
@@ -1524,7 +1524,7 @@ def test_visualize_3d_discovers_per_trial_pose3d(monkeypatch, tmp_path: Path):
     projects_root = tmp_path / "projects"
     projects_root.mkdir()
     trial_dir = tmp_path / "run" / "trial_01"
-    pose3d_dir = trial_dir / "pose-3d"
+    pose3d_dir = trial_dir / "pose-3d" / "default"
     pose3d_dir.mkdir(parents=True)
     (trial_dir / "FaceCam.mp4").touch()
     csv_path = pose3d_dir / "trial_01.csv"
@@ -1552,7 +1552,7 @@ def test_visualize_3d_discovers_per_trial_pose3d(monkeypatch, tmp_path: Path):
     assert calls == [
         (
             csv_path,
-            trial_dir / "outputs" / "3d_triangulation" / "trial_01",
+            trial_dir / "outputs" / "3d_triangulation" / "default" / "trial_01",
             True,
             None,
             230,

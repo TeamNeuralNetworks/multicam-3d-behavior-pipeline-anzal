@@ -275,9 +275,13 @@ def smooth_ensemble_pose_csvs(
     if ensemble_raw_csv is not None:
         ensemble_raw_csv = Path(ensemble_raw_csv).resolve()
         ensemble_raw_csv.parent.mkdir(parents=True, exist_ok=True)
-        ensemble_mean.to_csv(ensemble_raw_csv)
+        tmp_raw = ensemble_raw_csv.with_suffix(".csv.tmp")
+        ensemble_mean.to_csv(tmp_raw)
+        tmp_raw.replace(ensemble_raw_csv)
         logger.info("Ensemble mean CSV written: %s", ensemble_raw_csv)
 
-    smoothed_df.to_csv(output_csv)
+    tmp_csv = output_csv.with_suffix(".csv.tmp")
+    smoothed_df.to_csv(tmp_csv)
+    tmp_csv.replace(output_csv)
     logger.info("Paninski EKS CSV written: %s", output_csv)
     return output_csv

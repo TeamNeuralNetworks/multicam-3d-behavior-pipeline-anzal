@@ -294,6 +294,10 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
             gui_env["MPLCONFIGDIR"] = "/tmp/behavior_pipeline_matplotlib"
             Path(gui_env["MPLCONFIGDIR"]).mkdir(parents=True, exist_ok=True)
 
+            # Record CollectedData mtime before opening GUI so we can detect unsaved sessions.
+            csv_before = list(active_folder.glob("CollectedData_*.csv"))
+            mtime_before = csv_before[0].stat().st_mtime if csv_before else None
+
             try:
                 subprocess.run([sys.executable, "-c", script], check=True, env=gui_env)
                 completed_count += 1
@@ -301,6 +305,21 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
                 logger.error("Napari GUI exited with error code %d for folder %s", e.returncode, active_folder.name)
                 failed_count += 1
                 break
+
+            # Warn if no CollectedData CSV was created or modified — labels not saved.
+            csv_after = list(active_folder.glob("CollectedData_*.csv"))
+            if not csv_after:
+                logger.warning(
+                    "[dlc-label] No CollectedData CSV found in '%s' after labeling — "
+                    "did you forget to save before closing the GUI?",
+                    active_folder.name,
+                )
+            elif mtime_before is not None and csv_after[0].stat().st_mtime == mtime_before:
+                logger.warning(
+                    "[dlc-label] CollectedData CSV in '%s' was not modified — "
+                    "labels may not have been saved. Re-run dlc-label to add labels.",
+                    active_folder.name,
+                )
     except KeyboardInterrupt:
         logger.warning("Labeling aborted by user (Ctrl+C).")
     finally:
@@ -324,6 +343,9 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
             "Check labels for affected trials before proceeding.",
             failed_count, total_folders,
         )
+    run_summary.add_custom_metric("Trials labeled", str(completed_count))
+    if failed_count:
+        run_summary.add_custom_metric("GUI failures", str(failed_count))
     return True
 
 
@@ -337,6 +359,13 @@ def run_build_secondary(analysis_root, projects_root, paths, ref_cam, cfg=None, 
         ref_camera    = ref_cam,
         force         = force,
         cfg           = cfg,
+    )
+    cameras = list((cfg or {}).get("cameras", []))
+    secondary_cameras = [c for c in cameras if c != ref_cam]
+    built = [c for c in secondary_cameras if any(projects_root.glob(f"{c}*/config.yaml"))]
+    run_summary.add_custom_metric(
+        "Secondary cameras built",
+        f"{len(built)}  ({', '.join(built)})" if built else "0",
     )
     return True
 

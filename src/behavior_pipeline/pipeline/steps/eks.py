@@ -33,6 +33,7 @@ def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
     eks_outputs_written = 0
     skipped_cam_trials = 0
     cameras_smoothed: set = set()
+    trials_with_output: set = set()
     for i, trial_dir in enumerate(trial_dirs, 1):
         logger.info("Smoothing trial %d/%d: %s", i, total_trials, trial_dir.name)
         pred_dir = trial_dir / "predictions" / pred_dir_name
@@ -56,6 +57,11 @@ def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
             if not raw_sources:
                 legacy_csv = pred_dir / f"{cam}.csv"
                 if not legacy_csv.exists() and (trial_dir / f"{cam}.csv").exists():
+                    logger.warning(
+                        "[eks] No per-slot prediction CSVs found for camera '%s' in '%s' — "
+                        "falling back to CSV in trial root, which may be from a different model run.",
+                        cam, trial_dir.name,
+                    )
                     legacy_csv = trial_dir / f"{cam}.csv"
                 if legacy_csv.exists():
                     raw_sources = [legacy_csv]
@@ -138,20 +144,30 @@ def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
                 f"    EKS input sidecar: {record['sidecar'] if record['sidecar'] is not None else 'n/a'}"
                 for record in source_records
             )
-            provenance_file.write_text(
-                f"Trial: {trial_dir.resolve()}\n"
-                f"Model Tag: {pred_dir_name}\n"
-                f"Camera: {cam}\n"
-                f"Selected Slots: {selected_slot_text}\n"
-                f"Slots Used: {slots_used}\n"
-                f"Official EKS Function: {_eks.PANINSKI_EKS_FUNCTION}\n"
-                f"Smooth Param: {smooth_param}\n"
-                "EKS input model predictions:\n"
-                f"{source_lines}\n"
-            )
+            try:
+                provenance_file.write_text(
+                    f"Trial: {trial_dir.resolve()}\n"
+                    f"Model Tag: {pred_dir_name}\n"
+                    f"Camera: {cam}\n"
+                    f"Selected Slots: {selected_slot_text}\n"
+                    f"Slots Used: {slots_used}\n"
+                    f"Official EKS Function: {_eks.PANINSKI_EKS_FUNCTION}\n"
+                    f"Smooth Param: {smooth_param}\n"
+                    "EKS input model predictions:\n"
+                    f"{source_lines}\n"
+                )
+            except OSError as _prov_err:
+                logger.warning("[eks] Could not write provenance file %s: %s", provenance_file, _prov_err)
             logger.info("EKS written: %s (%d model prediction(s))", eks_csv, len(raw_sources))
             eks_outputs_written += 1
             cameras_smoothed.add(cam)
+            trials_with_output.add(trial_dir.name)
+    trials_dropped = [d.name for d in trial_dirs if d.name not in trials_with_output]
+    if trials_dropped:
+        logger.warning(
+            "[eks] %d/%d trial(s) produced no EKS output: %s",
+            len(trials_dropped), total_trials, trials_dropped,
+        )
     if skipped_cam_trials:
         logger.warning(
             "[eks] Skipped %d camera/trial combination(s) with no prediction CSVs.",
@@ -163,7 +179,10 @@ def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
             "first and verify per-slot prediction CSVs exist under "
             f"trial/predictions/{pred_dir_name}/model_<slot>/<camera>.csv."
         )
-    run_summary.add_custom_metric("Trials processed", str(total_trials))
+    run_summary.add_custom_metric(
+        "Trials producing output",
+        f"{len(trials_with_output)}/{total_trials}",
+    )
     run_summary.add_custom_metric(
         "Cameras smoothed",
         f"{len(cameras_smoothed)}  ({', '.join(sorted(cameras_smoothed))})" if cameras_smoothed else "0",
@@ -171,6 +190,11 @@ def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
     run_summary.add_custom_metric("EKS outputs written", str(eks_outputs_written))
     if skipped_cam_trials:
         run_summary.add_custom_metric("Camera/trial skips", str(skipped_cam_trials))
+    if trials_dropped:
+        run_summary.add_custom_metric(
+            "Trials with no output",
+            f"{len(trials_dropped)}: {', '.join(trials_dropped)}",
+        )
     return True
 
 def _eks_ensemble_count(pred_dir: Path, cam: str) -> int:

@@ -220,6 +220,9 @@ def _dispatch(
                 logger.info("Frame-loss scatter plot saved to %s", summary_dir)
             except Exception as _plot_exc:
                 logger.warning("Frame-loss plot failed (non-fatal): %s", _plot_exc)
+        crop_count = len(crop_data) if crop_data else 0
+        if crop_count:
+            run_summary.add_custom_metric("Auto-cropped cameras", str(crop_count))
         logger.info("--- [ingest] complete. Automatically running [preflight] sync validation ---")
         return _dispatch("preflight", cfg, paths, repo_root, force=force)
 
@@ -278,8 +281,22 @@ def _dispatch(
                 "[preflight] Skipped %d/%d trial(s) with missing or failed TSVs.",
                 skipped, len(trial_dirs),
             )
+        validated = len(trial_dirs) - skipped - len(errors)
+        run_summary.add_custom_metric(
+            "Trials validated",
+            f"{max(validated, 0)}/{len(trial_dirs)}",
+        )
+        if skipped:
+            run_summary.add_custom_metric("Trials skipped (no TSV)", str(skipped))
         if errors:
+            run_summary.add_custom_metric("Trials with sync errors", str(len(errors)))
             raise RuntimeError(f"Preflight failed for {len(errors)} trial(s).")
+        if skipped == len(trial_dirs):
+            raise RuntimeError(
+                f"Preflight: all {len(trial_dirs)} trial(s) were skipped — no sync TSV files "
+                "found in any trial directory. Run ingest first, or check that the Bonsai/Spinnaker "
+                "timestamp files were copied correctly."
+            )
         return True
 
     # ── DLC project setup (ref camera) ───────────────────────────────────────

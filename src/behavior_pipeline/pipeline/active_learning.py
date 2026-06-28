@@ -170,8 +170,17 @@ def extract_diverse_outliers(
                     vid_path = trial_dir / "SideCam.mp4" # fallback
                 else:
                     continue
-            
-            out_dir = paths["projects_root"] / f"{cam}_DLC" / "labeled-data" / f"outliers_{timestamp}"
+
+            # Locate the actual DLC project directory (name includes scorer + date suffix).
+            projects_root = paths["projects_root"]
+            dlc_cfg_path = next(projects_root.glob(f"{cam}*/config.yaml"), None)
+            if dlc_cfg_path is None:
+                logger.warning(
+                    "  No DLC project found for camera '%s' under %s — skipping outlier deposit.",
+                    cam, projects_root,
+                )
+                continue
+            out_dir = dlc_cfg_path.parent / "labeled-data" / f"outliers_{timestamp}"
             out_dir.mkdir(parents=True, exist_ok=True)
             
             cap = cv2.VideoCapture(str(vid_path))
@@ -195,4 +204,9 @@ def extract_diverse_outliers(
     logger.warning("Run: behavior-pipeline step dlc-label (and label-face, etc.)")
     logger.warning("NOTE: Your old labels are perfectly safe! DLC will just add these new folders to the GUI.")
     logger.warning("==================================================================\n")
+
+    from behavior_pipeline.utils.log_utils import run_summary
+    from behavior_pipeline.core.utils import _prediction_dir_name_from_cfg
+    run_summary.add_custom_metric("Trials processed", str(len(sorted(trial_dirs))))
+    run_summary.add_custom_metric("Cameras", f"{len(cameras)}  ({', '.join(cameras)})")
     return True

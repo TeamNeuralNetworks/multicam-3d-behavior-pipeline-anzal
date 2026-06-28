@@ -17,6 +17,7 @@ def run_label_videos(cfg, analysis_root, cameras):
     rendered_count = 0
     skipped_no_video = 0
     skipped_no_eks = 0
+    trials_with_video: set = set()
 
     for i, trial_dir in enumerate(trial_dirs, 1):
         logger.info("Labeling trial %d/%d: %s", i, total_trials, trial_dir.name)
@@ -39,10 +40,20 @@ def run_label_videos(cfg, analysis_root, cameras):
 
             raw_csv = pred_dir / f"{cam}.csv"
             if not raw_csv.exists() and (trial_dir / f"{cam}.csv").exists():
+                logger.warning(
+                    "[label-videos] Raw CSV for '%s' not in predictions dir — "
+                    "falling back to trial root, which may be from a different model run.",
+                    cam,
+                )
                 raw_csv = trial_dir / f"{cam}.csv"
 
             eks_csv = pred_dir / f"{cam}_eks.csv"
             if not eks_csv.exists() and (trial_dir / f"{cam}_eks.csv").exists():
+                logger.warning(
+                    "[label-videos] EKS CSV for '%s' not in predictions dir — "
+                    "falling back to trial root, which may be from a different model run.",
+                    cam,
+                )
                 eks_csv = trial_dir / f"{cam}_eks.csv"
             if not eks_csv.exists():
                 logger.warning(
@@ -80,6 +91,7 @@ def run_label_videos(cfg, analysis_root, cameras):
                 show_labels=True,
             )
             rendered_count += 1
+            trials_with_video.add(trial_dir.name)
             logger.info("Combined EKS/raw model labeled video: %s", out_path)
 
     total_skipped = skipped_no_video + skipped_no_eks
@@ -95,7 +107,10 @@ def run_label_videos(cfg, analysis_root, cameras):
             "Run `behavior-pipeline step eks` first so the ensemble mean "
             "`<camera>.csv` and smoothed `<camera>_eks.csv` files are written."
         )
-    run_summary.add_custom_metric("Trials processed", str(total_trials))
+    run_summary.add_custom_metric(
+        "Trials with videos",
+        f"{len(trials_with_video)}/{total_trials}",
+    )
     run_summary.add_custom_metric("Videos rendered", str(rendered_count))
     if total_skipped:
         run_summary.add_custom_metric("Camera/trial skips", str(total_skipped))
