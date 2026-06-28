@@ -200,8 +200,13 @@ def _collect_errors(
     mode: str,
     trial_dirs: List[Path],
     label_map: Optional[dict] = None,
+    quality_prefix: str = "",
 ) -> Optional[pd.DataFrame]:
-    """Return a concatenated error DataFrame for one camera + smoothing type across all trials."""
+    """Return a concatenated error DataFrame for one camera + smoothing type across all trials.
+
+    ``quality_prefix`` prepends a string to every Quality label, enabling
+    cross-mode comparisons to distinguish singleview vs multiview rows.
+    """
     mv_cam_map = {
         "FaceCam":       "default_Face",
         "FrontCam":      "default_Front",
@@ -209,6 +214,9 @@ def _collect_errors(
         "MirrorSideCam": "default_Mirror",
     }
     file_cam = mv_cam_map.get(cam, cam) if mode == "multiview" else cam
+
+    def _q_label(q: str) -> str:
+        return f"{quality_prefix}{q}" if quality_prefix else q
 
     all_errors: List[pd.DataFrame] = []
 
@@ -218,14 +226,18 @@ def _collect_errors(
         if parsed_base is None:
             continue
         df_base, meta_base = parsed_base
-        if label_map is not None and baseline not in label_map:
+        base_label = _q_label(baseline)
+        if label_map is not None and base_label not in label_map:
             tag = meta_base.get("model_tag")
-            label_map[baseline] = f"{baseline}\n({tag})" if tag and tag != "generic" else baseline
+            label_map[base_label] = f"{base_label}\n({tag})" if tag and tag != "generic" else base_label
 
         num_frames = len(df_base)
         for bp in bodyparts:
             all_errors.append(
-                pd.DataFrame({"Quality": baseline, "BodyPart": bp, "Error": np.zeros(num_frames)})
+                pd.DataFrame({
+                    "Quality": base_label, "BodyPart": bp,
+                    "Error": np.zeros(num_frames), "Trial": trial_dir.name,
+                })
             )
 
         for q in qualities:
@@ -234,9 +246,10 @@ def _collect_errors(
             if parsed_q is None:
                 continue
             df_q, meta_q = parsed_q
-            if label_map is not None and q not in label_map:
+            q_label = _q_label(q)
+            if label_map is not None and q_label not in label_map:
                 tag = meta_q.get("model_tag")
-                label_map[q] = f"{q}\n({tag})" if tag and tag != "generic" else q
+                label_map[q_label] = f"{q_label}\n({tag})" if tag and tag != "generic" else q_label
 
             min_len = min(len(df_q), num_frames)
             db = df_base.iloc[:min_len]
@@ -250,7 +263,76 @@ def _collect_errors(
                     continue
                 mask = (lb > 0.6) & (lq > 0.6)
                 err  = np.sqrt((xb[mask] - xq[mask]) ** 2 + (yb[mask] - yq[mask]) ** 2)
-                all_errors.append(pd.DataFrame({"Quality": q, "BodyPart": bp, "Error": err}))
+                all_errors.append(pd.DataFrame({
+                    "Quality": q_label, "BodyPart": bp,
+                    "Error": err, "Trial": trial_dir.name,
+                }))
+
+    return pd.concat(all_errors, ignore_index=True) if all_errors else None
+
+
+def _collect_slot_errors(
+    cam: str,
+    pred_dir_name: str,
+    bodyparts: List[str],
+    trial_dirs: List[Path],
+    mode: str = "singleview",
+) -> Optional[pd.DataFrame]:
+    """Compare per-slot predictions vs ensemble mean for one camera.
+
+    Returns a DataFrame with columns: Slot, BodyPart, Error, Trial.
+    Slot values are e.g. "model_0", "model_1", …
+    Error is the pixel distance from that slot's raw prediction to the
+    ensemble mean (predictions/<tag>/<cam>.csv).
+    """
+    mv_cam_map = {
+        "FaceCam":       "default_Face",
+        "FrontCam":      "default_Front",
+        "SideCam":       "default_Side",
+        "MirrorSideCam": "default_Mirror",
+    }
+    file_cam = mv_cam_map.get(cam, cam) if mode == "multiview" else cam
+
+    all_errors: List[pd.DataFrame] = []
+    for trial_dir in trial_dirs:
+        pred_dir = trial_dir / "predictions" / pred_dir_name
+        ensemble_csv = pred_dir / f"{file_cam}.csv"
+        parsed_ens = _parse_lp_csv(ensemble_csv)
+        if parsed_ens is None:
+            continue
+        df_ens, _ = parsed_ens
+
+        slot_dirs = sorted(
+            (d for d in pred_dir.glob("model_*")
+             if d.is_dir() and d.name.rsplit("_", 1)[-1].isdigit()),
+            key=lambda d: int(d.name.rsplit("_", 1)[-1]),
+        )
+        if not slot_dirs:
+            continue
+
+        for slot_dir in slot_dirs:
+            slot_csv = slot_dir / f"{file_cam}.csv"
+            parsed_slot = _parse_lp_csv(slot_csv)
+            if parsed_slot is None:
+                continue
+            df_slot, _ = parsed_slot
+
+            min_len = min(len(df_ens), len(df_slot))
+            de = df_ens.iloc[:min_len]
+            ds = df_slot.iloc[:min_len]
+
+            for bp in bodyparts:
+                try:
+                    xe, ye, le = _get_bodypart_coords(de, bp)
+                    xs, ys, ls = _get_bodypart_coords(ds, bp)
+                except ValueError:
+                    continue
+                mask = (le > 0.6) & (ls > 0.6)
+                err = np.sqrt((xe[mask] - xs[mask]) ** 2 + (ye[mask] - ys[mask]) ** 2)
+                all_errors.append(pd.DataFrame({
+                    "Slot": slot_dir.name, "BodyPart": bp,
+                    "Error": err, "Trial": trial_dir.name,
+                }))
 
     return pd.concat(all_errors, ignore_index=True) if all_errors else None
 
@@ -309,17 +391,17 @@ class CompressionEvaluator:
         with open(self.config_path) as fh:
             self._cfg = yaml.safe_load(fh)
 
-        self.cameras         = ["FaceCam", "FrontCam", "SideCam", "MirrorSideCam"]
+        self.cameras         = self._cfg.get("cameras", ["FaceCam", "FrontCam", "SideCam", "MirrorSideCam"])
         self.analysis_roots  = self._cfg.get("paths", {}).get("analysis_roots", {})
         self.bodyparts       = self._cfg.get("annotation", {}).get("bodyparts", [])
 
-        from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
-        
+        from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, robust_resolve
+
         active_root_name = self._cfg.get("paths", {}).get("active_analysis_root")
         if not active_root_name:
             raise ValueError("No active_analysis_root set in config.")
-        
-        self.analysis_root = Path(self.analysis_roots[active_root_name])
+
+        self.analysis_root = robust_resolve(self.analysis_roots[active_root_name])
         self.trial_dirs = get_configured_trial_dirs(self.analysis_root, self._cfg)
 
         available_tags = []
@@ -349,13 +431,12 @@ class CompressionEvaluator:
         self,
         camera_comparison: bool = False,
         model_comparison: bool = False,
+        slot_comparison: bool = False,
+        export_errors_csv: bool = False,
+        compare_mode: Optional[str] = None,
     ) -> None:
         """
-        Generate all evaluation plots.
-
-        If camera_comparison or model_comparison is True, generate only those
-        summary figures.  Otherwise generate the full per-camera raincloud
-        plots (original default behaviour).
+        Generate evaluation plots and optional exports.
 
         Parameters
         ----------
@@ -363,24 +444,46 @@ class CompressionEvaluator:
             Plot camera-colour summary (mean ± SEM per quality, colour=camera).
         model_comparison : bool
             Plot model-colour comparison (colour=quality, shape=camera).
+        slot_comparison : bool
+            Plot per-slot vs ensemble-mean error for each camera.
+        export_errors_csv : bool
+            Save the full per-trial error table to
+            ``<outdir>/<cam>_<mode>_errors.csv`` for each camera.
+        compare_mode : str, optional
+            When set (e.g. "multiview" when self.mode is "singleview"), also
+            collect predictions from that mode and overlay them on every plot,
+            letting you compare singleview vs multiview quality directly.
         """
+        if slot_comparison:
+            print(f"\n── Slot comparison ({self.mode}) ──────────────────────────")
+            self._plot_slot_comparison()
+
+        if compare_mode:
+            print(f"\n── Mode comparison: {self.mode} vs {compare_mode} ─────────")
+            self._plot_mode_comparison(compare_mode)
+
         if camera_comparison or model_comparison:
             if camera_comparison:
                 print(f"\n── Camera comparison ({self.mode}) ──────────────────────")
-                self._plot_summary()
+                self._plot_summary(compare_mode=compare_mode)
             if model_comparison:
                 print(f"\n── Model comparison ({self.mode}) ───────────────────────")
-                self._plot_model_comparison()
+                self._plot_model_comparison(compare_mode=compare_mode)
+            if export_errors_csv:
+                self._export_errors_csv(compare_mode=compare_mode)
             return
 
         # Default: per-camera raincloud plots
         for cam in self.cameras:
             print(f"\n── {cam} ──────────────────────────────────────────")
-            self._plot_per_camera(cam)
+            self._plot_per_camera(cam, compare_mode=compare_mode)
+
+        if export_errors_csv:
+            self._export_errors_csv(compare_mode=compare_mode)
 
     # ── Per-camera raincloud figure ─────────────────────────────────────────
 
-    def _plot_per_camera(self, cam: str) -> None:
+    def _plot_per_camera(self, cam: str, compare_mode: Optional[str] = None) -> None:
         label_map = {}
         error_raw      = _collect_errors(
             cam, self.qualities, self.baseline, self.bodyparts, "", self.mode, self.trial_dirs, label_map
@@ -388,10 +491,36 @@ class CompressionEvaluator:
         error_smoothed = _collect_errors(
             cam, self.qualities, self.baseline, self.bodyparts, "_eks", self.mode, self.trial_dirs, label_map
         )
+        if compare_mode:
+            prefix = f"({compare_mode[:2]}) "
+            cm_raw = _collect_errors(
+                cam, self.qualities, self.baseline, self.bodyparts, "",
+                compare_mode, self.trial_dirs, label_map, quality_prefix=prefix,
+            )
+            cm_smoothed = _collect_errors(
+                cam, self.qualities, self.baseline, self.bodyparts, "_eks",
+                compare_mode, self.trial_dirs, label_map, quality_prefix=prefix,
+            )
+            import functools
+            def _merge(a, b):
+                if a is None: return b
+                if b is None: return a
+                return pd.concat([a, b], ignore_index=True)
+            error_raw      = _merge(error_raw, cm_raw)
+            error_smoothed = _merge(error_smoothed, cm_smoothed)
 
         if error_raw is None and error_smoothed is None:
             print(f"  No data for {cam} — skipping.")
             return
+
+        # Build ordered label list: primary mode first, then cross-mode labels
+        ref_df = error_raw if error_raw is not None else error_smoothed
+        all_q_labels = list(dict.fromkeys(ref_df["Quality"].tolist())) if ref_df is not None else self.plot_labels
+        # Preserve self.plot_labels order for primary labels, append new ones at end
+        ordered_labels = [q for q in self.plot_labels if q in set(all_q_labels)]
+        for q in all_q_labels:
+            if q not in ordered_labels:
+                ordered_labels.append(q)
 
         frame_img = _find_first_frame(self.analysis_roots, cam)
 
@@ -425,7 +554,7 @@ class CompressionEvaluator:
                 ax = axes[i]
                 if err_df is not None:
                     bp_df = err_df[err_df["BodyPart"] == bp]
-                    _raincloud_plot(ax, bp_df, "Quality", "Error", self.plot_labels, label_map=label_map)
+                    _raincloud_plot(ax, bp_df, "Quality", "Error", ordered_labels, label_map=label_map)
                 else:
                     ax.text(0.5, 0.5, "no data", ha="center", va="center",
                             transform=ax.transAxes, fontsize=9)
@@ -437,18 +566,51 @@ class CompressionEvaluator:
                     "Compression setting" if i == nrows - 1 else "", fontsize=8
                 )
 
-        fig.suptitle(f"{cam} — Compression Error  ({self.mode})", fontsize=12, y=1.01)
+        title_suffix = f" vs {compare_mode}" if compare_mode else ""
+        fig.suptitle(f"{cam} — Compression Error  ({self.mode}{title_suffix})", fontsize=12, y=1.01)
         out_path = self.outdir / f"{cam}_{self.mode}_error_plot.png"
         plt.savefig(out_path, dpi=150, bbox_inches="tight")
         plt.close(fig)
         print(f"  Saved: {out_path}")
 
+    # ── Helpers ─────────────────────────────────────────────────────────────
+
+    def _effective_plot_labels(self, compare_mode: Optional[str] = None) -> List[str]:
+        """Quality label order: primary mode first, then cross-mode prefixed labels."""
+        labels = list(self.plot_labels)
+        if compare_mode:
+            prefix = f"({compare_mode[:2]}) "
+            labels += [f"{prefix}{q}" for q in self.plot_labels]
+        return labels
+
+    def _collect_all_errors(
+        self, cam: str, suffix: str, label_map: dict, compare_mode: Optional[str] = None
+    ) -> Optional[pd.DataFrame]:
+        """Collect errors for primary mode, optionally combined with compare_mode."""
+        errs = _collect_errors(
+            cam, self.qualities, self.baseline, self.bodyparts,
+            suffix=suffix, mode=self.mode, trial_dirs=self.trial_dirs, label_map=label_map,
+        )
+        if compare_mode:
+            prefix = f"({compare_mode[:2]}) "
+            cm_errs = _collect_errors(
+                cam, self.qualities, self.baseline, self.bodyparts,
+                suffix=suffix, mode=compare_mode, trial_dirs=self.trial_dirs,
+                label_map=label_map, quality_prefix=prefix,
+            )
+            if errs is None:
+                return cm_errs
+            if cm_errs is not None:
+                errs = pd.concat([errs, cm_errs], ignore_index=True)
+        return errs
+
     # ── Camera-comparison summary figure ───────────────────────────────────
 
-    def _plot_summary(self) -> None:
+    def _plot_summary(self, compare_mode: Optional[str] = None) -> None:
         """Mean ± SEM point plot — camera=colour, quality=x-axis."""
         smoothings = [("raw", ""), ("smoothed (EKS)", "_eks")]
         nrows = len(self.bodyparts)
+        plot_labels = self._effective_plot_labels(compare_mode)
 
         fig, axes = plt.subplots(
             nrows=nrows, ncols=2, figsize=(14, 4 * nrows + 1), sharey="row"
@@ -463,16 +625,13 @@ class CompressionEvaluator:
                 ax = axes[row_idx][col_idx]
 
                 for cam in self.cameras:
-                    err_df = _collect_errors(
-                        cam, self.qualities, self.baseline, self.bodyparts,
-                        suffix=suffix, mode=self.mode, trial_dirs=self.trial_dirs, label_map=label_map
-                    )
+                    err_df = self._collect_all_errors(cam, suffix, label_map, compare_mode)
                     if err_df is None:
                         continue
 
                     bp_df = err_df[err_df["BodyPart"] == bp]
                     means, sems, xs = [], [], []
-                    for xi, q in enumerate(self.plot_labels):
+                    for xi, q in enumerate(plot_labels):
                         vals = bp_df[bp_df["Quality"] == q]["Error"].dropna().values
                         if len(vals) == 0:
                             continue
@@ -495,10 +654,10 @@ class CompressionEvaluator:
                     )
 
                 ax.set_title(f"{bp}  —  {sname}", fontsize=9)
-                ax.set_xticks(range(len(self.plot_labels)))
-                rich_labels = [label_map.get(q, q) for q in self.plot_labels]
+                ax.set_xticks(range(len(plot_labels)))
+                rich_labels = [label_map.get(q, q) for q in plot_labels]
                 ax.set_xticklabels(rich_labels, rotation=20, ha="right", fontsize=8)
-                ax.set_xlim(-0.5, len(self.plot_labels) - 0.5)
+                ax.set_xlim(-0.5, len(plot_labels) - 0.5)
                 ax.set_ylabel("Mean pixel error ± SEM (px)", fontsize=8)
                 ax.grid(axis="y", linestyle="--", alpha=0.5)
                 ax.axvline(0.5, color="gray", lw=0.8, linestyle=":", alpha=0.6)
@@ -506,8 +665,9 @@ class CompressionEvaluator:
                 if row_idx == 0 and col_idx == len(smoothings) - 1:
                     ax.legend(loc="upper right", fontsize=8, framealpha=0.85)
 
+        title_suffix = f" vs {compare_mode}" if compare_mode else ""
         fig.suptitle(
-            f"Summary — mean compression error across cameras  ({self.mode})",
+            f"Summary — mean compression error across cameras  ({self.mode}{title_suffix})",
             fontsize=12, y=1.01,
         )
         plt.tight_layout()
@@ -518,10 +678,11 @@ class CompressionEvaluator:
 
     # ── Model-comparison figure ─────────────────────────────────────────────
 
-    def _plot_model_comparison(self) -> None:
+    def _plot_model_comparison(self, compare_mode: Optional[str] = None) -> None:
         """Quality=colour, Camera=shape, grand-mean diamond on top."""
+        plot_labels  = self._effective_plot_labels(compare_mode)
         cmap         = plt.get_cmap("tab10")
-        model_colors = {q: cmap(i) for i, q in enumerate(self.plot_labels)}
+        model_colors = {q: cmap(i) for i, q in enumerate(plot_labels)}
         cam_markers  = dict(zip(self.cameras, ["o", "s", "^", "D"]))
         n_cam        = len(self.cameras)
         offsets      = np.linspace(-0.25, 0.25, n_cam)
@@ -534,13 +695,10 @@ class CompressionEvaluator:
         for sname, suffix in smoothings:
             all_stats[sname] = {}
             for cam in self.cameras:
-                err_df = _collect_errors(
-                    cam, self.qualities, self.baseline, self.bodyparts,
-                    suffix=suffix, mode=self.mode, trial_dirs=self.trial_dirs, label_map=label_map
-                )
+                err_df = self._collect_all_errors(cam, suffix, label_map, compare_mode)
                 cam_stats: dict = {}
                 if err_df is not None:
-                    for q in self.plot_labels:
+                    for q in plot_labels:
                         q_stats: dict = {}
                         qdf = err_df[err_df["Quality"] == q]
                         for bp in self.bodyparts:
@@ -565,7 +723,7 @@ class CompressionEvaluator:
                 ax = axes[row_idx][col_idx]
                 legend_handles: dict = {}
 
-                for qi, q in enumerate(self.plot_labels):
+                for qi, q in enumerate(plot_labels):
                     c = model_colors[q]
 
                     for ci, cam in enumerate(self.cameras):
@@ -602,10 +760,10 @@ class CompressionEvaluator:
                         )
                         legend_handles[q] = h
 
-                ax.set_xticks(range(len(self.plot_labels)))
-                rich_labels = [label_map.get(q, q) for q in self.plot_labels]
+                ax.set_xticks(range(len(plot_labels)))
+                rich_labels = [label_map.get(q, q) for q in plot_labels]
                 ax.set_xticklabels(rich_labels, rotation=20, ha="right", fontsize=8)
-                ax.set_xlim(-0.6, len(self.plot_labels) - 0.5)
+                ax.set_xlim(-0.6, len(plot_labels) - 0.5)
                 ax.set_title(f"{bp}  —  {sname}", fontsize=9)
                 ax.set_ylabel("Mean pixel error ± SEM (px)", fontsize=8)
                 ax.grid(axis="y", linestyle="--", alpha=0.5)
@@ -623,15 +781,16 @@ class CompressionEvaluator:
                         Line2D(
                             [0], [0], marker="D", color="w",
                             markerfacecolor=model_colors[q], markersize=8,
-                            label=q, markeredgecolor="white",
+                            label=label_map.get(q, q), markeredgecolor="white",
                         )
-                        for q in self.plot_labels if q in legend_handles
+                        for q in plot_labels if q in legend_handles
                     ]
                     ax.legend(handles=handles, loc="upper right", fontsize=7,
                               framealpha=0.85, title="Model (colour)", title_fontsize=7)
 
+        title_suffix = f" vs {compare_mode}" if compare_mode else ""
         fig.suptitle(
-            f"Model comparison  (colour=quality, shape=camera)  —  {self.mode}",
+            f"Model comparison  (colour=quality, shape=camera)  —  {self.mode}{title_suffix}",
             fontsize=12, y=1.01,
         )
         plt.tight_layout()
@@ -639,6 +798,141 @@ class CompressionEvaluator:
         plt.savefig(out_path, dpi=150, bbox_inches="tight")
         plt.close(fig)
         print(f"  Saved: {out_path}")
+
+    # ── Slot-comparison figure ───────────────────────────────────────────────
+
+    def _plot_slot_comparison(self) -> None:
+        """Raincloud showing per-slot prediction spread vs ensemble mean per camera."""
+        from behavior_pipeline.core.utils import _prediction_dir_name_from_cfg
+        pred_dir_name = _prediction_dir_name_from_cfg(self._cfg)
+
+        for cam in self.cameras:
+            err_df = _collect_slot_errors(
+                cam=cam,
+                pred_dir_name=pred_dir_name,
+                bodyparts=self.bodyparts,
+                trial_dirs=self.trial_dirs,
+                mode=self.mode,
+            )
+            if err_df is None:
+                print(f"  [{cam}] No per-slot data found — skipping.")
+                continue
+
+            slots = sorted(
+                err_df["Slot"].unique(),
+                key=lambda s: int(s.rsplit("_", 1)[-1]),
+            )
+            nrows = len(self.bodyparts)
+            fig, axes = plt.subplots(
+                nrows=nrows, figsize=(max(8, len(slots) * 2 + 2), 4 * nrows + 1)
+            )
+            if nrows == 1:
+                axes = [axes]
+
+            for i, bp in enumerate(self.bodyparts):
+                ax = axes[i]
+                bp_df = err_df[err_df["BodyPart"] == bp]
+                _raincloud_plot(ax, bp_df, "Slot", "Error", slots)
+                ax.set_title(f"{bp}", fontsize=8, pad=3)
+                ax.set_ylabel("Pixel error vs ensemble mean (px)", fontsize=8)
+                ax.grid(axis="y", linestyle="--", alpha=0.5)
+
+            fig.suptitle(
+                f"{cam} — Per-Slot vs Ensemble Mean  ({self.mode}, tag={pred_dir_name})",
+                fontsize=11,
+            )
+            plt.tight_layout()
+            out_path = self.outdir / f"{cam}_{self.mode}_slot_comparison.png"
+            plt.savefig(out_path, dpi=150, bbox_inches="tight")
+            plt.close(fig)
+            print(f"  Saved slot comparison: {out_path}")
+
+    # ── Mode-comparison figure ───────────────────────────────────────────────
+
+    def _plot_mode_comparison(self, compare_mode: str) -> None:
+        """Side-by-side mean ± SEM comparing self.mode vs compare_mode per camera."""
+        smoothings = [("raw", ""), ("smoothed (EKS)", "_eks")]
+        nrows = len(self.bodyparts)
+
+        for cam in self.cameras:
+            fig, axes = plt.subplots(
+                nrows=nrows, ncols=2, figsize=(14, 4 * nrows + 1), sharey="row",
+            )
+            if nrows == 1:
+                axes = [axes]
+
+            label_map: dict = {}
+            modes_to_plot = [(self.mode, ""), (compare_mode, f"({compare_mode[:2]}) ")]
+
+            for col_idx, (sname, suffix) in enumerate(smoothings):
+                for row_idx, bp in enumerate(self.bodyparts):
+                    ax = axes[row_idx][col_idx]
+                    for mode_str, prefix in modes_to_plot:
+                        err_df = _collect_errors(
+                            cam, self.qualities, self.baseline, self.bodyparts,
+                            suffix=suffix, mode=mode_str,
+                            trial_dirs=self.trial_dirs, label_map=label_map,
+                            quality_prefix=prefix,
+                        )
+                        if err_df is None:
+                            continue
+                        eff_labels = [f"{prefix}{q}" for q in self.plot_labels]
+                        bp_df = err_df[err_df["BodyPart"] == bp]
+                        means, sems, xs = [], [], []
+                        for xi, q in enumerate(eff_labels):
+                            vals = bp_df[bp_df["Quality"] == q]["Error"].dropna().values
+                            if not len(vals):
+                                continue
+                            means.append(vals.mean())
+                            sems.append(vals.std(ddof=1) / np.sqrt(len(vals)) if len(vals) > 1 else 0.0)
+                            xs.append(xi)
+                        if xs:
+                            ax.errorbar(
+                                xs, means, yerr=sems, label=mode_str,
+                                marker="o", markersize=6, linewidth=1.4,
+                                capsize=3, capthick=1.2, zorder=3,
+                            )
+                    ax.set_title(f"{bp}  —  {sname}", fontsize=9)
+                    eff_labels_all = [f"{prefix}{q}" for _, prefix in modes_to_plot for q in self.plot_labels]
+                    ax.set_xticks(range(len(eff_labels_all)))
+                    ax.set_xticklabels(
+                        [label_map.get(q, q) for q in eff_labels_all],
+                        rotation=20, ha="right", fontsize=7,
+                    )
+                    ax.set_ylabel("Mean pixel error ± SEM (px)", fontsize=8)
+                    ax.grid(axis="y", linestyle="--", alpha=0.5)
+                    if row_idx == 0 and col_idx == 1:
+                        ax.legend(fontsize=8, framealpha=0.85)
+
+            fig.suptitle(
+                f"{cam} — Mode comparison: {self.mode} vs {compare_mode}",
+                fontsize=11, y=1.01,
+            )
+            plt.tight_layout()
+            out_path = self.outdir / f"{cam}_mode_comparison_{self.mode}_vs_{compare_mode}.png"
+            plt.savefig(out_path, dpi=150, bbox_inches="tight")
+            plt.close(fig)
+            print(f"  Saved mode comparison: {out_path}")
+
+    # ── Per-trial CSV export ─────────────────────────────────────────────────
+
+    def _export_errors_csv(self, compare_mode: Optional[str] = None) -> None:
+        """Save per-trial error rows (Quality, BodyPart, Error, Trial) to CSV."""
+        for cam in self.cameras:
+            label_map: dict = {}
+            frames = []
+            for suffix, tag in [("", "raw"), ("_eks", "eks")]:
+                err_df = self._collect_all_errors(cam, suffix, label_map, compare_mode)
+                if err_df is not None:
+                    err_df = err_df.copy()
+                    err_df["Smoothing"] = tag
+                    frames.append(err_df)
+            if not frames:
+                continue
+            combined = pd.concat(frames, ignore_index=True)
+            out_path = self.outdir / f"{cam}_{self.mode}_errors.csv"
+            combined.to_csv(out_path, index=False)
+            print(f"  Exported errors CSV: {out_path}  ({len(combined)} rows)")
 
 
 # ─────────────────────────────────────────────────────────────────────────────

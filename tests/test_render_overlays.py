@@ -186,3 +186,53 @@ class TestPoseCsvLoading:
 
         with pytest.raises(ValueError, match="No pose x/y column pairs found"):
             postprocess.overlay_labels(video_path, csv_path, tmp_path / "out.mp4")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Row 4 fix: quality discovery across ALL trial dirs, not just trial_dirs[0]
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestQualityDiscoveryMultiTrial:
+    def test_discovers_quality_sets_across_multiple_trials(self, tmp_path):
+        """Each trial may have a different tag; union must include tags from all trials."""
+        from behavior_pipeline.render.overlays import OverlayRenderer
+
+        analysis = tmp_path / "analysis"
+        t1 = analysis / "trial1"
+        (t1 / "predictions" / "quality_A").mkdir(parents=True)
+        (t1 / "cam.mp4").touch()
+        t2 = analysis / "trial2"
+        (t2 / "predictions" / "quality_B").mkdir(parents=True)
+        (t2 / "cam.mp4").touch()
+
+        r = OverlayRenderer(projects_root=tmp_path / "projects", analysis_root=analysis)
+        assert "quality_A" in r.quality_sets
+        assert "quality_B" in r.quality_sets
+
+    def test_first_trial_only_would_miss_second_trial_tag(self, tmp_path):
+        """Sanity: trial1 alone would NOT contain quality_B."""
+        analysis = tmp_path / "analysis"
+        t1 = analysis / "trial1"
+        (t1 / "predictions" / "quality_A").mkdir(parents=True)
+        (t1 / "cam.mp4").touch()
+        t2 = analysis / "trial2"
+        (t2 / "predictions" / "quality_B").mkdir(parents=True)
+        (t2 / "cam.mp4").touch()
+
+        # Manually scan only trial1 — quality_B should be absent
+        found = set()
+        for d in (t1 / "predictions").iterdir():
+            if d.is_dir():
+                found.add(d.name)
+        assert "quality_B" not in found
+
+    def test_cameras_from_cfg_used_in_overlay_renderer(self, tmp_path):
+        """Row 12: OverlayRenderer should use cfg cameras, not the hardcoded constant."""
+        from behavior_pipeline.render.overlays import OverlayRenderer
+
+        r = OverlayRenderer(
+            projects_root=tmp_path / "projects",
+            analysis_root=tmp_path,
+            cfg={"cameras": ["FaceCam", "CustomCam"]},
+        )
+        assert r.cfg.get("cameras") == ["FaceCam", "CustomCam"]

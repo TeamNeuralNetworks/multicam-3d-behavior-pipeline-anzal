@@ -12,6 +12,10 @@ INTERACTIVE_STEPS: set = set()
 ALL_STEPS: List[str] = []
 REPEATABLE_STEPS: set = {"train", "predict", "eks"}
 
+# Steps whose done-state must be scoped per prediction tag.
+# Switching tags silently skips these if state is keyed by step name alone.
+TAG_STEPS: set = {"eks2anipose", "label-videos", "triangulate", "visualize-3d"}
+
 def camera_label_step_names(camera: str) -> List[str]:
     """Return accepted CLI label-step aliases for a configured camera."""
     import re

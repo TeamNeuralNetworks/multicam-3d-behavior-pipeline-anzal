@@ -472,6 +472,7 @@ class OverlayRenderer:
     def _discover_quality_sets(self) -> List[str]:
         """
         Scan analysis_root's trial_dir/predictions for available tags.
+        Unions results across all trial dirs so a tag present in any trial is discovered.
         """
         from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
         found: set = set()
@@ -480,12 +481,13 @@ class OverlayRenderer:
         trial_dirs = get_configured_trial_dirs(self.analysis_root, self.cfg)
         if not trial_dirs:
             return []
-        
-        preds_dir = trial_dirs[0] / "predictions"
-        if preds_dir.exists():
-            for d in preds_dir.iterdir():
-                if d.is_dir():
-                    found.add(d.name)
+
+        for trial_dir in trial_dirs:
+            preds_dir = trial_dir / "predictions"
+            if preds_dir.exists():
+                for d in preds_dir.iterdir():
+                    if d.is_dir():
+                        found.add(d.name)
 
         def _sort_key(q: str) -> Tuple[int, str]:
             try:
@@ -503,9 +505,10 @@ class OverlayRenderer:
         """
         from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
         trial_dirs = get_configured_trial_dirs(self.analysis_root, self.cfg)
-        
+        cameras = self.cfg.get("cameras", self.CAMERAS)
+
         for trial_dir in trial_dirs:
-            for cam in self.CAMERAS:
+            for cam in cameras:
                 proj_name  = f"LP_{cam}_{quality}"
                 proj_dir   = self.projects_root / proj_name
 

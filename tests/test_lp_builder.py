@@ -477,3 +477,77 @@ def test_scaffold_multiview_intersects_camera_frame_sets(tmp_path: Path):
     assert list(side_df.index) == ["labeled-data/trial_01_SideCam/img00001.png"]
     assert (mv_dir / "labeled-data" / "trial_01_FaceCam" / "img00001.png").exists()
     assert not (mv_dir / "labeled-data" / "trial_01_FaceCam" / "img00002.png").exists()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Row 6+7: lp_builder uses get_configured_trial_dirs / respects selected_trials
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_collect_mp4s_respects_selected_trials(tmp_path: Path):
+    """_collect_mp4s must only gather MP4s from trials listed in selected_trials."""
+    from behavior_pipeline.pipeline.lp_builder import _collect_mp4s
+
+    experiment_dir = tmp_path / "experiment"
+    for name in ["trial_1", "trial_2", "trial_3"]:
+        td = experiment_dir / name
+        td.mkdir(parents=True)
+        (td / "FaceCam.mp4").touch()
+
+    cfg = {"paths": {"selected_trials": ["trial_1", "trial_3"]}}
+    result = _collect_mp4s(experiment_dir, ["FaceCam"], cfg=cfg)
+    parent_names = {p.parent.name for p in result}
+    assert parent_names == {"trial_1", "trial_3"}
+
+
+def test_collect_mp4s_without_cfg_includes_all_trials(tmp_path: Path):
+    """Without cfg (or no selected_trials), all trials must be included."""
+    from behavior_pipeline.pipeline.lp_builder import _collect_mp4s
+
+    experiment_dir = tmp_path / "experiment"
+    for name in ["trial_1", "trial_2"]:
+        td = experiment_dir / name
+        td.mkdir(parents=True)
+        (td / "FaceCam.mp4").touch()
+
+    result = _collect_mp4s(experiment_dir, ["FaceCam"], cfg=None)
+    parent_names = {p.parent.name for p in result}
+    assert parent_names == {"trial_1", "trial_2"}
+
+
+def test_collect_lp_csvs_respects_selected_trials(tmp_path: Path):
+    """_collect_lp_csvs must only gather CSVs from trials listed in selected_trials."""
+    from behavior_pipeline.pipeline.lp_builder import _collect_lp_csvs
+
+    experiment_dir = tmp_path / "experiment"
+    for name in ["trial_1", "trial_2", "trial_3"]:
+        td = experiment_dir / name
+        (td / "FaceCam.mp4").parent.mkdir(parents=True)
+        (td / "FaceCam.mp4").touch()
+        pose2d = td / "pose-2d"
+        pose2d.mkdir(parents=True)
+        (pose2d / "FaceCam.csv").write_text("data", encoding="utf-8")
+
+    cfg = {"paths": {"selected_trials": ["trial_2"]}}
+    result = _collect_lp_csvs(experiment_dir, cfg=cfg)
+    parent_names = {p.parent.parent.name for p in result}
+    assert parent_names == {"trial_2"}
+
+
+def test_collect_lp_csvs_excludes_tag_scoped_subdirs(tmp_path: Path):
+    """pose-2d/<tag>/*.csv must NOT be collected — only direct pose-2d/*.csv."""
+    from behavior_pipeline.pipeline.lp_builder import _collect_lp_csvs
+
+    experiment_dir = tmp_path / "experiment"
+    td = experiment_dir / "trial_1"
+    (td / "FaceCam.mp4").parent.mkdir(parents=True)
+    (td / "FaceCam.mp4").touch()
+    pose2d = td / "pose-2d"
+    pose2d.mkdir(parents=True)
+    (pose2d / "FaceCam.csv").write_text("good", encoding="utf-8")
+    tag_sub = pose2d / "my_tag"
+    tag_sub.mkdir()
+    (tag_sub / "FaceCam.csv").write_text("bad", encoding="utf-8")
+
+    result = _collect_lp_csvs(experiment_dir, cfg=None)
+    assert len(result) == 1
+    assert result[0].parent.name == "pose-2d"

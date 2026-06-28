@@ -27,7 +27,7 @@ Phase definitions
 from __future__ import annotations
 
 from behavior_pipeline.core import config
-from behavior_pipeline.core.config import PHASE_STEPS, INTERACTIVE_STEPS, REPEATABLE_STEPS, ALL_STEPS, init_dynamic_steps, load_config, resolve_paths, camera_label_step_names
+from behavior_pipeline.core.config import PHASE_STEPS, INTERACTIVE_STEPS, REPEATABLE_STEPS, TAG_STEPS, ALL_STEPS, init_dynamic_steps, load_config, resolve_paths, camera_label_step_names
 from behavior_pipeline.core.state import step_done, mark_step, save_state, _sentinel_exists, load_state, print_state
 from behavior_pipeline.core.env import _require_env
 from behavior_pipeline.core.hardware import (
@@ -40,7 +40,7 @@ from behavior_pipeline.core.utils import _filename_token, _prediction_dir_name_f
 __all__ = [
     'run_step', '_dispatch', '_write_metadata_sidecar', '_require_env',
     'init_dynamic_steps', 'load_config', 'resolve_paths', 'PHASE_STEPS',
-    'INTERACTIVE_STEPS', 'REPEATABLE_STEPS', 'ALL_STEPS', '_parse_model_slots',
+    'INTERACTIVE_STEPS', 'REPEATABLE_STEPS', 'TAG_STEPS', 'ALL_STEPS', '_parse_model_slots',
     '_is_training_complete', '_available_model_slots', '_select_next_training_slot',
     '_complete_training_slots', '_select_free_gpu', '_select_training_slots_for_count',
     '_sentinel_exists', '_model_slot_label', '_filename_token',
@@ -105,13 +105,18 @@ def run_step(
     # Reset the summary for this step so the printed box reflects only this step.
     run_summary.reset(step)
 
-    if step not in REPEATABLE_STEPS and not force and step_done(state, step):
+    # Tag-dependent steps must be re-run when the active prediction tag changes,
+    # so their state key is "{step}:{tag}" rather than just "{step}".
+    _tag = _prediction_dir_name_from_cfg(cfg) if step in TAG_STEPS else ""
+    state_key = f"{step}:{_tag}" if _tag else step
+
+    if step not in REPEATABLE_STEPS and not force and step_done(state, state_key):
         logger.info("[SKIP] %s — already done (use --force to re-run)", step)
         return True
 
     if not force and _sentinel_exists(step, paths, cfg):
         logger.info("[SKIP] %s — output already exists; marking done", step)
-        mark_step(state, step, "done")
+        mark_step(state, state_key, "done")
         return True
 
     logger.info("=" * 72)
@@ -137,22 +142,22 @@ def run_step(
         # Interactive steps call sys.exit(0) after the GUI closes cleanly.
         # Catch it here so we can mark the step done before the process exits.
         if se.code == 0:
-            mark_step(state, step, "done")
+            mark_step(state, state_key, "done")
             save_state(state, target_root)
             logger.info("[DONE] %s — marked complete.", step)
         sys.exit(se.code)
     except Exception as exc:
         logger.error("[FAIL] %s: %s", step, exc)
-        mark_step(state, step, "failed")
+        mark_step(state, state_key, "failed")
         save_state(state, target_root)
         run_summary.print_summary()
         return False
 
     if success:
-        mark_step(state, step, "done")
+        mark_step(state, state_key, "done")
         logger.info("[PASS] %s — completed successfully.", step)
     else:
-        mark_step(state, step, "failed")
+        mark_step(state, state_key, "failed")
         logger.error("[FAIL] %s — failed to complete.", step)
     save_state(state, target_root)
     run_summary.print_summary()

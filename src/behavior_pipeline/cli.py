@@ -355,6 +355,18 @@ def main():
         "--model-comparison", action="store_true",
         help="Plot model-colour comparison (colour=quality, shape=camera).",
     )
+    evaluate_p.add_argument(
+        "--slot-comparison", action="store_true",
+        help="Plot per-slot vs ensemble-mean error raincloud for each camera.",
+    )
+    evaluate_p.add_argument(
+        "--compare-mode", choices=["singleview", "multiview"], default=None,
+        help="Overlay predictions from a second model type on all plots (e.g. 'multiview' when --mode singleview).",
+    )
+    evaluate_p.add_argument(
+        "--export-errors-csv", action="store_true",
+        help="Save the full per-trial error table to <outdir>/<cam>_<mode>_errors.csv.",
+    )
     # For --metric gradient
     evaluate_p.add_argument(
         "--input-csv", type=Path, default=Path("pose-3d/trial_.csv"),
@@ -824,13 +836,20 @@ def _handle_render(args, cfg) -> None:
 def _handle_evaluate(args, cfg) -> None:
     if args.metric == "gradient":
         from behavior_pipeline.analytics.metrics import generate_static_gradient_plot
+        from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
         # Resolve dynamic pose-3d path if input-csv is relative and active root is set
         input_csv = args.input_csv
         if not input_csv.is_absolute() and "active_analysis_root" in cfg.get("paths", {}):
             analysis_root = Path(cfg["paths"]["analysis_roots"][cfg["paths"]["active_analysis_root"]])
             # Try to construct the path if not fully provided
             if not (analysis_root / input_csv).exists():
-                candidates = list(analysis_root.rglob(input_csv.name))
+                # Search only inside configured (non-failed) trial dirs
+                trial_dirs = get_configured_trial_dirs(analysis_root, cfg)
+                candidates = [
+                    p
+                    for td in trial_dirs
+                    for p in td.rglob(input_csv.name)
+                ]
                 if candidates:
                     input_csv = candidates[0]
                 else:
@@ -853,11 +872,15 @@ def _handle_evaluate(args, cfg) -> None:
         evaluator.run(
             camera_comparison=args.camera_comparison,
             model_comparison=args.model_comparison,
+            slot_comparison=args.slot_comparison,
+            export_errors_csv=args.export_errors_csv,
+            compare_mode=args.compare_mode,
         )
 
 
 def _handle_visualize_3d(args, cfg) -> None:
     from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
 
     if args.anipose_viz and args.anipose_dir is None:
         logger.error(
@@ -870,8 +893,10 @@ def _handle_visualize_3d(args, cfg) -> None:
     if not input_csv.is_absolute() and "active_analysis_root" in cfg.get("paths", {}):
         analysis_root = Path(cfg["paths"]["analysis_roots"][cfg["paths"]["active_analysis_root"]])
         if not (analysis_root / input_csv).exists():
-            candidates = list(analysis_root.rglob(input_csv.name))
-            if candidates: input_csv = candidates[0]
+            trial_dirs = get_configured_trial_dirs(analysis_root, cfg)
+            candidates = [p for td in trial_dirs for p in td.rglob(input_csv.name)]
+            if candidates:
+                input_csv = candidates[0]
 
     plot_3d_trajectory(
         input_csv=input_csv,

@@ -1596,3 +1596,96 @@ def test_visualize_3d_keeps_legacy_root_pose3d(monkeypatch, tmp_path: Path):
             230,
         )
     ]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Row 1 fix: TAG_STEPS use tag-scoped state keys
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_tag_step_uses_tag_scoped_state_key(monkeypatch, tmp_path: Path):
+    """eks2anipose is in TAG_STEPS — state key must be 'eks2anipose:<tag>'."""
+    seen_key = {}
+
+    def fake_step_done(state, key):
+        seen_key["key"] = key
+        return True  # pretend already done so we return early
+
+    monkeypatch.setattr(orchestrator, "step_done", fake_step_done)
+    monkeypatch.setattr(orchestrator, "_sentinel_exists", lambda step, paths, cfg: False)
+
+    cfg = {"paths": {"active_analysis_root": "my_tag"}}
+    paths = {"analysis_root": tmp_path}
+    state = {"steps": {}}
+
+    orchestrator.run_step("eks2anipose", cfg, paths, state, tmp_path, force=False)
+    assert seen_key["key"] == "eks2anipose:my_tag"
+
+
+def test_non_tag_step_uses_bare_state_key(monkeypatch, tmp_path: Path):
+    """dlc-setup is NOT in TAG_STEPS — state key must be just 'dlc-setup'."""
+    seen_key = {}
+
+    def fake_step_done(state, key):
+        seen_key["key"] = key
+        return True
+
+    monkeypatch.setattr(orchestrator, "step_done", fake_step_done)
+    monkeypatch.setattr(orchestrator, "_sentinel_exists", lambda step, paths, cfg: False)
+
+    cfg = {"paths": {"active_analysis_root": "my_tag"}}
+    paths = {"analysis_root": tmp_path}
+    state = {"steps": {}}
+
+    orchestrator.run_step("dlc-setup", cfg, paths, state, tmp_path, force=False)
+    assert seen_key["key"] == "dlc-setup"
+
+
+def test_changing_tag_forces_rerun_of_tag_step(monkeypatch, tmp_path: Path):
+    """Switching active_analysis_root must NOT skip a TAG_STEPS step already done under a different tag."""
+    dispatched = []
+
+    monkeypatch.setattr(orchestrator, "_sentinel_exists", lambda step, paths, cfg: False)
+
+    def fake_dispatch(step, cfg, paths, repo_root, **kwargs):
+        dispatched.append(step)
+        return True
+
+    monkeypatch.setattr(orchestrator, "_dispatch", fake_dispatch)
+
+    paths = {"analysis_root": tmp_path}
+    state = {"steps": {}}
+
+    # First run under tag "tag_a"
+    cfg_a = {"paths": {"active_analysis_root": "tag_a"}}
+    orchestrator.run_step("eks2anipose", cfg_a, paths, state, tmp_path, force=False)
+    assert len(dispatched) == 1
+
+    # Second run under tag "tag_b" — "eks2anipose:tag_b" is not in state → must dispatch
+    cfg_b = {"paths": {"active_analysis_root": "tag_b"}}
+    orchestrator.run_step("eks2anipose", cfg_b, paths, state, tmp_path, force=False)
+    assert len(dispatched) == 2
+
+
+def test_same_tag_does_not_rerun_tag_step(monkeypatch, tmp_path: Path):
+    """If the same tag is active, a completed TAG_STEPS step must be skipped."""
+    dispatched = []
+
+    monkeypatch.setattr(orchestrator, "_sentinel_exists", lambda step, paths, cfg: False)
+
+    def fake_dispatch(step, cfg, paths, repo_root, **kwargs):
+        dispatched.append(step)
+        return True
+
+    monkeypatch.setattr(orchestrator, "_dispatch", fake_dispatch)
+
+    paths = {"analysis_root": tmp_path}
+    state = {"steps": {}}
+    cfg = {"paths": {"active_analysis_root": "tag_a"}}
+
+    # First run — dispatches and marks done
+    orchestrator.run_step("eks2anipose", cfg, paths, state, tmp_path, force=False)
+    assert len(dispatched) == 1
+
+    # Second run with same tag — state says done → must skip
+    orchestrator.run_step("eks2anipose", cfg, paths, state, tmp_path, force=False)
+    assert len(dispatched) == 1  # no second dispatch

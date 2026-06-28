@@ -248,15 +248,16 @@ def _load_config(config_path: Path) -> tuple[List[str], str]:
     return cameras, ref_cam
 
 
-def _collect_mp4s(experiment_dir: Path, cameras: List[str]) -> List[Path]:
+def _collect_mp4s(experiment_dir: Path, cameras: List[str], cfg: Optional[dict] = None) -> List[Path]:
     """
-    Recursively collect all MP4 files under *experiment_dir*.
+    Collect MP4 files from configured trial directories under *experiment_dir*.
 
     Only files whose stem contains at least one of the camera names are
     returned; unmatched files are logged as warnings.
+    Respects selected_trials when cfg is provided.
     """
-    from behavior_pipeline.utils.path_utils import get_trial_dirs
-    trial_dirs = get_trial_dirs(experiment_dir)
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+    trial_dirs = get_configured_trial_dirs(experiment_dir, cfg)
     all_mp4s = []
     for td in trial_dirs:
         all_mp4s.extend(td.glob("*.mp4"))
@@ -279,17 +280,21 @@ def _collect_mp4s(experiment_dir: Path, cameras: List[str]) -> List[Path]:
     return matched
 
 
-def _collect_lp_csvs(experiment_dir: Path) -> List[Path]:
+def _collect_lp_csvs(experiment_dir: Path, cfg: Optional[dict] = None) -> List[Path]:
     """
-    Collect all LP-format CSVs from ``pose-2d/`` subdirectories under
-    *experiment_dir*.
+    Collect LP-format CSVs from ``pose-2d/`` directories inside each trial dir.
 
-    This matches the output schema from ``format_utils.process_trial_eks2anipose``
-    / ``format_utils.dlc_to_lp_csv``, which writes converted CSVs into::
-
-        YYYY-MM-DD / Experiment / Trial / pose-2d / *.csv
+    Explicit per-trial iteration prevents rglob from descending into tag-scoped
+    subdirs (pose-2d/<tag>/*.csv) that are written by later pipeline steps.
+    Respects selected_trials when cfg is provided.
     """
-    csvs = sorted(experiment_dir.rglob("pose-2d/*.csv"))
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+    trial_dirs = get_configured_trial_dirs(experiment_dir, cfg)
+    csvs: List[Path] = []
+    for td in trial_dirs:
+        pose2d = td / "pose-2d"
+        if pose2d.is_dir():
+            csvs.extend(sorted(pose2d.glob("*.csv")))
     if not csvs:
         logger.warning(
             "  No LP CSVs found in any 'pose-2d/' subdirectory under: %s",
@@ -450,12 +455,14 @@ def auto_build_lp(
 
     # ── Load config ───────────────────────────────────────────────────────────
     cameras, ref_cam = _load_config(config_path)
+    with config_path.open("r", encoding="utf-8") as _fh:
+        _full_cfg = yaml.safe_load(_fh) or {}
     logger.info("  Cameras      : %s", cameras)
     logger.info("  Reference    : %s", ref_cam)
 
     # ── Collect sources ───────────────────────────────────────────────────────
-    mp4_paths = _collect_mp4s(experiment_dir, cameras)
-    csv_paths = _collect_lp_csvs(experiment_dir)
+    mp4_paths = _collect_mp4s(experiment_dir, cameras, cfg=_full_cfg)
+    csv_paths = _collect_lp_csvs(experiment_dir, cfg=_full_cfg)
 
     logger.info("  Found %d MP4 file(s).", len(mp4_paths))
     logger.info("  Found %d LP CSV file(s).", len(csv_paths))

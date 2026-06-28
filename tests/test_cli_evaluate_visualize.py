@@ -77,12 +77,19 @@ class TestEvaluateCLI:
         args.outdir = tmp_path / "eval"
         args.camera_comparison = False
         args.model_comparison = False
+        args.slot_comparison = False
+        args.export_errors_csv = False
+        args.compare_mode = None
 
         with patch("behavior_pipeline.analytics.metrics.CompressionEvaluator") as MockEval:
             instance = MockEval.return_value
             _handle_evaluate(args, cfg)
             instance.run.assert_called_once_with(
-                camera_comparison=False, model_comparison=False
+                camera_comparison=False,
+                model_comparison=False,
+                slot_comparison=False,
+                export_errors_csv=False,
+                compare_mode=None,
             )
 
     def test_evaluate_gradient_calls_static_plot(self, tmp_path):
@@ -189,4 +196,78 @@ class TestVisualize3DCLI:
                 n_workers=4,
                 anipose_viz=False,
                 anipose_project_dir=None,
+            )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# New evaluate flags: --slot-comparison, --compare-mode, --export-errors-csv
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestNewEvaluateFlags:
+    def test_slot_comparison_flag_parsed(self):
+        from behavior_pipeline.cli import main
+        with patch("sys.argv", ["behavior-pipeline", "evaluate", "--slot-comparison"]):
+            with patch("behavior_pipeline.cli._handle_evaluate") as mock_h:
+                main()
+                args = mock_h.call_args[0][0]
+                assert args.slot_comparison is True
+
+    def test_compare_mode_flag_parsed(self):
+        from behavior_pipeline.cli import main
+        with patch("sys.argv", ["behavior-pipeline", "evaluate", "--compare-mode", "multiview"]):
+            with patch("behavior_pipeline.cli._handle_evaluate") as mock_h:
+                main()
+                args = mock_h.call_args[0][0]
+                assert args.compare_mode == "multiview"
+
+    def test_export_errors_csv_flag_parsed(self):
+        from behavior_pipeline.cli import main
+        with patch("sys.argv", ["behavior-pipeline", "evaluate", "--export-errors-csv"]):
+            with patch("behavior_pipeline.cli._handle_evaluate") as mock_h:
+                main()
+                args = mock_h.call_args[0][0]
+                assert args.export_errors_csv is True
+
+    def test_evaluate_defaults_include_new_flags(self):
+        from behavior_pipeline.cli import main
+        with patch("sys.argv", ["behavior-pipeline", "evaluate"]):
+            with patch("behavior_pipeline.cli._handle_evaluate") as mock_h:
+                main()
+                args = mock_h.call_args[0][0]
+                assert args.slot_comparison is False
+                assert args.compare_mode is None
+                assert args.export_errors_csv is False
+
+    def test_handle_evaluate_passes_new_flags_to_run(self, tmp_path):
+        import yaml
+        from behavior_pipeline.cli import _handle_evaluate
+
+        cfg = {
+            "paths": {"analysis_roots": {"test_raw": "", "cfr15": ""}},
+            "annotation": {"bodyparts": ["head_bar"]},
+        }
+        cfg_path = tmp_path / "config.yml"
+        cfg_path.write_text(yaml.dump(cfg))
+
+        args = MagicMock()
+        args.metric = "compression"
+        args.config = cfg_path
+        args.mode = "singleview"
+        args.baseline = "test_raw"
+        args.outdir = tmp_path / "eval"
+        args.camera_comparison = False
+        args.model_comparison = False
+        args.slot_comparison = True
+        args.export_errors_csv = True
+        args.compare_mode = "multiview"
+
+        with patch("behavior_pipeline.analytics.metrics.CompressionEvaluator") as MockEval:
+            instance = MockEval.return_value
+            _handle_evaluate(args, cfg)
+            instance.run.assert_called_once_with(
+                camera_comparison=False,
+                model_comparison=False,
+                slot_comparison=True,
+                export_errors_csv=True,
+                compare_mode="multiview",
             )
