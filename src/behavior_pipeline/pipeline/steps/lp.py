@@ -128,6 +128,7 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
             if not dlc_cfg_path: continue
             all_label_csvs.extend((dlc_cfg_path.parent / "labeled-data").rglob("CollectedData_*.csv"))
     active_bodyparts_list = None
+    dropped_bodyparts: set = set()
     if canonical_bodyparts:
         try:
             active_bodyparts_list, bodypart_counts = _lp.resolve_active_bodyparts_from_dlc_csvs(
@@ -146,10 +147,10 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
                 f"Counts: {bodypart_counts}. LP project generation aborted."
             )
         if len(active_bodyparts_list) < len(canonical_bodyparts):
-            dropped = set(canonical_bodyparts) - set(active_bodyparts_list)
+            dropped_bodyparts = set(canonical_bodyparts) - set(active_bodyparts_list)
             logger.warning(
                 "Auto-cleanup dropped bodyparts with fewer than 2 complete global labels: %s",
-                dropped,
+                dropped_bodyparts,
             )
 
     # Accept image_resize as [h, w] list OR as image_height / image_width keys.
@@ -161,15 +162,20 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
 
     suffix = f"_{root_to_use}" if root_to_use else ""
     lp_projects_built = 0
+    skipped_cams: list = []
+    cam_label_counts: dict = {}
     for cam in cameras:
         dlc_cfg_path = next(dlc_root.glob(f"{cam}*/config.yaml"), None)
         if dlc_cfg_path is None:
             logger.warning("No DLC project for %s – skipping.", cam)
+            skipped_cams.append(f"{cam} (no DLC project)")
             continue
         labeled_csvs = list((dlc_cfg_path.parent / "labeled-data").rglob("CollectedData_*.csv"))
         if not labeled_csvs:
             logger.warning("No labeled data for %s – skipping.", cam)
+            skipped_cams.append(f"{cam} (no labeled data)")
             continue
+        cam_label_counts[cam] = len(labeled_csvs)
         # Include analysis root in the LP project name so each quality
         # set gets its own directory (LP_FaceCam_cfr_15_GOP_30, etc.)
         lp_out = projects_root / f"LP_{cam}{suffix}"
@@ -200,6 +206,23 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
         run_summary.add_custom_metric(
             "Cameras",
             f"{len(built_cams)}  ({', '.join(built_cams)})",
+        )
+    if dropped_bodyparts:
+        run_summary.add_custom_metric(
+            "Bodyparts dropped",
+            f"{len(dropped_bodyparts)}  ({', '.join(sorted(dropped_bodyparts))})",
+        )
+    if skipped_cams:
+        run_summary.add_custom_metric(
+            "Cameras skipped",
+            f"{len(skipped_cams)}  ({', '.join(skipped_cams)})",
+        )
+    if cam_label_counts:
+        total_expected = len(trial_dirs) if trial_dirs else 0
+        counts_str = ",  ".join(f"{c}: {n}" for c, n in sorted(cam_label_counts.items()))
+        run_summary.add_custom_metric(
+            "Labeled trials per cam",
+            f"(of {total_expected} total)\n  {counts_str}",
         )
     if tracking_mode == "multiview":
         # All cameras must have LP projects for a valid multiview scaffold.
