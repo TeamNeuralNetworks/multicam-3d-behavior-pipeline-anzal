@@ -88,8 +88,18 @@ def configured_trial_selectors(cfg: dict | None) -> List[str]:
     selectors: List[str] = []
     ann = cfg.get("annotation", {}) or {}
     paths = cfg.get("paths", {}) or {}
-    for key in ("labeling_trials", "labeling_trial"):
-        selectors.extend(_as_trial_selector_list(ann.get(key)))
+
+    # When all three legacy path components are present (labeling_date +
+    # labeling_experiment + labeling_trial), labeling_trial is a path segment,
+    # not a trial folder name.  Only treat it as a standalone selector when the
+    # triplet is incomplete (i.e. the user really did set just a trial name).
+    has_legacy_triplet = bool(
+        ann.get("labeling_date") and ann.get("labeling_experiment") and ann.get("labeling_trial")
+    )
+    selectors.extend(_as_trial_selector_list(ann.get("labeling_trials")))
+    if not has_legacy_triplet:
+        selectors.extend(_as_trial_selector_list(ann.get("labeling_trial")))
+
     for key in ("selected_trials", "trial_names", "active_trials"):
         selectors.extend(_as_trial_selector_list(paths.get(key)))
 

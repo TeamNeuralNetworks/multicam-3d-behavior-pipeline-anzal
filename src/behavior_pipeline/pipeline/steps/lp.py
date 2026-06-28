@@ -113,7 +113,7 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
     trial_dirs = paths.get("selected_trial_dirs") or get_configured_trial_dirs(paths["analysis_root"], cfg)
     # Always pass the full list so build_lp_from_dlc handles single- and multi-trial setups uniformly.
     dlc_root = paths.get("dlc_projects_root", projects_root)
-    active_root = cfg.get("paths", {}).get("active_analysis_root", "default")
+    active_root = cfg.get("paths", {}).get("active_analysis_root", "")
     model_tag = cfg.get("paths", {}).get("model_tag", None)
     root_to_use = model_tag if model_tag is not None else active_root
     tracking_mode = utils._tracking_mode_from_cfg(cfg)

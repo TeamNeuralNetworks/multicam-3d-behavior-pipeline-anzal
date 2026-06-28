@@ -377,21 +377,31 @@ outputs/
 │   ├── summary_{mode}_error_plot.png      # camera-comparison summary
 │   └── model_comparison_{mode}_error_plot.png
 └── 3d_triangulation/
-    ├── 3d_trajectory_static.png
-    └── 3d_trajectory.mp4
-
-pose-3d/
-└── trial_.csv                             # Anipose triangulated output
+    ├── 3d_trajectory_static.png           # visualize-3d static plot
+    └── 3d_trajectory.mp4                  # visualize-3d animation
 
 <trial>/predictions/<tag>/
-├── model_0/<Cam>.csv                      # Per-slot raw predictions
-├── <Cam>.csv                              # EKS ensemble mean input/output
-├── <Cam>_eks.csv                          # Smoothed EKS output
-└── <Cam>.metadata.json                    # Provenance sidecar
+├── model_0/                               # Ensemble slot 0
+│   ├── <Cam>.csv                          # Per-slot raw LP predictions
+│   └── <Cam>.metadata.json
+├── model_1/
+│   └── <Cam>.csv
+├── <Cam>.csv                              # Ensemble mean (averaged across slots, EKS input)
+├── <Cam>_eks.csv                          # Kalman-smoothed EKS output (use this downstream)
+├── <Cam>_eks_model_provenance.txt         # Audit: which slots and weights contributed
+└── <Cam>_eks.metadata.json               # Provenance sidecar
+
+<trial>/pose-2d/<tag>/
+└── *.h5                                   # Anipose-format 2D poses (eks2anipose output)
+
+<trial>/pose-3d/<tag>/
+└── *.csv                                  # Anipose triangulated 3D coordinates
 
 <trial>/labeled_videos/
-└── <Cam>_eks_raw_models_labeled_<tag>_<mode>_ens<N>.mp4
+└── <Cam>_labeled_<tag>.mp4
 ```
+
+> For the complete authoritative file layout including calibration, analytics, state sentinels, and reserved directory names, see [`docs/06_file_layout.md`](docs/06_file_layout.md).
 
 ---
 

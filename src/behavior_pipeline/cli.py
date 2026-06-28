@@ -451,7 +451,7 @@ def main():
     step_p.add_argument("--max-frames", type=int, default=50, help="Max outlier frames to extract per camera (default 50)")
     step_p.add_argument("--jump-threshold", type=float, default=50.0, help="Pixel jump threshold for high-confidence errors (default 50.0)")
 
-    status_p = subparsers.add_parser("status", help="Print current pipeline step states.")
+    status_p = subparsers.add_parser("status", parents=[base_p], help="Print current pipeline step states.")
 
     # ── SSIM Audit ───────────────────────────────────────────────────────────
     ssim_p = subparsers.add_parser(
@@ -560,7 +560,7 @@ def main():
         paths_dict = _orch.resolve_paths(cfg_data)
         _orch.run_step("preflight", cfg_data, paths_dict, state, REPO_ROOT, force=args.force)
 
-    elif args.command in ["phase", "step", "render", "evaluate", "visualize-3d"]:
+    elif args.command in ["phase", "step", "status", "render", "evaluate", "visualize-3d"]:
         # --- Auto-Context Resolution ---
         cwd = Path.cwd()
         if hasattr(args, "config") and args.config == Path("config.yml"):  # If user didn't explicitly override
@@ -614,26 +614,33 @@ def main():
         cfg["lightning_pose"]["multiview"] = eff_multiview
         view_suffix = "_mv" if eff_multiview else "_sv"
         
+        def _strip_view_suffix(tag: str) -> str:
+            """Remove _sv/_mv suffix so we always store the base tag in config."""
+            for sfx in ("_mv", "_sv"):
+                if tag.endswith(sfx):
+                    return tag[: -len(sfx)]
+            return tag
+
         provided_tag = getattr(args, "model_tag", None)
         if provided_tag is not None:
-            if not provided_tag.endswith(("_mv", "_sv")):
-                provided_tag = f"{provided_tag}{view_suffix}"
-            cfg["paths"]["model_tag"] = provided_tag
-            # Auto-save it to config.yml for downstream steps
+            base_tag = _strip_view_suffix(provided_tag)
+            full_tag = f"{base_tag}{view_suffix}"
+            cfg["paths"]["model_tag"] = full_tag
+            # Save the BASE tag (no suffix) so switching multiview re-derives the suffix correctly
             if hasattr(args, "config") and Path(args.config).exists():
                 import yaml
                 with open(args.config, "r") as f:
                     raw_cfg = yaml.safe_load(f) or {}
                 if "paths" not in raw_cfg: raw_cfg["paths"] = {}
-                raw_cfg["paths"]["active_model_tag"] = provided_tag
+                raw_cfg["paths"]["active_model_tag"] = base_tag
                 with open(args.config, "w") as f:
                     yaml.dump(raw_cfg, f, default_flow_style=False, sort_keys=False)
-                logger.info("Automatically updated config.yml active_model_tag to -> %s", provided_tag)
+                logger.info("Automatically updated config.yml active_model_tag to -> %s", base_tag)
         else:
-            # Smartly fetch last used tag from config, fallback to 'default'
+            # Fetch last used base tag from config (strip suffix for backward compat with old configs
+            # that had the suffix baked in), then re-derive the correct suffix from current multiview flag.
             saved_tag = cfg.get("paths", {}).get("active_model_tag", "default")
-            if not saved_tag.endswith(("_mv", "_sv")):
-                saved_tag = f"{saved_tag}{view_suffix}"
+            saved_tag = f"{_strip_view_suffix(saved_tag)}{view_suffix}"
             cfg["paths"]["model_tag"] = saved_tag
             logger.info("[Auto-Tag] Using active_model_tag: %s", saved_tag)
             
