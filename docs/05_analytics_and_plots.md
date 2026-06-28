@@ -115,3 +115,33 @@ These plots mathematically evaluate how well your models are tracking, and compa
 * **Trigger:** `behavior-pipeline evaluate --metric compression --model-comparison`
 * **What it plots:** A line plot that plots the grand mean error across all cameras. Line Color = Video Quality, Marker Shape = Camera view.
 * **How to read it:** If you train a new model on a new dataset, you use this plot to statistically prove whether your Model V2 is objectively more accurate than your Model V1 across all compression levels.
+
+### Per-Slot vs Ensemble Raincloud (`{cam}_{mode}_slot_comparison.png`)
+* **Trigger:** `behavior-pipeline evaluate --metric compression --slot-comparison`
+* **Output Location:** `outputs/evaluation/`
+* **What it plots:** One figure per camera. Each body part is assigned a row. For every model slot (e.g. `model_0`, `model_1`, …) the raincloud shows the distribution of pixel distance between that slot's raw prediction and the ensemble mean stored at `predictions/<tag>/<cam>.csv`. The ensemble mean is the reference; zero error means the slot agrees perfectly with the ensemble.
+* **How to read it:** Large spread on a particular slot indicates that slot is an outlier in the ensemble — its raw predictions diverge significantly from the consensus. Tight, low-error rainclouds across all slots indicate a stable, well-converged ensemble. Use this plot to identify which model slots should be excluded before re-running `eks` with a narrower `--slots` range.
+* **Required filesystem structure:** The active prediction tag (set by `paths.model_tag` or `paths.active_analysis_root` in `config.yml`) must have both a top-level ensemble CSV (`predictions/<tag>/<cam>.csv`) and per-slot subdirectories (`predictions/<tag>/model_N/<cam>.csv`). These are written automatically by the `eks` step.
+
+### Mode Comparison (`{cam}_mode_comparison_{mode}_vs_{compare_mode}.png`)
+* **Trigger:** `behavior-pipeline evaluate --metric compression --compare-mode multiview`
+* **Output Location:** `outputs/evaluation/`
+* **What it plots:** One figure per camera, two columns (raw and EKS-smoothed). Each body part occupies one row. For each quality level, mean ± SEM is plotted as an error-bar point for both the primary mode (set by `--mode`, default `singleview`) and the comparison mode (`--compare-mode`). The two modes appear as separate coloured lines on the same axes.
+* **How to read it:** This is the primary plot for comparing singleview vs multiview model architectures on identical trial data. If the multiview line lies below the singleview line at all quality levels for a given body part, multiview yields systematically lower tracking error for that body part. Note that because both modes are evaluated on the same trial directories, any difference in error is attributable solely to the model architecture, not the dataset.
+* **Interaction with other plots:** When `--compare-mode` is also passed alongside `--camera-comparison` or `--model-comparison`, cross-mode labels are overlaid on those summary plots as well (prefixed with the two-letter abbreviation of the comparison mode, e.g. `(mu) test_raw` for multiview).
+
+### Per-Trial Error CSV Export (`{cam}_{mode}_errors.csv`)
+* **Trigger:** `behavior-pipeline evaluate --metric compression --export-errors-csv`
+* **Output Location:** `outputs/evaluation/`
+* **What it contains:** A flat CSV with one row per (trial, quality, body part, frame) combination. The columns are:
+
+| Column | Meaning |
+|---|---|
+| `Quality` | Quality label (e.g. `test_raw`, `cfr_15_GOP_30`) |
+| `BodyPart` | Body part name from `annotation.bodyparts` in `config.yml` |
+| `Error` | Euclidean pixel distance from the quality prediction to the baseline prediction |
+| `Trial` | Trial folder name (e.g. `11-14-48`) |
+| `Smoothing` | `raw` for unsmoothed predictions, `eks` for EKS-smoothed predictions |
+
+* **How to use it:** Load the CSV in Python or R for statistical testing not available in the built-in plots. Common uses: mixed-effects models with `Trial` as a random effect, non-parametric comparison across quality levels (Kruskal-Wallis), or export to GraphPad Prism.
+* **Combination with `--compare-mode`:** When `--export-errors-csv` and `--compare-mode` are both set, the CSV includes rows for both modes. Cross-mode rows are distinguished by a two-letter prefix in the `Quality` column (e.g. `(mu) test_raw`).
