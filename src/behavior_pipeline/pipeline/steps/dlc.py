@@ -331,9 +331,12 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
                 subprocess.run([sys.executable, "-c", script], check=True, env=gui_env)
                 completed_count += 1
             except subprocess.CalledProcessError as e:
-                logger.error("Napari GUI exited with error code %d for folder %s", e.returncode, active_folder.name)
+                logger.error(
+                    "Napari GUI exited with error code %d for folder %s — continuing with remaining trials.",
+                    e.returncode, active_folder.name,
+                )
                 failed_count += 1
-                break
+                continue
 
             # Warn if no CollectedData CSV was created or modified — labels not saved.
             csv_after = list(active_folder.glob("CollectedData_*.csv"))
