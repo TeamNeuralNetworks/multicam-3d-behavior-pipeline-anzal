@@ -118,17 +118,13 @@ def _find_tool(name: str) -> str:
     if shutil.which(name):
         return name
 
-    # Step 2 – imageio-ffmpeg bundle
+    # Step 2 – imageio-ffmpeg bundle (ships ffmpeg only, NOT ffprobe)
     try:
         import imageio_ffmpeg  # type: ignore
         ffmpeg_path = imageio_ffmpeg.get_ffmpeg_exe()
-        if name == "ffprobe":
-            suffix = ".exe" if sys.platform == "win32" else ""
-            probe = Path(ffmpeg_path).with_name(f"ffprobe{suffix}")
-            if probe.exists():
-                return str(probe)
-        else:
+        if name == "ffmpeg":
             return ffmpeg_path
+        # ffprobe is not bundled with imageio-ffmpeg; fall through to Step 3.
     except Exception:
         pass
 
@@ -241,6 +237,13 @@ def convert_avi_to_mp4(
     that supports H.264.
     """
     if frame_mapping is not None:
+        if len(frame_mapping) == 0:
+            raise ValueError(
+                f"frame_mapping for {src_avi.name} is empty — no frames fall within "
+                "the master time window. Check that the hardware TSV time ranges "
+                "for this trial overlap correctly."
+            )
+
         try:
             import cv2
         except ImportError as exc:
@@ -285,14 +288,15 @@ def convert_avi_to_mp4(
                 while current_idx < target_idx and ret:
                     ret, frame = cap.read()
                     current_idx += 1
-                
+
                 if frame is not None and proc.stdin:
                     proc.stdin.write(frame.tobytes())
-        except Exception as e:
-            # If the pipe breaks or write fails, FFmpeg likely crashed.
-            import traceback
-            logger.debug("Write loop exception: %s", traceback.format_exc())
-            pass
+        except Exception as exc:
+            logger.warning(
+                "  [PIPE]  Frame write failed at index %d for %s: %s — aborting pipe",
+                target_idx, src_avi.name, exc,
+            )
+            raise
         finally:
             if proc.stdin:
                 try:
@@ -394,13 +398,30 @@ def derive_camera_name(stem: str) -> str:
     Extract a normalised camera identifier from a filename stem.
 
     Examples::
-        "cam-0_2024-01-15"   → "cam-0"
-        "camview_1"          → "camview_1"
-        "camera2_trial3"     → "camera2"
-        "session_20240115"   → "session_20240115"  (no cam token → whole stem)
+        "cam-0_2024-01-15"         → "cam-0"
+        "SideCam_trial01"          → "SideCam"
+        "MirrorSideCam_2024-01-15" → "MirrorSideCam"
+        "FaceCam"                  → "FaceCam"
+        "session_20240115"         → "session_20240115"  (no cam token → whole stem)
+
+    The first branch matches lab-named cameras (SideCam, FaceCam, FrontCam,
+    MirrorSideCam, etc.); the second branch matches generic numeric names
+    (cam-0, cam_1, cam2).  Case is preserved because TSV filenames use the
+    original capitalisation (e.g. ``SideCam-relative times.txt``).
     """
-    match = re.search(r"(cam[-_]?\d+)", stem, re.IGNORECASE)
-    return match.group(1).lower() if match else stem
+    match = re.search(
+        r"((?:Mirror)?(?:Side|Face|Front|Top|Bottom|Left|Right)Cam\d*|cam[-_]?\d+)",
+        stem,
+        re.IGNORECASE,
+    )
+    if match:
+        token = match.group(1)
+        # Preserve original case for named cameras (SideCam, FaceCam, …);
+        # lowercase generic cam-N tokens for consistency with legacy behaviour.
+        if re.match(r"^cam[-_]?\d+$", token, re.IGNORECASE):
+            return token.lower()
+        return token
+    return stem
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -543,6 +564,15 @@ def process_one_avi(
                 "  [STALE]  %s — MP4 has %d frames, expected %d — re-converting",
                 dst_mp4.name, mp4_n, expected,
             )
+        elif expected <= 0:
+            logger.warning(
+                "  [SKIP?]  %s — existing MP4 has %d frames but source frame count "
+                "is unknown (ffprobe failed on source AVI); skipping stale validation. "
+                "Use --force to re-encode unconditionally.",
+                dst_mp4.name, mp4_n,
+            )
+            tag = " (force-verified)" if force else ""
+            return f"[SKIP] {label}  →  already complete ({mp4_n} frames, unverified){tag}"
         else:
             tag = " (force-verified)" if force else ""
             return f"[SKIP] {label}  →  already complete ({mp4_n} frames){tag}"
@@ -584,6 +614,7 @@ def process_one_avi(
     tmp_fd, tmp_path_str = tempfile.mkstemp(suffix=".mp4", prefix="bp_conv_")
     os.close(tmp_fd)
     tmp_path = Path(tmp_path_str)
+    _tmp_to_clean: Optional[Path] = tmp_path  # set to None when ownership is transferred
     try:
         convert_avi_to_mp4(src_avi, tmp_path, crf, gop, "yuv420p", preset, end_frame, frame_mapping=frame_mapping, target_fps=target_fps)
         # Cross-filesystem safe move: rename is atomic on same FS; fall back to
@@ -591,8 +622,20 @@ def process_one_avi(
         # shutil.copy2/move's metadata ops raise OSError (Errno 22).
         try:
             tmp_path.rename(dst_mp4)
+            _tmp_to_clean = None  # rename succeeded; nothing left to clean up
         except OSError:
-            shutil.copyfile(str(tmp_path), str(dst_mp4))
+            try:
+                shutil.copyfile(str(tmp_path), str(dst_mp4))
+                # copyfile succeeded; temp can be cleaned up normally in finally
+            except OSError as copy_exc:
+                # Both rename and copyfile failed (e.g. NTFS CFA lock on destination).
+                # Keep the temp file so the operator can recover the valid encode.
+                _tmp_to_clean = None
+                raise RuntimeError(
+                    f"Could not move encode to destination '{dst_mp4}': "
+                    f"rename failed and copyfile also failed ({copy_exc}). "
+                    f"Valid encode preserved at: {tmp_path}"
+                ) from copy_exc
         mp4_ok = True
         logger.info("  [CV✓]  %s  done", dst_mp4.name)
     except subprocess.CalledProcessError as exc:
@@ -606,10 +649,11 @@ def process_one_avi(
         error_msg = f"Unexpected error: {exc}\n{traceback.format_exc()}"
         logger.error("  [CV✗]  %s: %s", label, error_msg)
     finally:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if _tmp_to_clean is not None:
+            try:
+                _tmp_to_clean.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     elapsed = time.perf_counter() - t_start
 
@@ -694,10 +738,11 @@ def calculate_frame_mapping(trial_src: Path, baseline_file: Path) -> Dict[Path, 
         tsv_path = trial_src / f"{cam}-relative times.txt"
         if not tsv_path.exists():
             logger.warning(
-                "[SMART SYNC] TSV missing for camera '%s': %s — cannot build frame mapping for trial %s",
-                cam, tsv_path.name, trial_src.name,
+                "[SMART SYNC] TSV missing for camera '%s' in trial %s — "
+                "this camera will use standard tail-crop instead of smart sync.",
+                cam, trial_src.name,
             )
-            return {}
+            continue
             
         try:
             target_df = _parse_tsv(tsv_path)
@@ -1023,6 +1068,16 @@ def run_batch_ingestion(
             namespace = _source_namespace(root, used_names)
             trial_dirs = set()
             for avi_file in root.rglob("*.avi"):
+                parts = avi_file.relative_to(root).parts
+                # Enforce YYYY-MM-DD / Experiment / Trial / file.avi layout.
+                # Warn and skip any tree whose top-level folder is not a date.
+                if len(parts) >= 4 and not _DATE_DIR_RE.match(parts[0]):
+                    logger.warning(
+                        "[INGEST] Skipping %s — top-level folder '%s' does not match "
+                        "the required YYYY-MM-DD convention.",
+                        avi_file, parts[0],
+                    )
+                    continue
                 trial_dirs.add(avi_file.parent)
 
             for trial_dir in sorted(trial_dirs):
@@ -1094,6 +1149,19 @@ def run_batch_ingestion(
             except Exception as exc:
                 logger.error("Unhandled exception for %s: %s", label, exc)
                 failed += 1
+                ledger.submit({
+                    "Source_AVI":                 label,
+                    "Converted_MP4":              "UNKNOWN",
+                    "Camera_Name":                "UNKNOWN",
+                    "AVI_Frames":                 "ERROR",
+                    "MP4_Frames":                 "ERROR",
+                    "Frame_Mismatch":             "ERROR",
+                    "Trial_Cam_Mismatch":         "ERROR",
+                    "AVI_Size_MB":                "ERROR",
+                    "MP4_Size_MB":                "ERROR",
+                    "Total_Process_Time_Seconds": "ERROR",
+                    "CRF":                        crf,
+                })
 
     ledger.stop()
 

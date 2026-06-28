@@ -54,6 +54,16 @@ MJPEG sources often declare `yuvj420p` (full-range YUV). OpenCV's `VideoCapture`
 
 The explicit `-pix_fmt yuv420p` flag strips the range annotation and outputs a clean limited-range signal that all downstream tools handle correctly.
 
+### Source Directory Layout Enforcement
+
+`ingest` requires a strict three-level directory hierarchy below each dropzone root:
+
+```
+<dropzone> / YYYY-MM-DD / Experiment_Name / Trial_Name / *.avi
+```
+
+Any `.avi` file whose date-level ancestor does not match `^\d{4}-\d{2}-\d{2}$` is **skipped** with a `WARNING` log entry and excluded from conversion. This prevents misorganised footage (e.g. unprocessed test directories or partial dumps) from being silently ingested under incorrect output paths. To resolve the warning, rename the date folder to match the `YYYY-MM-DD` convention before re-running `ingest`.
+
 ### The Auto-Crop Algorithm (Default)
 
 Because hardware cameras often take varying amounts of time to process a "stop recording" trigger, raw `.avi` files in the same trial frequently have slightly different frame counts (usually trailing frames at the end). 
@@ -79,10 +89,13 @@ Every conversion worker validates existing MP4s before deciding whether to re-en
 
 | Condition | Action | Log tag |
 |---|---|---|
-| `ffprobe` returns 0 or −1 frames | Re-encode — file is unreadable or empty | `[CORRUPT]` |
+| `ffprobe` returns 0 or −1 frames on the MP4 | Re-encode — file is unreadable or empty | `[CORRUPT]` |
 | Frame count differs from expected | Re-encode — file is truncated or has extra frames | `[STALE]` |
 | Frame count matches expected | Preserve the file — skip re-encoding | `[SKIP]` |
 | Frame count matches and `--force` was passed | Still skip — file is already correct | `[SKIP] (force-verified)` |
+| Source AVI frame count unknown (ffprobe failed on source) | Preserve the file — but log a warning that stale validation was skipped | `[SKIP] (unverified)` |
+
+The `(unverified)` case arises when `ffprobe` cannot read the source AVI (e.g. a corrupt container or an unsupported MJPEG variant). The existing MP4 is kept to avoid needlessly re-encoding potentially good data, but the warning in the log recommends running with `--force` to unconditionally re-encode that file.
 
 **How "expected frames" is determined:**
 
@@ -99,6 +112,24 @@ It uses a nearest-neighbor algorithm to perfectly map the target camera timestam
 
 Use `--no-smart-sync` only when you explicitly want pure FFmpeg conversion without timestamp-based frame repair.
 
+**Camera name extraction for TSV lookup:**
+
+Smart sync looks for a TSV file named `<camera>-relative times.txt` for each AVI. The camera name is extracted from the AVI filename stem using the following priority:
+
+1. Named lab cameras matching the pattern `[Mirror][Side|Face|Front|Top|Bottom|Left|Right]Cam[N]` are matched first. The original capitalisation is preserved because the TSV filenames use it (e.g. `SideCam-relative times.txt`).
+2. Generic numeric cameras (`cam-0`, `cam_1`, `cam2`) are matched second and normalised to lowercase.
+3. If neither pattern matches, the full filename stem is used as-is.
+
+This means `SideCam_trial01.avi`, `FaceCam.avi`, and `MirrorSideCam_2024-01-15.avi` all resolve to the correct camera names and find their TSVs correctly.
+
+**Per-camera degradation when a TSV is missing:**
+
+If a TSV is present for some cameras in a trial but missing for one, smart sync now applies on a per-camera basis rather than aborting the entire trial. The camera lacking a TSV falls back to the standard tail-crop, while the other cameras receive hardware-accurate frame remapping. A `WARNING` log entry identifies which camera was demoted to tail-crop. If smart sync is critical for all cameras, confirm that every AVI in the trial has a corresponding `<camera>-relative times.txt` file.
+
+**Frame mapping validation:**
+
+If the master time window and a camera's TSV have no overlapping timestamps, smart sync raises a `ValueError` with a descriptive message rather than producing a silent zero-frame MP4. This guards against trials where the TSV was written for a different recording session.
+
 ### Write-Access Pre-Flight Probe
 
 Before any conversion work begins, `ingest` writes and immediately deletes a tiny sentinel file (`.bp_write_probe`) in the output directory. This confirms the pipeline can actually write to the destination path.
@@ -107,9 +138,15 @@ Before any conversion work begins, `ingest` writes and immediately deletes a tin
 
 If the probe fails, the pipeline prints a formatted error box naming the exact cause and exits immediately. See [Known Issues §11](known_issues.md#11-wsl--windows-write-permission-failures-cfa--onedrive--acls) for the fix.
 
+### Cross-Filesystem Encode Safety
+
+During smart sync, FFmpeg encodes to a temporary file on the local filesystem first, then moves it to the destination. If the destination is on a WSL→Windows NTFS mount, a simple `rename` may fail due to Controlled Folder Access (CFA) locks or OneDrive sync. The pipeline falls back to `shutil.copyfile` in that case.
+
+If both `rename` and `copyfile` fail (e.g. an active CFA block on the destination), the valid temporary encode is **preserved** at its temporary path rather than deleted. The error log will print the exact temp path so the file can be manually moved once the lock is released. This prevents losing a potentially hours-long encode to a transient filesystem lock.
+
 ### Conversion Ledger (`conversion_ledger.csv`)
 
-Every converted file produces one row in `<analysis_root>/outputs/hardware_analysis/conversion_ledger.csv`. Columns:
+Every `.avi` file processed — whether it succeeded, failed with a known error, or failed with an unhandled exception — produces exactly one row in `<analysis_root>/outputs/hardware_analysis/conversion_ledger.csv`. Columns:
 
 | Column | Content |
 |---|---|

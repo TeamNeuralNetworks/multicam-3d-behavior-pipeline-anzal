@@ -115,7 +115,7 @@ behavior-pipeline step visualize-3d
 
 - **Time:** Computationally heavy task
 - **Environment:** Base Python Environment
-- **Under the Hood:** Converts raw MJPEG `.avi` files into H.264 `.mp4` format using an all-keyframe encoding scheme (GOP 1). Validates frame-by-frame temporal synchronization across all connected cameras and automatically crops tail frames to ensure identical length. On re-run, existing MP4s are validated by frame count — only corrupt or mismatched files are re-encoded; good files are preserved even with `--force`. (See [`docs/02_data_conversions_and_mapping.md`](docs/02_data_conversions_and_mapping.md)).
+- **Under the Hood:** Converts raw MJPEG `.avi` files into H.264 `.mp4` format using an all-keyframe encoding scheme (GOP 1). Validates frame-by-frame temporal synchronization across all connected cameras and automatically crops tail frames to ensure identical length. On re-run, existing MP4s are validated by frame count — only corrupt or mismatched files are re-encoded; good files are preserved even with `--force`. Source directories whose date-level folder does not match `YYYY-MM-DD` are skipped with a warning. Smart sync applies per-camera: if one camera's TSV is missing, that camera falls back to tail-crop while the others are hardware-synced. (See [`docs/02_data_conversions_and_mapping.md`](docs/02_data_conversions_and_mapping.md)).
 
 ```bash
 behavior-pipeline ingest --dropzone <path/to/raw/data> --output <path/to/output>
@@ -506,6 +506,9 @@ Below is a complete glossary of all flags available in the `behavior-pipeline` t
 - `--outdir`: The folder to save output plots (default: `outputs/evaluation`).
 - `--camera-comparison`: Generates a camera-colored summary plot.
 - `--model-comparison`: Generates a model-colored comparison plot.
+- `--slot-comparison`: Generates a per-slot vs ensemble-mean error raincloud for each camera. Identifies which model slots diverge from the ensemble consensus. Requires per-slot subdirectories under `predictions/<tag>/model_N/`.
+- `--compare-mode`: Overlay predictions from a second model architecture (`singleview` or `multiview`) on all plots. Cross-mode labels are prefixed with a two-letter abbreviation (e.g. `(mu)` for multiview). Compatible with `--camera-comparison` and `--model-comparison`.
+- `--export-errors-csv`: Save the full per-trial error table to `<outdir>/<cam>_<mode>_errors.csv`. Each row contains `Quality`, `BodyPart`, `Error`, `Trial`, and `Smoothing` columns. Use for statistical testing (mixed-effects models, Kruskal-Wallis) not available in the built-in plots.
 
 ### 3D Visualization Flags (`behavior-pipeline visualize-3d`)
 - `--input`: **Required.** The input pose-3d CSV file.

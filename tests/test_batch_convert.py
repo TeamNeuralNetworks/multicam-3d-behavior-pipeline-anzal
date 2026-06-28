@@ -62,8 +62,9 @@ def test_calculate_frame_mapping_nearest_neighbor(tmp_path):
 
 def test_calculate_frame_mapping_missing_tsv(tmp_path):
     """
-    Test that it gracefully returns an empty dict if any TSV is missing,
-    falling back to standard ingest logic.
+    When a camera's TSV is missing the function should skip that camera only
+    (per-camera degradation) rather than abandoning the whole trial.
+    The baseline camera (SideCam) still gets a mapping; FaceCam is absent.
     """
     trial_dir = tmp_path / "trial_02"
     trial_dir.mkdir()
@@ -73,16 +74,18 @@ def test_calculate_frame_mapping_missing_tsv(tmp_path):
     target_avi = trial_dir / "FaceCam.avi"
     target_avi.touch()
 
-    # Create baseline TSV, but omit target TSV
+    # Create baseline TSV, but omit target TSV for FaceCam
     (trial_dir / "SideCam-relative times.txt").write_text("0 0.000 0.000\n")
 
     mappings = calculate_frame_mapping(trial_dir, baseline_avi)
-    assert mappings == {}
+    # SideCam gets mapped (identity); FaceCam is absent (will tail-crop)
+    assert baseline_avi in mappings
+    assert target_avi not in mappings
 
 
 def test_run_batch_ingestion_keeps_single_dropzone_layout(monkeypatch, tmp_path):
     source = tmp_path / "raw"
-    trial = source / "date_a" / "experiment_a" / "trial_a"
+    trial = source / "2024-01-15" / "experiment_a" / "trial_a"
     trial.mkdir(parents=True)
     (trial / "SideCam.avi").touch()
     analysis = tmp_path / "analysis"
@@ -102,7 +105,7 @@ def test_run_batch_ingestion_keeps_single_dropzone_layout(monkeypatch, tmp_path)
         max_workers=1,
     )
 
-    assert seen == [(trial, analysis / "date_a" / "experiment_a" / "trial_a")]
+    assert seen == [(trial, analysis / "2024-01-15" / "experiment_a" / "trial_a")]
 
 
 def test_run_batch_ingestion_namespaces_multiple_dropzones(monkeypatch, tmp_path):
@@ -162,7 +165,7 @@ def test_ffmpeg_smartsync_security_flags(mock_popen, tmp_path, monkeypatch):
     mock_cap.isOpened.return_value = True
     # Simulate an immediate EOF from OpenCV
     mock_cap.read.return_value = (False, None)
-    mock_cv2.return_value = mock_cap
+    mock_cv2.VideoCapture.return_value = mock_cap
     
     mock_proc = MagicMock()
     mock_proc.returncode = 0
