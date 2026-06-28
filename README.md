@@ -158,8 +158,13 @@ Output defaults to `<converted>/outputs/ssim_report.csv`.
 
 - **Time:** Not computationally heavy
 - **Environment:** Base Python Environment
-- **Under the Hood:** Reads the hardware timestamp files (`times.txt`) and handles all cases of synchronization mismatch. It checks for unequal frame counts across cameras and mathematical temporal drift. If the drift between cameras exceeds 2 ms, or frame counts don't align, it throws a warning.
+- **Under the Hood:** Reads the hardware timestamp files (`times.txt`) and handles all cases of synchronization mismatch. It checks for unequal frame counts across cameras and mathematical temporal drift. If the drift between cameras exceeds 2 ms, or frame counts don't align, it throws a warning. Derived cameras (e.g. `MirrorSideCam`, which is produced by the `calibrate` step rather than ingested directly) are automatically skipped — they have no source timestamp file and do not need to pass preflight.
 - **Troubleshooting:** If preflight fails, you can consult [`docs/01_infrastructure_and_hardware.md`](docs/01_infrastructure_and_hardware.md) for hardware trigger fixes. However, you can still choose to proceed with off-sync data through the pipeline if you deem the error acceptable.
+- **Recovering from stale failures:** If a previous run wrote `.preflight_failed` sentinels (e.g. due to a permission error that is now fixed), pass `--force` to clear all sentinels and re-validate every trial from scratch:
+
+```bash
+behavior-pipeline step preflight --force
+```
 
 ```bash
 behavior-pipeline step preflight
@@ -184,7 +189,7 @@ The secondary camera label commands are generated from your configured camera na
 
 **Detailed Step Breakdown:**
 - `dlc-setup`: Creates the primary reference camera DeepLabCut project structure.
-- `dlc-label`: Opens the DeepLabCut GUI. For multi-trial projects, the pipeline opens one trial folder at a time and restores the full DLC config after the GUI closes.
+- `dlc-label`: Opens the DeepLabCut GUI. For multi-trial projects, the pipeline opens one trial folder at a time and restores the full DLC config after the GUI closes. After each session, the terminal prints a per-trial progress line — `(3/12) 16-05-22_SideCam — 8 frame(s) total in CSV, 5 added this session` — so you can track labeling progress without opening the files. If a single GUI session crashes (e.g. a Qt rendering error), that trial is skipped and the remaining trials continue opening normally. The end-of-step summary shows `Trials labeled`, `Frames labeled`, and `GUI failures`.
 - `build-secondary`: Maps the exact frame numbers you just labeled from the primary camera to the other secondary cameras. It creates DLC project folders for every other camera, extracts the temporally corresponding frames, and copies over your body part lists. This is critical to ensure multi-view synchronization in Lightning Pose later.
 - `label-*`: Opens the DLC GUI for each secondary camera. The frames are already extracted to precisely match the timestamps of your primary camera; you just need to click the body parts to complete the 3D ground truth.
 
@@ -216,13 +221,13 @@ behavior-pipeline step extract-outliers --threshold 0.6 --max-frames 50
 
 - **Time:** Not computationally heavy
 - **Environment:** Activates `bp_lightning-pose-eks`
-- **Under the Hood:** Parses the DLC `CollectedData_*.csv` annotations and reformats them into Lightning Pose datasets. Incomplete rows are dropped, so a frame is kept only when every retained bodypart has complete x/y labels.
+- **Under the Hood:** Parses the DLC `CollectedData_*.csv` annotations and reformats them into Lightning Pose datasets. Before building, it audits all labeled CSVs across every camera and auto-drops any bodypart that has fewer than 2 complete (x+y) label pairs globally. A frame is then kept only when every **retained** bodypart has complete x/y coordinates for that frame. The end-of-step summary box reports dropped bodyparts, skipped cameras, and labeled trial counts per camera so you know exactly what went into training. See [Handling Partial Data](docs/04_active_learning_and_training.md#handling-partial-data) for the full decision flow.
 
 ```bash
 behavior-pipeline step build-lp --singleview
 ```
 
-Use `--multiview` when you also want to refresh the unified multiview Lightning Pose project:
+Use `--multiview` when you also want to refresh the unified multiview Lightning Pose project. Note: multiview requires **all** configured cameras to have labeled data. If any camera is missing its LP project, `build-lp` raises an error immediately — it does not silently skip the scaffold. The error message lists the missing cameras and tells you whether to label them or switch to `--singleview`:
 
 ```bash
 behavior-pipeline step build-lp --multiview
@@ -419,7 +424,7 @@ Uniform temporal frame sampling (e.g. "every 100th frame") will systematically o
 
 ## Auto-Cleanup of Unannotated Bodyparts
 
-If you leave certain bodyparts completely unlabelled (0 annotations across all cameras), the pipeline will automatically detect this during the Lightning Pose build phase and dynamically drop them from the pipeline. This ensures your models do not train on empty data or output random predictions for those missing keypoints. Because this runs entirely in-memory, it will not erase your original `config.yml` settings.
+If you leave certain bodyparts completely unlabelled (fewer than 2 complete x+y label pairs across all cameras and all trials), the pipeline will automatically detect this during the Lightning Pose build phase and drop them from the LP project. This ensures your models do not train on empty data or output random predictions for those missing keypoints. Because this runs entirely in-memory, it will not erase your original `config.yml` settings. The dropped bodypart names are now shown in the `build-lp` summary box as `Bodyparts dropped: 2 (ear, nose)` so you are not left wondering why downstream predictions are missing a keypoint.
 
 ## Relabeling Existing Projects
 

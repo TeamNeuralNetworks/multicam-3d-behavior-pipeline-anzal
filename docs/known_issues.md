@@ -213,11 +213,20 @@ Preflight fails on a specific trial with a message like:
 **Cause:**
 During ingest, `mirror_aux_files()` copies all `.txt` and `.mat` files from the source trial into the converted destination. If a `*-relative times.txt` file (the hardware sync timestamp log) cannot be copied — typically due to a WSL → Windows NTFS permission error or a full disk — the conversion still completes but preflight cannot verify sync for that trial. A `.preflight_failed` sentinel is written to the destination trial directory to mark this gap explicitly rather than letting preflight silently pass on incomplete data.
 
-**Fix:**
+**Fix (ingest-written sentinel — TSV was never copied):**
 1. Find the `.preflight_failed` file: `find <analysis_root> -name ".preflight_failed"`. Its contents name the exact file and error.
 2. Fix the underlying write issue (see §11 for NTFS permission fixes or check disk space).
 3. Re-run `behavior-pipeline ingest` — the smart skip validation will preserve already-converted MP4s and only retry the failed auxiliary copies. Once the TSV is successfully copied, `.preflight_failed` is not written again for that trial.
-4. Re-run `behavior-pipeline step preflight`.
+4. Re-run `behavior-pipeline step preflight --force`.
+
+**Fix (stale sentinel — underlying problem is already resolved):**
+If the TSV files are now present and the problem no longer exists, stale `.preflight_failed` files from a previous failed run will still block all downstream steps. Clear them and re-validate in one command:
+
+```bash
+behavior-pipeline step preflight --force
+```
+
+`--force` deletes all `.preflight_failed` sentinels under the analysis root before re-running validation, so every trial gets a fresh check regardless of its prior state.
 
 ---
 

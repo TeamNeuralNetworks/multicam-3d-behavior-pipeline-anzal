@@ -231,3 +231,65 @@ behavior-pipeline step train --multiview --force 0,1,2,3
 - `outputs/default_sv/single/model_0/SideCam`: Contains heavy `.ckpt` weights, copied training config/data for that training run, logs, `train_status.json`, and metrics tracking.
 
 If you are checking whether relabeling propagated, inspect the LP project under `projects/`, not an old `outputs/.../model_<slot>/...` copy.
+
+---
+
+## Handling Partial Data
+
+This section describes exactly what the pipeline does when labeling is incomplete — missing bodyparts, unlabeled trials, or a camera with no training data at all. Every decision is made at `build-lp` time so you see a clear summary before training starts.
+
+### Missing bodyparts in a frame (user labeled some, not all)
+
+DLC stores NaN for any bodypart the user did not click in a given frame. At `build-lp`, the pipeline scans every `CollectedData_*.csv` across all cameras and counts non-NaN complete (x+y) label pairs **per bodypart globally**:
+
+- **Bodypart with ≥ 2 complete labels globally** → kept in the LP project; frames where that bodypart is NaN are silently dropped from training for that frame only.
+- **Bodypart with < 2 complete labels globally** → dropped from the LP project entirely. LP will not train or predict for it. Shown in the summary box as `Bodyparts dropped: N (nose, ear)`. Your `config.yml` is not modified.
+- **No bodyparts survive** → `build-lp` raises a hard error: `"No active bodyparts have at least 2 complete x/y labels."` Nothing is built.
+
+**What to do:** Open the DLC GUI for the affected camera, complete the missing bodypart in at least 2 frames across any trial, save, and re-run `build-lp --force`.
+
+### Unlabeled trials (GUI closed without saving, or trial never opened)
+
+If a trial folder has extracted PNG frames but no `CollectedData_*.csv` (the user never labeled it, or closed without saving), it contributes zero frames to LP training. The pipeline does **not** error — it simply skips that trial's folder when collecting CSVs.
+
+The `build-lp` summary shows `Labeled trials per cam: (of 12 total) SideCam: 8` so you know how many trials actually contributed data. If fewer trials than expected are shown, re-run `dlc-label --force` and label the missing ones.
+
+> `_prune_unlabeled_frames` also runs before `build-secondary` and deletes extracted PNG files from any labeled-data subfolder that still has no CSV, keeping the DLC project clean.
+
+### Camera with no labeled data (label step was never run)
+
+`build-lp` iterates per camera. For each camera it checks:
+
+1. **No DLC project exists** (e.g. `build-secondary` never ran) → WARNING `"No DLC project for FrontCam – skipping."` → no LP project built for that camera, listed in summary as `Cameras skipped`.
+2. **DLC project exists but no labeled CSVs** (e.g. `label-front` was never run) → WARNING `"No labeled data for FrontCam – skipping."` → same result.
+
+In both cases the remaining cameras proceed normally. The summary shows `Cameras skipped: 1 (FrontCam — no labeled data)`.
+
+- **If at least one camera builds successfully** → `build-lp` passes. Singleview training proceeds for the present cameras; the missing camera produces no model and is silently skipped at predict time.
+- **If zero cameras build** → hard crash: `"No LP projects were built — every camera either lacked a DLC project or had no labeled data."`
+
+### Multiview with a missing camera
+
+Multiview training requires **all** cameras to have LP projects — the combined config cannot be scaffolded without every view. If any camera is missing its LP project:
+
+- The per-camera singleview LP projects that *were* built are preserved and ready.
+- `build-lp` raises a `RuntimeError` immediately listing the missing cameras and offering two options:
+  1. Label the missing cameras and re-run `build-lp --multiview`.
+  2. Set `lightning_pose.multiview: false` in `config.yml` and train singleview using the already-built projects.
+
+### MirrorSideCam (derived camera — always skipped at build-lp)
+
+`MirrorSideCam` has no DLC project of its own. It is produced by the `calibrate` step (cropped from `SideCam`). `build-lp` logs `"No DLC project for MirrorSideCam – skipping."` — this is expected and correct. All downstream steps (`predict`, `eks`, `label-videos`) already have SideCam fallbacks for MirrorSideCam.
+
+### Summary table
+
+| Situation | build-lp behaviour | What you see |
+|---|---|---|
+| Bodypart missing in some frames | NaN rows dropped per frame | Normal, silent |
+| Bodypart has <2 labels globally | Dropped from LP project | `Bodyparts dropped: N (name)` in summary |
+| No bodyparts survive at all | Hard error | RuntimeError, nothing built |
+| Trial never labeled | Trial contributes 0 frames | `Labeled trials per cam: 8/12` in summary |
+| Camera never labeled | Camera skipped | `Cameras skipped: 1 (FrontCam)` in summary |
+| All cameras unlabeled | Hard error | RuntimeError, nothing built |
+| Multiview + missing camera | Hard error with options | RuntimeError listing missing cams |
+| MirrorSideCam | Skipped (expected) | WARNING in log, not in summary |
