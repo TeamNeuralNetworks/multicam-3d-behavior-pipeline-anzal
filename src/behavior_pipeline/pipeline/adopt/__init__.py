@@ -20,7 +20,7 @@ import logging
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from .probe    import probe_mp4, probe_all_trials, discover_trials, detect_cameras, pick_reference
+from .probe    import probe_mp4, probe_all_trials, discover_trials, detect_cameras, pick_reference, _MAX_PROBE_WORKERS
 from .validate import validate_trial
 from .scaffold import (
     build_ledger_rows,
@@ -99,13 +99,9 @@ def run_adopt(
     stats["cameras_detected"] = all_cameras
     logger.info("[adopt] Cameras: %s  |  Reference: %s", all_cameras, ref_cam)
 
-    # ── Phase 2: probe + validate ─────────────────────────────────────────────
-    # Collect probe results for all trials first, then validate; this lets
-    # scaffold use the results without re-probing.
     # ── Phase 2a: probe all MP4s in parallel ─────────────────────────────────
     logger.info("[adopt] Probing %d trial(s) in parallel (up to %d workers)…",
                 len(trials), _MAX_PROBE_WORKERS)
-    from .probe import _MAX_PROBE_WORKERS
     all_probe_results = probe_all_trials(trials)
 
     # ── Phase 2b: validate per trial (sequential — fast, no I/O) ─────────────
