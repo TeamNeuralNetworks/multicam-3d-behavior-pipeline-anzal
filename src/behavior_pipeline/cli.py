@@ -508,25 +508,13 @@ def main():
         import datetime
         import re
         args.output.mkdir(parents=True, exist_ok=True)
-        # With --force, re-use the existing active run folder so files are
-        # re-encoded in-place rather than scattered into a new timestamp dir.
+        # With --force, re-use the most recent existing run_* folder that has
+        # real data rather than creating a new timestamp directory.
         run_output = None
         if args.force:
-            config_path_check = args.output / "config.yml"
-            if config_path_check.exists():
-                try:
-                    import yaml as _yaml
-                    with open(config_path_check) as _f:
-                        _cfg_check = _yaml.safe_load(_f) or {}
-                    _active = _cfg_check.get("paths", {}).get("active_analysis_root")
-                    _roots  = _cfg_check.get("paths", {}).get("analysis_roots", {})
-                    if _active and _active in _roots:
-                        _candidate = Path(_roots[_active])
-                        if _candidate.exists():
-                            run_output = _candidate
-                            logger.info("[ingest --force] Re-using existing run folder: %s", run_output)
-                except Exception:
-                    pass
+            run_output = _find_run_folder_with_data(args.output)
+            if run_output:
+                logger.info("[ingest --force] Re-using existing run folder: %s", run_output)
         if run_output is None:
             timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             run_output = args.output / f"run_{timestamp}"
@@ -835,6 +823,26 @@ def main():
 # ─────────────────────────────────────────────────────────────────────────────
 # Subcommand handlers
 # ─────────────────────────────────────────────────────────────────────────────
+
+def _has_run_data(run_dir: Path) -> bool:
+    """Return True if *run_dir* contains real ingested data."""
+    if (run_dir / "outputs" / "hardware_analysis" / ".ingest_complete").exists():
+        return True
+    return any(run_dir.rglob("*.mp4"))
+
+
+def _find_run_folder_with_data(output_dir: Path) -> "Path | None":
+    """Return the most-recently-modified run_* folder that contains data."""
+    candidates = sorted(
+        (p for p in output_dir.glob("run_*") if p.is_dir()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for candidate in candidates:
+        if _has_run_data(candidate):
+            return candidate
+    return None
+
 
 def _resolve_projects_root(args) -> Path:
     """Resolve projects_root from CLI arg or from config.yml."""

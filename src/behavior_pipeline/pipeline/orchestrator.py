@@ -249,6 +249,24 @@ def _dispatch(
     # ── adopt (bootstrap from pre-converted MP4s) ────────────────────────────
     if step == "adopt":
         from behavior_pipeline.pipeline.adopt import run_adopt
+        # If config points at an empty/missing folder, look for a sibling run_*
+        # directory that actually has data and redirect there automatically.
+        if not analysis_root.exists() or not any(analysis_root.rglob("*.mp4")):
+            parent = analysis_root.parent
+            candidates = sorted(
+                (p for p in parent.glob("run_*") if p.is_dir() and p != analysis_root),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for cand in candidates:
+                if (cand / "outputs" / "hardware_analysis" / ".ingest_complete").exists() or any(cand.rglob("*.mp4")):
+                    logger.warning(
+                        "[adopt] Configured root '%s' has no MP4 data — "
+                        "redirecting to '%s' which contains real data.",
+                        analysis_root, cand,
+                    )
+                    analysis_root = cand
+                    break
         analysis_root.mkdir(parents=True, exist_ok=True)
         repo_root_path = repo_root if isinstance(repo_root, Path) else Path(repo_root)
         cameras_override = cfg.get("cameras") or None
