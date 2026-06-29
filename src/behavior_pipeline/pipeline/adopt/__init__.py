@@ -20,7 +20,7 @@ import logging
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from .probe    import probe_mp4, discover_trials, detect_cameras, pick_reference
+from .probe    import probe_mp4, probe_all_trials, discover_trials, detect_cameras, pick_reference
 from .validate import validate_trial
 from .scaffold import (
     build_ledger_rows,
@@ -102,14 +102,18 @@ def run_adopt(
     # ── Phase 2: probe + validate ─────────────────────────────────────────────
     # Collect probe results for all trials first, then validate; this lets
     # scaffold use the results without re-probing.
-    trials_probe: List[Tuple[Path, Dict[str, Path], Dict[str, Tuple[int, float, float]]]] = []
+    # ── Phase 2a: probe all MP4s in parallel ─────────────────────────────────
+    logger.info("[adopt] Probing %d trial(s) in parallel (up to %d workers)…",
+                len(trials), _MAX_PROBE_WORKERS)
+    from .probe import _MAX_PROBE_WORKERS
+    all_probe_results = probe_all_trials(trials)
+
+    # ── Phase 2b: validate per trial (sequential — fast, no I/O) ─────────────
+    trials_probe: List[Tuple[Path, Dict[str, Path], Dict[str, Tuple[int, float]]]] = []
 
     for trial_dir, cam_mp4s in trials:
-        logger.info("[adopt] Probing: %s", trial_dir.name)
-        probe_results: Dict[str, Tuple[int, float, float]] = {}
-        for cam, mp4 in cam_mp4s.items():
-            frames, fps, size_mb = probe_mp4(mp4)
-            probe_results[cam] = (frames, fps, size_mb)
+        probe_results = all_probe_results[trial_dir]
+        for frames, _size in probe_results.values():
             stats["mp4s_total"] += 1
             if frames <= 0:
                 stats["mp4s_corrupt"] += 1

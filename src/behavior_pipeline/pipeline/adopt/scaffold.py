@@ -24,7 +24,7 @@ _ADOPTED_CRF    = "(unknown)"
 
 
 def build_ledger_rows(
-    trials_probe: List[Tuple[Path, Dict[str, Path], Dict[str, Tuple[int, float, float]]]],
+    trials_probe: List[Tuple[Path, Dict[str, Path], Dict[str, Tuple[int, float]]]],
     ref_cam: str,
 ) -> List[dict]:
     """
@@ -40,10 +40,10 @@ def build_ledger_rows(
     from behavior_pipeline.pipeline.batch_convert import LEDGER_COLUMNS  # noqa: F401 — validates schema
     rows = []
     for trial_dir, cam_mp4s, probe_results in trials_probe:
-        valid = {c: probe_results[c][0] for c in probe_results if probe_results[c][0] > 0}
+        valid = {c: f for c, (f, _s) in probe_results.items() if f > 0}
         ref_frames = valid.get(ref_cam) or (next(iter(valid.values())) if valid else 0)
         for cam, mp4 in cam_mp4s.items():
-            frames, _fps, size_mb = probe_results.get(cam, (-1, 0.0, 0.0))
+            frames, size_mb = probe_results.get(cam, (-1, 0.0))
             safe = max(frames, 0)
             rows.append({
                 "Source_AVI":                _ADOPTED_SOURCE,

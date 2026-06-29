@@ -23,7 +23,7 @@ FRAME_MISMATCH_TOLERANCE: int = 5
 def validate_trial(
     trial_dir: Path,
     cam_mp4s: Dict[str, Path],
-    probe_results: Dict[str, Tuple[int, float, float]],
+    probe_results: Dict[str, Tuple[int, float]],
     ref_cam: str,
     force: bool = False,
 ) -> Tuple[bool, List[str]]:
@@ -55,7 +55,7 @@ def validate_trial(
 
     # ── Corrupt / unreadable check ────────────────────────────────────────────
     for cam in cam_mp4s:
-        frames, _fps, _size = probe_results.get(cam, (-1, 0.0, 0.0))
+        frames, _size = probe_results.get(cam, (-1, 0.0))
         if frames < 0:
             issues.append(f"{cam}: unreadable (ffprobe failed) — likely corrupt")
             logger.warning("  [CORRUPT]  %s — %s", trial_dir.name, cam)
@@ -67,9 +67,9 @@ def validate_trial(
 
     # ── Frame-count consistency across cameras ────────────────────────────────
     valid: Dict[str, int] = {
-        cam: probe_results[cam][0]
-        for cam in probe_results
-        if probe_results[cam][0] > 0
+        cam: frames
+        for cam, (frames, _size) in probe_results.items()
+        if frames > 0
     }
     if len(valid) >= 2:
         min_frames = min(valid.values())
