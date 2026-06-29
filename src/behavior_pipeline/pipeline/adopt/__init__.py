@@ -9,7 +9,7 @@ Public API
 
 Sub-modules
 -----------
-    probe     — ffprobe utilities: discover trials, measure frame counts / fps
+    probe     — ffprobe utilities: discover trials, measure frame counts
     validate  — per-trial frame consistency check, .preflight_failed sentinel
     scaffold  — write ledger, .ingest_complete, config.yml, pipeline_state.json
 """
@@ -96,6 +96,17 @@ def run_adopt(
     # ── Determine camera list ─────────────────────────────────────────────────
     all_cameras: List[str] = cameras_override or detect_cameras(trials)
     ref_cam: str = ref_cam_override or pick_reference(all_cameras)
+
+    # Guard: ref_cam must be in the final camera list or config.yml will be
+    # invalid and preflight will raise ValueError on load.
+    if ref_cam not in all_cameras:
+        fallback = all_cameras[0]
+        logger.warning(
+            "[adopt] Reference camera '%s' not found in camera list %s — "
+            "falling back to '%s'.", ref_cam, all_cameras, fallback,
+        )
+        ref_cam = fallback
+
     stats["cameras_detected"] = all_cameras
     logger.info("[adopt] Cameras: %s  |  Reference: %s", all_cameras, ref_cam)
 

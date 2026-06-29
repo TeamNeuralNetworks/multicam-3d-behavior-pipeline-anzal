@@ -37,7 +37,7 @@ def validate_trial(
     cam_mp4s:
         Mapping of camera name → MP4 path for this trial.
     probe_results:
-        Pre-computed probe output: {camera: (frame_count, fps, size_mb)}.
+        Pre-computed probe output: {camera: (frame_count, size_mb)}.
         frame_count == -1 means the probe failed (corrupt/unreadable file).
     ref_cam:
         Reference camera name (used only for delta computation in reporting).
