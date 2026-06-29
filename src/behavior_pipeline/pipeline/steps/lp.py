@@ -256,27 +256,37 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
     return True
 
 
-def _wait_for_vram_settle(orchestrator, poll_interval: int = 10, claimed_threshold_mib: int = 3000, timeout: int = 120) -> None:
-    """Block until the freshly launched training process has claimed GPU memory.
+def _wait_for_vram_settle(orchestrator, poll_interval: int = 10, timeout: int = 300) -> None:
+    """Block until the freshly launched training process has fully loaded onto the GPU.
 
-    Polls until used VRAM rises by ``claimed_threshold_mib`` from the baseline
-    reading taken before launch (meaning CUDA and the model are loading).
-    Training VRAM fluctuates throughout, so we do NOT wait for stability —
-    just for evidence the process has started allocating. The VRAM gate on the
-    next camera then handles the rest of the serialisation.
-    Hard timeout: 2 minutes.
+    Waits until BOTH conditions hold:
+      1. Used VRAM has risen by at least 6 GB from baseline (actual model weights
+         loaded, not just the CUDA runtime context which is only ~3 GB).
+      2. Consecutive readings differ by less than 1 GB (allocation has plateaued).
+
+    LP allocates in two phases: CUDA context (~3 GB, fast) then model weights
+    (~8-12 GB, slower). Without condition 1 the gate fires after phase 1 and the
+    next model launches before the GPU is actually full. Without condition 2 we
+    might exit mid-load. Both together reliably detect peak allocation.
+
+    Hard timeout: 5 minutes (model load on a cold GPU can take 60-90 s).
     """
     _, free_before, total_vram = orchestrator._select_free_gpu()
     used_before = total_vram - free_before
+    prev_used = used_before
     deadline = time.time() + timeout
     while time.time() < deadline:
         time.sleep(poll_interval)
         _, free_now, _ = orchestrator._select_free_gpu()
         used_now = total_vram - free_now
-        if used_now - used_before >= claimed_threshold_mib:
-            logger.info("[train] Training process claimed ~%d MiB — handing off to VRAM gate.", used_now - used_before)
+        claimed   = used_now - used_before
+        delta     = abs(used_now - prev_used)
+        prev_used = used_now
+        if claimed >= 6000 and delta < 1000:
+            logger.info("[train] VRAM plateaued at ~%d MiB claimed — handing off to VRAM gate.", claimed)
             return
-    logger.info("[train] VRAM settle timeout — handing off to VRAM gate.")
+        logger.debug("[train] VRAM settle: claimed=%d MiB, delta=%d MiB", claimed, delta)
+    logger.info("[train] VRAM settle timeout (%.0f s) — handing off to VRAM gate.", timeout)
 
 
 def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
@@ -403,6 +413,7 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
             batch_size_divisor = 1
             prompted_for_squeeze = False
             vram_wait_start = time.time()
+            vram_wait_logged = False
 
             while True:
                 # Clean up finished processes and check for silent failures!
@@ -421,6 +432,8 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
 
                 # If we have enough free VRAM
                 if free_vram >= 6000:
+                    if vram_wait_logged:
+                        logger.info("[train] VRAM free (%d MiB) — launching next camera.", free_vram)
                     break
 
                 if total_vram == 0:
@@ -441,14 +454,19 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
                         batch_size_divisor = 2
                         break
 
-                logger.info("Waiting for >6000 MiB VRAM. Active trainings: %d. Max free VRAM: %s MiB", len(procs), free_vram)
+                if not vram_wait_logged:
+                    logger.info(
+                        "[train] Waiting for GPU — %d training(s) running, %d MiB free. "
+                        "Next camera will start automatically when VRAM is available.",
+                        len(procs), free_vram,
+                    )
+                    vram_wait_logged = True
+
                 time.sleep(15)
 
                 elapsed = time.time() - vram_wait_start
                 if elapsed > max_vram_wait_s:
                     if procs:
-                        # Our own training jobs are holding the VRAM — keep waiting,
-                        # they will eventually finish and free the GPU.
                         logger.info(
                             "[train] Still waiting for VRAM after %.0f min — %d active training(s) still running.",
                             elapsed / 60, len(procs),
