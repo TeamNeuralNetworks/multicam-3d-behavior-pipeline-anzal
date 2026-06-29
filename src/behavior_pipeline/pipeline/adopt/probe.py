@@ -67,7 +67,7 @@ def _workers_for_path(path: Path) -> int:
     """
     Return a safe ffprobe worker count for the filesystem that hosts *path*.
 
-    HDD (rotational=1): 2 workers — prevents read-head thrashing.
+    HDD (rotational=1): _HDD_PROBE_WORKERS — limits seek thrashing on a spindle.
     SSD / NVMe / network FS: up to _MAX_PROBE_WORKERS.
     """
     if _is_rotational(path):
@@ -84,13 +84,26 @@ def probe_mp4(mp4: Path) -> Tuple[int, float]:
     """
     Return (frame_count, size_mb) for *mp4*.
 
-    Uses ffprobe packet counting — reads the container index only, no decode.
-    Returns frame_count=-1 if the probe fails (corrupt / unreadable file).
+    Reads nb_frames from the MP4 stream header — instant, no file scan.
+    Falls back to packet counting only if the header field is missing/zero.
+    Returns frame_count=-1 if all probes fail.
     """
-    from behavior_pipeline.pipeline.batch_convert import count_frames
-    frame_count = count_frames(mp4)
+    from behavior_pipeline.pipeline.batch_convert import FFPROBE, _run, count_frames
+    import json as _json
     size_mb = mp4.stat().st_size / (1024 * 1024) if mp4.exists() else 0.0
-    return frame_count, size_mb
+    # Fast path: read nb_frames from the container index (no full file scan)
+    try:
+        cmd = [FFPROBE, "-v", "error", "-select_streams", "v:0",
+               "-show_entries", "stream=nb_frames", "-of", "json", str(mp4)]
+        result = _run(cmd, timeout=30)
+        data = _json.loads(result.stdout)
+        n = int(data["streams"][0].get("nb_frames", 0) or 0)
+        if n > 0:
+            return n, size_mb
+    except Exception:
+        pass
+    # Slow fallback: full packet count (handles containers without nb_frames)
+    return count_frames(mp4), size_mb
 
 
 def probe_all_trials(
