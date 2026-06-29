@@ -159,6 +159,16 @@ def run_step(
 
     target_root = paths.get("analysis_root", repo_root)
 
+    # Steps that read trial data require the analysis root to exist.
+    # Catch a missing/unmounted directory early with a clear message.
+    _needs_analysis_root = step not in {"ingest", "adopt", "calibrate"}
+    if _needs_analysis_root and not Path(target_root).is_dir():
+        raise FileNotFoundError(
+            f"[{step}] Analysis root does not exist: {target_root}\n"
+            "Run 'behavior-pipeline ingest' first, or check that the drive is mounted "
+            "and 'paths.active_analysis_root' in config.yml points to the correct directory."
+        )
+
     try:
         success = _dispatch(
             step,

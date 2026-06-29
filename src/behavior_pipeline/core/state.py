@@ -40,7 +40,11 @@ def _blank_state() -> dict:
 
 def save_state(state: dict, repo_root: Path) -> None:
     path = _state_path(repo_root)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        logger.warning("Could not create state directory %s (%s) — state not saved.", path.parent, exc)
+        return
     # Write atomically: serialise to a sibling temp file then rename over the
     # real path.  A plain open("w") truncates before writing, so a kill/crash
     # mid-write leaves a zero-byte (invalid JSON) state file.  rename() is
