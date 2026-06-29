@@ -32,9 +32,13 @@ def _is_rotational(path: Path) -> bool:
     """
     Return True if *path* lives on a rotational (spinning) HDD.
 
-    Reads /sys/block/<dev>/queue/rotational on Linux.  Returns False
-    (assume fast / unknown) for SSDs, NVMe, network mounts (NFS, BeeGFS,
-    CIFS), and any platform where the sysfs check is unavailable.
+    Reads /sys/block/<dev>/queue/rotational on Linux.
+    Returns False for network / virtual filesystems (NFS, BeeGFS, CIFS,
+    tmpfs) — these are identified positively by their non-/dev/ device
+    path and are safe to parallelise.
+    Returns True (conservative / HDD) for anything else that cannot be
+    identified: df unavailable, sysfs missing (LVM, dm-*, macOS, Windows,
+    software RAID).  Better to under-use an SSD than to thrash an HDD.
     """
     try:
         result = subprocess.run(
@@ -42,7 +46,8 @@ def _is_rotational(path: Path) -> bool:
             capture_output=True, text=True, timeout=5,
         )
         device = result.stdout.strip().splitlines()[-1].strip()
-        # Network / virtual filesystems don't map to a block device
+        # Network / virtual filesystems don't map to a block device —
+        # we know they are safe to parallelise so return False explicitly.
         if not device.startswith("/dev/"):
             return False
         # Strip partition suffix: /dev/sda1 → sda, /dev/nvme0n1p1 → nvme0n1
@@ -50,9 +55,12 @@ def _is_rotational(path: Path) -> bool:
         rotational = Path(f"/sys/block/{base}/queue/rotational")
         if rotational.exists():
             return rotational.read_text().strip() == "1"
-    except Exception:
-        pass
-    return False
+        # sysfs entry absent (LVM, dm-*, software RAID) — unknown, be conservative
+        logger.debug("[adopt] Cannot determine rotational status for %s — assuming HDD.", base)
+        return True
+    except Exception as exc:
+        logger.debug("[adopt] Disk-type detection failed (%s) — assuming HDD.", exc)
+        return True
 
 
 def _workers_for_path(path: Path) -> int:
