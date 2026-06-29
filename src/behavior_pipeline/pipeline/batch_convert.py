@@ -551,31 +551,32 @@ def process_one_avi(
     # --force was requested.  This protects fully-functional videos from being
     # needlessly re-encoded during partial-failure re-runs.
     if dst_mp4.exists() and dst_mp4.stat().st_size > 0:
-        mp4_n    = count_frames(dst_mp4)
-        expected = end_frame if end_frame is not None else avi_frame_count
-
-        if mp4_n <= 0:
-            logger.warning(
-                "  [CORRUPT] %s — ffprobe returned %d frames (unreadable) — re-converting",
-                dst_mp4.name, mp4_n,
-            )
-        elif expected > 0 and mp4_n != expected:
-            logger.warning(
-                "  [STALE]  %s — MP4 has %d frames, expected %d — re-converting",
-                dst_mp4.name, mp4_n, expected,
-            )
-        elif expected <= 0:
-            logger.warning(
-                "  [SKIP?]  %s — existing MP4 has %d frames but source frame count "
-                "is unknown (ffprobe failed on source AVI); skipping stale validation. "
-                "Use --force to re-encode unconditionally.",
-                dst_mp4.name, mp4_n,
-            )
-            tag = " (force-verified)" if force else ""
-            return f"[SKIP] {label}  →  already complete ({mp4_n} frames, unverified){tag}"
+        if force:
+            logger.info("  [FORCE] %s — re-encoding unconditionally.", dst_mp4.name)
         else:
-            tag = " (force-verified)" if force else ""
-            return f"[SKIP] {label}  →  already complete ({mp4_n} frames){tag}"
+            mp4_n    = count_frames(dst_mp4)
+            expected = end_frame if end_frame is not None else avi_frame_count
+
+            if mp4_n <= 0:
+                logger.warning(
+                    "  [CORRUPT] %s — ffprobe returned %d frames (unreadable) — re-converting",
+                    dst_mp4.name, mp4_n,
+                )
+            elif expected > 0 and mp4_n != expected:
+                logger.warning(
+                    "  [STALE]  %s — MP4 has %d frames, expected %d — re-converting",
+                    dst_mp4.name, mp4_n, expected,
+                )
+            elif expected <= 0:
+                logger.warning(
+                    "  [SKIP?]  %s — existing MP4 has %d frames but source frame count "
+                    "is unknown (ffprobe failed on source AVI); skipping stale validation. "
+                    "Use --force to re-encode unconditionally.",
+                    dst_mp4.name, mp4_n,
+                )
+                return f"[SKIP] {label}  →  already complete ({mp4_n} frames, unverified)"
+            else:
+                return f"[SKIP] {label}  →  already complete ({mp4_n} frames)"
 
     # ── Pre-conversion: count source frames and measure file size ─────────────
     logger.info("  [PROBE] Counting frames: %s …", src_avi.name)

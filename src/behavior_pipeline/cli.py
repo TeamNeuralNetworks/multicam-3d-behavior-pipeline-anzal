@@ -508,8 +508,28 @@ def main():
         import datetime
         import re
         args.output.mkdir(parents=True, exist_ok=True)
-        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        run_output = args.output / f"run_{timestamp}"
+        # With --force, re-use the existing active run folder so files are
+        # re-encoded in-place rather than scattered into a new timestamp dir.
+        run_output = None
+        if args.force:
+            config_path_check = args.output / "config.yml"
+            if config_path_check.exists():
+                try:
+                    import yaml as _yaml
+                    with open(config_path_check) as _f:
+                        _cfg_check = _yaml.safe_load(_f) or {}
+                    _active = _cfg_check.get("paths", {}).get("active_analysis_root")
+                    _roots  = _cfg_check.get("paths", {}).get("analysis_roots", {})
+                    if _active and _active in _roots:
+                        _candidate = Path(_roots[_active])
+                        if _candidate.exists():
+                            run_output = _candidate
+                            logger.info("[ingest --force] Re-using existing run folder: %s", run_output)
+                except Exception:
+                    pass
+        if run_output is None:
+            timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            run_output = args.output / f"run_{timestamp}"
         import behavior_pipeline.pipeline.batch_convert as _bc
         crop_data, ingest_stats = _bc.run_batch_ingestion(
             source_root=args.dropzone,
