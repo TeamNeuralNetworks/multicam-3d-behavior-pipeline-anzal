@@ -35,7 +35,8 @@ lightning_pose:
   multiview: true
   smooth_param: 10.0            # EKS ensemble smoothing strength (higher = smoother)
   max_concurrent_predictions: 1 # parallel GPU prediction workers
-  max_vram_wait_minutes: 30     # abort training if VRAM not free after this long
+  train_n: 1                    # number of model slots to train per camera (ensemble size)
+  max_vram_wait_minutes: 120    # abort if VRAM not freed after this long; set >= LP training time per camera
   singleview_overrides:
     train_batch_size: 4
     sequence_length: 32

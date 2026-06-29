@@ -23,6 +23,8 @@ def _patch_step_runtime(monkeypatch, seen: dict) -> None:
         frame_selection=None, add_frames=0,
         training_mode="parallel",
         visualize_3d_options=None,
+        train_views=None,
+        train_max_epochs=None,
     ):
         seen["step"] = step
         seen["cfg"] = cfg

@@ -256,25 +256,31 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
     return True
 
 
-def _wait_for_vram_settle(orchestrator, poll_interval: int = 10, stable_threshold_mib: int = 500, timeout: int = 300) -> None:
-    """Block until free VRAM stops changing between polls, or 5 minutes pass.
+def _wait_for_vram_settle(orchestrator, poll_interval: int = 10, claimed_threshold_mib: int = 3000, timeout: int = 120) -> None:
+    """Block until the freshly launched training process has claimed GPU memory.
 
-    Detects when a freshly launched training process has finished claiming its
-    peak GPU memory so the VRAM gate for the next camera reads accurately.
+    Polls until used VRAM rises by ``claimed_threshold_mib`` from the baseline
+    reading taken before launch (meaning CUDA and the model are loading).
+    Training VRAM fluctuates throughout, so we do NOT wait for stability —
+    just for evidence the process has started allocating. The VRAM gate on the
+    next camera then handles the rest of the serialisation.
+    Hard timeout: 2 minutes.
     """
-    prev_free = None
+    _, free_before, total_vram = orchestrator._select_free_gpu()
+    used_before = total_vram - free_before
     deadline = time.time() + timeout
     while time.time() < deadline:
         time.sleep(poll_interval)
-        _, free_vram, _ = orchestrator._select_free_gpu()
-        if prev_free is not None and abs(prev_free - free_vram) < stable_threshold_mib:
-            logger.info("[train] VRAM settled at %d MiB free — proceeding to next camera.", free_vram)
+        _, free_now, _ = orchestrator._select_free_gpu()
+        used_now = total_vram - free_now
+        if used_now - used_before >= claimed_threshold_mib:
+            logger.info("[train] Training process claimed ~%d MiB — handing off to VRAM gate.", used_now - used_before)
             return
-        prev_free = free_vram
-    logger.warning("[train] VRAM did not settle within %d s — proceeding anyway.", timeout)
+    logger.info("[train] VRAM settle timeout — handing off to VRAM gate.")
 
 
-def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode):
+def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
+              views: str | None = None, max_epochs: int | None = None):
     _require_env("lightning_pose", "train", "lightning-pose")
     active_root = cfg.get("paths", {}).get("active_analysis_root", "")
     model_tag = cfg.get("paths", {}).get("model_tag", None)
@@ -282,6 +288,8 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode)
     tag = root_to_use if root_to_use else "default"
     tracking_mode = utils._tracking_mode_from_cfg(cfg)
     logger.info("Training mode resolved to %s for tag '%s'.", tracking_mode, tag)
+
+    views_filter: set | None = {v.strip() for v in views.split(",")} if views else None
 
     if tracking_mode == "multiview":
         lp_projects = [projects_root / "multiview" / f"LP_Multiview_{tag}" / "config.yaml"]
@@ -291,13 +299,18 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode)
             run_summary.cameras.add(cam)
     else:
         lp_pattern  = f"LP_*_{root_to_use}/config.yaml" if root_to_use else "LP_*/config.yaml"
-        lp_projects = sorted(projects_root.glob(lp_pattern))
+        all_found = sorted(projects_root.glob(lp_pattern))
         if not root_to_use:
-            lp_projects = [p for p in lp_projects if len(p.parent.name.split("_")) == 2]
+            all_found = [p for p in all_found if len(p.parent.name.split("_")) == 2]
         model_root = paths.get("model_dir", projects_root.parent / "outputs") / tag / "single"
+        lp_projects = []
         base_model_dirs = []
-        for lp_cfg_path in lp_projects:
+        for lp_cfg_path in all_found:
             cam = lp_cfg_path.parent.name.replace("LP_", "").replace(f"_{root_to_use}", "").rstrip("_")
+            if views_filter and cam not in views_filter:
+                logger.info("[train] Skipping camera '%s' (not in --views filter).", cam)
+                continue
+            lp_projects.append(lp_cfg_path)
             base_model_dirs.append((model_root, cam))
             run_summary.cameras.add(cam)
         
@@ -433,12 +446,21 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode)
 
                 elapsed = time.time() - vram_wait_start
                 if elapsed > max_vram_wait_s:
-                    raise RuntimeError(
-                        f"Timed out waiting for >{6000} MiB free VRAM after "
-                        f"{max_vram_wait_s / 60:.0f} minutes. "
-                        "Other training jobs may still be holding the GPU. "
-                        "Set lightning_pose.max_vram_wait_minutes in config.yml to change the limit."
-                    )
+                    if procs:
+                        # Our own training jobs are holding the VRAM — keep waiting,
+                        # they will eventually finish and free the GPU.
+                        logger.info(
+                            "[train] Still waiting for VRAM after %.0f min — %d active training(s) still running.",
+                            elapsed / 60, len(procs),
+                        )
+                        vram_wait_start = time.time()
+                    else:
+                        raise RuntimeError(
+                            f"Timed out waiting for >{6000} MiB free VRAM after "
+                            f"{max_vram_wait_s / 60:.0f} minutes with no active training jobs. "
+                            "An external process may be holding the GPU. "
+                            "Set lightning_pose.max_vram_wait_minutes in config.yml to change the limit."
+                        )
 
             train_env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpu_idx}
             training_seeds = _load_or_create_slot_training_seeds(base_model_dir[0], slot)
@@ -470,8 +492,10 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode)
                 f"training.rng_seed_model_pt={training_seeds['rng_seed_model_pt']}",
             ]
             if batch_size_divisor > 1:
-                # Dynamically halve batch size via Hydra override
                 cmd.append(f"training.train_batch_size={4 // batch_size_divisor}")
+            if max_epochs is not None:
+                cmd.append(f"training.max_epochs={max_epochs}")
+                logger.info("  max_epochs overridden to %d for this run.", max_epochs)
                 
             # Redirect stdout/stderr so parallel logs don't scramble the console
             log_fh = open(output_dir / "train.log", "w", encoding="utf-8")

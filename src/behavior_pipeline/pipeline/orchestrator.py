@@ -123,6 +123,8 @@ def run_step(
     add_frames: int = 0,
     training_mode: str = "parallel",
     visualize_3d_options: dict | None = None,
+    train_views: str | None = None,
+    train_max_epochs: int | None = None,
 ) -> bool:
     """
     Execute a single pipeline step.  Returns True on success.
@@ -169,6 +171,8 @@ def run_step(
             add_frames=add_frames,
             training_mode=training_mode,
             visualize_3d_options=visualize_3d_options,
+            train_views=train_views,
+            train_max_epochs=train_max_epochs,
         )
     except SystemExit as se:
         # Interactive steps call sys.exit(0) after the GUI closes cleanly.
@@ -218,6 +222,8 @@ def _dispatch(
     add_frames: int = 0,
     training_mode: str = "parallel",
     visualize_3d_options: dict | None = None,
+    train_views: str | None = None,
+    train_max_epochs: int | None = None,
 ) -> bool:
     """Call the correct pipeline function for *step*."""
     from behavior_pipeline.pipeline import steps
@@ -416,7 +422,8 @@ def _dispatch(
 
     # ── LP training ───────────────────────────────────────────────────────────
     if step == "train":
-        return steps.run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode)
+        return steps.run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
+                               views=train_views, max_epochs=train_max_epochs)
 
     # ── Inference ─────────────────────────────────────────────────────────────
     if step == "predict":
