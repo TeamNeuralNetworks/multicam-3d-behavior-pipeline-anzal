@@ -21,7 +21,7 @@ from pathlib import Path
 # (DLC, LP, scipy) pulls in matplotlib.pyplot before our own modules do.
 # In WSL without $DISPLAY this prevents TclError / Qt xcb platform failures.
 os.environ.setdefault("MPLBACKEND", "Agg")
-from behavior_pipeline.utils.log_utils import setup_logging
+from behavior_pipeline.utils.log_utils import setup_logging, redirect_log_to
 import logging
 
 from behavior_pipeline.pipeline import batch_convert as _bc
@@ -753,7 +753,12 @@ def main():
             
         paths = _orch.resolve_paths(cfg)
         if hasattr(args, "config"): paths["config_path"] = Path(args.config).resolve()
-        
+
+        # Move the log file into the data directory now that we know where it is.
+        _analysis_root = paths.get("analysis_root")
+        if _analysis_root:
+            redirect_log_to(Path(_analysis_root))
+
         # Scope state to the specific experiment folder, not the global repo
         target_root = paths.get("analysis_root", REPO_ROOT)
         state = _orch.load_state(target_root)

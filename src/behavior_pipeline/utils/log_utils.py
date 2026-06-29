@@ -1,44 +1,97 @@
 import logging
 from pathlib import Path
 
-def setup_logging(log_file: Path = Path("pipeline_run.log")):
-    """Configure console and file logging."""
-    # Prevent adding multiple handlers if setup is called multiple times
-    if logging.getLogger().hasHandlers():
+_FALLBACK_LOG = Path.home() / ".behavior_pipeline" / "pipeline_run.log"
+
+_file_handler: logging.FileHandler | None = None
+
+
+def setup_logging(log_file: Path | None = None) -> None:
+    """Configure console and file logging.
+
+    If *log_file* is None the log is placed in the current working directory.
+    If that directory is inaccessible (WSL ghost dir, network mount gone) we
+    silently fall back to ~/.behavior_pipeline/pipeline_run.log so the process
+    never crashes just because the CWD is broken.
+    """
+    global _file_handler
+
+    root = logging.getLogger()
+    if root.hasHandlers():
         return
 
-    logging.getLogger().setLevel(logging.DEBUG)
+    root.setLevel(logging.DEBUG)
 
-    # Console Handler (INFO)
     console_handler = logging.StreamHandler()
     console_handler.setLevel(logging.INFO)
-    console_formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s', datefmt='%H:%M:%S')
-    console_handler.setFormatter(console_formatter)
+    console_handler.setFormatter(
+        logging.Formatter("%(asctime)s - %(levelname)s - %(message)s", datefmt="%H:%M:%S")
+    )
+    root.addHandler(console_handler)
 
-    # File Handler (DEBUG)
+    candidates = []
+    if log_file is not None:
+        candidates.append(Path(log_file))
+    else:
+        try:
+            candidates.append(Path.cwd() / "pipeline_run.log")
+        except OSError:
+            pass  # CWD is a ghost dir — skip it
+    candidates.append(_FALLBACK_LOG)
+
+    for candidate in candidates:
+        try:
+            candidate.parent.mkdir(parents=True, exist_ok=True)
+            fh = logging.FileHandler(candidate, mode="a")
+            fh.setLevel(logging.DEBUG)
+            fh.setFormatter(
+                logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+            )
+            root.addHandler(fh)
+            _file_handler = fh
+            if candidate == _FALLBACK_LOG:
+                logging.getLogger(__name__).info(
+                    "CWD inaccessible — writing log to fallback: %s", candidate
+                )
+            return
+        except OSError:
+            continue
+
+    # Last resort: console only (already added above)
+    logging.getLogger(__name__).warning(
+        "Could not open any log file — logging to console only."
+    )
+
+
+def redirect_log_to(data_root: Path) -> None:
+    """After config is loaded, move file logging into the data directory.
+
+    This ensures pipeline_run.log always ends up next to config.yml rather
+    than scattered across whatever directory the user happened to run from.
+    """
+    global _file_handler
+
+    root = logging.getLogger()
+    new_log = data_root / "pipeline_run.log"
+    if _file_handler is not None and Path(_file_handler.baseFilename) == new_log:
+        return  # already pointing at the right place
+
     try:
-        log_file.parent.mkdir(parents=True, exist_ok=True)
-    except Exception:
-        pass
-
-    try:
-        file_handler = logging.FileHandler(log_file, mode='a')
-    except FileNotFoundError as e:
-        import sys
-        print("\n" + "="*80)
-        print("CRITICAL ERROR: Could not create the log file in the current directory.")
-        print(f"Error details: {e}")
-        print("\nThis usually happens in WSL if your terminal is stuck in a 'ghost directory'")
-        print("that was deleted, moved, or synced from the Windows side.")
-        print("\nFIX: You must completely close and restart your terminal!")
-        print("="*80 + "\n")
-        sys.exit(1)
-    file_handler.setLevel(logging.DEBUG)
-    file_formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-    file_handler.setFormatter(file_formatter)
-
-    logging.getLogger().addHandler(console_handler)
-    logging.getLogger().addHandler(file_handler)
+        data_root.mkdir(parents=True, exist_ok=True)
+        new_fh = logging.FileHandler(new_log, mode="a")
+        new_fh.setLevel(logging.DEBUG)
+        new_fh.setFormatter(
+            logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+        )
+        if _file_handler is not None:
+            root.removeHandler(_file_handler)
+            _file_handler.close()
+        root.addHandler(new_fh)
+        _file_handler = new_fh
+    except OSError as exc:
+        logging.getLogger(__name__).warning(
+            "Could not redirect log to %s (%s) — keeping current log.", new_log, exc
+        )
 
 
 class RunSummary:
