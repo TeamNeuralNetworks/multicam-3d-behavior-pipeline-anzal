@@ -93,6 +93,11 @@ def run_dlc_setup(cfg, paths, ref_cam, projects_root, analysis_root, ann_cfg, fr
     else:
         logger.info("[dlc-setup] Extracting %d frames per video across %d trials.", frames_per_video, n_videos)
 
+    run_summary.add_custom_metric("Camera", ref_cam)
+    run_summary.add_custom_metric(
+        "Bodyparts configured",
+        f"{len(bodyparts)}  ({', '.join(bodyparts)})",
+    )
     run_summary.add_custom_metric("Trials Used", str(n_videos))
     run_summary.add_custom_metric("Frames Target", f"{frames_per_video * n_videos} ({frames_per_video} per video)")
 
@@ -289,6 +294,7 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
 
     total_folders = len(all_folders)
     completed_count = 0
+    total_frames_added = 0   # frames added across all trials in THIS session
     failed_count = 0
     total_frames_labeled = 0
 
@@ -355,6 +361,7 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
             count_after = _count_labeled_frames(csv_after[0]) if csv_after else 0
             delta = count_after - count_before
             total_frames_labeled += count_after
+            total_frames_added += max(0, delta)
             logger.info(
                 "[dlc-label] (%d/%d) %s — %d frame(s) total in CSV, %d added this session",
                 completed_count, total_folders, active_folder.name, count_after, delta,
@@ -382,8 +389,10 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
             "Check labels for affected trials before proceeding.",
             failed_count, total_folders,
         )
-    run_summary.add_custom_metric("Trials labeled", str(completed_count))
-    run_summary.add_custom_metric("Frames labeled", str(total_frames_labeled))
+    run_summary.add_custom_metric("Camera", cam)
+    run_summary.add_custom_metric("Trials labeled", f"{completed_count} / {total_folders}")
+    run_summary.add_custom_metric("Frames in CSV (total)", str(total_frames_labeled))
+    run_summary.add_custom_metric("Frames added (session)", str(total_frames_added))
     if failed_count:
         run_summary.add_custom_metric("GUI failures", str(failed_count))
     return True

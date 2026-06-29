@@ -207,6 +207,11 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
             "Cameras",
             f"{len(built_cams)}  ({', '.join(built_cams)})",
         )
+    if active_bodyparts_list:
+        run_summary.add_custom_metric(
+            "Bodyparts active",
+            f"{len(active_bodyparts_list)}  ({', '.join(active_bodyparts_list)})",
+        )
     if dropped_bodyparts:
         run_summary.add_custom_metric(
             "Bodyparts dropped",
@@ -800,12 +805,18 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
 
         cameras_predicted = {cam for cam, *_ in tasks}
         trials_predicted = {trial_dir for _, _, _, _, trial_dir, *_ in tasks}
+        cameras_no_model = [cam for cam in cameras_list if cam not in cameras_predicted]
         run_summary.add_custom_metric("Tasks completed", str(len(tasks)))
         run_summary.add_custom_metric("Trials predicted", str(len(trials_predicted)))
         run_summary.add_custom_metric(
             "Cameras",
             f"{len(cameras_predicted)}  ({', '.join(sorted(cameras_predicted))})",
         )
+        if cameras_no_model:
+            run_summary.add_custom_metric(
+                "Cameras skipped (no model)",
+                f"{len(cameras_no_model)}  ({', '.join(sorted(cameras_no_model))})",
+            )
 
     finally:
         for c, slot, p, out_dir, t_dir, v_preds, source_stem, log_fh, log_path in procs:
