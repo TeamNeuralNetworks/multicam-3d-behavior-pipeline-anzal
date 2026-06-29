@@ -208,7 +208,7 @@ projects   comparisons   calibration   .snakemake
 | File | Location | Written by | Means |
 |---|---|---|---|
 | `pipeline_state.json` | `analysis_root/` | every step | step completion tracking |
-| `.ingest_complete` | `analysis_root/outputs/hardware_analysis/` | ingest | ingest finished |
+| `.ingest_complete` | `analysis_root/outputs/hardware_analysis/` | ingest / adopt | ingest finished (or bootstrapped by `step adopt`) |
 | `.preflight_failed` | `<trial>/` | preflight | trial excluded from all downstream steps |
 | `.smart_sync_applied` | `<trial>/` | ingest | TSV hardware sync applied successfully |
 | `calibration.toml` | `calibration_root/` | calibrate | calibration exists; step is skipped on re-run |

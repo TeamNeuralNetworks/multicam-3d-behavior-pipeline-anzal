@@ -26,6 +26,8 @@ behavior-pipeline ingest --dropzone /media/lab/Raw_Data_Monday /media/lab/Raw_Da
 
 You can then run `behavior-pipeline step preflight` to verify that the cameras were synchronized properly without any temporal drift.
 
+> **Received pre-converted MP4s?** If you already have MP4 files but skipped `ingest` (e.g. files converted on another machine or given by a collaborator), run `behavior-pipeline step adopt --analysis-root <folder>` first. It validates the MP4s, flags any sync mismatches, and creates all the side-files that downstream steps expect. You do not need this under normal circumstances.
+
 **Optional — SSIM quality check:**
 You do not need to do this every day, but it is worth running once when you set up a new camera rig, change the CRF compression setting, or suspect encoding artifacts. It pairs each original `.avi` with its converted `.mp4` and measures how faithfully the content was preserved:
 

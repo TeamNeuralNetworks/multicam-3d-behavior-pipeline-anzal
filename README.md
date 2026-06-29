@@ -154,6 +154,21 @@ behavior-pipeline ssim-audit \
 
 Output defaults to `<converted>/outputs/ssim_report.csv`.
 
+### Step 1c · Adopt Pre-Converted MP4s *(Only if you skipped ingest)*
+
+> **You do not need this step if you ran `ingest` normally.** Skip to Step 2.
+
+If your MP4 files already exist (converted externally, received from a collaborator, or copied from another machine) and you never ran `ingest`, the pipeline is missing its side-files (`config.yml`, ledger, sentinels). `step adopt` creates all of them in one pass so every downstream step works normally.
+
+```bash
+behavior-pipeline step adopt --analysis-root <path/to/run/folder>
+```
+
+- Probes every MP4 with ffprobe and checks cross-camera frame counts.
+- Trials with mismatched frame counts or corrupt files get a `.preflight_failed` sentinel and are excluded from DLC automatically.
+- Writes a synthetic `conversion_ledger.csv`, `.ingest_complete`, and a bootstrapped `config.yml`.
+- After this, run `step preflight` as usual — trials with hardware TSV files get full sync validation; trials without TSVs are skipped gracefully.
+
 ### Step 2 · Preflight Sync Check
 
 - **Time:** Not computationally heavy

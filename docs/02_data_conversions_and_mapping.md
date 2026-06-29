@@ -175,6 +175,22 @@ Two sentinel files communicate ingest and preflight health to the pipeline state
 
 If you need to force the pipeline to re-run ingest from scratch (for example after recovering from a disk-full crash), delete `.ingest_complete` from the `outputs/hardware_analysis/` directory. The ledger CSV can remain — conversion workers will validate existing MP4s via frame-count checks before re-encoding.
 
+### Adopt: bootstrapping from pre-converted MP4s
+
+> **Only needed when `ingest` was never run.** If you ran `ingest` normally, skip this entirely.
+
+When MP4s already exist but the ingest side-files are missing, `step adopt` recreates them:
+
+1. Walks the analysis root and discovers trial directories from MP4 filenames.
+2. ffprobes every MP4 — flags corrupt files and trials where cameras have mismatched frame counts by writing `.preflight_failed` (same sentinel `preflight` and DLC use to exclude bad trials).
+3. Writes a synthetic `conversion_ledger.csv` and `.ingest_complete` from the probe data.
+4. Bootstraps `config.yml` with auto-detected camera names and `paths.analysis_root`.
+5. Marks `ingest` as done in `pipeline_state.json`.
+
+After `step adopt`, run `step preflight` as normal — trials with hardware TSV files get full sync validation; trials without TSVs are skipped.
+
+Note that the synthetic ledger's `Source_AVI` column is `(adopted)` and `CRF` is `(unknown)` since there is no source AVI to compare against.
+
 ---
 
 ## 2. Temporal Synchronization (`behavior-pipeline step preflight`)

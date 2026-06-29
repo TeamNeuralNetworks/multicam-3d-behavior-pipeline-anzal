@@ -260,7 +260,6 @@ def main():
     
     ingest_p.add_argument("--smart-sync", action=argparse.BooleanOptionalAction, default=True, help="Use hardware TSVs to exactly duplicate dropped frames during ingest (defaults to True).")
 
-
     # ── Render ────────────────────────────────────────────────────────────────
     render_p = subparsers.add_parser(
         "render",
@@ -587,8 +586,17 @@ def main():
                     if hasattr(args, "analysis_root"): args.analysis_root = str(candidates[0].parent.resolve())
                     logger.info("[Auto-CD] Found config at %s", candidates[0])
 
-        cfg = _orch.load_config(getattr(args, "config", Path("config.yml"))) if hasattr(args, "config") else {}
-        if hasattr(args, "config"):
+        # adopt is a bootstrap step — allow it to run even when config.yml does
+        # not yet exist.  analysis_root comes from --analysis-root or CWD.
+        _is_adopt = (args.command == "step" and getattr(args, "step_name", None) == "adopt")
+        _config_missing = hasattr(args, "config") and not Path(args.config).exists()
+        if _is_adopt and _config_missing:
+            _ar = getattr(args, "analysis_root", None) or str(Path.cwd().resolve())
+            cfg = {"paths": {"analysis_root": _ar, "config_path": str(Path(_ar) / "config.yml")}}
+            logger.info("[adopt] No config.yml found — bootstrapping from analysis root: %s", _ar)
+        else:
+            cfg = _orch.load_config(getattr(args, "config", Path("config.yml"))) if hasattr(args, "config") else {}
+        if hasattr(args, "config") and not _is_adopt:
             if "paths" not in cfg: cfg["paths"] = {}
             cfg["paths"]["config_path"] = str(Path(args.config).resolve())
         

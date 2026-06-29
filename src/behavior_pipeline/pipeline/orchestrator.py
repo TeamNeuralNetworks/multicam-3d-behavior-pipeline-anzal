@@ -230,6 +230,47 @@ def _dispatch(
     lp_cfg        = cfg.get("lightning_pose", {})
     ann_cfg       = cfg.get("annotation", {})
 
+    # ── adopt (bootstrap from pre-converted MP4s) ────────────────────────────
+    if step == "adopt":
+        from behavior_pipeline.pipeline.adopt import run_adopt
+        analysis_root.mkdir(parents=True, exist_ok=True)
+        repo_root_path = repo_root if isinstance(repo_root, Path) else Path(repo_root)
+        cameras_override = cfg.get("cameras") or None
+        ref_cam_override = cfg.get("reference_camera") or None
+        adopt_stats = run_adopt(
+            input_root       = analysis_root,
+            repo_root        = repo_root_path,
+            cameras_override = cameras_override if cameras_override else None,
+            ref_cam_override = ref_cam_override if ref_cam_override else None,
+            force            = bool(force),
+        )
+        run_summary.add_custom_metric("Trials found",   str(adopt_stats["trials_total"]))
+        run_summary.add_custom_metric("Trials OK",      str(adopt_stats["trials_ok"]))
+        if adopt_stats["trials_flagged"]:
+            run_summary.add_custom_metric(
+                "Trials flagged",
+                f"{adopt_stats['trials_flagged']} (.preflight_failed — excluded from DLC)",
+            )
+        run_summary.add_custom_metric("MP4s probed",    str(adopt_stats["mp4s_total"]))
+        if adopt_stats["mp4s_corrupt"]:
+            run_summary.add_custom_metric("MP4s corrupt", str(adopt_stats["mp4s_corrupt"]))
+        run_summary.add_custom_metric(
+            "Cameras",
+            ", ".join(adopt_stats["cameras_detected"]) or "(none detected)",
+        )
+        run_summary.add_custom_metric("config.yml", "written" if adopt_stats["config_written"] else "already exists")
+        run_summary.add_custom_metric("Ledger",     "written" if adopt_stats["ledger_written"] else "already exists")
+        if adopt_stats["trials_flagged"]:
+            logger.warning(
+                "[adopt] %d trial(s) flagged — inspect .preflight_failed in each trial "
+                "directory for details.", adopt_stats["trials_flagged"],
+            )
+        logger.info(
+            "[adopt] Done. You can now run: step preflight, step dlc-setup, "
+            "step build-lp, and all downstream steps."
+        )
+        return True
+
     # ── batch ingest ─────────────────────────────────────────────────────────
     if step == "ingest":
         from behavior_pipeline.pipeline import batch_convert as _bc
