@@ -272,8 +272,13 @@ def _wait_for_vram_settle(orchestrator, poll_interval: int = 10, timeout: int = 
     Hard timeout: 5 minutes (model load on a cold GPU can take 60-90 s).
     """
     _, free_before, total_vram = orchestrator._select_free_gpu()
+    if total_vram < 6000:
+        # GPU too small to ever reach the 6 GB claimed threshold — the VRAM gate
+        # already handled this case (batch-size halving). Skip settle.
+        return
     used_before = total_vram - free_before
     prev_used = used_before
+    zero_delta_streak = 0
     deadline = time.time() + timeout
     while time.time() < deadline:
         time.sleep(poll_interval)
@@ -285,6 +290,16 @@ def _wait_for_vram_settle(orchestrator, poll_interval: int = 10, timeout: int = 
         if claimed >= 6000 and delta < 1000:
             logger.info("[train] VRAM plateaued at ~%d MiB claimed — handing off to VRAM gate.", claimed)
             return
+        # If VRAM hasn't moved at all for 2 consecutive readings the process
+        # either hasn't started allocating yet (unlikely after 20 s) or is mocked.
+        # Exit to avoid spinning for the full timeout.
+        if delta == 0:
+            zero_delta_streak += 1
+            if zero_delta_streak >= 2:
+                logger.debug("[train] VRAM unchanged for 2 polls — handing off to VRAM gate.")
+                return
+        else:
+            zero_delta_streak = 0
         logger.debug("[train] VRAM settle: claimed=%d MiB, delta=%d MiB", claimed, delta)
     logger.info("[train] VRAM settle timeout (%.0f s) — handing off to VRAM gate.", timeout)
 
