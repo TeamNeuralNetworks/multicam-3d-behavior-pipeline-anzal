@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 _MAX_PROBE_WORKERS = min(16, (os.cpu_count() or 4) + 4)
 # Conservative limit for rotational HDDs — enough for slight parallelism
 # without triggering read-head thrashing on a single spindle.
-_HDD_PROBE_WORKERS = 2
+_HDD_PROBE_WORKERS = 8
 
 
 def _is_rotational(path: Path) -> bool:
