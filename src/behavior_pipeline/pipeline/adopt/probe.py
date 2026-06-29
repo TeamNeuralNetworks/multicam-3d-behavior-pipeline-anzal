@@ -13,15 +13,63 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Dict, List, Tuple
 
 logger = logging.getLogger(__name__)
 
-# Maximum concurrent ffprobe processes.  Probing is I/O-bound so a generous
-# limit is safe; cap at 16 to avoid hammering network / NAS mounts.
+# Hard ceiling for SSD / network filesystems.
 _MAX_PROBE_WORKERS = min(16, (os.cpu_count() or 4) + 4)
+# Conservative limit for rotational HDDs — enough for slight parallelism
+# without triggering read-head thrashing on a single spindle.
+_HDD_PROBE_WORKERS = 2
+
+
+def _is_rotational(path: Path) -> bool:
+    """
+    Return True if *path* lives on a rotational (spinning) HDD.
+
+    Reads /sys/block/<dev>/queue/rotational on Linux.  Returns False
+    (assume fast / unknown) for SSDs, NVMe, network mounts (NFS, BeeGFS,
+    CIFS), and any platform where the sysfs check is unavailable.
+    """
+    try:
+        result = subprocess.run(
+            ["df", "--output=source", str(path)],
+            capture_output=True, text=True, timeout=5,
+        )
+        device = result.stdout.strip().splitlines()[-1].strip()
+        # Network / virtual filesystems don't map to a block device
+        if not device.startswith("/dev/"):
+            return False
+        # Strip partition suffix: /dev/sda1 → sda, /dev/nvme0n1p1 → nvme0n1
+        base = re.sub(r"p?\d+$", "", Path(device).name)
+        rotational = Path(f"/sys/block/{base}/queue/rotational")
+        if rotational.exists():
+            return rotational.read_text().strip() == "1"
+    except Exception:
+        pass
+    return False
+
+
+def _workers_for_path(path: Path) -> int:
+    """
+    Return a safe ffprobe worker count for the filesystem that hosts *path*.
+
+    HDD (rotational=1): 2 workers — prevents read-head thrashing.
+    SSD / NVMe / network FS: up to _MAX_PROBE_WORKERS.
+    """
+    if _is_rotational(path):
+        logger.debug(
+            "[adopt] Rotational disk detected for %s — "
+            "capping probe workers at %d to avoid seek thrashing.",
+            path, _HDD_PROBE_WORKERS,
+        )
+        return _HDD_PROBE_WORKERS
+    return _MAX_PROBE_WORKERS
 
 
 def probe_mp4(mp4: Path) -> Tuple[int, float]:
@@ -44,21 +92,36 @@ def probe_all_trials(
     Probe every MP4 in *trials* in parallel.
 
     Returns {trial_dir: {camera_name: (frame_count, size_mb)}}.
-    All ffprobe calls are submitted to a thread pool so the total wall time
-    is dominated by the slowest single probe rather than their sum.
+
+    Worker count is auto-tuned to the underlying storage:
+    - SSD / NVMe / network FS: up to _MAX_PROBE_WORKERS concurrent probes.
+    - Rotational HDD: capped at _HDD_PROBE_WORKERS to avoid seek thrashing.
+      Tasks are also sorted by path so the read head moves sequentially
+      rather than jumping between random file locations.
     """
-    # Build a flat list of (trial_dir, cam, mp4) tasks
+    # Flat task list: (trial_dir, camera_name, mp4_path)
     tasks: List[Tuple[Path, str, Path]] = [
         (trial_dir, cam, mp4)
         for trial_dir, cam_mp4s in trials
         for cam, mp4 in cam_mp4s.items()
     ]
 
+    if not tasks:
+        return {trial_dir: {} for trial_dir, _ in trials}
+
+    # Detect storage type from the first MP4's parent directory
+    workers = _workers_for_path(tasks[0][2].parent)
+
+    # On rotational disks sort by absolute path to approximate sequential
+    # physical access order and minimise read-head travel.
+    if workers == _HDD_PROBE_WORKERS:
+        tasks.sort(key=lambda t: str(t[2]))
+
     results: Dict[Path, Dict[str, Tuple[int, float]]] = {
         trial_dir: {} for trial_dir, _ in trials
     }
 
-    with ThreadPoolExecutor(max_workers=_MAX_PROBE_WORKERS) as pool:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         future_to_task = {
             pool.submit(probe_mp4, mp4): (trial_dir, cam)
             for trial_dir, cam, mp4 in tasks
