@@ -256,6 +256,24 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
     return True
 
 
+def _wait_for_vram_settle(orchestrator, poll_interval: int = 10, stable_threshold_mib: int = 500, timeout: int = 300) -> None:
+    """Block until free VRAM stops changing between polls, or 5 minutes pass.
+
+    Detects when a freshly launched training process has finished claiming its
+    peak GPU memory so the VRAM gate for the next camera reads accurately.
+    """
+    prev_free = None
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(poll_interval)
+        _, free_vram, _ = orchestrator._select_free_gpu()
+        if prev_free is not None and abs(prev_free - free_vram) < stable_threshold_mib:
+            logger.info("[train] VRAM settled at %d MiB free — proceeding to next camera.", free_vram)
+            return
+        prev_free = free_vram
+    logger.warning("[train] VRAM did not settle within %d s — proceeding anyway.", timeout)
+
+
 def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode):
     _require_env("lightning_pose", "train", "lightning-pose")
     active_root = cfg.get("paths", {}).get("active_analysis_root", "")
@@ -465,8 +483,10 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode)
             )
             procs.append((cam, p, log_fh, output_dir))
 
-            # Sleep 10s so nvidia-smi has time to register the newly allocated VRAM
-            time.sleep(10)
+            # Poll until VRAM stops moving (settled) before considering the next
+            # camera — avoids launching a second job before the first has claimed
+            # its peak memory. Hard timeout: 5 minutes.
+            _wait_for_vram_settle(orchestrator)
 
         # Wait for all remaining processes to finish before returning
         for cam, p, log_fh, output_dir in procs:
