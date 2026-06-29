@@ -404,7 +404,12 @@ def _dispatch(
 
     # ── Overlay videos ─────────────────────────────────────────────────────────
     if step == "label-videos":
-        return steps.run_label_videos(cfg, analysis_root, cameras)
+        lv_n_workers = (visualize_3d_options or {}).get("n_workers")
+        return steps.run_label_videos(
+            cfg, analysis_root, cameras,
+            force=bool(force),
+            n_workers=lv_n_workers,
+        )
 
     # ── Auto 3D visualisation (runs after every triangulate) ──────────────────
     if step == "visualize-3d":

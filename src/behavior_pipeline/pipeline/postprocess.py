@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import logging
 import subprocess
-import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -66,6 +65,82 @@ def _get_colour(idx: int) -> Tuple[int, int, int]:
 
 def _ensure_parent(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# FFmpeg stdin-pipe helpers
+# ---------------------------------------------------------------------------
+
+def _open_ffmpeg_pipe(
+    output_path: Path,
+    frame_w: int,
+    frame_h: int,
+    fps: float,
+    crf: int = 18,
+    preset: str = "fast",
+) -> subprocess.Popen:
+    """Start an FFmpeg subprocess that reads raw BGR24 frames from stdin.
+
+    H.264/yuv420p requires even dimensions — raises RuntimeError if either
+    dimension is odd so the caller gets a clear message rather than a
+    cryptic FFmpeg exit code.
+    """
+    if frame_w % 2 != 0 or frame_h % 2 != 0:
+        raise RuntimeError(
+            f"H.264 (yuv420p) requires even width and height; "
+            f"got {frame_w}×{frame_h}. "
+            "Contact the pipeline maintainer if this is unexpected."
+        )
+    cmd = [
+        "ffmpeg", "-y",
+        "-f", "rawvideo", "-vcodec", "rawvideo",
+        "-pix_fmt", "bgr24",
+        "-s", f"{frame_w}x{frame_h}",
+        "-r", str(fps),
+        "-i", "pipe:0",
+        "-c:v", "libx264",
+        "-pix_fmt", "yuv420p",
+        "-crf", str(crf),
+        "-preset", preset,
+        "-movflags", "+faststart",
+        str(output_path),
+    ]
+    return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+
+def _finish_ffmpeg_pipe(
+    proc: subprocess.Popen,
+    output_path: Path,
+    *,
+    success: bool,
+) -> None:
+    """Close stdin, wait for FFmpeg to exit, and clean up on any failure.
+
+    Must be called in a ``finally`` block after the frame-write loop so that
+    the pipe is always flushed and the subprocess is always reaped.
+
+    Parameters
+    ----------
+    success:
+        Pass ``True`` only when the frame loop completed without exception.
+        ``False`` causes the partial output file to be deleted even if FFmpeg
+        itself exited cleanly (we don't want a silently truncated video).
+    """
+    try:
+        proc.stdin.close()  # signal end-of-stream; MUST precede wait()
+    except OSError:
+        pass  # already closed (e.g. after BrokenPipeError was caught)
+    proc.wait()
+    if not success:
+        output_path.unlink(missing_ok=True)
+        return
+    if proc.returncode != 0:
+        output_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"FFmpeg exited with code {proc.returncode} while encoding "
+            f"'{output_path.name}'. "
+            "Re-run with FFMPEG_LOGLEVEL=verbose for details."
+        )
 
 
 def _load_pose_csv_flat(path: Path):
@@ -380,19 +455,6 @@ def overlay_labels(
         frame_w, frame_h, src_fps, total_frames,
     )
 
-    # Write frames to a temp file with mp4v (OpenCV VideoWriter does not
-    # support libx264 on all platforms).  After all frames are drawn, a
-    # single ffmpeg pass re-encodes to H.264 / yuv420p.
-    tmp_path = Path(tempfile.mktemp(suffix="_overlay_tmp.mp4"))
-    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    writer = cv2.VideoWriter(str(tmp_path), fourcc, src_fps, (frame_w, frame_h))
-    if not writer.isOpened():
-        cap.release()
-        raise RuntimeError(
-            "OpenCV VideoWriter could not be opened for output. "
-            "Check codec support (mp4v) and output path permissions."
-        )
-
     bp_colours: Dict[str, Tuple[int, int, int]] = {
         bp: _get_colour(i) for i, bp in enumerate(body_parts)
     }
@@ -403,7 +465,7 @@ def overlay_labels(
     if sidecar_path.exists():
         import json
         try:
-            with open(sidecar_path, 'r', encoding="utf-8") as f:
+            with open(sidecar_path, "r", encoding="utf-8") as f:
                 meta = json.load(f)
             tag = meta.get("model_tag", "unknown")
             mode = meta.get("mode", "unknown")
@@ -415,11 +477,12 @@ def overlay_labels(
             logger.warning("Failed to parse sidecar %s: %s", sidecar_path, e)
 
     # ------------------------------------------------------------------
-    # Frame-by-frame processing loop.
-    # cap and writer are ALWAYS released in the finally block to prevent
-    # memory leaks and corrupted .mp4 files even on exceptions.
+    # Frame-by-frame processing loop — pipe raw BGR24 frames directly into
+    # a single FFmpeg process (no intermediate temp file).
     # ------------------------------------------------------------------
+    ffmpeg_proc = _open_ffmpeg_pipe(output_path, frame_w, frame_h, src_fps)
     frame_idx = 0
+    success = False
     try:
         while True:
             ret, frame = cap.read()
@@ -468,34 +531,23 @@ def overlay_labels(
                     lineType=cv2.LINE_AA,
                 )
 
-            writer.write(frame)
+            try:
+                ffmpeg_proc.stdin.write(frame.tobytes())
+            except BrokenPipeError:
+                raise RuntimeError(
+                    f"FFmpeg pipe closed unexpectedly at frame {frame_idx} of "
+                    f"'{video_path.name}'. FFmpeg likely ran out of memory or hit a "
+                    "codec error. Check available disk space and system RAM."
+                )
             frame_idx += 1
 
             if frame_idx % 500 == 0:
                 logger.info("  … processed %d / %d frames", frame_idx, total_frames)
 
+        success = True
     finally:
         cap.release()
-        writer.release()
-        logger.debug("VideoCapture and VideoWriter released (finally block).")
-
-    # Re-encode the temp mp4v file to H.264 / yuv420p so all output videos
-    # use the same codec and colorspace regardless of OpenCV build flags.
-    try:
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-i", str(tmp_path),
-                "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                "-crf", "18", "-preset", "fast",
-                "-movflags", "+faststart",
-                str(output_path),
-            ],
-            check=True,
-            capture_output=True,
-        )
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink()
+        _finish_ffmpeg_pipe(ffmpeg_proc, output_path, success=success)
 
     logger.info("Annotated video written to %s  (%d frames)", output_path, frame_idx)
     return output_path
@@ -579,22 +631,18 @@ def overlay_label_layers(
     frame_h: int = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total_frames: int = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-    tmp_path = Path(tempfile.mktemp(suffix="_overlay_layers_tmp.mp4"))
-    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    writer = cv2.VideoWriter(str(tmp_path), fourcc, src_fps, (frame_w, frame_h))
-    if not writer.isOpened():
-        cap.release()
-        raise RuntimeError(
-            "OpenCV VideoWriter could not be opened for output. "
-            "Check codec support (mp4v) and output path permissions."
-        )
-
     logger.info(
         "Overlaying %d pose layer(s) onto '%s'  (threshold=%.2f)",
         len(loaded_layers), video_path.name, likelihood_threshold,
     )
 
+    # ------------------------------------------------------------------
+    # Frame-by-frame processing loop — pipe raw BGR24 frames directly into
+    # a single FFmpeg process (no intermediate temp file).
+    # ------------------------------------------------------------------
+    ffmpeg_proc = _open_ffmpeg_pipe(output_path, frame_w, frame_h, src_fps)
     frame_idx = 0
+    success = False
     try:
         while True:
             ret, frame = cap.read()
@@ -644,32 +692,23 @@ def overlay_label_layers(
                             lineType=cv2.LINE_AA,
                         )
 
-            writer.write(frame)
+            try:
+                ffmpeg_proc.stdin.write(frame.tobytes())
+            except BrokenPipeError:
+                raise RuntimeError(
+                    f"FFmpeg pipe closed unexpectedly at frame {frame_idx} of "
+                    f"'{video_path.name}'. FFmpeg likely ran out of memory or hit a "
+                    "codec error. Check available disk space and system RAM."
+                )
             frame_idx += 1
 
             if frame_idx % 500 == 0:
                 logger.info("  … processed %d / %d frames", frame_idx, total_frames)
 
+        success = True
     finally:
         cap.release()
-        writer.release()
-        logger.debug("VideoCapture and VideoWriter released (finally block).")
-
-    try:
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-i", str(tmp_path),
-                "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                "-crf", "18", "-preset", "fast",
-                "-movflags", "+faststart",
-                str(output_path),
-            ],
-            check=True,
-            capture_output=True,
-        )
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink()
+        _finish_ffmpeg_pipe(ffmpeg_proc, output_path, success=success)
 
     logger.info("Layered annotated video written to %s  (%d frames)", output_path, frame_idx)
     return output_path

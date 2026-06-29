@@ -1,4 +1,8 @@
 import logging
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
 from behavior_pipeline.core.utils import _prediction_dir_name_from_cfg, _filename_token, _tracking_mode_from_cfg
 from behavior_pipeline.utils.path_utils import trial_pred_dir
 from behavior_pipeline.pipeline.steps.eks import _eks_ensemble_count, _eks_used_slot_labels
@@ -6,8 +10,177 @@ from behavior_pipeline.utils.log_utils import run_summary
 
 logger = logging.getLogger(__name__)
 
-def run_label_videos(cfg, analysis_root, cameras):
+
+# ---------------------------------------------------------------------------
+# Worker — runs inside a ThreadPoolExecutor thread
+#
+# ThreadPoolExecutor (not ProcessPoolExecutor) is used deliberately:
+#   • Threads share the parent process address space so monkeypatching in
+#     tests works without spawning fresh subprocesses.
+#   • FFmpeg runs as separate OS processes, so H.264 encoding is truly
+#     parallel regardless of the GIL.
+#   • cv2 / numpy drawing calls are C extensions that release the GIL,
+#     giving meaningful concurrency for the frame-draw portion as well.
+#   • No pickling overhead and lower per-worker memory cost.
+# ---------------------------------------------------------------------------
+
+def _render_worker(job: dict) -> dict:
+    """Render one camera/trial video in a thread worker.
+
+    Returns a result dict with ``success`` bool and diagnostic fields so
+    the caller can aggregate counts without touching shared singletons.
+    """
     from behavior_pipeline.pipeline import postprocess as _post
+
+    layers = [
+        {
+            "csv_path": Path(lyr["csv_path"]),
+            "label": lyr["label"],
+            "kind": lyr["kind"],
+        }
+        for lyr in job["layers"]
+    ]
+    try:
+        _post.overlay_label_layers(
+            video_path=Path(job["video_src"]),
+            layers=layers,
+            output_path=Path(job["out_path"]),
+            likelihood_threshold=job.get("likelihood_threshold", 0.6),
+            dot_radius=job.get("dot_radius", 6),
+            show_labels=job.get("show_labels", True),
+        )
+        return {"success": True, "trial": job["trial"], "cam": job["cam"]}
+    except Exception as exc:
+        return {
+            "success": False,
+            "trial": job["trial"],
+            "cam": job["cam"],
+            "error": str(exc),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Job builder — resolves all filesystem state in the parent process
+# ---------------------------------------------------------------------------
+
+def _build_render_jobs(
+    trial_dirs,
+    cameras,
+    pred_dir_name: str,
+    model_token: str,
+    model_type_token: str,
+    force: bool,
+) -> tuple:
+    """Return (jobs, skipped_no_video, skipped_no_eks, skipped_existing, trials_with_existing).
+
+    All filesystem path checks and MirrorSideCam fallback resolution happen
+    here in the parent so worker processes receive fully resolved string paths.
+    """
+    jobs: list = []
+    skipped_no_video = 0
+    skipped_no_eks = 0
+    skipped_existing = 0
+    trials_with_existing: set = set()
+
+    for trial_dir in trial_dirs:
+        out_dir = trial_dir / "labeled_videos"
+        out_dir.mkdir(exist_ok=True)
+        pred_dir = trial_pred_dir(trial_dir, pred_dir_name)
+
+        for cam in cameras:
+            # ── Video source — resolve MirrorSideCam fallback here ──────────
+            video_src = trial_dir / f"{cam}.mp4"
+            if not video_src.exists():
+                if cam == "MirrorSideCam" and (trial_dir / "SideCam.mp4").exists():
+                    logger.info(
+                        "[label-videos] MirrorSideCam.mp4 not found in '%s' "
+                        "— falling back to SideCam.mp4",
+                        trial_dir.name,
+                    )
+                    video_src = trial_dir / "SideCam.mp4"
+                else:
+                    logger.warning(
+                        "[label-videos] No video for camera '%s' in '%s' — skipping.",
+                        cam, trial_dir.name,
+                    )
+                    skipped_no_video += 1
+                    continue
+
+            # ── Raw CSV (best-effort fallback to trial root) ─────────────────
+            raw_csv = pred_dir / f"{cam}.csv"
+            if not raw_csv.exists() and (trial_dir / f"{cam}.csv").exists():
+                logger.warning(
+                    "[label-videos] Raw CSV for '%s' not in predictions dir "
+                    "— falling back to trial root (may be from a different run).",
+                    cam,
+                )
+                raw_csv = trial_dir / f"{cam}.csv"
+
+            # ── EKS CSV ──────────────────────────────────────────────────────
+            eks_csv = pred_dir / f"{cam}_eks.csv"
+            if not eks_csv.exists() and (trial_dir / f"{cam}_eks.csv").exists():
+                logger.warning(
+                    "[label-videos] EKS CSV for '%s' not in predictions dir "
+                    "— falling back to trial root.",
+                    cam,
+                )
+                eks_csv = trial_dir / f"{cam}_eks.csv"
+            if not eks_csv.exists():
+                logger.warning(
+                    "[label-videos] No EKS CSV for camera '%s' in '%s' — skipping.",
+                    cam, trial_dir.name,
+                )
+                skipped_no_eks += 1
+                continue
+
+            # ── Layer list (EKS + per-slot raw) ─────────────────────────────
+            ensemble_count = _eks_ensemble_count(pred_dir, cam)
+            layers: list = [{"csv_path": str(eks_csv), "label": "EKS", "kind": "eks"}]
+            raw_slot_count = 0
+            for slot_label in _eks_used_slot_labels(pred_dir, cam):
+                slot_raw_csv = pred_dir / slot_label / f"{cam}.csv"
+                if slot_raw_csv.exists():
+                    layers.append(
+                        {"csv_path": str(slot_raw_csv), "label": slot_label, "kind": "raw"}
+                    )
+                    raw_slot_count += 1
+            if raw_slot_count == 0 and raw_csv.exists():
+                layers.append({"csv_path": str(raw_csv), "label": "raw", "kind": "raw"})
+
+            # ── Output path ──────────────────────────────────────────────────
+            out_path = (
+                out_dir
+                / f"{cam}_eks_raw_models_labeled_{model_token}_{model_type_token}_ens{ensemble_count}.mp4"
+            )
+
+            # ── Skip-if-exists ───────────────────────────────────────────────
+            if out_path.exists() and not force:
+                logger.debug("[label-videos] Already rendered, skipping: %s", out_path.name)
+                skipped_existing += 1
+                trials_with_existing.add(trial_dir.name)
+                continue
+
+            jobs.append(
+                {
+                    "video_src": str(video_src),
+                    "layers": layers,
+                    "out_path": str(out_path),
+                    "trial": trial_dir.name,
+                    "cam": cam,
+                    "likelihood_threshold": 0.6,
+                    "dot_radius": 6,
+                    "show_labels": True,
+                }
+            )
+
+    return jobs, skipped_no_video, skipped_no_eks, skipped_existing, trials_with_existing
+
+
+# ---------------------------------------------------------------------------
+# Public step entry point
+# ---------------------------------------------------------------------------
+
+def run_label_videos(cfg, analysis_root, cameras, force: bool = False, n_workers: int | None = None):
     pred_dir_name = _prediction_dir_name_from_cfg(cfg)
     model_token = _filename_token(pred_dir_name, fallback="generic")
     model_type_token = _tracking_mode_from_cfg(cfg)
@@ -15,104 +188,124 @@ def run_label_videos(cfg, analysis_root, cameras):
     from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
     trial_dirs = sorted(get_configured_trial_dirs(analysis_root, cfg))
     total_trials = len(trial_dirs)
-    rendered_count = 0
-    skipped_no_video = 0
-    skipped_no_eks = 0
-    trials_with_video: set = set()
 
-    for i, trial_dir in enumerate(trial_dirs, 1):
-        logger.info("Labeling trial %d/%d: %s", i, total_trials, trial_dir.name)
-        out_dir = trial_dir / "labeled_videos"
-        out_dir.mkdir(exist_ok=True)
-        pred_dir = trial_pred_dir(trial_dir, pred_dir_name)
-        for cam in cameras:
-            video_src = trial_dir / f"{cam}.mp4"
-            if not video_src.exists():
-                if cam == "MirrorSideCam" and (trial_dir / "SideCam.mp4").exists():
-                    logger.info("MirrorSideCam.mp4 not found for labeling. Falling back to SideCam.mp4")
-                    video_src = trial_dir / "SideCam.mp4"
-                else:
-                    logger.warning(
-                        "[label-videos] No video found for camera '%s' in trial '%s' — skipping.",
-                        cam, trial_dir.name,
-                    )
-                    skipped_no_video += 1
-                    continue
+    # ── Phase 1: resolve all jobs in the parent process ─────────────────────
+    jobs, skipped_no_video, skipped_no_eks, skipped_existing, trials_with_existing = (
+        _build_render_jobs(
+            trial_dirs,
+            cameras,
+            pred_dir_name,
+            model_token,
+            model_type_token,
+            force,
+        )
+    )
 
-            raw_csv = pred_dir / f"{cam}.csv"
-            if not raw_csv.exists() and (trial_dir / f"{cam}.csv").exists():
-                logger.warning(
-                    "[label-videos] Raw CSV for '%s' not in predictions dir — "
-                    "falling back to trial root, which may be from a different model run.",
-                    cam,
-                )
-                raw_csv = trial_dir / f"{cam}.csv"
+    total_input_skips = skipped_no_video + skipped_no_eks
 
-            eks_csv = pred_dir / f"{cam}_eks.csv"
-            if not eks_csv.exists() and (trial_dir / f"{cam}_eks.csv").exists():
-                logger.warning(
-                    "[label-videos] EKS CSV for '%s' not in predictions dir — "
-                    "falling back to trial root, which may be from a different model run.",
-                    cam,
-                )
-                eks_csv = trial_dir / f"{cam}_eks.csv"
-            if not eks_csv.exists():
-                logger.warning(
-                    "[label-videos] No EKS CSV for camera '%s' in trial '%s' — skipping.",
-                    cam, trial_dir.name,
-                )
-                skipped_no_eks += 1
-                continue
-
-            ensemble_count = _eks_ensemble_count(pred_dir, cam)
-            layers = [{"csv_path": eks_csv, "label": "EKS", "kind": "eks"}]
-            raw_slot_count = 0
-            for slot_label in _eks_used_slot_labels(pred_dir, cam):
-                slot_raw_csv = pred_dir / slot_label / f"{cam}.csv"
-                if slot_raw_csv.exists():
-                    layers.append(
-                        {
-                            "csv_path": slot_raw_csv,
-                            "label": slot_label,
-                            "kind": "raw",
-                        }
-                    )
-                    raw_slot_count += 1
-
-            if raw_slot_count == 0 and raw_csv.exists():
-                layers.append({"csv_path": raw_csv, "label": "raw", "kind": "raw"})
-
-            out_path = out_dir / f"{cam}_eks_raw_models_labeled_{model_token}_{model_type_token}_ens{ensemble_count}.mp4"
-            _post.overlay_label_layers(
-                video_path=video_src,
-                layers=layers,
-                output_path=out_path,
-                likelihood_threshold=0.6,
-                dot_radius=6,
-                show_labels=True,
+    if not jobs:
+        if total_input_skips > 0 and skipped_existing == 0:
+            raise FileNotFoundError(
+                "No prediction CSVs were found for label-videos. "
+                "Run `behavior-pipeline step eks` first so the ensemble mean "
+                "`<camera>.csv` and smoothed `<camera>_eks.csv` files are written."
             )
-            rendered_count += 1
-            trials_with_video.add(trial_dir.name)
-            logger.info("Combined EKS/raw model labeled video: %s", out_path)
+        # Everything already rendered
+        logger.info(
+            "[label-videos] All %d video(s) already rendered — use --force to re-render.",
+            skipped_existing,
+        )
+        _write_summary(
+            rendered_count=0,
+            skipped_existing=skipped_existing,
+            trials_with_video=trials_with_existing,
+            total_trials=total_trials,
+            total_input_skips=total_input_skips,
+            failure_count=0,
+        )
+        return True
 
-    total_skipped = skipped_no_video + skipped_no_eks
-    if total_skipped:
+    # ── Phase 2: parallel render ─────────────────────────────────────────────
+    max_workers = n_workers or min(4, os.cpu_count() or 1)
+    logger.info(
+        "[label-videos] Rendering %d video(s) across %d worker(s).",
+        len(jobs), max_workers,
+    )
+
+    rendered_count = 0
+    failures: list = []
+    trials_with_video: set = set(trials_with_existing)  # seed with already-existing
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        future_to_job = {executor.submit(_render_worker, job): job for job in jobs}
+        try:
+            for future in as_completed(future_to_job):
+                result = future.result()
+                if result["success"]:
+                    rendered_count += 1
+                    trials_with_video.add(result["trial"])
+                    logger.info(
+                        "[label-videos] Rendered %s / %s",
+                        result["trial"], result["cam"],
+                    )
+                else:
+                    failures.append(result)
+                    logger.error(
+                        "[label-videos] FAILED %s / %s: %s",
+                        result["trial"], result["cam"], result["error"],
+                    )
+        except KeyboardInterrupt:
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
+
+    # ── Phase 3: reporting ───────────────────────────────────────────────────
+    if total_input_skips:
         logger.warning(
             "[label-videos] Skipped %d camera/trial combination(s) "
             "(%d missing video, %d missing EKS CSV).",
-            total_skipped, skipped_no_video, skipped_no_eks,
+            total_input_skips, skipped_no_video, skipped_no_eks,
         )
-    if rendered_count == 0:
+
+    if failures:
+        logger.warning("[label-videos] %d render(s) failed:", len(failures))
+        for f in failures:
+            logger.warning("  %s / %s: %s", f["trial"], f["cam"], f["error"])
+
+    total_done = rendered_count + skipped_existing
+    if total_done == 0:
         raise FileNotFoundError(
-            "No top-level prediction CSVs were found for label-videos. "
-            "Run `behavior-pipeline step eks` first so the ensemble mean "
-            "`<camera>.csv` and smoothed `<camera>_eks.csv` files are written."
+            "No label videos were produced and no existing outputs found. "
+            "Run `behavior-pipeline step eks` first."
         )
+
+    _write_summary(
+        rendered_count=rendered_count,
+        skipped_existing=skipped_existing,
+        trials_with_video=trials_with_video,
+        total_trials=total_trials,
+        total_input_skips=total_input_skips,
+        failure_count=len(failures),
+    )
+
+    return len(failures) == 0
+
+
+def _write_summary(
+    rendered_count: int,
+    skipped_existing: int,
+    trials_with_video: set,
+    total_trials: int,
+    total_input_skips: int,
+    failure_count: int,
+) -> None:
     run_summary.add_custom_metric(
         "Trials with videos",
         f"{len(trials_with_video)}/{total_trials}",
     )
     run_summary.add_custom_metric("Videos rendered", str(rendered_count))
-    if total_skipped:
-        run_summary.add_custom_metric("Camera/trial skips", str(total_skipped))
-    return True
+    if skipped_existing:
+        run_summary.add_custom_metric("Videos skipped (existing)", str(skipped_existing))
+    if total_input_skips:
+        run_summary.add_custom_metric("Camera/trial skips", str(total_input_skips))
+    if failure_count:
+        run_summary.add_custom_metric("Render failures", str(failure_count))
