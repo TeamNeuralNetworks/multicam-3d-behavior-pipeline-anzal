@@ -292,8 +292,27 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
     return True
 
 
-def _wait_for_vram_settle(orchestrator, poll_interval: int = 10, timeout: int = 300) -> None:
+def _query_gpu_vram(gpu_idx: str) -> tuple[int, int]:
+    """Return (used_mib, total_mib) for a specific GPU index via nvidia-smi."""
+    import subprocess as _sp
+    try:
+        out = _sp.check_output(
+            ["nvidia-smi", f"--id={gpu_idx}",
+             "--query-gpu=memory.used,memory.total",
+             "--format=csv,noheader,nounits"],
+            text=True, timeout=10,
+        )
+        parts = out.strip().splitlines()[0].split(",")
+        return int(parts[0].strip()), int(parts[1].strip())
+    except Exception:
+        return 0, 0
+
+
+def _wait_for_vram_settle(orchestrator, gpu_idx: str, poll_interval: int = 10, timeout: int = 300) -> None:
     """Block until the freshly launched training process has fully loaded onto the GPU.
+
+    Pins monitoring to *gpu_idx* (the GPU the job was launched on) so readings
+    are not confused by activity on other GPUs in a multi-GPU system.
 
     Waits until BOTH conditions hold:
       1. Used VRAM has risen by at least 6 GB from baseline (actual model weights
@@ -307,19 +326,17 @@ def _wait_for_vram_settle(orchestrator, poll_interval: int = 10, timeout: int = 
 
     Hard timeout: 5 minutes (model load on a cold GPU can take 60-90 s).
     """
-    _, free_before, total_vram = orchestrator._select_free_gpu()
+    used_before, total_vram = _query_gpu_vram(gpu_idx)
     if total_vram < 6000:
         # GPU too small to ever reach the 6 GB claimed threshold — the VRAM gate
         # already handled this case (batch-size halving). Skip settle.
         return
-    used_before = total_vram - free_before
     prev_used = used_before
     zero_delta_streak = 0
     deadline = time.time() + timeout
     while time.time() < deadline:
         time.sleep(poll_interval)
-        _, free_now, _ = orchestrator._select_free_gpu()
-        used_now = total_vram - free_now
+        used_now, _ = _query_gpu_vram(gpu_idx)
         claimed   = used_now - used_before
         delta     = abs(used_now - prev_used)
         prev_used = used_now
@@ -579,7 +596,7 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
             # Poll until VRAM stops moving (settled) before considering the next
             # camera — avoids launching a second job before the first has claimed
             # its peak memory. Hard timeout: 5 minutes.
-            _wait_for_vram_settle(orchestrator)
+            _wait_for_vram_settle(orchestrator, gpu_idx)
 
         # Wait for all remaining processes to finish before returning
         for cam, p, log_fh, output_dir in procs:
@@ -613,7 +630,7 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
         for c, p, log_fh, out in procs:
             if p.poll() is None:
                 logger.warning("Forcefully terminating background PyTorch process for %s to prevent VRAM leak.", c)
-                p.terminate()
+                p.kill()  # SIGKILL — SIGTERM is ignored by CUDA processes during cleanup
             if not log_fh.closed:
                 log_fh.close()
 
@@ -935,7 +952,7 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
         for c, slot, p, out_dir, t_dir, v_preds, source_stem, log_fh, log_path in procs:
             if p.poll() is None:
                 logger.warning("Forcefully terminating background inference process for %s to prevent VRAM leak.", c)
-                p.terminate()
+                p.kill()  # SIGKILL — SIGTERM is ignored by CUDA processes during cleanup
             if not log_fh.closed:
                 log_fh.close()
 
