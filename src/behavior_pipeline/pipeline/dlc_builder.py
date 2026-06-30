@@ -53,6 +53,8 @@ from __future__ import annotations
 
 import logging
 import copy
+import re as _re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import List, Optional
 
@@ -607,6 +609,111 @@ def _prune_unlabeled_frames(ref_frame_dir: Path) -> None:
         logger.warning("  Traceback:\n%s", traceback.format_exc())
 
 
+def _extract_trial_frames(
+    rfd: Path,
+    tdir: Path,
+    sec_vid_real: Path,
+    target_folder_name: str,
+    sec_project_dir: Path,
+    ref_camera: str,
+    force: bool,
+) -> bool:
+    """Extract synced secondary frames for one trial. Returns True if any frames exist after extraction.
+
+    Safe to call from multiple threads: each invocation opens its own VideoCapture handle
+    and writes to a unique sec_labeled_dir (keyed by target_folder_name).
+    """
+    frame_files = sorted(rfd.glob("img*.png"))
+    frame_names = [f.name for f in frame_files]
+
+    labeled_frame_names = _labeled_frame_names_from_dir(rfd)
+    if not labeled_frame_names:
+        logger.warning("  Skipping %s: No labeled frames found.", target_folder_name)
+        return False
+    if frame_names and set(labeled_frame_names) != set(frame_names):
+        logger.warning(
+            "  Restricting %s to labeled frames (%d/%d frames have at least one label).",
+            target_folder_name, len(labeled_frame_names), len(frame_names),
+        )
+        frame_names = labeled_frame_names
+
+    if not frame_names:
+        frame_names = labeled_frame_names
+        if frame_names:
+            logger.warning(
+                "  Reference PNGs missing in %s; using %d frame names from CollectedData labels.",
+                rfd, len(frame_names),
+            )
+
+    if frame_names:
+        ref_video_for_trial, _ = _resolve_secondary_video(tdir, ref_camera)
+        if ref_video_for_trial is not None:
+            _restore_missing_frame_images(rfd, ref_video_for_trial, frame_names)
+
+    frame_numbers = []
+    for fn in frame_names:
+        m = _re.search(r"img(\d+)\.png", fn, _re.IGNORECASE)
+        if not m:
+            raise RuntimeError(f"Could not parse DLC frame number from {rfd / fn}")
+        frame_numbers.append(int(m.group(1)))
+
+    sec_labeled_dir = sec_project_dir / "labeled-data" / target_folder_name
+    sec_labeled_dir.mkdir(parents=True, exist_ok=True)
+
+    already = {f.name for f in sec_labeled_dir.glob("img*.png")}
+    orphans = already - set(frame_names)
+    for old_img in orphans:
+        (sec_labeled_dir / old_img).unlink()
+
+    to_extract = [
+        (num, name) for num, name in zip(frame_numbers, frame_names)
+        if force or name not in already
+    ]
+
+    if not to_extract:
+        logger.info("  %s: All %d frames already extracted.", target_folder_name, len(frame_names))
+        return bool(frame_names)
+
+    if force:
+        logger.info("  %s: Force-refreshing %d synced frame(s).", target_folder_name, len(to_extract))
+
+    try:
+        import cv2  # type: ignore
+    except ImportError as exc:
+        raise ImportError("opencv-python is required. pip install opencv-python") from exc
+
+    cap = cv2.VideoCapture(str(sec_vid_real))
+    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    out_of_range = [num for num, _ in to_extract if frame_count and num >= frame_count]
+    if out_of_range:
+        cap.release()
+        raise RuntimeError(
+            f"{sec_vid_real} has {frame_count} frames but secondary "
+            f"extraction requested frame(s) up to {max(out_of_range)}."
+        )
+
+    extracted = 0
+    to_extract.sort(key=lambda x: x[0])
+    current_frame_idx = -1
+
+    for frame_num, frame_name in to_extract:
+        while current_frame_idx < frame_num:
+            ret, frame = cap.read()
+            current_frame_idx += 1
+            if not ret:
+                break
+        if ret and frame is not None:
+            cv2.imwrite(str(sec_labeled_dir / frame_name), frame)
+            extracted += 1
+        else:
+            logger.warning("  Could not read frame %d from %s", frame_num, sec_vid_real.name)
+            break
+
+    cap.release()
+    logger.info("  %s: Extracted %d synced frames.", target_folder_name, extracted)
+    return extracted > 0 or any((sec_labeled_dir / name).exists() for name in frame_names)
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 #  PUBLIC API
 # ══════════════════════════════════════════════════════════════════════════════
@@ -943,116 +1050,44 @@ def auto_build_dlc(
             yaml.dump(sec_cfg, fh, default_flow_style=False, allow_unicode=True)
         logger.info("  Patched bodyparts  : %s", sec_cfg["bodyparts"])
 
-        # 3. Extract frames for EACH valid trial
+        # 3. Extract frames for EACH valid trial — parallelised across trials.
+        # Worker cap: 4 for rotational HDD (avoid seek thrashing), 8 for SSD/NVMe/network.
+        # Each thread opens its own VideoCapture and writes to a unique sec_labeled_dir,
+        # so there are no shared-state conflicts.
         camera_has_synced_frames = False
-        for rfd, (tdir, sec_vid_real, target_folder_name) in valid_trials_for_sec.items():
-            frame_files   = sorted(rfd.glob("img*.png"))
-            frame_names   = [f.name for f in frame_files]
-            
-            # Auto-Trim Enforcement: skip trial only if zero frames have any label at all.
-            # LP handles NaN keypoints for partially labeled frames, so include them.
-            labeled_frame_names = _labeled_frame_names_from_dir(rfd)
-            if not labeled_frame_names:
-                logger.warning("  Skipping %s: No labeled frames found.", target_folder_name)
-                continue
-            if frame_names and set(labeled_frame_names) != set(frame_names):
-                logger.warning(
-                    "  Restricting %s to labeled frames (%d/%d frames have at least one label).",
-                    target_folder_name, len(labeled_frame_names), len(frame_names)
-                )
-                frame_names = labeled_frame_names
-            
-            if not frame_names:
-                frame_names = labeled_frame_names
-                if frame_names:
-                    logger.warning(
-                        "  Reference PNGs missing in %s; using %d frame names "
-                        "from CollectedData labels.",
-                        rfd,
-                        len(frame_names),
-                    )
-            
-            if frame_names:
-                ref_video_for_trial, _ = _resolve_secondary_video(tdir, ref_camera)
-                if ref_video_for_trial is not None:
-                    _restore_missing_frame_images(rfd, ref_video_for_trial, frame_names)
-                    
-            frame_numbers = []
-            import re as _re
-            for fn in frame_names:
-                m = _re.search(r"img(\d+)\.png", fn, _re.IGNORECASE)
-                if not m:
-                    raise RuntimeError(f"Could not parse DLC frame number from {rfd / fn}")
-                frame_numbers.append(int(m.group(1)))
 
-            sec_labeled_dir = new_dlc_config.parent / "labeled-data" / target_folder_name
-            sec_labeled_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            from behavior_pipeline.pipeline.adopt.probe import _is_rotational
+            _first_vid = next(iter(valid_trials_for_sec.values()))[1]
+            _rotational = _is_rotational(_first_vid)
+        except Exception:
+            _rotational = True  # conservative fallback
 
-            already = {f.name for f in sec_labeled_dir.glob("img*.png")}
-            expected = set(frame_names)
-            
-            # Prune orphaned frames
-            orphans = already - expected
-            if orphans:
-                for old_img in orphans:
-                    (sec_labeled_dir / old_img).unlink()
+        _max_workers = 4 if _rotational else min(len(valid_trials_for_sec), 8)
+        sec_project_dir = new_dlc_config.parent
 
-            to_extract = [
-                (num, name) for num, name in zip(frame_numbers, frame_names)
-                if force or name not in already
-            ]
-
-            if not to_extract:
-                logger.info("  %s: All %d frames already extracted.", target_folder_name, len(frame_names))
-                camera_has_synced_frames = bool(frame_names)
-            else:
-                if force:
-                    logger.info(
-                        "  %s: Force-refreshing %d synced frame(s).",
-                        target_folder_name,
-                        len(to_extract),
-                    )
+        errors: list = []
+        with ThreadPoolExecutor(max_workers=_max_workers) as pool:
+            futures = {
+                pool.submit(
+                    _extract_trial_frames,
+                    rfd, tdir, sec_vid_real, target_folder_name,
+                    sec_project_dir, ref_camera, force,
+                ): target_folder_name
+                for rfd, (tdir, sec_vid_real, target_folder_name) in valid_trials_for_sec.items()
+            }
+            for future in as_completed(futures):
+                trial_name = futures[future]
                 try:
-                    import cv2  # type: ignore
-                except ImportError as exc:
-                    raise ImportError("opencv-python is required. pip install opencv-python") from exc
+                    if future.result():
+                        camera_has_synced_frames = True
+                except Exception as exc:
+                    errors.append(f"  {trial_name}: {exc}")
 
-                cap = cv2.VideoCapture(str(sec_vid_real))
-                frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-                out_of_range = [
-                    num for num, _ in to_extract
-                    if frame_count and num >= frame_count
-                ]
-                if out_of_range:
-                    cap.release()
-                    raise RuntimeError(
-                        f"{sec_vid_real} has {frame_count} frames but secondary "
-                        f"extraction requested frame(s) up to {max(out_of_range)}."
-                    )
-                extracted = 0
-                
-                # Use mathematically precise sequential reading to bypass VFR/PTS drift
-                to_extract.sort(key=lambda x: x[0])
-                current_frame_idx = -1
-                
-                for frame_num, frame_name in to_extract:
-                    while current_frame_idx < frame_num:
-                        ret, frame = cap.read()
-                        current_frame_idx += 1
-                        if not ret:
-                            break
-                            
-                    if ret and frame is not None:
-                        cv2.imwrite(str(sec_labeled_dir / frame_name), frame)
-                        extracted += 1
-                    else:
-                        logger.warning("  Could not read frame %d from %s", frame_num, sec_vid_real.name)
-                        break
-                        
-                cap.release()
-                logger.info("  %s: Extracted %d synced frames.", target_folder_name, extracted)
-                if extracted > 0 or any((sec_labeled_dir / name).exists() for name in frame_names):
-                    camera_has_synced_frames = True
+        if errors:
+            raise RuntimeError(
+                f"build-secondary failed for {len(errors)} trial(s):\n" + "\n".join(errors)
+            )
 
         if camera_has_synced_frames:
             built_secondary_cameras.add(sec_cam)
