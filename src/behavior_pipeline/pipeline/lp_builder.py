@@ -168,7 +168,7 @@ def resolve_active_bodyparts_from_dlc_csvs(
     csv_paths: List[Path],
     bodyparts: List[str],
     *,
-    min_complete_labels: int = 2,
+    min_complete_labels: int = 3,
 ) -> tuple[List[str], Dict[str, int]]:
     """
     Return bodyparts with enough complete x/y labels across the supplied CSVs.
@@ -694,13 +694,13 @@ def build_lp_from_dlc(
         )
         if not detected_bodyparts:
             raise ValueError(
-                "No active bodyparts have at least 2 complete x/y labels. "
+                "No active bodyparts have at least 3 complete x/y labels. "
                 f"Counts: {bodypart_counts}. LP project generation aborted."
             )
         if detected_bodyparts != bodyparts:
             dropped = set(bodyparts) - set(detected_bodyparts)
             logger.warning(
-                "Auto-cleanup dropped bodyparts with fewer than 2 complete labels in %s: %s",
+                "Auto-cleanup dropped bodyparts with fewer than 3 complete labels in %s: %s",
                 dlc_config.parent.name,
                 dropped,
             )

@@ -15,7 +15,7 @@ def test_build_lp_preserves_dlc_frame_folder_paths(tmp_path: Path):
     dlc_project = tmp_path / "FaceCam_dlc-auto_builder-2026-06-12"
     frame_dir = dlc_project / "labeled-data" / "11-14-48_FaceCam"
     frame_dir.mkdir(parents=True)
-    for frame_name in ("img00014.png", "img00631.png"):
+    for frame_name in ("img00014.png", "img00631.png", "img00900.png"):
         (frame_dir / frame_name).touch()
 
     dlc_config = dlc_project / "config.yaml"
@@ -40,6 +40,7 @@ def test_build_lp_preserves_dlc_frame_folder_paths(tmp_path: Path):
                 "coords,Unnamed: 1_level_2,Unnamed: 2_level_2,x,y",
                 "labeled-data,11-14-48_FaceCam,img00014.png,1.0,2.0",
                 "labeled-data,11-14-48_FaceCam,img00631.png,3.0,4.0",
+                "labeled-data,11-14-48_FaceCam,img00900.png,5.0,6.0",
             ]
         ),
         encoding="utf-8",
@@ -138,6 +139,7 @@ def test_build_lp_keeps_same_camera_video_from_every_trial(tmp_path: Path):
     frame_dir.mkdir(parents=True)
     (frame_dir / "img00001.png").touch()
     (frame_dir / "img00002.png").touch()
+    (frame_dir / "img00003.png").touch()
     (dlc_project / "config.yaml").write_text(
         yaml.safe_dump(
             {
@@ -157,6 +159,7 @@ def test_build_lp_keeps_same_camera_video_from_every_trial(tmp_path: Path):
                 "coords,Unnamed: 1_level_2,Unnamed: 2_level_2,x,y",
                 "labeled-data,trial_01_FaceCam,img00001.png,1.0,2.0",
                 "labeled-data,trial_01_FaceCam,img00002.png,3.0,4.0",
+                "labeled-data,trial_01_FaceCam,img00003.png,5.0,6.0",
             ]
         ),
         encoding="utf-8",
@@ -259,7 +262,7 @@ def test_build_lp_drops_never_labeled_bodyparts_from_single_view_config(tmp_path
     dlc_project = tmp_path / "FaceCam_dlc-auto_builder-2026-06-12"
     frame_dir = dlc_project / "labeled-data" / "11-14-48_FaceCam"
     frame_dir.mkdir(parents=True)
-    for frame_name in ("img00001.png", "img00002.png"):
+    for frame_name in ("img00001.png", "img00002.png", "img00003.png"):
         (frame_dir / frame_name).touch()
 
     dlc_config = dlc_project / "config.yaml"
@@ -283,6 +286,7 @@ def test_build_lp_drops_never_labeled_bodyparts_from_single_view_config(tmp_path
                 "coords,Unnamed: 1_level_2,Unnamed: 2_level_2,x,y,x,y",
                 "labeled-data,11-14-48_FaceCam,img00001.png,1.0,2.0,,",
                 "labeled-data,11-14-48_FaceCam,img00002.png,3.0,4.0,,",
+                "labeled-data,11-14-48_FaceCam,img00003.png,5.0,6.0,,",
             ]
         ),
         encoding="utf-8",
@@ -318,6 +322,7 @@ def test_run_build_lp_drops_annotation_bodyparts_without_complete_labels(monkeyp
     frame_dir.mkdir(parents=True)
     (frame_dir / "img00001.png").touch()
     (frame_dir / "img00002.png").touch()
+    (frame_dir / "img00003.png").touch()
     (dlc_project / "config.yaml").write_text(
         yaml.safe_dump(
             {
@@ -336,6 +341,7 @@ def test_run_build_lp_drops_annotation_bodyparts_without_complete_labels(monkeyp
                 "coords,Unnamed: 1_level_2,Unnamed: 2_level_2,x,y,x,y",
                 "labeled-data,trial_01_FaceCam,img00001.png,1.0,2.0,,",
                 "labeled-data,trial_01_FaceCam,img00002.png,3.0,4.0,,",
+                "labeled-data,trial_01_FaceCam,img00003.png,5.0,6.0,,",
             ]
         ),
         encoding="utf-8",

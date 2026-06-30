@@ -11,7 +11,7 @@ import time
 import json
 import subprocess
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 import yaml
 
 from behavior_pipeline.utils.log_utils import run_summary
@@ -143,13 +143,13 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
             ) from e
         if not active_bodyparts_list:
             raise ValueError(
-                "No active bodyparts have at least 2 complete x/y labels. "
+                "No active bodyparts have at least 3 complete x/y labels across all cameras. "
                 f"Counts: {bodypart_counts}. LP project generation aborted."
             )
         if len(active_bodyparts_list) < len(canonical_bodyparts):
             dropped_bodyparts = set(canonical_bodyparts) - set(active_bodyparts_list)
             logger.warning(
-                "Auto-cleanup dropped bodyparts with fewer than 2 complete global labels: %s",
+                "Auto-cleanup dropped bodyparts with fewer than 3 complete global labels: %s",
                 dropped_bodyparts,
             )
 
@@ -229,6 +229,42 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
             "Labeled trials per cam",
             f"(of {total_expected} total)\n  {counts_str}",
         )
+
+    # Per-bodypart, per-camera labeled frame counts from the built LP CSVs
+    if active_bodyparts_list and built_cams:
+        import pandas as pd
+        cam_bp_counts: Dict[str, Dict[str, int]] = {}
+        for cam in built_cams:
+            lp_csv = projects_root / f"LP_{cam}{suffix}" / f"CollectedData_{cam}.csv"
+            if not lp_csv.exists():
+                continue
+            try:
+                df = pd.read_csv(lp_csv, header=[0, 1, 2], index_col=0)
+                bp_counts: Dict[str, int] = {}
+                for bp in active_bodyparts_list:
+                    bp_cols = [c for c in df.columns if c[1] == bp]
+                    if not bp_cols:
+                        bp_counts[bp] = 0
+                        continue
+                    bp_counts[bp] = int(
+                        df[bp_cols].apply(pd.to_numeric, errors="coerce")
+                        .notna().all(axis=1).sum()
+                    )
+                cam_bp_counts[cam] = bp_counts
+            except Exception:
+                pass
+        if cam_bp_counts:
+            lines = [f"(frames with complete x/y per bodypart, total in LP CSV)"]
+            for bp in active_bodyparts_list:
+                per_cam = "  ".join(
+                    f"{cam}: {cam_bp_counts[cam].get(bp, 0)}"
+                    for cam in sorted(cam_bp_counts)
+                )
+                lines.append(f"  {bp:<20} {per_cam}")
+            run_summary.add_custom_metric(
+                "Labeled frames per bodypart",
+                "\n".join(lines),
+            )
     if tracking_mode == "multiview":
         # All cameras must have LP projects for a valid multiview scaffold.
         missing_for_mv = [
