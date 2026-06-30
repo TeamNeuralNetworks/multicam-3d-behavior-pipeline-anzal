@@ -3,6 +3,11 @@
 #
 # Run after all local steps (build-secondary, build-lp) are complete.
 #
+# ONE-TIME SSH KEY SETUP (run these once in your terminal before using this script):
+#   ssh-keygen -t ed25519 -f ~/.ssh/hpc_key -C "anzal@hpc"
+#   ssh-copy-id -i ~/.ssh/hpc_key.pub akannamk@hpc-glogin.u-strasbg.fr
+# After that, no password is ever needed again.
+#
 # Usage:
 #   ./scripts/sync_to_hpc.sh
 #   ./scripts/sync_to_hpc.sh --dry-run    # preview without transferring
@@ -10,19 +15,30 @@
 set -euo pipefail
 
 # ── Configure these for your HPC ─────────────────────────────────────────────
-HPC_USER="anzal"
-HPC_HOST="hpc.your-institution.edu"
-HPC_DATA_ROOT="/scratch/data/anthime_data"
+HPC_USER="akannamk"
+HPC_HOST="hpc-glogin.u-strasbg.fr"
+HPC_DATA_ROOT="/home2020/home/inci/akannamk/anthim_data"
+SSH_KEY="$HOME/.ssh/hpc_key"
 # ─────────────────────────────────────────────────────────────────────────────
 
 LOCAL_DATA_ROOT="/mnt/c/Users/anzal.shahul/Documents/data/anthime_data"
 DLC_REF_LABELED_DATA="${LOCAL_DATA_ROOT}/projects/SideCam_DLC-unknown_scorer-2026-06-30/labeled-data"
-RSYNC_OPTS="-avz --progress --stats"
 
+# SSH ControlMaster: open one connection, all rsync calls reuse it.
+SSH_SOCKET="/tmp/hpc_ctl_${HPC_USER}_$$"
+SSH_OPTS=(-i "${SSH_KEY}" -o ControlMaster=auto -o ControlPath="${SSH_SOCKET}" -o ControlPersist=10m -o StrictHostKeyChecking=accept-new)
+RSYNC_BASE=(-avz --progress --stats -e "ssh ${SSH_OPTS[*]}")
+
+DRY_RUN=()
 if [[ "${1:-}" == "--dry-run" ]]; then
-    RSYNC_OPTS="${RSYNC_OPTS} --dry-run"
+    DRY_RUN=(--dry-run)
     echo "[dry-run] No files will be transferred."
 fi
+
+# Open the master connection once — password prompt here only (if key not set up)
+echo "==> Opening SSH connection to ${HPC_HOST}..."
+ssh "${SSH_OPTS[@]}" -nNf "${HPC_USER}@${HPC_HOST}"
+trap 'ssh -S "${SSH_SOCKET}" -O exit "${HPC_USER}@${HPC_HOST}" 2>/dev/null || true' EXIT
 
 # ── 1. Build trial file list from the DLC ref project labeled-data ───────────
 # Ground truth: exactly the trials that were extracted (79 trials).
@@ -54,7 +70,7 @@ echo "==> Syncing ${COUNT} trial directories to ${HPC_USER}@${HPC_HOST}:${HPC_DA
 # ── 2. Trial videos ───────────────────────────────────────────────────────────
 echo ""
 echo "[1/3] Trial videos (${COUNT} trials, all camera views)..."
-rsync $RSYNC_OPTS \
+rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
     --recursive \
     --files-from="$TRIAL_LIST" \
     "${LOCAL_DATA_ROOT}/" \
@@ -64,7 +80,7 @@ rsync $RSYNC_OPTS \
 # dlc_source_videos are WSL-local symlinks; repath-dlc rebuilds them on HPC.
 echo ""
 echo "[2/3] Projects (DLC labeled frames + LP project)..."
-rsync $RSYNC_OPTS \
+rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
     --recursive \
     --exclude "dlc_source_videos/" \
     "${LOCAL_DATA_ROOT}/projects/" \
@@ -73,7 +89,7 @@ rsync $RSYNC_OPTS \
 # ── 4. Config + pipeline state ────────────────────────────────────────────────
 echo ""
 echo "[3/3] Config and pipeline state..."
-rsync $RSYNC_OPTS \
+rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
     "${LOCAL_DATA_ROOT}/config.yml" \
     "${LOCAL_DATA_ROOT}/pipeline_state.json" \
     "${HPC_USER}@${HPC_HOST}:${HPC_DATA_ROOT}/"
@@ -85,8 +101,8 @@ Transfer complete.
 
 Before running the pipeline on HPC, update paths in config.yml:
   paths:
-    analysis_root: /scratch/data/anthime_data
-    config_path:   /scratch/data/anthime_data/config.yml
+    analysis_root: /home2020/home/inci/akannamk/anthim_data
+    config_path:   /home2020/home/inci/akannamk/anthim_data/config.yml
 
 Then fix DLC project paths for the new machine:
   behavior-pipeline repath-dlc
