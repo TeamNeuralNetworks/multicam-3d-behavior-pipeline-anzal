@@ -52,7 +52,7 @@ def main() -> int:
                  "Run:  conda activate bp_lightning-pose-eks  then retry.")
 
     import nvidia.dali.types as types
-    from nvidia.dali.plugin.pytorch import DALIGenericIterator
+    from nvidia.dali.plugin.pytorch import DALIGenericIterator, LastBatchPolicy
 
     print(f"DALI version: ", end="")
     import nvidia.dali
