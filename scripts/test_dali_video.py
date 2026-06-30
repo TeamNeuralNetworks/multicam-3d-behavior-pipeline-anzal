@@ -88,7 +88,7 @@ def main() -> int:
         loader = DALIGenericIterator(
             pipelines=[pipe],
             output_map=output_map,
-            last_batch_policy=0,  # FILL
+            last_batch_policy=LastBatchPolicy.FILL,
             auto_reset=True,
         )
 
