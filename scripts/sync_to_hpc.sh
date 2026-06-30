@@ -29,7 +29,7 @@ DLC_REF_LABELED_DATA="${LOCAL_DATA_ROOT}/projects/SideCam_DLC-unknown_scorer-202
 # SSH ControlMaster: open one connection, all rsync calls reuse it.
 SSH_SOCKET="/tmp/hpc_ctl_${HPC_USER}_$$"
 SSH_OPTS=(-i "${SSH_KEY}" -o ControlMaster=auto -o ControlPath="${SSH_SOCKET}" -o ControlPersist=10m -o StrictHostKeyChecking=accept-new)
-RSYNC_BASE=(-avz --progress --stats -e "ssh ${SSH_OPTS[*]}")
+RSYNC_BASE=(-avz --progress --stats --partial --append-verify -e "ssh ${SSH_OPTS[*]}")
 
 DRY_RUN=()
 if [[ "${1:-}" == "--dry-run" ]]; then
