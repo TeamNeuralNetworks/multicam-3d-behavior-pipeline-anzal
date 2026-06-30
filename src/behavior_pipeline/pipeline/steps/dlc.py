@@ -269,9 +269,35 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
             )
         folder_to_vid[stem] = vid
 
-    # Get only folders that correspond to configured videos. This prevents
-    # stale generic folders such as labeled-data/SideCam from joining the
-    # trial-by-trial GUI loop after a previous bad extraction.
+    # Include orphan labeled-data folders — ones with actual label CSVs but
+    # absent from video_sets.  This happens when dlc-setup is re-run with a
+    # narrower labeling_trials filter: video_sets is overwritten to the new
+    # subset but previously-labeled frames remain on disk.  We only rescue
+    # folders that have a CollectedData CSV (real labels), not raw extraction
+    # artifacts like stale camera-name folders (labeled-data/SideCam/).
+    dlc_source_videos = Path(dlc_cfg_path).parent.parent / "dlc_source_videos"
+    default_meta = next(iter(original_video_sets.values()), {"crop": "0, 1, 0, 1"})
+    orphan_count = 0
+    for frame_dir in labeled_data_root.iterdir():
+        if not frame_dir.is_dir() or frame_dir.name.startswith(".hidden_"):
+            continue
+        if frame_dir.name in folder_to_vid:
+            continue
+        if not any(frame_dir.glob("CollectedData_*.csv")):
+            continue  # no labels saved here — genuine stale folder, skip it
+        placeholder = str(dlc_source_videos / f"{frame_dir.name}.mp4")
+        folder_to_vid[frame_dir.name] = placeholder
+        original_video_sets[placeholder] = dict(default_meta)
+        orphan_count += 1
+
+    if orphan_count:
+        logger.warning(
+            "[dlc-label] %d labeled-data folder(s) with saved labels not in video_sets — "
+            "adding as placeholders so all frames are accessible. "
+            "Run dlc-setup to rebuild video_sets from the current trial list.",
+            orphan_count,
+        )
+
     all_folders = [
         labeled_data_root / folder_name
         for folder_name in folder_to_vid
@@ -280,15 +306,6 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
     if not all_folders:
         logger.warning("No configured trial directories found inside labeled-data.")
         return True
-
-    stale_folders = [
-        f for f in labeled_data_root.iterdir()
-        if f.is_dir()
-        and not f.name.startswith(".hidden_")
-        and f.name not in folder_to_vid
-    ]
-    for stale_folder in stale_folders:
-        logger.warning("Ignoring stale DLC labeled-data folder during GUI loop: %s", stale_folder)
 
     logger.info("Starting Multi-Session Sandbox loop for %d trials...", len(all_folders))
 
