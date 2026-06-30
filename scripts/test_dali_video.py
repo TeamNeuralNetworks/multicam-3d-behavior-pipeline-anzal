@@ -58,11 +58,13 @@ def main() -> int:
     import nvidia.dali
     print(nvidia.dali.__version__)
 
-    # Check which device the patch has configured
+    # Check which patch variant is active
     import inspect
     src = inspect.getsource(video_pipe)
-    if 'device="cpu"' in src:
-        print("Patch status: APPLIED (CPU decode → GPU transfer)")
+    if 'fn.experimental.readers.video' in src:
+        print("Patch status: APPLIED (fn.experimental.readers.video — FFmpeg CPU decode)")
+    elif 'device="cpu"' in src:
+        print("Patch status: WRONG PATCH (fn.readers.video has no cpu backend — re-run patch_dali_wsl2.py)")
     elif 'device="gpu"' in src:
         print("Patch status: NOT applied (NVDEC GPU decode)")
     else:
@@ -103,8 +105,16 @@ def main() -> int:
 
     except Exception as exc:
         print(f"\nFAILED: {exc}")
-        print("\nIf you see cudaErrorUnknown (999): apply the CPU patch first:")
-        print("  python scripts/patch_dali_wsl2.py")
+        if "libcuda" in str(exc) or "CUDA is not available" in str(exc):
+            print("\nDALI cannot find libcuda.so. On WSL2, run with:")
+            print("  LD_LIBRARY_PATH=/usr/lib/wsl/lib:$LD_LIBRARY_PATH python scripts/test_dali_video.py ...")
+            print("Or add that export to ~/.bashrc so training also picks it up.")
+        elif "cudaErrorUnknown" in str(exc):
+            print("\nNVDEC error (cudaErrorUnknown 999) — NVDEC is not available on WSL2.")
+            print("Apply the patch:  python scripts/patch_dali_wsl2.py")
+        elif "not registered for cpu" in str(exc):
+            print("\nWrong patch variant — fn.readers.video has no cpu backend.")
+            print("Re-run the patch:  python scripts/patch_dali_wsl2.py")
         return 1
 
 
