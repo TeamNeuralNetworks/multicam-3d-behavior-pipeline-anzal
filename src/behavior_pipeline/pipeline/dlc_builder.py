@@ -349,13 +349,18 @@ def _complete_labeled_frame_basenames(df, min_bodypart_labels: int = 2) -> set[s
 def _labeled_frame_names_from_dir(ref_frame_dir: Path) -> List[str]:
     """
     Read labeled frame basenames from a DLC labeled-data directory.
+
+    Prefers CSV over HDF5: CSV reading is pure pandas (thread-safe), while
+    PyTables/libhdf5 is not thread-safe and can segfault on corrupted H5 files.
     """
     csv_files = list(ref_frame_dir.glob("CollectedData_*.csv"))
     h5_files = list(ref_frame_dir.glob("CollectedData_*.h5"))
     if not csv_files and not h5_files:
         return []
 
-    data_file = h5_files[0] if h5_files else csv_files[0]
+    # Prefer CSV when available — avoids PyTables thread-safety issues and
+    # segfaults from corrupted H5 attribute metadata.
+    data_file = csv_files[0] if csv_files else h5_files[0]
     csv_fallback = csv_files[0] if csv_files else None
     try:
         df, _ = _read_dlc_collected_data(data_file, csv_fallback)
@@ -364,20 +369,6 @@ def _labeled_frame_names_from_dir(ref_frame_dir: Path) -> List[str]:
         return []
 
     names = sorted(_labeled_frame_basenames(df))
-    if names and all(name.lower().startswith("img") for name in names):
-        return names
-
-    if csv_fallback is not None and data_file.suffix == ".h5":
-        csv_df = _read_dlc_csv(csv_fallback)
-        csv_names = sorted(_labeled_frame_basenames(csv_df))
-        if csv_names and all(name.lower().startswith("img") for name in csv_names):
-            logger.warning(
-                "  HDF5 label index in %s does not contain image names; using CSV labels from %s.",
-                data_file,
-                csv_fallback,
-            )
-            return csv_names
-
     return names
 
 
@@ -390,7 +381,7 @@ def _complete_labeled_frame_names_from_dir(ref_frame_dir: Path, min_bodypart_lab
     if not csv_files and not h5_files:
         return []
 
-    data_file = h5_files[0] if h5_files else csv_files[0]
+    data_file = csv_files[0] if csv_files else h5_files[0]
     csv_fallback = csv_files[0] if csv_files else None
     try:
         df, _ = _read_dlc_collected_data(data_file, csv_fallback)
