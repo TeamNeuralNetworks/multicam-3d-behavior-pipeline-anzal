@@ -308,7 +308,7 @@ def _query_gpu_vram(gpu_idx: str) -> tuple[int, int]:
         return 0, 0
 
 
-def _wait_for_vram_settle(orchestrator, gpu_idx: str, poll_interval: int = 10, timeout: int = 300) -> None:
+def _wait_for_vram_settle(orchestrator, gpu_idx: str, poll_interval: int = 10, timeout: int = 600) -> None:
     """Block until the freshly launched training process has fully loaded onto the GPU.
 
     Pins monitoring to *gpu_idx* (the GPU the job was launched on) so readings
@@ -324,7 +324,14 @@ def _wait_for_vram_settle(orchestrator, gpu_idx: str, poll_interval: int = 10, t
     next model launches before the GPU is actually full. Without condition 2 we
     might exit mid-load. Both together reliably detect peak allocation.
 
-    Hard timeout: 5 minutes (model load on a cold GPU can take 60-90 s).
+    The zero-delta early exit (VRAM unchanged for 2 polls) is gated behind a 30 s
+    minimum so it only fires for genuinely crashed processes, not for slow startup
+    under swap/HDD pressure where Python imports alone can hold VRAM at baseline
+    for 20-60 s before CUDA is even initialised.
+
+    Hard timeout: 10 minutes — covers swap-bound HPC startup (60-180 s) with
+    headroom. On fast systems (SSD, no swap) the plateau condition exits in 30-90 s
+    well before the timeout.
     """
     used_before, total_vram = _query_gpu_vram(gpu_idx)
     if total_vram < 6000:
@@ -333,7 +340,8 @@ def _wait_for_vram_settle(orchestrator, gpu_idx: str, poll_interval: int = 10, t
         return
     prev_used = used_before
     zero_delta_streak = 0
-    deadline = time.time() + timeout
+    start_time = time.time()
+    deadline = start_time + timeout
     while time.time() < deadline:
         time.sleep(poll_interval)
         used_now, _ = _query_gpu_vram(gpu_idx)
@@ -343,17 +351,19 @@ def _wait_for_vram_settle(orchestrator, gpu_idx: str, poll_interval: int = 10, t
         if claimed >= 6000 and delta < 1000:
             logger.info("[train] VRAM plateaued at ~%d MiB claimed — handing off to VRAM gate.", claimed)
             return
-        # If VRAM hasn't moved at all for 2 consecutive readings the process
-        # either hasn't started allocating yet (unlikely after 20 s) or is mocked.
-        # Exit to avoid spinning for the full timeout.
-        if delta == 0:
+        # Only allow the zero-delta early exit after 30 s have elapsed — Python +
+        # CUDA initialisation takes 5-60 s under swap pressure and holds VRAM at
+        # baseline the whole time. Firing before then would launch the next camera
+        # before this one has touched the GPU.
+        elapsed = time.time() - start_time
+        if elapsed >= 30 and delta == 0:
             zero_delta_streak += 1
             if zero_delta_streak >= 2:
-                logger.debug("[train] VRAM unchanged for 2 polls — handing off to VRAM gate.")
+                logger.debug("[train] VRAM unchanged for 2 polls after %.0f s — process likely crashed, handing off.", elapsed)
                 return
-        else:
+        elif delta > 0:
             zero_delta_streak = 0
-        logger.debug("[train] VRAM settle: claimed=%d MiB, delta=%d MiB", claimed, delta)
+        logger.debug("[train] VRAM settle: claimed=%d MiB, delta=%d MiB, elapsed=%.0f s", claimed, delta, elapsed)
     logger.info("[train] VRAM settle timeout (%.0f s) — handing off to VRAM gate.", timeout)
 
 
