@@ -729,12 +729,13 @@ def build_lp_from_dlc(
         df = df.dropna(how="all")
         img_mask = df.index.get_level_values(-1).astype(str).str.lower().str.endswith((".png", ".jpg", ".jpeg"))
         df = df.loc[img_mask]
-        # Keep frames with at least one labeled keypoint; LP uses uniform_heatmaps_for_nan_keypoints
-        # to handle missing labels, so partial rows are valid training data.
+        # LP's PCA loss initialization requires fully labeled rows (no NaN) even though
+        # uniform_heatmaps_for_nan_keypoints handles NaN during heatmap gradient computation.
+        df = _complete_label_rows(df)
         if len(df) == 0:
             raise ValueError(
-                f"No labeled-frame rows found in {dlc_csv} after filtering. "
-                "Check that the CSV is a standard DLC CollectedData file with at least one label."
+                f"No fully labeled-frame rows found in {dlc_csv} after filtering. "
+                "Check that every retained bodypart has x/y labels on at least one shared frame."
             )
         df.index = ["/".join(str(v) for v in idx) for idx in df.index]
         converted_frames.append(df)
