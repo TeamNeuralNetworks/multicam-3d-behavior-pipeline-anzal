@@ -729,12 +729,12 @@ def build_lp_from_dlc(
         df = df.dropna(how="all")
         img_mask = df.index.get_level_values(-1).astype(str).str.lower().str.endswith((".png", ".jpg", ".jpeg"))
         df = df.loc[img_mask]
-        # LP's PCA loss initialization requires fully labeled rows (no NaN) even though
-        # uniform_heatmaps_for_nan_keypoints handles NaN during heatmap gradient computation.
-        df = _complete_label_rows(df)
+        # LP's NaNPCA handles missing keypoints natively (masked covariance + nanmean).
+        # Include all frames with at least one label; LP fills NaN via uniform heatmaps
+        # for the heatmap loss and masked least-squares for the PCA loss.
         if len(df) == 0:
             logger.warning(
-                "  Skipping %s: no fully labeled frames (all rows have at least one missing keypoint).",
+                "  Skipping %s: no labeled frames found.",
                 dlc_csv.parent.name,
             )
             continue

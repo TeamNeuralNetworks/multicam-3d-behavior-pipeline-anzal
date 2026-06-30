@@ -195,7 +195,7 @@ def test_build_lp_keeps_same_camera_video_from_every_trial(tmp_path: Path):
     assert not (videos_dir / "FaceCam.mp4").exists()
 
 
-def test_build_lp_drops_partially_labeled_frames_for_active_bodyparts(tmp_path: Path):
+def test_build_lp_includes_partially_labeled_frames(tmp_path: Path):
     dlc_project = tmp_path / "FaceCam_dlc-auto_builder-2026-06-12"
     frame_dir = dlc_project / "labeled-data" / "11-14-48_FaceCam"
     frame_dir.mkdir(parents=True)
@@ -244,13 +244,15 @@ def test_build_lp_drops_partially_labeled_frames_for_active_bodyparts(tmp_path: 
 
     df = pd.read_csv(lp_dir / "CollectedData_FaceCam.csv", header=[0, 1, 2], index_col=0)
 
+    # All three frames included — LP's NaNPCA handles partial labels natively
     assert list(df.index) == [
         "labeled-data/11-14-48_FaceCam/img00001.png",
         "labeled-data/11-14-48_FaceCam/img00002.png",
+        "labeled-data/11-14-48_FaceCam/img00003.png",
     ]
     assert (lp_dir / "labeled-data" / "11-14-48_FaceCam" / "img00001.png").exists()
     assert (lp_dir / "labeled-data" / "11-14-48_FaceCam" / "img00002.png").exists()
-    assert not (lp_dir / "labeled-data" / "11-14-48_FaceCam" / "img00003.png").exists()
+    assert (lp_dir / "labeled-data" / "11-14-48_FaceCam" / "img00003.png").exists()
 
 
 def test_build_lp_drops_never_labeled_bodyparts_from_single_view_config(tmp_path: Path):
