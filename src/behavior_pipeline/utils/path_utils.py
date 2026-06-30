@@ -129,51 +129,66 @@ def get_configured_trial_dirs(
     all_trials = get_trial_dirs(analysis_root)
 
     # Exclude any trial that preflight has explicitly marked as failed
-    failed = [t for t in all_trials if (t / ".preflight_failed").exists()]
-    if failed:
-        for t in failed:
+    failed_trials = [t for t in all_trials if (t / ".preflight_failed").exists()]
+    if failed_trials:
+        for t in failed_trials:
             logger.warning("[preflight] Excluding trial '%s' — preflight validation failed.", t.name)
-        all_trials = [t for t in all_trials if t not in failed]
+        all_trials = [t for t in all_trials if t not in failed_trials]
     selectors = configured_trial_selectors(cfg)
     if not selectors:
         return all_trials
 
-    by_name: dict[str, List[Path]] = {}
-    by_relative: dict[str, Path] = {}
-    by_absolute: dict[str, Path] = {}
     root = Path(analysis_root).resolve()
-    for trial_dir in all_trials:
-        resolved = trial_dir.resolve()
-        by_name.setdefault(trial_dir.name, []).append(trial_dir)
-        by_absolute[str(resolved)] = trial_dir
-        try:
-            by_relative[resolved.relative_to(root).as_posix()] = trial_dir
-        except ValueError:
-            pass
+
+    def _build_lookup(trial_list):
+        by_name: dict[str, List[Path]] = {}
+        by_relative: dict[str, Path] = {}
+        by_absolute: dict[str, Path] = {}
+        for trial_dir in trial_list:
+            resolved = trial_dir.resolve()
+            by_name.setdefault(trial_dir.name, []).append(trial_dir)
+            by_absolute[str(resolved)] = trial_dir
+            try:
+                by_relative[resolved.relative_to(root).as_posix()] = trial_dir
+            except ValueError:
+                pass
+        return by_name, by_relative, by_absolute
+
+    def _lookup(selector, by_name, by_relative, by_absolute):
+        selector_path = Path(selector).expanduser()
+        if selector_path.is_absolute():
+            match = by_absolute.get(str(selector_path.resolve()))
+            return [match] if match is not None else []
+        norm = selector_path.as_posix().strip("/")
+        if norm in by_relative:
+            return [by_relative[norm]]
+        if selector in by_name:
+            return by_name[selector]
+        return []
+
+    by_name, by_relative, by_absolute = _build_lookup(all_trials)
+    failed_by_name, failed_by_relative, failed_by_absolute = _build_lookup(failed_trials)
 
     selected: List[Path] = []
     missing: List[str] = []
+    preflight_skipped: List[str] = []
     for selector in selectors:
-        selector_path = Path(selector).expanduser()
-        matches: List[Path] = []
-
-        if selector_path.is_absolute():
-            match = by_absolute.get(str(selector_path.resolve()))
-            if match is not None:
-                matches = [match]
-        else:
-            norm = selector_path.as_posix().strip("/")
-            if norm in by_relative:
-                matches = [by_relative[norm]]
-            elif selector in by_name:
-                matches = by_name[selector]
-
+        matches = _lookup(selector, by_name, by_relative, by_absolute)
         if not matches:
-            missing.append(selector)
+            if _lookup(selector, failed_by_name, failed_by_relative, failed_by_absolute):
+                preflight_skipped.append(selector)
+            else:
+                missing.append(selector)
             continue
         for match in matches:
             if match not in selected:
                 selected.append(match)
+
+    if preflight_skipped:
+        logger.warning(
+            "Configured trial selector(s) skipped because preflight validation failed: %s",
+            preflight_skipped,
+        )
 
     if missing and strict:
         available_labels = set()
