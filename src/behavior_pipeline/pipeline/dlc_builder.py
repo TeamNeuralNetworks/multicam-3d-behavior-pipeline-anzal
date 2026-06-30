@@ -949,14 +949,15 @@ def auto_build_dlc(
             frame_files   = sorted(rfd.glob("img*.png"))
             frame_names   = [f.name for f in frame_files]
             
-            # Auto-Trim Enforcement: skip trial unless all frames are labeled
-            labeled_frame_names = _complete_labeled_frame_names_from_dir(rfd)
+            # Auto-Trim Enforcement: skip trial only if zero frames have any label at all.
+            # LP handles NaN keypoints for partially labeled frames, so include them.
+            labeled_frame_names = _labeled_frame_names_from_dir(rfd)
             if not labeled_frame_names:
-                logger.warning("  Skipping %s: No fully labeled frames found.", target_folder_name)
+                logger.warning("  Skipping %s: No labeled frames found.", target_folder_name)
                 continue
             if frame_names and set(labeled_frame_names) != set(frame_names):
                 logger.warning(
-                    "  Trimming %s to fully labeled frames only (%d/%d frames complete).",
+                    "  Restricting %s to labeled frames (%d/%d frames have at least one label).",
                     target_folder_name, len(labeled_frame_names), len(frame_names)
                 )
                 frame_names = labeled_frame_names
