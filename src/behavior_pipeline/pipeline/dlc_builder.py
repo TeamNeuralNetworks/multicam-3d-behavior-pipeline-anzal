@@ -776,9 +776,33 @@ def auto_build_dlc(
         d for d in candidate_ref_frame_dirs
         if d.name in configured_folder_names
     ]
-    for stale_dir in sorted(set(candidate_ref_frame_dirs) - set(ref_frame_dirs)):
+
+    # Include orphan labeled-data folders that have saved labels (CollectedData CSV)
+    # but are absent from video_sets.  This happens when dlc-setup is re-run with
+    # a narrower labeling_trials filter — video_sets is overwritten but labeled frames
+    # remain on disk. We must include them so build-secondary copies all labeled frames
+    # into secondary camera projects, not just the subset currently in video_sets.
+    orphan_labeled = [
+        d for d in candidate_ref_frame_dirs
+        if d.name not in configured_folder_names
+        and any(d.glob("CollectedData_*.csv"))
+    ]
+    if orphan_labeled:
         logger.warning(
-            "  Ignoring stale reference labeled-data folder not present in DLC video_sets: %s",
+            "  [build-secondary] %d reference labeled-data folder(s) with saved labels "
+            "not in video_sets — including them so all frames transfer to secondary projects. "
+            "Run dlc-setup to rebuild video_sets from the current trial list.",
+            len(orphan_labeled),
+        )
+        ref_frame_dirs = ref_frame_dirs + orphan_labeled
+
+    true_stale = [
+        d for d in candidate_ref_frame_dirs
+        if d not in ref_frame_dirs
+    ]
+    for stale_dir in sorted(true_stale):
+        logger.warning(
+            "  Ignoring stale reference labeled-data folder (no labels, not in video_sets): %s",
             stale_dir,
         )
 
