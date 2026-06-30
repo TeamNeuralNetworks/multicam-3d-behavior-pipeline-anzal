@@ -10,7 +10,7 @@ logger = logging.getLogger(__name__)
 PHASE_STEPS: Dict[str, List[str]] = {}
 INTERACTIVE_STEPS: set = set()
 ALL_STEPS: List[str] = []
-REPEATABLE_STEPS: set = {"train", "predict", "eks"}
+REPEATABLE_STEPS: set = {"train", "predict", "eks", "repath-dlc"}
 
 # Steps whose done-state must be scoped per prediction tag.
 # Switching tags silently skips these if state is keyed by step name alone.
@@ -51,8 +51,10 @@ def init_dynamic_steps(cfg: Optional[dict] = None) -> None:
     
     local_steps = [
         "ingest",
+        "adopt",
         "preflight",
         "dlc-setup",
+        "repath-dlc",
         "dlc-label",
         "extract-outliers",
         "build-secondary",

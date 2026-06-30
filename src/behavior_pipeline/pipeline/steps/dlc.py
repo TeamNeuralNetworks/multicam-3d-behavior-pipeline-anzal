@@ -556,6 +556,77 @@ def _extract_dlc_frames(
     finally:
         _set_dlc_numframes(config_path, num_frames)
 
+def run_repath_dlc(projects_root: Path) -> dict:
+    """Fix absolute paths in every DLC project after copying to a new machine.
+
+    For each DLC project found under *projects_root* this function:
+      1. Sets ``project_path`` to the actual on-disk location.
+      2. Rebuilds ``video_sets`` from what exists in ``labeled-data/`` so the
+         labeling GUI can find the extracted frames even without the original
+         MP4 files.
+      3. If the original MP4 symlinks exist in ``dlc_source_videos/`` and are
+         still valid (machine already has the data), those paths are reused
+         directly.
+
+    No DLC installation required — this only edits YAML files.
+    """
+    stats = {"projects_fixed": 0, "projects_skipped": 0, "errors": []}
+
+    dlc_source_videos = projects_root / "dlc_source_videos"
+
+    for config_path in sorted(projects_root.rglob("config.yaml")):
+        # Skip LP / multiview configs — they don't have a DLC-style project_path
+        try:
+            with config_path.open("r", encoding="utf-8") as fh:
+                dlc_cfg = yaml.safe_load(fh) or {}
+        except Exception as exc:
+            stats["errors"].append(f"{config_path}: {exc}")
+            continue
+
+        if "project_path" not in dlc_cfg:
+            stats["projects_skipped"] += 1
+            continue
+
+        project_dir = config_path.parent
+        labeled_root = project_dir / "labeled-data"
+
+        # 1. Fix project_path
+        dlc_cfg["project_path"] = str(project_dir)
+
+        # 2. Rebuild video_sets from labeled-data/ subfolders
+        frame_dirs = [d for d in labeled_root.iterdir() if d.is_dir()] if labeled_root.exists() else []
+        if not frame_dirs:
+            logger.warning("[repath-dlc] %s has no labeled-data subfolders — skipping video_sets rebuild.", project_dir.name)
+            stats["projects_skipped"] += 1
+        else:
+            default_meta = {"crop": "0, 1, 0, 1"}
+            old_meta = next(iter((dlc_cfg.get("video_sets") or {}).values()), None)
+            if isinstance(old_meta, dict):
+                default_meta = old_meta
+
+            new_video_sets = {}
+            for frame_dir in sorted(frame_dirs):
+                stem = frame_dir.name
+                # Prefer an existing (valid) symlink in dlc_source_videos/
+                candidate_mp4 = dlc_source_videos / f"{stem}.mp4"
+                new_video_sets[str(candidate_mp4)] = dict(default_meta)
+
+            dlc_cfg["video_sets"] = new_video_sets
+            logger.info(
+                "[repath-dlc] %s → project_path fixed, %d video_sets rebuilt.",
+                project_dir.name, len(new_video_sets),
+            )
+            stats["projects_fixed"] += 1
+
+        try:
+            with config_path.open("w", encoding="utf-8") as fh:
+                yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
+        except Exception as exc:
+            stats["errors"].append(f"{config_path}: write failed: {exc}")
+
+    return stats
+
+
 def _patch_dlc_video_sets(config_path: Path, videos: List[str]) -> None:
     """Force DLC video_sets to use pipeline-unique symlink paths."""
     with config_path.open("r", encoding="utf-8") as fh:

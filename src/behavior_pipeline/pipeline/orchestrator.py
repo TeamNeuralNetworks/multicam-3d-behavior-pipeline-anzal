@@ -161,7 +161,7 @@ def run_step(
 
     # Steps that read trial data require the analysis root to exist.
     # Catch a missing/unmounted directory early with a clear message.
-    _needs_analysis_root = step not in {"ingest", "adopt", "calibrate"}
+    _needs_analysis_root = step not in {"ingest", "adopt", "calibrate", "repath-dlc"}
     if _needs_analysis_root and not Path(target_root).is_dir():
         raise FileNotFoundError(
             f"[{step}] Analysis root does not exist: {target_root}\n"
@@ -303,6 +303,23 @@ def _dispatch(
             "[adopt] Done. You can now run: step preflight, step dlc-setup, "
             "step build-lp, and all downstream steps."
         )
+        return True
+
+    # ── repath-dlc (fix DLC project paths after copying to a new machine) ────
+    if step == "repath-dlc":
+        from behavior_pipeline.pipeline.steps.dlc import run_repath_dlc
+        stats = run_repath_dlc(projects_root)
+        run_summary.add_custom_metric("Projects fixed",   str(stats["projects_fixed"]))
+        run_summary.add_custom_metric("Projects skipped", str(stats["projects_skipped"]))
+        if stats["errors"]:
+            for err in stats["errors"]:
+                logger.error("[repath-dlc] %s", err)
+            run_summary.add_custom_metric("Errors", str(len(stats["errors"])))
+        logger.info(
+            "[repath-dlc] Done. project_path and video_sets updated in all DLC projects. "
+            "You can now run: step dlc-label"
+        )
+        run_summary.mark_populated()
         return True
 
     # ── batch ingest ─────────────────────────────────────────────────────────
