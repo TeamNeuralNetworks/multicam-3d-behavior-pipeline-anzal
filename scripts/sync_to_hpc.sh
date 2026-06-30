@@ -22,6 +22,8 @@ SSH_KEY="$HOME/.ssh/hpc_key"
 # ─────────────────────────────────────────────────────────────────────────────
 
 LOCAL_DATA_ROOT="/mnt/c/Users/anzal.shahul/Documents/data/anthime_data"
+LOCAL_PIPELINE_ROOT="/mnt/c/Users/anzal.shahul/Documents/Behavior_Pipeline_Multicam"
+HPC_PIPELINE_ROOT="/home2020/home/inci/akannamk/Behavior_Pipeline_Multicam"
 DLC_REF_LABELED_DATA="${LOCAL_DATA_ROOT}/projects/SideCam_DLC-unknown_scorer-2026-06-30/labeled-data"
 
 # SSH ControlMaster: open one connection, all rsync calls reuse it.
@@ -86,20 +88,37 @@ rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
     "${LOCAL_DATA_ROOT}/projects/" \
     "${HPC_USER}@${HPC_HOST}:${HPC_DATA_ROOT}/projects/"
 
-# ── 4. Config + pipeline state ────────────────────────────────────────────────
+# ── 4. Pipeline source code (carries all local fixes to HPC) ─────────────────
 echo ""
-echo "[3/3] Config and pipeline state..."
+echo "[3/4] Pipeline source code..."
+rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
+    --recursive \
+    --exclude "__pycache__/" \
+    --exclude "*.pyc" \
+    --exclude ".git/" \
+    --exclude "outputs/" \
+    --exclude "pipeline_run.log" \
+    "${LOCAL_PIPELINE_ROOT}/" \
+    "${HPC_USER}@${HPC_HOST}:${HPC_PIPELINE_ROOT}/"
+
+# ── 5. Config + pipeline state ────────────────────────────────────────────────
+echo ""
+echo "[4/4] Config and pipeline state..."
 rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
     "${LOCAL_DATA_ROOT}/config.yml" \
     "${LOCAL_DATA_ROOT}/pipeline_state.json" \
     "${HPC_USER}@${HPC_HOST}:${HPC_DATA_ROOT}/"
 
-# ── 5. Post-transfer reminder ─────────────────────────────────────────────────
+# ── 6. Post-transfer reminder ─────────────────────────────────────────────────
 cat <<'MSG'
 
 Transfer complete.
 
-Before running the pipeline on HPC, update paths in config.yml:
+On HPC, reinstall the pipeline to pick up code changes:
+  cd /home2020/home/inci/akannamk/Behavior_Pipeline_Multicam
+  pip install -e .
+
+Update paths in config.yml:
   paths:
     analysis_root: /home2020/home/inci/akannamk/anthim_data
     config_path:   /home2020/home/inci/akannamk/anthim_data/config.yml
