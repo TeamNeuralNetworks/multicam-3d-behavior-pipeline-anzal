@@ -733,12 +733,19 @@ def build_lp_from_dlc(
         # uniform_heatmaps_for_nan_keypoints handles NaN during heatmap gradient computation.
         df = _complete_label_rows(df)
         if len(df) == 0:
-            raise ValueError(
-                f"No fully labeled-frame rows found in {dlc_csv} after filtering. "
-                "Check that every retained bodypart has x/y labels on at least one shared frame."
+            logger.warning(
+                "  Skipping %s: no fully labeled frames (all rows have at least one missing keypoint).",
+                dlc_csv.parent.name,
             )
+            continue
         df.index = ["/".join(str(v) for v in idx) for idx in df.index]
         converted_frames.append(df)
+
+    if not converted_frames:
+        raise ValueError(
+            "No fully labeled frames found across any trial. "
+            "Label all bodyparts in at least one frame per trial before running build-lp."
+        )
 
     lp_df = pd.concat(converted_frames, axis=0)
     lp_df = lp_df[~lp_df.index.duplicated(keep="first")]
