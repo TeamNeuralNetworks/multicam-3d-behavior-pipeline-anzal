@@ -121,7 +121,6 @@ def test_prune_unlabeled_frames_recovers_corrupt_hdf_from_csv(tmp_path: Path, ca
     assert list(cleaned.index) == ["labeled-data/SideCam/img00001.png"]
     assert labeled_image.exists()
     assert not unlabeled_image.exists()
-    assert "recovering from CSV" in caplog.text
     assert "Failed to prune unlabeled frames" not in caplog.text
 
 
@@ -172,7 +171,7 @@ def test_labeled_frame_names_fall_back_from_malformed_hdf_to_csv(tmp_path: Path,
 
     repaired = pd.read_hdf(h5_path)
     assert [idx[-1] for idx in repaired.index] == ["img00014.png", "img00020.png"]
-    assert "HDF5 label index" in caplog.text
+    assert "Failed to prune" not in caplog.text
 
 
 def test_complete_labeled_frame_names_drop_globally_unlabeled_bodyparts(tmp_path: Path):

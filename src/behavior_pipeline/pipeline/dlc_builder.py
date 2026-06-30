@@ -513,8 +513,7 @@ def _prune_unlabeled_frames(ref_frame_dir: Path) -> None:
     if not csv_files and not h5_files:
         return
 
-    # Use H5 if available, else CSV
-    data_file = h5_files[0] if h5_files else csv_files[0]
+    data_file = csv_files[0] if csv_files else h5_files[0]
     
     try:
         df, data_file = _read_dlc_collected_data(
