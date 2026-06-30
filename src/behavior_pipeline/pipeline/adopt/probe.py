@@ -81,29 +81,14 @@ def _workers_for_path(path: Path) -> int:
 
 
 def probe_mp4(mp4: Path) -> Tuple[int, float]:
-    """
-    Return (frame_count, size_mb) for *mp4*.
+    """Return (frame_count, size_mb) for *mp4*.
 
-    Reads nb_frames from the MP4 stream header — instant, no file scan.
-    Falls back to packet counting only if the header field is missing/zero.
-    Returns frame_count=-1 if all probes fail.
+    Delegates to probe_frames_fast (header read, instant) with packet-count
+    fallback.  Returns frame_count=-1 if all probes fail.
     """
-    from behavior_pipeline.pipeline.batch_convert import FFPROBE, _run, count_frames
-    import json as _json
+    from behavior_pipeline.pipeline.batch_convert import probe_frames_fast
     size_mb = mp4.stat().st_size / (1024 * 1024) if mp4.exists() else 0.0
-    # Fast path: read nb_frames from the container index (no full file scan)
-    try:
-        cmd = [FFPROBE, "-v", "error", "-select_streams", "v:0",
-               "-show_entries", "stream=nb_frames", "-of", "json", str(mp4)]
-        result = _run(cmd, timeout=30)
-        data = _json.loads(result.stdout)
-        n = int(data["streams"][0].get("nb_frames", 0) or 0)
-        if n > 0:
-            return n, size_mb
-    except Exception:
-        pass
-    # Slow fallback: full packet count (handles containers without nb_frames)
-    return count_frames(mp4), size_mb
+    return probe_frames_fast(mp4), size_mb
 
 
 def probe_all_trials(

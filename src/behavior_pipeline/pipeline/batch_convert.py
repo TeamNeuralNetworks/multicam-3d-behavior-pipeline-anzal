@@ -172,12 +172,40 @@ def _run(cmd: list[str], *, timeout: int = 7200) -> subprocess.CompletedProcess:
 #  FFPROBE  – FRAME COUNTING
 # ══════════════════════════════════════════════════════════════════════════════
 
-def count_frames(video_path: Path) -> int:
-    """
-    Return the exact frame count of *video_path* using ffprobe packet counting.
+def probe_frames_fast(video_path: Path) -> int:
+    """Return frame count using the container header (instant).
 
-    This method reads the container index without decoding every frame,
-    making it fast and accurate for MJPEG AVI and H.264 MP4 containers.
+    Reads ``nb_frames`` from the MP4 stream metadata — no packet scanning
+    required.  Falls back to ``count_frames`` only when the header field is
+    absent or zero (rare for pipeline-produced MP4s).
+
+    Returns -1 if both approaches fail.
+    """
+    cmd = [
+        FFPROBE,
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=nb_frames",
+        "-of", "json",
+        str(video_path),
+    ]
+    try:
+        result = _run(cmd, timeout=30)
+        data = json.loads(result.stdout)
+        n = int(data["streams"][0].get("nb_frames", 0) or 0)
+        if n > 0:
+            return n
+    except Exception:
+        pass
+    return count_frames(video_path)
+
+
+def count_frames(video_path: Path) -> int:
+    """Return the exact frame count by scanning every packet in the container.
+
+    Accurate but slow for large files — prefer ``probe_frames_fast`` when a
+    quick readability check is sufficient and the MP4 was produced by this
+    pipeline (nb_frames is always written to the header by ffmpeg).
 
     Returns -1 if the probe fails for any reason.
     """

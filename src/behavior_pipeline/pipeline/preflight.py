@@ -265,7 +265,7 @@ def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
     # are derived and won't have a source MP4 at preflight time.  All downstream
     # steps already have their own SideCam fallback for MirrorSideCam.
     try:
-        from behavior_pipeline.pipeline.batch_convert import count_frames as _count_frames
+        from behavior_pipeline.pipeline.batch_convert import probe_frames_fast as _count_frames
         _mp4_frame_counts: dict = {}
         _mp4_issues: list = []
         for _cam in cameras:
