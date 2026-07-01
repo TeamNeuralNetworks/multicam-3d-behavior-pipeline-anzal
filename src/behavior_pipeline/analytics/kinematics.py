@@ -113,6 +113,17 @@ _FFMPEG_ENCODE_ARGS: List[str] = [
     "-g",       "1",
 ]
 
+# Real-data view selected from anthime_data:
+# Plotly camera eye ~= (0, 0, 2.814), i.e. a top-down Z view of raw axes.
+_REAL_DATA_VIEW_ELEV = 90
+_REAL_DATA_VIEW_AZIM = 0
+
+_TRAJECTORY_VIEWS: List[Tuple[str, int, int]] = [
+    ("Top-down XY (real-data view)", _REAL_DATA_VIEW_ELEV, _REAL_DATA_VIEW_AZIM),
+    ("Front XZ", 0, 0),
+    ("Side YZ", 0, 90),
+]
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Data loading
@@ -230,6 +241,225 @@ def _trail_bodyparts(bodyparts: List[str]) -> List[str]:
     return preferred or bodyparts[: min(2, len(bodyparts))]
 
 
+def _median_point(coords: Dict[str, np.ndarray], bodypart: str) -> Optional[np.ndarray]:
+    pts = coords.get(bodypart)
+    if pts is None:
+        return None
+    finite = pts[np.isfinite(pts).all(axis=1)]
+    if len(finite) == 0:
+        return None
+    return np.nanmedian(finite, axis=0)
+
+
+def _first_named_bodypart(bodyparts: List[str], required: tuple[str, ...], preferred: tuple[str, ...]) -> Optional[str]:
+    matches = [
+        bp for bp in bodyparts
+        if all(term in bp.lower() for term in required)
+    ]
+    for term in preferred:
+        preferred_matches = [bp for bp in matches if term in bp.lower()]
+        if preferred_matches:
+            return preferred_matches[0]
+    if not required:
+        return None
+    return matches[0] if matches else None
+
+
+def _rotation_matrix(axis: np.ndarray, angle: float) -> np.ndarray:
+    axis = np.asarray(axis, dtype=float)
+    norm = np.linalg.norm(axis)
+    if norm < 1e-9:
+        return np.eye(3)
+    x, y, z = axis / norm
+    c = float(np.cos(angle))
+    s = float(np.sin(angle))
+    C = 1.0 - c
+    return np.array([
+        [c + x * x * C,     x * y * C - z * s, x * z * C + y * s],
+        [y * x * C + z * s, c + y * y * C,     y * z * C - x * s],
+        [z * x * C - y * s, z * y * C + x * s, c + z * z * C],
+    ])
+
+
+def _apply_rotation(coords: Dict[str, np.ndarray], rotation: np.ndarray) -> Dict[str, np.ndarray]:
+    return {
+        bp: np.asarray(pts, dtype=float) @ rotation.T
+        for bp, pts in coords.items()
+    }
+
+
+def _orient_coords_for_display(
+    coords: Dict[str, np.ndarray],
+    bodyparts: List[str],
+) -> Dict[str, np.ndarray]:
+    """Return a display-space copy with a consistent anatomical orientation.
+
+    This is intentionally visualization-only. It does not rewrite Anipose CSVs;
+    it just makes plots easier to interpret when calibration axes are swapped,
+    flipped, or tilted.
+    """
+    oriented = {bp: np.array(pts, dtype=float, copy=True) for bp, pts in coords.items()}
+    head_bp = _first_named_bodypart(
+        bodyparts,
+        required=(),
+        preferred=("head_bar", "head", "bar", "nose", "snout"),
+    )
+    left_toe_bp = _first_named_bodypart(
+        bodyparts,
+        required=("left",),
+        preferred=("toe", "paw", "wrist", "ankle"),
+    )
+    right_toe_bp = _first_named_bodypart(
+        bodyparts,
+        required=("right",),
+        preferred=("toe", "paw", "wrist", "ankle"),
+    )
+    low_bps = [
+        bp for bp in bodyparts
+        if any(term in bp.lower() for term in ("toe", "paw", "wrist", "ankle"))
+    ]
+
+    def point(bp: Optional[str]) -> Optional[np.ndarray]:
+        return _median_point(oriented, bp) if bp else None
+
+    head = point(head_bp)
+    low_points = [p for bp in low_bps if (p := point(bp)) is not None]
+    toe_points = [p for p in (point(left_toe_bp), point(right_toe_bp)) if p is not None]
+    toe_mid = np.nanmean(np.vstack(toe_points or low_points), axis=0) if (toe_points or low_points) else None
+
+    # Headbar should be above toes/paws in display Z.
+    if head is not None and toe_mid is not None and head[2] < toe_mid[2]:
+        for pts in oriented.values():
+            pts[:, 2] *= -1.0
+
+    # The left/right toe line should lie flat in the XY plane.
+    left = point(left_toe_bp)
+    right = point(right_toe_bp)
+    if left is not None and right is not None:
+        toe_axis = right - left
+        target = np.array([toe_axis[0], toe_axis[1], 0.0], dtype=float)
+        if np.linalg.norm(toe_axis) > 1e-9 and np.linalg.norm(target) > 1e-9:
+            target *= np.linalg.norm(toe_axis) / np.linalg.norm(target)
+            axis = np.cross(toe_axis, target)
+            denom = np.linalg.norm(toe_axis) * np.linalg.norm(target)
+            angle = float(np.arccos(np.clip(np.dot(toe_axis, target) / denom, -1.0, 1.0)))
+            oriented = _apply_rotation(oriented, _rotation_matrix(axis, angle))
+
+    # Toes/paws should point to the right side of the plot (+X) from the headbar.
+    head = point(head_bp)
+    low_points = [p for bp in low_bps if (p := point(bp)) is not None]
+    toe_points = [p for p in (point(left_toe_bp), point(right_toe_bp)) if p is not None]
+    toe_mid = np.nanmean(np.vstack(toe_points or low_points), axis=0) if (toe_points or low_points) else None
+    if head is not None and toe_mid is not None:
+        forward_xy = toe_mid[:2] - head[:2]
+        if np.linalg.norm(forward_xy) > 1e-9:
+            angle = -float(np.arctan2(forward_xy[1], forward_xy[0]))
+            oriented = _apply_rotation(oriented, _rotation_matrix(np.array([0.0, 0.0, 1.0]), angle))
+
+    # Put the animal's anatomical right side toward the viewer (+Y).
+    left = point(left_toe_bp)
+    right = point(right_toe_bp)
+    if left is not None and right is not None and right[1] < left[1]:
+        for pts in oriented.values():
+            pts[:, 1] *= -1.0
+
+    # Final guard after rotations/flips.
+    head = point(head_bp)
+    low_points = [p for bp in low_bps if (p := point(bp)) is not None]
+    if head is not None and low_points:
+        low_mid = np.nanmean(np.vstack(low_points), axis=0)
+        if head[2] < low_mid[2]:
+            for pts in oriented.values():
+                pts[:, 2] *= -1.0
+
+    return oriented
+
+
+def _use_real_data_topdown_view(ax) -> None:
+    """Apply the real-data view selected in the orientation inspector."""
+    ax.view_init(elev=_REAL_DATA_VIEW_ELEV, azim=_REAL_DATA_VIEW_AZIM)
+
+
+def _set_axis_limits_and_labels(ax, limits: Dict[str, Tuple[float, float]], margin: float) -> None:
+    ax.set_xlim(limits["x"][0] - margin, limits["x"][1] + margin)
+    ax.set_ylim(limits["y"][0] - margin, limits["y"][1] + margin)
+    ax.set_zlim(limits["z"][0] - margin, limits["z"][1] + margin)
+    ax.set_xlabel("X (mm)")
+    ax.set_ylabel("Y (mm)")
+    ax.set_zlabel("Z (mm)")
+
+
+def _init_trajectory_view_artists(
+    fig,
+    limits: Dict[str, Tuple[float, float]],
+    bodyparts: List[str],
+    *,
+    include_legend: bool = False,
+) -> List[dict]:
+    """Create synchronized artists for the three trajectory video views."""
+    panels: List[dict] = []
+    skeleton_edges = _skeleton_edges(bodyparts)
+    trail_bps = _trail_bodyparts(bodyparts)
+    for idx, (label, elev, azim) in enumerate(_TRAJECTORY_VIEWS, 1):
+        ax = fig.add_subplot(1, 3, idx, projection="3d")
+        _set_axis_limits_and_labels(ax, limits, margin=10)
+        ax.view_init(elev=elev, azim=azim)
+        ax.set_title(label)
+        scatters = {
+            bp: ax.plot([], [], [], "o", color=_COLORS.get(bp, "gray"), label=bp)[0]
+            for bp in bodyparts
+        }
+        lines = {
+            edge: ax.plot([], [], [], "-", color="gray", alpha=0.8)[0]
+            for edge in skeleton_edges
+        }
+        trails = {
+            bp: ax.plot([], [], [], "-", color=_COLORS.get(bp, "gray"), alpha=0.4, linewidth=2)[0]
+            for bp in trail_bps
+        }
+        if include_legend and idx == 1:
+            ax.legend(fontsize=7)
+        panels.append({"ax": ax, "scatters": scatters, "lines": lines, "trails": trails})
+    return panels
+
+
+def _update_trajectory_view_artists(
+    panels: List[dict],
+    coords: Dict[str, np.ndarray],
+    bodyparts: List[str],
+    frame_idx: int,
+    trail_len: int,
+    metadata: Optional[dict] = None,
+) -> List[object]:
+    artists: List[object] = []
+    title = f"Frame {frame_idx}"
+    if metadata and "model_tag" in metadata:
+        title += f" | Model: {metadata['model_tag']}"
+    skeleton_edges = _skeleton_edges(bodyparts)
+    for panel in panels:
+        panel["ax"].set_title(f"{panel['ax'].get_title().split(' | ')[0]} | {title}")
+        for bp in bodyparts:
+            pt = coords[bp][frame_idx]
+            scatter = panel["scatters"][bp]
+            scatter.set_data(np.array([pt[0]]), np.array([pt[1]]))
+            scatter.set_3d_properties(np.array([pt[2]]))
+            artists.append(scatter)
+        for edge in skeleton_edges:
+            a = coords[edge[0]][frame_idx]
+            b = coords[edge[1]][frame_idx]
+            line = panel["lines"][edge]
+            line.set_data(np.array([a[0], b[0]]), np.array([a[1], b[1]]))
+            line.set_3d_properties(np.array([a[2], b[2]]))
+            artists.append(line)
+        start_idx = max(0, frame_idx - trail_len)
+        for bp, trail in panel["trails"].items():
+            trail_pts = coords[bp][start_idx : frame_idx + 1]
+            trail.set_data(trail_pts[:, 0], trail_pts[:, 1])
+            trail.set_3d_properties(trail_pts[:, 2])
+            artists.append(trail)
+    return artists
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Serial path  (plot_3d_trajectory.py)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -243,7 +473,7 @@ def _render_static_plot(
     input_csv: Optional[Path] = None,
     output_path: Optional[Path] = None,
 ) -> None:
-    """Static 3D plot: three panels, fixed anatomical colors, corrected axes."""
+    """Static 3D plot with top, front, and side views."""
     # ── Trial label ────────────────────────────────────────────────────────────
     trial_label = ""
     if input_csv is not None:
@@ -258,33 +488,14 @@ def _render_static_plot(
     if metadata and "model_tag" in metadata:
         suptitle += f"  |  Model: {metadata['model_tag']}"
 
-    # ── Detect Z inversion ────────────────────────────────────────────────────
-    # head/bar bodyparts should have higher Z than paw/toe bodyparts.
-    # If not, the calibration convention has Z pointing down — invert display.
-    head_bps = [bp for bp in bodyparts if any(k in bp.lower() for k in ("head", "bar", "nose", "snout"))]
-    low_bps  = [bp for bp in bodyparts if any(k in bp.lower() for k in ("paw", "toe", "ankle", "wrist"))]
-    invert_z = False
-    if head_bps and low_bps:
-        head_z = np.nanmean(np.concatenate([coords[bp][:, 2] for bp in head_bps]))
-        low_z  = np.nanmean(np.concatenate([coords[bp][:, 2] for bp in low_bps]))
-        invert_z = head_z < low_z
-
-    # Three orthographic projections of the world model (floor=XY, vertical=Z).
-    # elev=90 looks straight down (XY floor plane).
-    # elev=0, azim=0  looks along Y (XZ plane — headbar top, paws bottom).
-    # elev=0, azim=90 looks along X (YZ plane — headbar top, paws bottom).
-    views = [
-        ("Top-down (XY)",  90,  0),
-        ("Front (XZ)",      0,  0),
-        ("Side (YZ)",       0, 90),
-    ]
-
+    limits = _compute_axis_limits(coords, bodyparts)
     fig = plt.figure(figsize=(18, 6))
     fig.suptitle(suptitle, fontsize=11)
 
     from matplotlib.ticker import FuncFormatter
-    for col, (label, elev, azim) in enumerate(views, 1):
-        ax = fig.add_subplot(1, 3, col, projection="3d")
+    for idx, (label, elev, azim) in enumerate(_TRAJECTORY_VIEWS, 1):
+        ax = fig.add_subplot(1, 3, idx, projection="3d")
+        _set_axis_limits_and_labels(ax, limits, margin=10)
         for bp in bodyparts:
             pts = coords[bp]
             color = _bp_color(bp)
@@ -293,14 +504,10 @@ def _render_static_plot(
                 color=color, alpha=0.35, s=2, edgecolors="none",
             )
             ax.plot([], [], [], "o", color=color, label=bp)
-        ax.invert_xaxis()
-        if invert_z:
-            ax.invert_zaxis()
         ax.zaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{x/10:.0f}"))
-        ax.set_xlabel("X"); ax.set_ylabel("Y"); ax.set_zlabel("Z (mm)")
         ax.set_title(label, fontsize=9)
         ax.view_init(elev=elev, azim=azim)
-        if col == 1:
+        if idx == 1:
             ax.legend(fontsize=7, markerscale=3)
 
     static_out = Path(output_path) if output_path is not None else out_dir / "3d_trajectory_static.png"
@@ -322,59 +529,16 @@ def _render_serial(
 ) -> None:
     """Serial FuncAnimation render — mirrors plot_3d_trajectory.py exactly."""
     limits = _compute_axis_limits(coords, bodyparts)
-    margin = 10
 
-    # Animated plot
-    fig = plt.figure(figsize=(10, 8))
-    ax  = fig.add_subplot(111, projection="3d")
-    ax.set_xlim(limits["x"][0] - margin, limits["x"][1] + margin)
-    ax.set_ylim(limits["y"][0] - margin, limits["y"][1] + margin)
-    ax.set_zlim(limits["z"][0] - margin, limits["z"][1] + margin)
-    ax.set_xlabel("X (mm)"); ax.set_ylabel("Y (mm)"); ax.set_zlabel("Z (mm)")
-    ax.view_init(elev=15, azim=90)
-    ax.invert_xaxis()
-
-    scatters = {
-        bp: ax.plot([], [], [], "o", color=_COLORS.get(bp, "gray"), label=bp)[0]
-        for bp in bodyparts
-    }
-    skeleton_edges = _skeleton_edges(bodyparts)
-    lines = {
-        edge: ax.plot([], [], [], "-", color="gray", alpha=0.8)[0]
-        for edge in skeleton_edges
-    }
-    trails = {
-        bp: ax.plot([], [], [], "-", color=_COLORS.get(bp, "gray"), alpha=0.4, linewidth=2)[0]
-        for bp in _trail_bodyparts(bodyparts)
-    }
-    ax.legend()
+    fig = plt.figure(figsize=(18, 6))
+    panels = _init_trajectory_view_artists(fig, limits, bodyparts, include_legend=True)
 
     def _update(frame_idx: int):
         if frame_idx % 1000 == 0:
             logger.info(f"Rendering frame {frame_idx}/{num_frames}")
-
-        for bp in bodyparts:
-            pt = coords[bp][frame_idx]
-            scatters[bp].set_data(np.array([pt[0]]), np.array([pt[1]]))
-            scatters[bp].set_3d_properties(np.array([pt[2]]))
-
-        for edge, line in lines.items():
-            a = coords[edge[0]][frame_idx]
-            b = coords[edge[1]][frame_idx]
-            line.set_data(np.array([a[0], b[0]]), np.array([a[1], b[1]]))
-            line.set_3d_properties(np.array([a[2], b[2]]))
-
-        start_idx = max(0, frame_idx - trail_len)
-        for bp in trails:
-            trail_pts = coords[bp][start_idx : frame_idx + 1]
-            trails[bp].set_data(trail_pts[:, 0], trail_pts[:, 1])
-            trails[bp].set_3d_properties(trail_pts[:, 2])
-
-        title = f"Frame {frame_idx}"
-        if metadata and "model_tag" in metadata:
-            title += f" | Model: {metadata['model_tag']}"
-        ax.set_title(title)
-        return list(scatters.values()) + list(lines.values()) + list(trails.values())
+        return _update_trajectory_view_artists(
+            panels, coords, bodyparts, frame_idx, trail_len, metadata=metadata
+        )
 
     ani = animation.FuncAnimation(fig, _update, frames=num_frames, blit=False)
     out_vid = Path(output_path) if output_path is not None else out_dir / "3d_trajectory.mp4"
@@ -393,53 +557,15 @@ def _render_chunk(args: tuple) -> int:
     """Worker: render a contiguous block of frames and save PNGs."""
     start_frame, end_frame, coords, bps, trail_len, limits, out_dir, metadata = args
 
-    fig = plt.figure(figsize=(10, 8))
-    ax  = fig.add_subplot(111, projection="3d")
-    margin = 10
-    ax.set_xlim(limits["x"][0] - margin, limits["x"][1] + margin)
-    ax.set_ylim(limits["y"][0] - margin, limits["y"][1] + margin)
-    ax.set_zlim(limits["z"][0] - margin, limits["z"][1] + margin)
-    ax.set_xlabel("X (mm)"); ax.set_ylabel("Y (mm)"); ax.set_zlabel("Z (mm)")
-    ax.view_init(elev=15, azim=90)
-    ax.invert_xaxis()
-
-    scatters = {
-        bp: ax.plot([], [], [], "o", color=_COLORS.get(bp, "gray"), label=bp)[0]
-        for bp in bps
-    }
-    skeleton_edges = _skeleton_edges(bps)
-    lines = {
-        edge: ax.plot([], [], [], "-", color="gray", alpha=0.8)[0]
-        for edge in skeleton_edges
-    }
-    trails = {
-        bp: ax.plot([], [], [], "-", color=_COLORS.get(bp, "gray"), alpha=0.4, linewidth=2)[0]
-        for bp in _trail_bodyparts(bps)
-    }
+    fig = plt.figure(figsize=(18, 6))
+    panels = _init_trajectory_view_artists(fig, limits, bps, include_legend=True)
 
     for frame_idx in range(start_frame, end_frame):
-        title = f"Frame {frame_idx}"
-        if metadata and "model_tag" in metadata:
-            title += f" | Model: {metadata['model_tag']}"
-        ax.set_title(title)
-        for bp in bps:
-            pt = coords[bp][frame_idx]
-            scatters[bp].set_data(np.array([pt[0]]), np.array([pt[1]]))
-            scatters[bp].set_3d_properties(np.array([pt[2]]))
-
-        for edge, line in lines.items():
-            a = coords[edge[0]][frame_idx]
-            b = coords[edge[1]][frame_idx]
-            line.set_data(np.array([a[0], b[0]]), np.array([a[1], b[1]]))
-            line.set_3d_properties(np.array([a[2], b[2]]))
-
-        start_idx = max(0, frame_idx - trail_len)
-        for bp in trails:
-            trail_pts = coords[bp][start_idx : frame_idx + 1]
-            trails[bp].set_data(trail_pts[:, 0], trail_pts[:, 1])
-            trails[bp].set_3d_properties(trail_pts[:, 2])
-
+        _update_trajectory_view_artists(
+            panels, coords, bps, frame_idx, trail_len, metadata=metadata
+        )
         out_file = Path(out_dir) / f"frame_{frame_idx:05d}.png"
+        fig.tight_layout()
         fig.savefig(out_file, dpi=100)
 
     plt.close(fig)

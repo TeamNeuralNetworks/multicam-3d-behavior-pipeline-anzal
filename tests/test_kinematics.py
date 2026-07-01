@@ -86,6 +86,32 @@ class TestComputeAxisLimits:
         assert np.isfinite(limits["x"][0])  # nanmin skips NaN
 
 
+class TestDisplayOrientation:
+    def test_orients_headbar_toes_and_right_side(self):
+        from behavior_pipeline.analytics.kinematics import (
+            _median_point,
+            _orient_coords_for_display,
+        )
+
+        coords = {
+            "head_bar": np.array([[0.0, 0.0, -5.0], [0.1, 0.0, -5.1]]),
+            "left_toe": np.array([[-2.0, 1.0, 2.0], [-2.0, 1.1, 2.1]]),
+            "right_toe": np.array([[-2.0, -1.0, 4.0], [-2.0, -1.1, 4.1]]),
+        }
+        bodyparts = ["head_bar", "left_toe", "right_toe"]
+
+        out = _orient_coords_for_display(coords, bodyparts)
+        head = _median_point(out, "head_bar")
+        left = _median_point(out, "left_toe")
+        right = _median_point(out, "right_toe")
+        toe_mid = (left + right) / 2.0
+
+        assert head[2] > toe_mid[2]
+        assert abs((right - left)[2]) < 1e-6
+        assert toe_mid[0] > head[0]
+        assert right[1] > left[1]
+
+
 class TestAniposeVizGuard:
     def test_anipose_viz_without_dir_raises(self, minimal_pose_csv):
         from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
