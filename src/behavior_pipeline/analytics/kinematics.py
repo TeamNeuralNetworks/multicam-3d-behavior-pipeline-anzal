@@ -217,8 +217,8 @@ def _render_static_plot(
     metadata: Optional[dict] = None,
     input_csv: Optional[Path] = None,
 ) -> None:
-    """Generate a static 3D gradient plot with three viewpoints in one figure."""
-    # Derive trial label from CSV path: trial_dir/pose-3d/<tag>/<name>.csv
+    """Generate a static 3D plot with three viewpoints colored by physical height."""
+    # ── Trial label ────────────────────────────────────────────────────────────
     trial_label = ""
     if input_csv is not None:
         parts = input_csv.parts
@@ -232,26 +232,55 @@ def _render_static_plot(
     if metadata and "model_tag" in metadata:
         suptitle += f"  |  Model: {metadata['model_tag']}"
 
-    # Three panels: FaceCam-like (elev=20, azim=30), top-down (elev=90), side (elev=0, azim=0)
+    # ── Detect Z direction ─────────────────────────────────────────────────────
+    # In some anipose calibrations Z increases downward (camera convention).
+    # head_bar should always be physically above paws — if it has a lower mean Z
+    # in the data, the axis is inverted and we flip both coloring and display.
+    invert_z = False
+    if "head_bar" in coords:
+        head_z = np.nanmean(coords["head_bar"][:, 2])
+        paw_bps = [bp for bp in bodyparts if "paw" in bp.lower() or "toe" in bp.lower()]
+        if paw_bps:
+            paw_z = np.nanmean(np.concatenate([coords[bp][:, 2] for bp in paw_bps]))
+            invert_z = head_z < paw_z
+
+    # ── Height-based coloring: dark = floor/toes, light = head/shoulder ────────
+    # "height" is a sign-corrected Z so that physically high points always map
+    # to the light end of the colormap regardless of calibration convention.
+    def _height(pts: np.ndarray) -> np.ndarray:
+        return -pts[:, 2] if invert_z else pts[:, 2]
+
+    all_h = np.concatenate([_height(coords[bp]) for bp in bodyparts])
+    h_min, h_max = float(np.nanmin(all_h)), float(np.nanmax(all_h))
+
+    # ── Views ──────────────────────────────────────────────────────────────────
+    # FaceCam  : elev=20, azim=30  (user-specified frontal angle)
+    # Top-down : elev=90, azim=0   (XY plane — path on floor)
+    # Side     : elev=15, azim=120 (90° offset from FaceCam — shows Z clearly)
     views = [
-        ("FaceCam view", 20, 30),
-        ("Top-down",     90,  0),
-        ("Side view",     0,  0),
+        ("FaceCam (elev=20 azim=30)", 20,  30),
+        ("Top-down",                  90,   0),
+        ("Side (azim=120)",           15, 120),
     ]
 
     fig = plt.figure(figsize=(18, 6))
     fig.suptitle(suptitle, fontsize=11)
-    time_arr = np.linspace(0, 1, num_frames)
 
     for col, (view_label, elev, azim) in enumerate(views, 1):
         ax = fig.add_subplot(1, 3, col, projection="3d")
         for bp in bodyparts:
             pts = coords[bp]
-            ax.scatter(pts[:, 0], pts[:, 1], pts[:, 2],
-                       c=time_arr, cmap=_CMAPS.get(bp, "viridis"),
-                       alpha=0.3, s=2, edgecolors="none")
+            h = _height(pts)
+            ax.scatter(
+                pts[:, 0], pts[:, 1], pts[:, 2],
+                c=h, cmap=_CMAPS.get(bp, "viridis"),
+                vmin=h_min, vmax=h_max,
+                alpha=0.4, s=2, edgecolors="none",
+            )
             ax.plot([], [], [], "o",
-                    color=plt.get_cmap(_CMAPS.get(bp, "viridis"))(0.8), label=bp)
+                    color=plt.get_cmap(_CMAPS.get(bp, "viridis"))(0.85), label=bp)
+        if invert_z:
+            ax.invert_zaxis()
         ax.set_xlabel("X (mm)"); ax.set_ylabel("Y (mm)"); ax.set_zlabel("Z (mm)")
         ax.set_title(view_label, fontsize=9)
         ax.view_init(elev=elev, azim=azim)
