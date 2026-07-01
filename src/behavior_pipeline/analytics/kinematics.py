@@ -73,7 +73,43 @@ _COLORS: Dict[str, str] = {
     "right_paw": "green",
 }
 
-#: Colormaps for static gradient plot
+#: Colormap family by side (left=Blues, right=Greens, head=Reds)
+def _bp_cmap(bp: str) -> str:
+    b = bp.lower()
+    if "head" in b or "bar" in b or "nose" in b or "snout" in b:
+        return "Reds"
+    if "left" in b:
+        return "Blues"
+    if "right" in b:
+        return "Greens"
+    return "Purples"
+
+# Anatomical level → colormap value (0=darkest, 1=lightest).
+# Toes darkest → paw → elbow → shoulder lightest.  Head always bright red.
+_ANATOMICAL_LEVEL: Dict[str, float] = {
+    "toe":      0.15,
+    "paw":      0.35,
+    "wrist":    0.35,
+    "ankle":    0.35,
+    "elbow":    0.58,
+    "knee":     0.58,
+    "shoulder": 0.82,
+    "hip":      0.82,
+    "head":     0.88,
+    "bar":      0.88,
+    "nose":     0.88,
+}
+
+def _bp_color(bp: str):
+    """Fixed RGBA color for a bodypart: family by side, shade by anatomical level."""
+    b = bp.lower()
+    cmap = _bp_cmap(bp)
+    for kw, val in _ANATOMICAL_LEVEL.items():
+        if kw in b:
+            return plt.get_cmap(cmap)(val)
+    return plt.get_cmap(cmap)(0.5)
+
+# Keep for video-render paths that still use _CMAPS
 _CMAPS: Dict[str, str] = {
     "head_bar":  "Reds",
     "left_paw":  "Blues",
@@ -217,7 +253,7 @@ def _render_static_plot(
     metadata: Optional[dict] = None,
     input_csv: Optional[Path] = None,
 ) -> None:
-    """Generate a static 3D plot with three viewpoints colored by physical height."""
+    """Static 3D plot: three panels, fixed anatomical colors, corrected axes."""
     # ── Trial label ────────────────────────────────────────────────────────────
     trial_label = ""
     if input_csv is not None:
@@ -232,35 +268,26 @@ def _render_static_plot(
     if metadata and "model_tag" in metadata:
         suptitle += f"  |  Model: {metadata['model_tag']}"
 
-    # ── Detect Z direction ─────────────────────────────────────────────────────
-    # In some anipose calibrations Z increases downward (camera convention).
-    # head_bar should always be physically above paws — if it has a lower mean Z
-    # in the data, the axis is inverted and we flip both coloring and display.
+    # ── Detect Z inversion ────────────────────────────────────────────────────
+    # head/bar bodyparts should have higher Z than paw/toe bodyparts.
+    # If not, the calibration convention has Z pointing down — invert display.
+    head_bps = [bp for bp in bodyparts if any(k in bp.lower() for k in ("head", "bar", "nose", "snout"))]
+    low_bps  = [bp for bp in bodyparts if any(k in bp.lower() for k in ("paw", "toe", "ankle", "wrist"))]
     invert_z = False
-    if "head_bar" in coords:
-        head_z = np.nanmean(coords["head_bar"][:, 2])
-        paw_bps = [bp for bp in bodyparts if "paw" in bp.lower() or "toe" in bp.lower()]
-        if paw_bps:
-            paw_z = np.nanmean(np.concatenate([coords[bp][:, 2] for bp in paw_bps]))
-            invert_z = head_z < paw_z
+    if head_bps and low_bps:
+        head_z = np.nanmean(np.concatenate([coords[bp][:, 2] for bp in head_bps]))
+        low_z  = np.nanmean(np.concatenate([coords[bp][:, 2] for bp in low_bps]))
+        invert_z = head_z < low_z
 
-    # ── Height-based coloring: dark = floor/toes, light = head/shoulder ────────
-    # "height" is a sign-corrected Z so that physically high points always map
-    # to the light end of the colormap regardless of calibration convention.
-    def _height(pts: np.ndarray) -> np.ndarray:
-        return -pts[:, 2] if invert_z else pts[:, 2]
-
-    all_h = np.concatenate([_height(coords[bp]) for bp in bodyparts])
-    h_min, h_max = float(np.nanmin(all_h)), float(np.nanmax(all_h))
-
-    # ── Views ──────────────────────────────────────────────────────────────────
-    # FaceCam  : elev=20, azim=30  (user-specified frontal angle)
-    # Top-down : elev=90, azim=0   (XY plane — path on floor)
-    # Side     : elev=15, azim=120 (90° offset from FaceCam — shows Z clearly)
+    # ── Views ─────────────────────────────────────────────────────────────────
+    # FaceCam : elev=20, azim=30 — frontal view. X is inverted to match the
+    #           actual FaceCam perspective (left/right as seen from the camera).
+    # Top-down: elev=90 — bird's eye. X inverted so left is left.
+    # Side    : elev=15, azim=120 — 90° from FaceCam, shows Z structure clearly.
     views = [
-        ("FaceCam (elev=20 azim=30)", 20,  30),
-        ("Top-down",                  90,   0),
-        ("Side (azim=120)",           15, 120),
+        ("FaceCam (elev=20, azim=30)", 20,  30),
+        ("Top-down",                   90,   0),
+        ("Side (azim=120)",            15, 120),
     ]
 
     fig = plt.figure(figsize=(18, 6))
@@ -270,22 +297,21 @@ def _render_static_plot(
         ax = fig.add_subplot(1, 3, col, projection="3d")
         for bp in bodyparts:
             pts = coords[bp]
-            h = _height(pts)
+            color = _bp_color(bp)
             ax.scatter(
                 pts[:, 0], pts[:, 1], pts[:, 2],
-                c=h, cmap=_CMAPS.get(bp, "viridis"),
-                vmin=h_min, vmax=h_max,
-                alpha=0.4, s=2, edgecolors="none",
+                color=color, alpha=0.35, s=2, edgecolors="none",
             )
-            ax.plot([], [], [], "o",
-                    color=plt.get_cmap(_CMAPS.get(bp, "viridis"))(0.85), label=bp)
+            ax.plot([], [], [], "o", color=color, label=bp)
+        # Correct axis orientation so the plot matches physical space
+        ax.invert_xaxis()
         if invert_z:
             ax.invert_zaxis()
         ax.set_xlabel("X (mm)"); ax.set_ylabel("Y (mm)"); ax.set_zlabel("Z (mm)")
         ax.set_title(view_label, fontsize=9)
         ax.view_init(elev=elev, azim=azim)
         if col == 1:
-            ax.legend(fontsize=7)
+            ax.legend(fontsize=7, markerscale=3)
 
     static_out = out_dir / "3d_trajectory_static.png"
     plt.tight_layout()
