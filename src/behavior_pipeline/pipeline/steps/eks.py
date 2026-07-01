@@ -199,7 +199,7 @@ def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
     ]
     n_jobs = len(jobs)
 
-    n_workers = min(n_jobs, int(lp_cfg.get("eks_workers", min(os.cpu_count() or 4, 8))))
+    n_workers = min(n_jobs, int(lp_cfg.get("eks_workers", os.cpu_count() or 4)))
     logger.info(
         "[eks] Smoothing %d trial(s) × %d camera(s) = %d jobs across %d worker(s).",
         total_trials, len(cameras), n_jobs, n_workers,
