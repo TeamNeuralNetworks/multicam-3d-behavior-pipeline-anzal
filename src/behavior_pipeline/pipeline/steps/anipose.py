@@ -737,9 +737,42 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
     return True
 
 
-def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
+def _visualize_3d_one_job(args: tuple) -> dict:
+    """Render static/animated 3D plot for one pose-3d CSV. Top-level for pickling."""
+    csv_path_str, out_dir_str, parallel, n_workers, trail_len, static_only, pred_dir_name = args
     from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
+    import datetime
+    csv_path = Path(csv_path_str)
+    out_dir = Path(out_dir_str)
+    result = {"ok": False, "csv": csv_path.name, "error": None}
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        plot_3d_trajectory(
+            input_csv=csv_path,
+            out_dir=out_dir,
+            parallel=parallel,
+            n_workers=n_workers,
+            trail_len=trail_len,
+            static_only=static_only,
+        )
+        from behavior_pipeline.core.utils import _write_metadata_sidecar
+        _write_metadata_sidecar(
+            target_filepath=out_dir / f"{csv_path.stem}.visualization",
+            metadata={
+                "model_tag": pred_dir_name,
+                "pipeline_step": "visualize-3d",
+                "timestamp": datetime.datetime.now().isoformat() + "Z",
+            },
+        )
+        result["ok"] = True
+    except Exception as exc:
+        result["error"] = str(exc)
+    return result
+
+
+def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
     from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+    import concurrent.futures, os
 
     pred_dir_name = _prediction_dir_name_from_cfg(cfg)
 
@@ -762,60 +795,55 @@ def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
         )
 
     viz_opts = visualize_3d_options or {}
-    parallel = viz_opts.get("parallel")
+    # In static-only mode each job is a lightweight matplotlib render — use all cores.
+    # In video mode each job already spawns its own parallel renderer, so cap at 4
+    # to avoid oversubscribing CPU with nested parallelism.
+    static_only = viz_opts.get("static_only", False)
+    parallel = viz_opts.get("parallel") if not static_only else False
     if parallel is None:
         parallel = True
     n_workers = viz_opts.get("n_workers")
     trail_len = viz_opts.get("trail_len", 230)
-    static_only = viz_opts.get("static_only", False)
-    import datetime
+
+    outer_workers = min(len(csv_jobs), os.cpu_count() or 4) if static_only else min(len(csv_jobs), 4)
+    logger.info(
+        "[visualize-3d] %d pose-3d CSV(s) → %d outer worker(s) (static_only=%s).",
+        len(csv_jobs), outer_workers, static_only,
+    )
+
+    worker_args = [
+        (str(csv_path), str(out_dir), parallel, n_workers, trail_len, static_only, pred_dir_name)
+        for csv_path, out_dir in csv_jobs
+    ]
+
     success_count = 0
     failure_count = 0
+    done_count = 0
 
-    for csv_path, out_dir in csv_jobs:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        logger.info(
-            "[visualize-3d] Generating 3D plots for '%s' → %s",
-            csv_path.name, out_dir,
-        )
-        try:
-            plot_3d_trajectory(
-                input_csv=csv_path,
-                out_dir=out_dir,
-                parallel=parallel,
-                n_workers=n_workers,
-                trail_len=trail_len,
-                static_only=static_only,
-            )
-            logger.info("[visualize-3d] Done: %s", out_dir)
-            success_count += 1
-            
-            # Write metadata sidecar into the output directory
-            _write_metadata_sidecar(
-                target_filepath=out_dir / f"{csv_path.stem}.visualization",
-                metadata={
-                    "model_tag": pred_dir_name,
-                    "pipeline_step": "visualize-3d",
-                    "timestamp": datetime.datetime.now().isoformat() + "Z"
-                }
-            )
-            
-        except Exception as exc:
-            failure_count += 1
-            logger.error(
-                "[visualize-3d] Failed for '%s': %s — continuing.",
-                csv_path.name, exc,
-            )
+    with concurrent.futures.ProcessPoolExecutor(max_workers=outer_workers) as pool:
+        future_to_csv = {pool.submit(_visualize_3d_one_job, arg): arg for arg in worker_args}
+        for future in concurrent.futures.as_completed(future_to_csv):
+            done_count += 1
+            try:
+                res = future.result()
+            except Exception as exc:
+                csv_name = Path(future_to_csv[future][0]).name
+                logger.error("[visualize-3d] Worker crash for '%s': %s", csv_name, exc)
+                failure_count += 1
+                continue
+            if res["ok"]:
+                success_count += 1
+                logger.info("[visualize-3d] %d/%d  %s", done_count, len(csv_jobs), res["csv"])
+            else:
+                failure_count += 1
+                logger.error("[visualize-3d] Failed '%s': %s", res["csv"], res["error"])
 
     if success_count == 0:
-        raise RuntimeError(
-            f"visualize-3d failed for all {failure_count} pose-3d CSV file(s)."
-        )
+        raise RuntimeError(f"visualize-3d failed for all {failure_count} pose-3d CSV file(s).")
     if failure_count:
         logger.warning(
             "[visualize-3d] Completed with %d success(es) and %d failure(s).",
-            success_count,
-            failure_count,
+            success_count, failure_count,
         )
     run_summary.add_custom_metric("CSVs visualized", str(success_count))
     if failure_count:
