@@ -268,20 +268,13 @@ def _render_static_plot(
         low_z  = np.nanmean(np.concatenate([coords[bp][:, 2] for bp in low_bps]))
         invert_z = head_z < low_z
 
-    # ── Views ─────────────────────────────────────────────────────────────────
-    # Top-down: elev=90 — bird's eye path view.
-    # Side +85: elev=5, azim=+85 — lateral, headbar up / toes down.
-    # Side -85: elev=5, azim=-85 — opposite lateral, headbar up / toes down.
-    views = [
-        ("Top-down",  90,   0),
-        ("Side +85°",  0,  85),
-        ("Side -85°",  0, -85),
-    ]
+    panel_labels = ["View 1", "View 2", "View 3"]
 
     fig = plt.figure(figsize=(18, 6))
     fig.suptitle(suptitle, fontsize=11)
 
-    for col, (view_label, elev, azim) in enumerate(views, 1):
+    from matplotlib.ticker import FuncFormatter
+    for col in range(1, 4):
         ax = fig.add_subplot(1, 3, col, projection="3d")
         for bp in bodyparts:
             pts = coords[bp]
@@ -291,16 +284,12 @@ def _render_static_plot(
                 color=color, alpha=0.35, s=2, edgecolors="none",
             )
             ax.plot([], [], [], "o", color=color, label=bp)
-        # Correct axis orientation so the plot matches physical space
         ax.invert_xaxis()
         if invert_z:
             ax.invert_zaxis()
-        # Z ticks show value ÷ 10 (calibration unit → mm)
-        from matplotlib.ticker import FuncFormatter
         ax.zaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{x/10:.0f}"))
         ax.set_xlabel("X"); ax.set_ylabel("Y"); ax.set_zlabel("Z (mm)")
-        ax.set_title(view_label, fontsize=9)
-        ax.view_init(elev=elev, azim=azim)
+        ax.set_title(panel_labels[col - 1], fontsize=9)
         if col == 1:
             ax.legend(fontsize=7, markerscale=3)
 
