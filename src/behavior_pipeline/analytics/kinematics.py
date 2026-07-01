@@ -274,8 +274,8 @@ def _render_static_plot(
     # Side -85: elev=5, azim=-85 — opposite lateral, headbar up / toes down.
     views = [
         ("Top-down",  90,   0),
-        ("Side +85°",  5,  85),
-        ("Side -85°",  5, -85),
+        ("Side +85°",  0,  85),
+        ("Side -85°",  0, -85),
     ]
 
     fig = plt.figure(figsize=(18, 6))
