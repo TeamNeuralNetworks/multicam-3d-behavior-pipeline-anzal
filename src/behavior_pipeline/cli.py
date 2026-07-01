@@ -238,6 +238,7 @@ def main():
     viz_p.add_argument("--no-parallel", dest="parallel", action="store_false", help="[visualize-3d] Disable parallel rendering")
     viz_p.add_argument("--n-workers", type=int, default=None, help="[visualize-3d] Number of worker processes")
     viz_p.add_argument("--trail-len", type=int, default=230, help="[visualize-3d] Trail length in frames")
+    viz_p.add_argument("--static-only", dest="static_only", action="store_true", default=False, help="[visualize-3d] Skip video render — produce static PNG plots only")
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -816,6 +817,7 @@ def main():
             "parallel": getattr(args, "parallel", None),
             "n_workers": getattr(args, "n_workers", None),
             "trail_len": getattr(args, "trail_len", 230),
+            "static_only": getattr(args, "static_only", False),
         }
         
         if args.command == "phase":

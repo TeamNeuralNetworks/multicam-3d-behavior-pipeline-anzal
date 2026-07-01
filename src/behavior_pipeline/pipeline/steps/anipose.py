@@ -517,7 +517,12 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
     # Auto-resolve calibration paths whether user points to AniposeProject or AniposeProject/calibration
     if (calib_root / "calibration.toml").exists():
         calib_toml = calib_root / "calibration.toml"
-        anipose_config = calib_root.parent / "config.toml"
+        # calib_root may be the project root itself (config.toml here) or a calibration/
+        # subfolder (config.toml one level up — legacy anipose layout)
+        if (calib_root / "config.toml").exists():
+            anipose_config = calib_root / "config.toml"
+        else:
+            anipose_config = calib_root.parent / "config.toml"
     elif (calib_root / "calibration" / "calibration.toml").exists():
         calib_toml = calib_root / "calibration" / "calibration.toml"
         anipose_config = calib_root / "config.toml"
@@ -720,6 +725,7 @@ def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
         parallel = True
     n_workers = viz_opts.get("n_workers")
     trail_len = viz_opts.get("trail_len", 230)
+    static_only = viz_opts.get("static_only", False)
     import datetime
     success_count = 0
     failure_count = 0
@@ -737,6 +743,7 @@ def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
                 parallel=parallel,
                 n_workers=n_workers,
                 trail_len=trail_len,
+                static_only=static_only,
             )
             logger.info("[visualize-3d] Done: %s", out_dir)
             success_count += 1

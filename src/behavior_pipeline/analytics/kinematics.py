@@ -215,6 +215,7 @@ def _render_static_plot(
     out_dir: Path,
     bodyparts: List[str],
     metadata: Optional[dict] = None,
+    input_csv: Optional[Path] = None,
 ) -> None:
     """Generate the static 3D gradient plot."""
     fig_s = plt.figure(figsize=(10, 8))
@@ -228,10 +229,20 @@ def _render_static_plot(
         ax_s.plot([], [], [], "o",
                   color=plt.get_cmap(_CMAPS.get(bp, "viridis"))(0.8), label=bp)
     ax_s.set_xlabel("X (mm)"); ax_s.set_ylabel("Y (mm)"); ax_s.set_zlabel("Z (mm)")
-    
-    title = f"3D Trajectories ({num_frames} frames) — FaceCam View"
+
+    # Derive trial label from CSV path: trial_dir/pose-3d/<tag>/<name>.csv
+    trial_label = ""
+    if input_csv is not None:
+        parts = input_csv.parts
+        try:
+            pose3d_idx = next(i for i, p in enumerate(parts) if p == "pose-3d")
+            trial_label = parts[pose3d_idx - 1]  # directory above pose-3d is the trial name
+        except StopIteration:
+            trial_label = input_csv.stem
+
+    title = f"Trial: {trial_label}  |  {num_frames} frames"
     if metadata and "model_tag" in metadata:
-        title += f"\nModel: {metadata['model_tag']}"
+        title += f"  |  Model: {metadata['model_tag']}"
     ax_s.set_title(title)
     ax_s.legend()
     ax_s.view_init(elev=15, azim=90)
@@ -492,6 +503,7 @@ def plot_3d_trajectory(
     n_workers: Optional[int] = None,
     anipose_viz: bool = False,
     anipose_project_dir: Optional[Path] = None,
+    static_only: bool = False,
 ) -> None:
     """
     Generate 3D trajectory visualisation from an Anipose pose-3d CSV.
@@ -571,7 +583,11 @@ def plot_3d_trajectory(
         except Exception as e:
             logger.warning("Failed to load metadata sidecar: %s", e)
 
-    _render_static_plot(coords, num_frames, out_dir, _bps, metadata=metadata)
+    _render_static_plot(coords, num_frames, out_dir, _bps, metadata=metadata, input_csv=input_csv)
+
+    if static_only:
+        logger.info("[visualize-3d] --static-only: skipping video render.")
+        return
 
     # ── Dispatch to serial or parallel render ─────────────────────────────────
     if parallel:
