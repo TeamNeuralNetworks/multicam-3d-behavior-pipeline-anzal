@@ -850,6 +850,9 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
         for key, grp in groupby(tasks, key=lambda t: (t[0], t[1], t[6]))
     ]
 
+    settle_timeout_s = lp_cfg.get("predict_settle_timeout_s", 180)
+    _observed_model_vram = 0  # MiB footprint measured after first settle; used as launch threshold
+
     procs = []
     try:
         for (cam, slot, outputs_root), group_tasks in task_groups:
@@ -901,9 +904,14 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                 gpu_idx, free_vram, total_vram = orchestrator._select_free_gpu()
                 if total_vram == 0:
                     raise RuntimeError("No GPU detected or nvidia-smi failed. Lightning Pose prediction requires a GPU.")
-                # On small GPUs (<4 GB) lower the threshold so CUDA overhead
+                # Base threshold scales down for small GPUs so CUDA overhead
                 # doesn't prevent the job from ever launching.
+                # After the first model settles we also require room for another
+                # model of the same size, preventing OOM when max_concurrent_predictions
+                # is set too high for the available VRAM.
                 vram_threshold = min(3000, max(1500, total_vram - 1500))
+                if _observed_model_vram:
+                    vram_threshold = max(vram_threshold, int(_observed_model_vram * 1.1))
                 if free_vram >= vram_threshold:
                     break
                 elapsed = time.time() - vram_wait_start
@@ -937,13 +945,45 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
             log_path = outputs_root / "prediction_logs" / f"predict_{cam}_{slot_label}.log"
             log_path.parent.mkdir(parents=True, exist_ok=True)
             log_fh = log_path.open("w", encoding="utf-8")
+            pre_launch_used, _ = _query_gpu_vram(gpu_idx)
             try:
                 p = subprocess.Popen(cmd, env=pred_env, stdout=log_fh, stderr=subprocess.STDOUT)
             except Exception:
                 log_fh.close()
                 raise
             procs.append((cam, slot, p, outputs_root, trial_infos, log_fh, log_path))
-            time.sleep(5)
+
+            # Wait for this subprocess to claim its VRAM before making GPU
+            # selection decisions for the next group. Without this, all groups
+            # launch before any model loads and pile onto the same GPU.
+            if max_concurrent_predictions > 1:
+                settle_rise = min(2000, max(500, total_vram // 6))
+                _settle_deadline = time.time() + settle_timeout_s
+                _settle_last = pre_launch_used
+                _settle_unchanged = 0
+                _settle_start = time.time()
+                logger.info("[predict] Waiting for %s %s to claim VRAM on GPU %s…", cam, slot_label, gpu_idx)
+                while time.time() < _settle_deadline:
+                    time.sleep(5)
+                    _settle_now, _ = _query_gpu_vram(gpu_idx)
+                    _rise = _settle_now - pre_launch_used
+                    _elapsed = time.time() - _settle_start
+                    if _rise >= settle_rise and _elapsed >= 15:
+                        logger.info("[predict] GPU %s VRAM settled: +%d MiB claimed by %s %s", gpu_idx, _rise, cam, slot_label)
+                        _observed_model_vram = max(_observed_model_vram, _rise)
+                        break
+                    if _settle_now == _settle_last:
+                        _settle_unchanged += 1
+                        if _settle_unchanged >= 2 and _elapsed >= 15:
+                            logger.info("[predict] GPU %s VRAM plateau after %.0fs (+%d MiB)", gpu_idx, _elapsed, _rise)
+                            if _rise > 0:
+                                _observed_model_vram = max(_observed_model_vram, _rise)
+                            break
+                    else:
+                        _settle_unchanged = 0
+                    _settle_last = _settle_now
+                else:
+                    logger.warning("[predict] VRAM settle timeout after %ds on GPU %s — proceeding anyway", settle_timeout_s, gpu_idx)
 
         for cam, slot, p, outputs_root, trial_infos, log_fh, log_path in procs:
             p.wait()
