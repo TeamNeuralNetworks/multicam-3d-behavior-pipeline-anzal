@@ -1119,12 +1119,42 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                     )
 
         # --- Drain remaining processes ---
-        for cam, slot, p, outputs_root, trial_infos, log_fh, log_path, gpu_idx in procs:
-            p.wait()
-            peak = _pid_peak_vram.pop(p.pid, 0)
-            if peak:
-                _peak_model_vram = max(_peak_model_vram, peak)
-            _finish_prediction_group(cam, slot, p, outputs_root, trial_infos, log_fh, log_path)
+        if procs:
+            still = [
+                f"{c} {orchestrator._model_slot_label(sl_)}"
+                for c, sl_, *_ in procs
+            ]
+            logger.info(
+                "[predict] All tasks launched — nothing left to schedule. "
+                "Waiting for %d process(es) to finish: %s",
+                len(procs), ", ".join(still),
+            )
+        _drain_last_log = time.time()
+        while procs:
+            active = []
+            for entry in procs:
+                c_, slot_, p_, out_root, t_infos, log_fh_, log_path_, gpu_ = entry
+                if p_.poll() is None:
+                    active.append(entry)
+                else:
+                    peak = _pid_peak_vram.pop(p_.pid, 0)
+                    if peak:
+                        _peak_model_vram = max(_peak_model_vram, peak)
+                    _finish_prediction_group(c_, slot_, p_, out_root, t_infos, log_fh_, log_path_)
+            procs = active
+            if procs:
+                _now = time.time()
+                if _now - _drain_last_log >= 60:
+                    still = [
+                        f"{c_} {orchestrator._model_slot_label(sl_)}"
+                        for c_, sl_, *_ in procs
+                    ]
+                    logger.info(
+                        "[predict] Still finishing: %s — no new work to schedule.",
+                        ", ".join(still),
+                    )
+                    _drain_last_log = _now
+                time.sleep(10)
 
         cameras_predicted = {cam for cam, *_ in tasks}
         trials_predicted = {trial_dir for _, _, _, _, trial_dir, *_ in tasks}
