@@ -90,7 +90,7 @@ rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
 
 # ── 4. Pipeline source code (carries all local fixes to HPC) ─────────────────
 echo ""
-echo "[3/4] Pipeline source code..."
+echo "[3/5] Pipeline source code..."
 rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
     --recursive \
     --exclude "__pycache__/" \
@@ -101,9 +101,22 @@ rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
     "${LOCAL_PIPELINE_ROOT}/" \
     "${HPC_USER}@${HPC_HOST}:${HPC_PIPELINE_ROOT}/"
 
-# ── 5. Config + pipeline state ────────────────────────────────────────────────
+# ── 5. Calibration project (videos + config.toml for anipose calibrate) ──────
+# Includes the converted MP4s — they're needed by anipose on HPC.
 echo ""
-echo "[4/4] Config and pipeline state..."
+echo "[4/5] Calibration videos and config.toml..."
+if [[ -d "${LOCAL_DATA_ROOT}/calibration" ]]; then
+    rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
+        --recursive \
+        "${LOCAL_DATA_ROOT}/calibration/" \
+        "${HPC_USER}@${HPC_HOST}:${HPC_DATA_ROOT}/calibration/"
+else
+    echo "  (no calibration/ directory found locally — skipping)"
+fi
+
+# ── 6. Config + pipeline state ────────────────────────────────────────────────
+echo ""
+echo "[5/5] Config and pipeline state..."
 rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
     "${LOCAL_DATA_ROOT}/config.yml" \
     "${LOCAL_DATA_ROOT}/pipeline_state.json" \

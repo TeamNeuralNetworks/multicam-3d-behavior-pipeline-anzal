@@ -36,7 +36,7 @@ trap 'ssh -S "${SSH_SOCKET}" -O exit "${HPC_USER}@${HPC_HOST}" 2>/dev/null || tr
 # ── 1. Trained LP models (written by train step into projects/) ───────────────
 # Only pull model weight files, not the full training data we already have.
 echo ""
-echo "[1/3] Trained LP models..."
+echo "[1/6] Trained LP models..."
 rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
     --recursive \
     --exclude "labeled-data/" \
@@ -45,17 +45,49 @@ rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
     "${HPC_USER}@${HPC_HOST}:${HPC_DATA_ROOT}/projects/" \
     "${LOCAL_DATA_ROOT}/projects/"
 
-# ── 2. Predictions + EKS outputs (written by predict/eks/eks2anipose) ─────────
+# ── 2. LP raw inference outputs (video_preds dirs, needed by EKS) ────────────
 echo ""
-echo "[2/3] Predictions and EKS outputs..."
+echo "[2/6] LP raw prediction outputs..."
 rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
     --recursive \
     "${HPC_USER}@${HPC_HOST}:${HPC_DATA_ROOT}/outputs/" \
     "${LOCAL_DATA_ROOT}/outputs/"
 
-# ── 3. Pipeline state (reflects which HPC steps completed) ───────────────────
+# ── 3. Per-trial pipeline outputs (predictions CSVs, EKS, pose-2d, pose-3d) ──
+# Excludes videos (already local from ingest) and large log/debug artifacts.
 echo ""
-echo "[3/3] Pipeline state..."
+echo "[3/6] Per-trial prediction CSVs, EKS, pose-2d H5s, pose-3d CSVs..."
+rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
+    --recursive \
+    --exclude "*.mp4" \
+    --exclude "*.avi" \
+    --exclude "*.mkv" \
+    --exclude "prediction_logs/" \
+    --exclude "tb_logs/" \
+    "${HPC_USER}@${HPC_HOST}:${HPC_DATA_ROOT}/run_*/" \
+    "${LOCAL_DATA_ROOT}/"
+
+# ── 4. Calibration project (config.toml + calibration.toml for triangulate) ──
+echo ""
+echo "[4/6] Calibration files..."
+rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
+    --recursive \
+    --exclude "calibration/*.mp4" \
+    "${HPC_USER}@${HPC_HOST}:${HPC_DATA_ROOT}/calibration/" \
+    "${LOCAL_DATA_ROOT}/calibration/"
+
+# ── 5. config.yml — pull to a separate file, do NOT overwrite local config ────
+# The HPC config.yml has HPC-specific paths (analysis_root, config_path, etc.)
+# that are wrong on your local machine. We save it alongside for reference only.
+echo ""
+echo "[5/6] config.yml (saved as config.hpc.yml — does not overwrite local config)..."
+rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
+    "${HPC_USER}@${HPC_HOST}:${HPC_DATA_ROOT}/config.yml" \
+    "${LOCAL_DATA_ROOT}/config.hpc.yml"
+
+# ── 6. Pipeline state (reflects which HPC steps completed) ───────────────────
+echo ""
+echo "[6/6] Pipeline state..."
 rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
     "${HPC_USER}@${HPC_HOST}:${HPC_DATA_ROOT}/pipeline_state.json" \
     "${LOCAL_DATA_ROOT}/pipeline_state.json"
