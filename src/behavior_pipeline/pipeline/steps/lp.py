@@ -850,7 +850,7 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
         for key, grp in groupby(tasks, key=lambda t: (t[0], t[1], t[6]))
     ]
 
-    settle_timeout_s = lp_cfg.get("predict_settle_timeout_s", 180)
+    settle_timeout_s = lp_cfg.get("predict_settle_timeout_s", 300)
     _observed_model_vram = 0  # MiB footprint measured after first settle; used as launch threshold
 
     procs = []
@@ -957,7 +957,11 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
             # selection decisions for the next group. Without this, all groups
             # launch before any model loads and pile onto the same GPU.
             if max_concurrent_predictions > 1:
-                settle_rise = min(2000, max(500, total_vram // 6))
+                # Require enough rise to confirm actual model weights loaded,
+                # not just CUDA context init (~2 GB).  total_vram // 5 gives
+                # 6 GB on 32 GB GPUs (same as training's threshold) and
+                # scales down for smaller cards.
+                settle_rise = min(6000, max(2000, total_vram // 5))
                 _settle_deadline = time.time() + settle_timeout_s
                 _settle_last = pre_launch_used
                 _settle_unchanged = 0
@@ -974,7 +978,7 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                         break
                     if _settle_now == _settle_last:
                         _settle_unchanged += 1
-                        if _settle_unchanged >= 2 and _elapsed >= 15:
+                        if _settle_unchanged >= 2 and _elapsed >= 60:
                             logger.info("[predict] GPU %s VRAM plateau after %.0fs (+%d MiB)", gpu_idx, _elapsed, _rise)
                             if _rise > 0:
                                 _observed_model_vram = max(_observed_model_vram, _rise)
