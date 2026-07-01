@@ -217,39 +217,51 @@ def _render_static_plot(
     metadata: Optional[dict] = None,
     input_csv: Optional[Path] = None,
 ) -> None:
-    """Generate the static 3D gradient plot."""
-    fig_s = plt.figure(figsize=(10, 8))
-    ax_s  = fig_s.add_subplot(111, projection="3d")
-    time_arr = np.linspace(0, 1, num_frames)
-    for bp in bodyparts:
-        pts = coords[bp]
-        ax_s.scatter(pts[:, 0], pts[:, 1], pts[:, 2],
-                     c=time_arr, cmap=_CMAPS.get(bp, "viridis"),
-                     alpha=0.3, s=2, edgecolors="none")
-        ax_s.plot([], [], [], "o",
-                  color=plt.get_cmap(_CMAPS.get(bp, "viridis"))(0.8), label=bp)
-    ax_s.set_xlabel("X (mm)"); ax_s.set_ylabel("Y (mm)"); ax_s.set_zlabel("Z (mm)")
-
+    """Generate a static 3D gradient plot with three viewpoints in one figure."""
     # Derive trial label from CSV path: trial_dir/pose-3d/<tag>/<name>.csv
     trial_label = ""
     if input_csv is not None:
         parts = input_csv.parts
         try:
             pose3d_idx = next(i for i, p in enumerate(parts) if p == "pose-3d")
-            trial_label = parts[pose3d_idx - 1]  # directory above pose-3d is the trial name
+            trial_label = parts[pose3d_idx - 1]
         except StopIteration:
             trial_label = input_csv.stem
 
-    title = f"Trial: {trial_label}  |  {num_frames} frames"
+    suptitle = f"Trial: {trial_label}  |  {num_frames} frames"
     if metadata and "model_tag" in metadata:
-        title += f"  |  Model: {metadata['model_tag']}"
-    ax_s.set_title(title)
-    ax_s.legend()
-    ax_s.view_init(elev=15, azim=90)
-    ax_s.invert_xaxis()
+        suptitle += f"  |  Model: {metadata['model_tag']}"
+
+    # Three panels: FaceCam-like (elev=20, azim=30), top-down (elev=90), side (elev=0, azim=0)
+    views = [
+        ("FaceCam view", 20, 30),
+        ("Top-down",     90,  0),
+        ("Side view",     0,  0),
+    ]
+
+    fig = plt.figure(figsize=(18, 6))
+    fig.suptitle(suptitle, fontsize=11)
+    time_arr = np.linspace(0, 1, num_frames)
+
+    for col, (view_label, elev, azim) in enumerate(views, 1):
+        ax = fig.add_subplot(1, 3, col, projection="3d")
+        for bp in bodyparts:
+            pts = coords[bp]
+            ax.scatter(pts[:, 0], pts[:, 1], pts[:, 2],
+                       c=time_arr, cmap=_CMAPS.get(bp, "viridis"),
+                       alpha=0.3, s=2, edgecolors="none")
+            ax.plot([], [], [], "o",
+                    color=plt.get_cmap(_CMAPS.get(bp, "viridis"))(0.8), label=bp)
+        ax.set_xlabel("X (mm)"); ax.set_ylabel("Y (mm)"); ax.set_zlabel("Z (mm)")
+        ax.set_title(view_label, fontsize=9)
+        ax.view_init(elev=elev, azim=azim)
+        if col == 1:
+            ax.legend(fontsize=7)
+
     static_out = out_dir / "3d_trajectory_static.png"
+    plt.tight_layout()
     plt.savefig(static_out, dpi=300)
-    plt.close(fig_s)
+    plt.close(fig)
     logger.info(f"Static plot saved to {static_out}")
 
 
