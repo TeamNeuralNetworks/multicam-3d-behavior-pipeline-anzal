@@ -112,10 +112,26 @@ def _coerce_score_threshold(value) -> float:
         )
     return threshold
 
-def run_eks2anipose(cfg, analysis_root):
+def _eks2anipose_one_job(args: tuple) -> dict:
+    """Convert one trial's EKS CSVs to Anipose H5 files. Top-level for pickling."""
+    trial_dir_str, cfg = args
     from behavior_pipeline.pipeline import format_utils as _fmt
+    trial_dir = Path(trial_dir_str)
+    result = {"ok": False, "trial": trial_dir.name, "h5_files": [], "error": None}
+    try:
+        h5_files = _fmt.process_trial_eks2anipose(trial_dir=trial_dir, scorer="RAW", cfg=cfg)
+        result["ok"] = True
+        result["h5_files"] = [str(p) for p in h5_files]
+    except Exception as exc:
+        result["error"] = str(exc)
+    return result
+
+
+def run_eks2anipose(cfg, analysis_root):
     from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, get_trial_dirs
     from behavior_pipeline.utils.log_utils import run_summary
+    import concurrent.futures, datetime, os
+
     trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False)
     if not trial_dirs:
         trial_dirs = get_trial_dirs(analysis_root)
@@ -131,37 +147,59 @@ def run_eks2anipose(cfg, analysis_root):
     if total_trials == 0:
         logger.warning("[eks2anipose] No trial dirs found — nothing was converted.")
         return True
+
     tag = _prediction_dir_name_from_cfg(cfg)
+    n_workers = min(total_trials, os.cpu_count() or 4)
+    logger.info("[eks2anipose] Converting %d trial(s) across %d worker(s).", total_trials, n_workers)
+
+    jobs = [(str(trial_dir), cfg) for trial_dir in trial_dirs]
     h5_written = 0
     trials_converted = 0
     trials_no_output = []
-    import datetime
-    for i, trial_dir in enumerate(trial_dirs, 1):
-        logger.info("Formatting trial %d/%d for Anipose: %s", i, total_trials, trial_dir.name)
-        h5_files = _fmt.process_trial_eks2anipose(trial_dir=trial_dir, scorer="RAW", cfg=cfg)
-        if h5_files:
-            trials_converted += 1
-            h5_written += len(h5_files)
-            for h5_file in h5_files:
-                _write_metadata_sidecar(
-                    target_filepath=h5_file,
-                    metadata={
-                        "model_tag": tag,
-                        "pipeline_step": "eks2anipose",
-                        "timestamp": datetime.datetime.now().isoformat() + "Z"
-                    }
+    done_count = 0
+
+    with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers) as pool:
+        future_to_trial = {pool.submit(_eks2anipose_one_job, job): job for job in jobs}
+        for future in concurrent.futures.as_completed(future_to_trial):
+            done_count += 1
+            res = None
+            try:
+                res = future.result()
+            except Exception as exc:
+                trial_name = Path(future_to_trial[future][0]).name
+                logger.error("[eks2anipose] Worker crash for %s: %s", trial_name, exc)
+                trials_no_output.append(trial_name)
+                continue
+
+            if not res["ok"]:
+                logger.error("[eks2anipose] Failed %s: %s", res["trial"], res["error"])
+                trials_no_output.append(res["trial"])
+            elif not res["h5_files"]:
+                trials_no_output.append(res["trial"])
+                logger.warning(
+                    "[eks2anipose] Trial '%s' produced 0 HDF5 files — no EKS CSVs found. "
+                    "Run `behavior-pipeline step eks` for this trial first.",
+                    res["trial"],
                 )
-        else:
-            trials_no_output.append(trial_dir.name)
-            logger.warning(
-                "[eks2anipose] Trial '%s' produced 0 HDF5 files — no EKS CSVs found. "
-                "Run `behavior-pipeline step eks` for this trial first.",
-                trial_dir.name,
-            )
-    run_summary.add_custom_metric(
-        "Trials converted",
-        f"{trials_converted}/{total_trials}",
-    )
+            else:
+                trials_converted += 1
+                now_ts = datetime.datetime.now().isoformat() + "Z"
+                for h5_str in res["h5_files"]:
+                    h5_written += 1
+                    _write_metadata_sidecar(
+                        target_filepath=Path(h5_str),
+                        metadata={
+                            "model_tag": tag,
+                            "pipeline_step": "eks2anipose",
+                            "timestamp": now_ts,
+                        },
+                    )
+                logger.info(
+                    "[eks2anipose] %d/%d  %s → %d H5 file(s)",
+                    done_count, total_trials, res["trial"], len(res["h5_files"]),
+                )
+
+    run_summary.add_custom_metric("Trials converted", f"{trials_converted}/{total_trials}")
     run_summary.add_custom_metric("HDF5 files written", str(h5_written))
     if trials_no_output:
         run_summary.add_custom_metric(
