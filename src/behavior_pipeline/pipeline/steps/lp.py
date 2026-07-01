@@ -899,21 +899,24 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                     continue
 
                 gpu_idx, free_vram, total_vram = orchestrator._select_free_gpu()
-                if free_vram >= 3000:
-                    break
                 if total_vram == 0:
                     raise RuntimeError("No GPU detected or nvidia-smi failed. Lightning Pose prediction requires a GPU.")
+                # On small GPUs (<4 GB) lower the threshold so CUDA overhead
+                # doesn't prevent the job from ever launching.
+                vram_threshold = min(3000, max(1500, total_vram - 1500))
+                if free_vram >= vram_threshold:
+                    break
                 elapsed = time.time() - vram_wait_start
                 if elapsed > max_vram_wait_s:
                     raise RuntimeError(
-                        f"Timed out waiting for >3000 MiB free VRAM after "
+                        f"Timed out waiting for >{vram_threshold} MiB free VRAM after "
                         f"{max_vram_wait_s / 60:.0f} minutes. "
                         "Other processes may still be holding the GPU. "
                         "Set lightning_pose.max_vram_wait_minutes in config.yml to change the limit."
                     )
                 _now = time.time()
                 if _now - _last_vram_log >= 60:
-                    logger.info("Waiting for >3000 MiB VRAM. Active: %d. Free: %s MiB", len(procs), free_vram)
+                    logger.info("Waiting for >%d MiB VRAM. Active: %d. Free: %s MiB", vram_threshold, len(procs), free_vram)
                     _last_vram_log = _now
                 time.sleep(15)
 
