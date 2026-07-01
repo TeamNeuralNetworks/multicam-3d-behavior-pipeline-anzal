@@ -308,6 +308,54 @@ def _query_gpu_vram(gpu_idx: str) -> tuple[int, int]:
         return 0, 0
 
 
+def _query_all_gpus() -> list:
+    """Return [(idx, free_mib, total_mib)] for every GPU visible to nvidia-smi."""
+    import subprocess as _sp
+    try:
+        out = _sp.check_output(
+            ["nvidia-smi", "--query-gpu=index,memory.free,memory.total",
+             "--format=csv,noheader,nounits"],
+            text=True, timeout=10,
+        )
+        gpus = []
+        for line in out.strip().splitlines():
+            parts = line.split(",")
+            if len(parts) != 3:
+                continue
+            try:
+                gpus.append((parts[0].strip(), int(parts[1].strip()), int(parts[2].strip())))
+            except ValueError:
+                continue
+        return gpus
+    except Exception:
+        return []
+
+
+def _query_process_vram() -> dict:
+    """Return {pid: used_mib} for every compute process across all GPUs."""
+    import subprocess as _sp
+    try:
+        out = _sp.check_output(
+            ["nvidia-smi", "--query-compute-apps=pid,used_memory",
+             "--format=csv,noheader,nounits"],
+            text=True, timeout=10,
+        )
+        result: dict = {}
+        for line in out.strip().splitlines():
+            parts = line.split(",")
+            if len(parts) < 2:
+                continue
+            try:
+                pid = int(parts[0].strip())
+                mib = int(parts[1].strip())
+                result[pid] = result.get(pid, 0) + mib
+            except ValueError:
+                continue
+        return result
+    except Exception:
+        return {}
+
+
 def _wait_for_vram_settle(orchestrator, gpu_idx: str, poll_interval: int = 10, timeout: int = 600) -> None:
     """Block until the freshly launched training process has fully loaded onto the GPU.
 
@@ -776,7 +824,7 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
         )
 
     try:
-        max_concurrent_predictions = int(lp_cfg.get("max_concurrent_predictions", 1))
+        max_concurrent_predictions = int(lp_cfg.get("max_concurrent_predictions", 16))
     except (TypeError, ValueError):
         max_concurrent_predictions = 1
     max_concurrent_predictions = max(1, max_concurrent_predictions)
@@ -797,12 +845,32 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
         if not log_handle.closed:
             log_handle.close()
         if proc.returncode != 0:
+            oom = False
+            try:
+                tail = log_path.read_text(errors="replace").splitlines()[-80:]
+                oom = any(
+                    "cuda out of memory" in ln.lower() or "outofmemoryerror" in ln.lower()
+                    for ln in tail
+                )
+            except OSError:
+                pass
+            slot_label = orchestrator._model_slot_label(proc_slot)
+            if oom:
+                logger.error(
+                    "[OOM] predict %s %s: GPU ran out of memory (exit %s). "
+                    "Reduce max_concurrent_predictions in config.yml or reduce image size. Log: %s",
+                    cam, slot_label, proc.returncode, log_path,
+                )
+                raise RuntimeError(
+                    f"CUDA out-of-memory in prediction for {cam} {slot_label}. "
+                    f"Reduce max_concurrent_predictions or image size. Log: {log_path}"
+                )
             logger.error(
                 "[FAIL] predict %s %s: exit %s (log: %s)",
-                cam, orchestrator._model_slot_label(proc_slot), proc.returncode, log_path,
+                cam, slot_label, proc.returncode, log_path,
             )
             raise RuntimeError(
-                f"Prediction subprocess for {cam} {orchestrator._model_slot_label(proc_slot)} "
+                f"Prediction subprocess for {cam} {slot_label} "
                 f"failed with exit {proc.returncode}. Log: {log_path}"
             )
 
@@ -851,11 +919,23 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
     ]
 
     settle_timeout_s = lp_cfg.get("predict_settle_timeout_s", 300)
-    _observed_model_vram = 0  # MiB footprint measured after first settle; used as launch threshold
+    # Two-level VRAM footprint calibration:
+    #   _observed_model_vram — from the post-launch settle (weights landing, ~6 GB for LP)
+    #   _peak_model_vram     — polled from running PIDs; reflects true inference peak (~10 GB)
+    # Launch decisions use _peak_model_vram when available, falling back to
+    # _observed_model_vram × 2 in the calibration window before inference peaks are seen.
+    _observed_model_vram: int = 0
+    _peak_model_vram: int = 0
+    _pid_peak_vram: dict = {}  # {pid: max_mib_seen_so_far}
 
-    procs = []
+    # Detect single-GPU systems (WSL, laptops) once — they get a tighter multiplier
+    # to avoid fitting two models that would OOM when both peak simultaneously.
+    _all_gpus = _query_all_gpus()
+    _single_gpu_mode = len(_all_gpus) <= 1
+
+    procs: list = []
     try:
-        for (cam, slot, outputs_root), group_tasks in task_groups:
+        for group_idx, ((cam, slot, outputs_root), group_tasks) in enumerate(task_groups):
             slot_label = orchestrator._model_slot_label(slot)
             n_trials = len(group_tasks)
             logger.info(
@@ -879,52 +959,89 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
             _last_concurrency_log = 0.0
             _last_vram_log = 0.0
             while True:
+                # --- Reap finished processes; harvest their peak VRAM reading ---
                 active_procs = []
                 for entry in procs:
-                    c, proc_slot, p, out_root, t_infos, log_fh, log_path = entry
-                    if p.poll() is None:
+                    c_, slot_, p_, out_root, t_infos, log_fh_, log_path_, gpu_ = entry
+                    if p_.poll() is None:
                         active_procs.append(entry)
                     else:
-                        _finish_prediction_group(c, proc_slot, p, out_root, t_infos, log_fh, log_path)
+                        peak = _pid_peak_vram.pop(p_.pid, 0)
+                        if peak:
+                            _peak_model_vram = max(_peak_model_vram, peak)
+                        _finish_prediction_group(c_, slot_, p_, out_root, t_infos, log_fh_, log_path_)
                 procs = active_procs
 
+                # --- Hard safety cap (user-configured ceiling) ---
                 if len(procs) >= max_concurrent_predictions:
                     _now = time.time()
                     if _now - _last_concurrency_log >= 60:
-                        for c, proc_slot, p, out_root, t_infos, log_fh, log_path in procs:
+                        for c_, slot_, p_, out_root, t_infos, log_fh_, log_path_, gpu_ in procs:
                             logger.info(
                                 "Predicting %s %s — %d trial(s) in progress (log: %s)",
-                                c, orchestrator._model_slot_label(proc_slot),
-                                len(t_infos), log_path,
+                                c_, orchestrator._model_slot_label(slot_),
+                                len(t_infos), log_path_,
                             )
                         _last_concurrency_log = _now
                     time.sleep(5)
                     continue
 
+                # --- Poll running PIDs to track inference-peak VRAM ---
+                proc_vrams = _query_process_vram()
+                for entry in procs:
+                    _, _, p_, *_ = entry
+                    cur = proc_vrams.get(p_.pid, 0)
+                    if cur:
+                        _pid_peak_vram[p_.pid] = max(_pid_peak_vram.get(p_.pid, 0), cur)
+                        _peak_model_vram = max(_peak_model_vram, _pid_peak_vram[p_.pid])
+
+                # --- Pre-calibration gate: hold to one process until footprint is known ---
+                if _peak_model_vram == 0 and _observed_model_vram == 0 and procs:
+                    time.sleep(5)
+                    continue
+
+                # --- VRAM gate: find best GPU and verify it has enough room ---
                 gpu_idx, free_vram, total_vram = orchestrator._select_free_gpu()
                 if total_vram == 0:
-                    raise RuntimeError("No GPU detected or nvidia-smi failed. Lightning Pose prediction requires a GPU.")
-                # Base threshold scales down for small GPUs so CUDA overhead
-                # doesn't prevent the job from ever launching.
-                # After the first model settles we also require room for another
-                # model of the same size, preventing OOM when max_concurrent_predictions
-                # is set too high for the available VRAM.
-                vram_threshold = min(3000, max(1500, total_vram - 1500))
-                if _observed_model_vram:
-                    vram_threshold = max(vram_threshold, int(_observed_model_vram * 1.1))
-                if free_vram >= vram_threshold:
+                    raise RuntimeError(
+                        "No GPU detected or nvidia-smi failed. Lightning Pose prediction requires a GPU."
+                    )
+
+                base_threshold = min(3000, max(1500, total_vram - 1500))
+                # 1.3× on multi-GPU, 1.5× on single-GPU / WSL (tighter because all
+                # models compete for the same pool and peaks overlap).
+                multiplier = 1.5 if _single_gpu_mode else 1.3
+                if _peak_model_vram:
+                    # Best estimate: measured from actual inference, already at peak
+                    required_free = max(base_threshold, int(_peak_model_vram * multiplier))
+                elif _observed_model_vram:
+                    # Settle-based estimate: fires when weights land (~6 GB), but
+                    # inference peaks later (~10 GB). Use 2× as a conservative proxy
+                    # until _peak_model_vram calibrates from PID polling.
+                    required_free = max(base_threshold, int(_observed_model_vram * 2))
+                else:
+                    required_free = base_threshold
+
+                if free_vram >= required_free:
                     break
+
                 elapsed = time.time() - vram_wait_start
                 if elapsed > max_vram_wait_s:
                     raise RuntimeError(
-                        f"Timed out waiting for >{vram_threshold} MiB free VRAM after "
+                        f"Timed out waiting for >{required_free} MiB free VRAM after "
                         f"{max_vram_wait_s / 60:.0f} minutes. "
                         "Other processes may still be holding the GPU. "
                         "Set lightning_pose.max_vram_wait_minutes in config.yml to change the limit."
                     )
                 _now = time.time()
                 if _now - _last_vram_log >= 60:
-                    logger.info("Waiting for >%d MiB VRAM. Active: %d. Free: %s MiB", vram_threshold, len(procs), free_vram)
+                    logger.info(
+                        "[predict] Waiting for >%d MiB free VRAM on best GPU. "
+                        "Active: %d/%d. Free now: %d MiB. "
+                        "Peak calibration: %d MiB (settle: %d MiB)",
+                        required_free, len(procs), max_concurrent_predictions,
+                        free_vram, _peak_model_vram, _observed_model_vram,
+                    )
                     _last_vram_log = _now
                 time.sleep(15)
 
@@ -951,16 +1068,14 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
             except Exception:
                 log_fh.close()
                 raise
-            procs.append((cam, slot, p, outputs_root, trial_infos, log_fh, log_path))
+            # Tuple: (cam, slot, proc, outputs_root, trial_infos, log_fh, log_path, gpu_idx)
+            procs.append((cam, slot, p, outputs_root, trial_infos, log_fh, log_path, gpu_idx))
 
-            # Wait for this subprocess to claim its VRAM before making GPU
-            # selection decisions for the next group. Without this, all groups
-            # launch before any model loads and pile onto the same GPU.
-            if max_concurrent_predictions > 1:
-                # Require enough rise to confirm actual model weights loaded,
-                # not just CUDA context init (~2 GB).  total_vram // 5 gives
-                # 6 GB on 32 GB GPUs (same as training's threshold) and
-                # scales down for smaller cards.
+            # Settle: wait for this subprocess to claim enough VRAM that the next
+            # GPU selection sees an accurate picture of what's free. Skip for the
+            # last group — there's nothing left to schedule.
+            is_last_group = (group_idx == len(task_groups) - 1)
+            if not is_last_group:
                 settle_rise = min(6000, max(2000, total_vram // 5))
                 _settle_deadline = time.time() + settle_timeout_s
                 _settle_last = pre_launch_used
@@ -973,13 +1088,19 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                     _rise = _settle_now - pre_launch_used
                     _elapsed = time.time() - _settle_start
                     if _rise >= settle_rise and _elapsed >= 15:
-                        logger.info("[predict] GPU %s VRAM settled: +%d MiB claimed by %s %s", gpu_idx, _rise, cam, slot_label)
+                        logger.info(
+                            "[predict] GPU %s VRAM settled: +%d MiB claimed by %s %s",
+                            gpu_idx, _rise, cam, slot_label,
+                        )
                         _observed_model_vram = max(_observed_model_vram, _rise)
                         break
                     if _settle_now == _settle_last:
                         _settle_unchanged += 1
                         if _settle_unchanged >= 2 and _elapsed >= 60:
-                            logger.info("[predict] GPU %s VRAM plateau after %.0fs (+%d MiB)", gpu_idx, _elapsed, _rise)
+                            logger.info(
+                                "[predict] GPU %s VRAM plateau after %.0fs (+%d MiB)",
+                                gpu_idx, _elapsed, _rise,
+                            )
                             if _rise > 0:
                                 _observed_model_vram = max(_observed_model_vram, _rise)
                             break
@@ -987,10 +1108,17 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                         _settle_unchanged = 0
                     _settle_last = _settle_now
                 else:
-                    logger.warning("[predict] VRAM settle timeout after %ds on GPU %s — proceeding anyway", settle_timeout_s, gpu_idx)
+                    logger.warning(
+                        "[predict] VRAM settle timeout after %ds on GPU %s — proceeding anyway",
+                        settle_timeout_s, gpu_idx,
+                    )
 
-        for cam, slot, p, outputs_root, trial_infos, log_fh, log_path in procs:
+        # --- Drain remaining processes ---
+        for cam, slot, p, outputs_root, trial_infos, log_fh, log_path, gpu_idx in procs:
             p.wait()
+            peak = _pid_peak_vram.pop(p.pid, 0)
+            if peak:
+                _peak_model_vram = max(_peak_model_vram, peak)
             _finish_prediction_group(cam, slot, p, outputs_root, trial_infos, log_fh, log_path)
 
         cameras_predicted = {cam for cam, *_ in tasks}
@@ -1009,7 +1137,7 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
             )
 
     finally:
-        for c, slot, p, out_dir, t_dir, v_preds, source_stem, log_fh, log_path in procs:
+        for c, slot, p, out_dir, t_infos, log_fh, log_path, _gpu in procs:
             if p.poll() is None:
                 logger.warning("Forcefully terminating background inference process for %s to prevent VRAM leak.", c)
                 p.kill()  # SIGKILL — SIGTERM is ignored by CUDA processes during cleanup
