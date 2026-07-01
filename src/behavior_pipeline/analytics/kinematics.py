@@ -268,13 +268,21 @@ def _render_static_plot(
         low_z  = np.nanmean(np.concatenate([coords[bp][:, 2] for bp in low_bps]))
         invert_z = head_z < low_z
 
-    panel_labels = ["View 1", "View 2", "View 3"]
+    # Three orthographic projections of the world model (floor=XY, vertical=Z).
+    # elev=90 looks straight down (XY floor plane).
+    # elev=0, azim=0  looks along Y (XZ plane — headbar top, paws bottom).
+    # elev=0, azim=90 looks along X (YZ plane — headbar top, paws bottom).
+    views = [
+        ("Top-down (XY)",  90,  0),
+        ("Front (XZ)",      0,  0),
+        ("Side (YZ)",       0, 90),
+    ]
 
     fig = plt.figure(figsize=(18, 6))
     fig.suptitle(suptitle, fontsize=11)
 
     from matplotlib.ticker import FuncFormatter
-    for col in range(1, 4):
+    for col, (label, elev, azim) in enumerate(views, 1):
         ax = fig.add_subplot(1, 3, col, projection="3d")
         for bp in bodyparts:
             pts = coords[bp]
@@ -289,7 +297,8 @@ def _render_static_plot(
             ax.invert_zaxis()
         ax.zaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{x/10:.0f}"))
         ax.set_xlabel("X"); ax.set_ylabel("Y"); ax.set_zlabel("Z (mm)")
-        ax.set_title(panel_labels[col - 1], fontsize=9)
+        ax.set_title(label, fontsize=9)
+        ax.view_init(elev=elev, azim=azim)
         if col == 1:
             ax.legend(fontsize=7, markerscale=3)
 
