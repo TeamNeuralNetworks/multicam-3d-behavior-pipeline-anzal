@@ -99,6 +99,31 @@ def load_config(config_path: Optional[Path] = None) -> dict:
     with config_path.open(encoding="utf-8") as fh:
         return yaml.safe_load(fh) or {}
 
+def _resolve_calib_root(raw: Path) -> Path:
+    """Normalize any user-supplied calibration path to the anipose project root.
+
+    Accepts any of:
+      - The anipose project dir itself          (has config.toml)
+      - The calibration/ subdir                 (videos live here)
+      - Any file inside the project             (config.toml, a video, ...)
+
+    Resolution order:
+      1. If raw is a file  → start from its parent directory.
+      2. If that dir has config.toml → done (it's the project root).
+      3. Try the parent one level up  → if it has config.toml, use it.
+      4. Give up and return raw as-is; preflight will give the full error.
+    """
+    p = raw.resolve() if raw.exists() else raw
+    if p.is_file():
+        p = p.parent
+    if (p / "config.toml").exists():
+        return p
+    parent = p.parent
+    if (parent / "config.toml").exists():
+        return parent
+    return p
+
+
 def resolve_paths(cfg: dict) -> dict:
     """
     Return a dict of resolved absolute Path objects derived from config.
@@ -148,9 +173,11 @@ def resolve_paths(cfg: dict) -> dict:
     else:
         projects_root = robust_resolve("projects")
 
-    # Calibration root
+    # Calibration root — normalize to the anipose project directory regardless
+    # of whether the user passed a project dir, a calibration/ subdir, a
+    # config.toml file, or a video file inside the project.
     if "calibration_root" in p:
-        calibration_root = robust_resolve(p["calibration_root"])
+        calibration_root = _resolve_calib_root(robust_resolve(p["calibration_root"]))
     elif (analysis_root / "calibration").exists():
         calibration_root = analysis_root / "calibration"
     else:
