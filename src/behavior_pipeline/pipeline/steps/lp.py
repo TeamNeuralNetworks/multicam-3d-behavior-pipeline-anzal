@@ -556,14 +556,19 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
 
                 gpu_idx, free_vram, total_vram = orchestrator._select_free_gpu()
 
-                # If we have enough free VRAM
-                if free_vram >= 6000:
+                if total_vram == 0:
+                    raise RuntimeError("No GPU detected or nvidia-smi failed. Lightning Pose training requires a GPU.")
+
+                # Dynamic threshold: half the GPU's total VRAM, floored at 6 GB.
+                # Prevents a second training job from launching on 16 GB GPUs where
+                # a hardcoded 6 GB gate would fire after the first job's ~10 GB load
+                # leaves only 6 GB free — not enough for a second model.
+                # Examples: 32 GB → 16 GB threshold; 16 GB → 8 GB; 12 GB → 6 GB.
+                train_vram_threshold = max(6000, total_vram // 2)
+                if free_vram >= train_vram_threshold:
                     if vram_wait_logged:
                         logger.info("[train] VRAM free (%d MiB) — launching next camera.", free_vram)
                     break
-
-                if total_vram == 0:
-                    raise RuntimeError("No GPU detected or nvidia-smi failed. Lightning Pose training requires a GPU.")
 
                 # If hardware is physically incapable of 6000 MiB and we haven't asked yet
                 if 0 < total_vram < 6000 and not prompted_for_squeeze:
@@ -600,7 +605,7 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
                         vram_wait_start = time.time()
                     else:
                         raise RuntimeError(
-                            f"Timed out waiting for >{6000} MiB free VRAM after "
+                            f"Timed out waiting for >{train_vram_threshold} MiB free VRAM after "
                             f"{max_vram_wait_s / 60:.0f} minutes with no active training jobs. "
                             "An external process may be holding the GPU. "
                             "Set lightning_pose.max_vram_wait_minutes in config.yml to change the limit."
