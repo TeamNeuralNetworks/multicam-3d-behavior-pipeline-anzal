@@ -64,7 +64,7 @@ rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
     --exclude "*.mkv" \
     --exclude "prediction_logs/" \
     --exclude "tb_logs/" \
-    "${HPC_USER}@${HPC_HOST}:${HPC_DATA_ROOT}/run_*/" \
+    "${HPC_USER}@${HPC_HOST}:${HPC_DATA_ROOT}/run_*" \
     "${LOCAL_DATA_ROOT}/"
 
 # ── 4. Calibration project (config.toml + calibration.toml for triangulate) ──

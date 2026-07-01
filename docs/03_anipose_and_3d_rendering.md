@@ -308,7 +308,7 @@ Computed only for frames where both `likelihood_baseline > 0.6` AND `likelihood_
 
 There are two user-facing entry points:
 
-- `behavior-pipeline step visualize-3d` is the pipeline step. It uses the active analysis root and auto-discovers the relevant Anipose output.
+- `behavior-pipeline step visualize-3d` is the pipeline step. It uses the active analysis root, auto-discovers the relevant Anipose output, and writes batch outputs under `<analysis_root>/outputs/3D_trajectory/static_plots/` and `<analysis_root>/outputs/3D_trajectory/videos/`.
 - `behavior-pipeline visualize-3d --input path/to/pose-3d.csv` is the standalone renderer. It requires an explicit input CSV.
 
 **`--anipose-viz` vs. custom matplotlib:**

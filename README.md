@@ -396,9 +396,11 @@ outputs/
 │   ├── {cam}_{mode}_error_plot.png        # per-camera raincloud
 │   ├── summary_{mode}_error_plot.png      # camera-comparison summary
 │   └── model_comparison_{mode}_error_plot.png
-└── 3d_triangulation/
-    ├── 3d_trajectory_static.png           # visualize-3d static plot
-    └── 3d_trajectory.mp4                  # visualize-3d animation
+└── 3D_trajectory/                         # step visualize-3d outputs
+    ├── static_plots/
+    │   └── date-...__trial-...__tag-...__static.png
+    └── videos/
+        └── date-...__trial-...__tag-...__trajectory.mp4
 
 <trial>/predictions/<tag>/
 ├── model_0/                               # Ensemble slot 0

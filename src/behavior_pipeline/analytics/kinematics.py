@@ -241,6 +241,7 @@ def _render_static_plot(
     bodyparts: List[str],
     metadata: Optional[dict] = None,
     input_csv: Optional[Path] = None,
+    output_path: Optional[Path] = None,
 ) -> None:
     """Static 3D plot: three panels, fixed anatomical colors, corrected axes."""
     # ── Trial label ────────────────────────────────────────────────────────────
@@ -302,7 +303,8 @@ def _render_static_plot(
         if col == 1:
             ax.legend(fontsize=7, markerscale=3)
 
-    static_out = out_dir / "3d_trajectory_static.png"
+    static_out = Path(output_path) if output_path is not None else out_dir / "3d_trajectory_static.png"
+    static_out.parent.mkdir(parents=True, exist_ok=True)
     plt.tight_layout()
     plt.savefig(static_out, dpi=300)
     plt.close(fig)
@@ -316,6 +318,7 @@ def _render_serial(
     bodyparts: List[str],
     trail_len: int,
     metadata: Optional[dict] = None,
+    output_path: Optional[Path] = None,
 ) -> None:
     """Serial FuncAnimation render — mirrors plot_3d_trajectory.py exactly."""
     limits = _compute_axis_limits(coords, bodyparts)
@@ -374,7 +377,8 @@ def _render_serial(
         return list(scatters.values()) + list(lines.values()) + list(trails.values())
 
     ani = animation.FuncAnimation(fig, _update, frames=num_frames, blit=False)
-    out_vid = out_dir / "3d_trajectory.mp4"
+    out_vid = Path(output_path) if output_path is not None else out_dir / "3d_trajectory.mp4"
+    out_vid.parent.mkdir(parents=True, exist_ok=True)
     logger.info(f"Saving video to {out_vid}…")
     ani.save(str(out_vid), writer="ffmpeg", fps=230,
              extra_args=_FFMPEG_ENCODE_ARGS)
@@ -450,6 +454,7 @@ def _render_parallel(
     trail_len: int,
     n_workers: Optional[int],
     metadata: Optional[dict] = None,
+    output_path: Optional[Path] = None,
 ) -> None:
     """Parallel frame-chunk render + ffmpeg stitch — mirrors plot_3d_trajectory_parallel.py."""
     frames_dir = out_dir / "frames"
@@ -485,7 +490,8 @@ def _render_parallel(
             logger.info(f"Rendered {completed}/{num_frames} frames")
 
     logger.info("Stitching frames with ffmpeg…")
-    out_vid = out_dir / "3d_trajectory.mp4"
+    out_vid = Path(output_path) if output_path is not None else out_dir / "3d_trajectory.mp4"
+    out_vid.parent.mkdir(parents=True, exist_ok=True)
     if out_vid.exists():
         out_vid.unlink()
 
@@ -560,6 +566,8 @@ def plot_3d_trajectory(
     anipose_viz: bool = False,
     anipose_project_dir: Optional[Path] = None,
     static_only: bool = False,
+    static_output_path: Optional[Path] = None,
+    video_output_path: Optional[Path] = None,
 ) -> None:
     """
     Generate 3D trajectory visualisation from an Anipose pose-3d CSV.
@@ -639,7 +647,15 @@ def plot_3d_trajectory(
         except Exception as e:
             logger.warning("Failed to load metadata sidecar: %s", e)
 
-    _render_static_plot(coords, num_frames, out_dir, _bps, metadata=metadata, input_csv=input_csv)
+    _render_static_plot(
+        coords,
+        num_frames,
+        out_dir,
+        _bps,
+        metadata=metadata,
+        input_csv=input_csv,
+        output_path=static_output_path,
+    )
 
     if static_only:
         logger.info("[visualize-3d] --static-only: skipping video render.")
@@ -650,7 +666,24 @@ def plot_3d_trajectory(
         _parallel_trail_len = min(trail_len, 50)   # memory-efficient for chunk mode
         logger.info(f"Parallel mode: {n_workers or 'auto'} workers, "
                     f"trail_len={_parallel_trail_len}")
-        _render_parallel(coords, num_frames, out_dir, _bps, _parallel_trail_len, n_workers, metadata=metadata)
+        _render_parallel(
+            coords,
+            num_frames,
+            out_dir,
+            _bps,
+            _parallel_trail_len,
+            n_workers,
+            metadata=metadata,
+            output_path=video_output_path,
+        )
     else:
         logger.info(f"Serial mode: trail_len={trail_len}")
-        _render_serial(coords, num_frames, out_dir, _bps, trail_len, metadata=metadata)
+        _render_serial(
+            coords,
+            num_frames,
+            out_dir,
+            _bps,
+            trail_len,
+            metadata=metadata,
+            output_path=video_output_path,
+        )

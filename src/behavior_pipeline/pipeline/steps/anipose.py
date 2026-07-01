@@ -1,5 +1,6 @@
 from behavior_pipeline.pipeline import orchestrator
 import logging
+import re
 from pathlib import Path
 from typing import Optional, List, Dict
 import shutil
@@ -12,7 +13,6 @@ from behavior_pipeline.utils.log_utils import run_summary
 from behavior_pipeline.utils.path_utils import (
     trial_pose2d_dir,
     trial_pose3d_dir,
-    trial_output_3d_dir,
 )
 
 logger = logging.getLogger(__name__)
@@ -738,30 +738,91 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
     return True
 
 
+def _safe_filename_token(value: object, fallback: str = "unknown") -> str:
+    text = str(value or fallback).strip() or fallback
+    text = re.sub(r"[^A-Za-z0-9._-]+", "-", text)
+    return text.strip("-._") or fallback
+
+
+def _trajectory_output_stem(csv_path: Path, analysis_root: Path, pred_dir_name: str) -> str:
+    """Build a rich, stable filename stem for 3D trajectory outputs."""
+    csv_path = Path(csv_path)
+    analysis_root = Path(analysis_root)
+    date = "unknown-date"
+    experiment = "unknown-experiment"
+    trial = csv_path.stem
+
+    try:
+        rel_parts = csv_path.resolve().relative_to(analysis_root.resolve()).parts
+    except ValueError:
+        rel_parts = csv_path.parts
+
+    if "pose-3d" in rel_parts:
+        pose_idx = rel_parts.index("pose-3d")
+        if pose_idx >= 1:
+            trial = rel_parts[pose_idx - 1]
+        if pose_idx >= 2:
+            experiment = rel_parts[pose_idx - 2]
+        if pose_idx >= 3:
+            date = rel_parts[pose_idx - 3]
+
+    tokens = {
+        "date": date,
+        "experiment": experiment,
+        "trial": trial,
+        "camera": "3D",
+        "tag": pred_dir_name,
+        "filter": "eks",
+        "source": csv_path.stem,
+    }
+    return "__".join(
+        f"{key}-{_safe_filename_token(value)}"
+        for key, value in tokens.items()
+    )
+
+
 def _visualize_3d_one_job(args: tuple) -> dict:
     """Render static/animated 3D plot for one pose-3d CSV. Top-level for pickling."""
-    csv_path_str, out_dir_str, parallel, n_workers, trail_len, static_only, pred_dir_name = args
+    (
+        csv_path_str,
+        static_out_str,
+        video_out_str,
+        parallel,
+        n_workers,
+        trail_len,
+        static_only,
+        pred_dir_name,
+    ) = args
     from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
     import datetime
+    import tempfile
     csv_path = Path(csv_path_str)
-    out_dir = Path(out_dir_str)
+    static_out = Path(static_out_str)
+    video_out = Path(video_out_str)
     result = {"ok": False, "csv": csv_path.name, "error": None}
     try:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        plot_3d_trajectory(
-            input_csv=csv_path,
-            out_dir=out_dir,
-            parallel=parallel,
-            n_workers=n_workers,
-            trail_len=trail_len,
-            static_only=static_only,
-        )
+        static_out.parent.mkdir(parents=True, exist_ok=True)
+        video_out.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="bp_3d_render_") as tmp_work:
+            plot_3d_trajectory(
+                input_csv=csv_path,
+                out_dir=Path(tmp_work),
+                parallel=parallel,
+                n_workers=n_workers,
+                trail_len=trail_len,
+                static_only=static_only,
+                static_output_path=static_out,
+                video_output_path=video_out,
+            )
         from behavior_pipeline.core.utils import _write_metadata_sidecar
         _write_metadata_sidecar(
-            target_filepath=out_dir / f"{csv_path.stem}.visualization",
+            target_filepath=static_out,
             metadata={
                 "model_tag": pred_dir_name,
                 "pipeline_step": "visualize-3d",
+                "input_csv": str(csv_path.resolve()),
+                "static_plot": str(static_out.resolve()),
+                "video": None if static_only else str(video_out.resolve()),
                 "timestamp": datetime.datetime.now().isoformat() + "Z",
             },
         )
@@ -772,20 +833,23 @@ def _visualize_3d_one_job(args: tuple) -> dict:
 
 
 def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
-    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, get_trial_dirs
     import concurrent.futures, os
 
     pred_dir_name = _prediction_dir_name_from_cfg(cfg)
+    trajectory_root = analysis_root / "outputs" / "3D_trajectory"
+    static_dir = trajectory_root / "static_plots"
+    video_dir = trajectory_root / "videos"
 
     root_pose3d_dir = analysis_root / "pose-3d"
     csv_jobs = [
-        (csv_path, analysis_root / "outputs" / "3d_triangulation" / csv_path.stem)
+        csv_path
         for csv_path in sorted(root_pose3d_dir.glob("*.csv"))
     ]
     _vis_trials = get_configured_trial_dirs(analysis_root, cfg, strict=False) or get_trial_dirs(analysis_root)
     for trial_dir in sorted(_vis_trials):
         csv_jobs.extend(
-            (csv_path, trial_output_3d_dir(trial_dir, pred_dir_name, csv_path.stem))
+            csv_path
             for csv_path in sorted(trial_pose3d_dir(trial_dir, pred_dir_name).glob("*.csv"))
         )
 
@@ -808,13 +872,22 @@ def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
 
     outer_workers = min(len(csv_jobs), os.cpu_count() or 4) if static_only else min(len(csv_jobs), 4)
     logger.info(
-        "[visualize-3d] %d pose-3d CSV(s) → %d outer worker(s) (static_only=%s).",
-        len(csv_jobs), outer_workers, static_only,
+        "[visualize-3d] %d pose-3d CSV(s) → %d outer worker(s) (static_only=%s). Outputs: %s",
+        len(csv_jobs), outer_workers, static_only, trajectory_root,
     )
 
     worker_args = [
-        (str(csv_path), str(out_dir), parallel, n_workers, trail_len, static_only, pred_dir_name)
-        for csv_path, out_dir in csv_jobs
+        (
+            str(csv_path),
+            str(static_dir / f"{_trajectory_output_stem(csv_path, analysis_root, pred_dir_name)}__static.png"),
+            str(video_dir / f"{_trajectory_output_stem(csv_path, analysis_root, pred_dir_name)}__trajectory.mp4"),
+            parallel,
+            n_workers,
+            trail_len,
+            static_only,
+            pred_dir_name,
+        )
+        for csv_path in csv_jobs
     ]
 
     success_count = 0

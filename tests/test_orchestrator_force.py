@@ -1534,8 +1534,27 @@ def test_visualize_3d_discovers_per_trial_pose3d(monkeypatch, tmp_path: Path):
 
     calls = []
 
-    def fake_plot_3d_trajectory(input_csv, out_dir, parallel, n_workers, trail_len):
-        calls.append((Path(input_csv), Path(out_dir), parallel, n_workers, trail_len))
+    def fake_plot_3d_trajectory(
+        input_csv,
+        out_dir,
+        parallel,
+        n_workers,
+        trail_len,
+        static_only=False,
+        static_output_path=None,
+        video_output_path=None,
+    ):
+        calls.append(
+            (
+                Path(input_csv),
+                parallel,
+                n_workers,
+                trail_len,
+                static_only,
+                Path(static_output_path),
+                Path(video_output_path),
+            )
+        )
 
     monkeypatch.setattr(kinematics, "plot_3d_trajectory", fake_plot_3d_trajectory)
 
@@ -1552,10 +1571,12 @@ def test_visualize_3d_discovers_per_trial_pose3d(monkeypatch, tmp_path: Path):
     assert calls == [
         (
             csv_path,
-            trial_dir / "outputs" / "3d_triangulation" / "default" / "trial_01",
             True,
             None,
             230,
+            False,
+            tmp_path / "run" / "outputs" / "3D_trajectory" / "static_plots" / "date-unknown-date__experiment-unknown-experiment__trial-trial-01__camera-3D__tag-default__filter-eks__source-trial-01__static.png",
+            tmp_path / "run" / "outputs" / "3D_trajectory" / "videos" / "date-unknown-date__experiment-unknown-experiment__trial-trial-01__camera-3D__tag-default__filter-eks__source-trial-01__trajectory.mp4",
         )
     ]
 
@@ -1574,7 +1595,17 @@ def test_visualize_3d_keeps_legacy_root_pose3d(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(
         kinematics,
         "plot_3d_trajectory",
-        lambda input_csv, out_dir, parallel, n_workers, trail_len: calls.append((Path(input_csv), Path(out_dir), parallel, n_workers, trail_len)),
+        lambda input_csv, out_dir, parallel, n_workers, trail_len, static_only=False, static_output_path=None, video_output_path=None: calls.append(
+            (
+                Path(input_csv),
+                parallel,
+                n_workers,
+                trail_len,
+                static_only,
+                Path(static_output_path),
+                Path(video_output_path),
+            )
+        ),
     )
 
     cfg = {"paths": {"active_analysis_root": "default"}, "cameras": ["FaceCam"]}
@@ -1590,10 +1621,12 @@ def test_visualize_3d_keeps_legacy_root_pose3d(monkeypatch, tmp_path: Path):
     assert calls == [
         (
             csv_path,
-            tmp_path / "run" / "outputs" / "3d_triangulation" / "legacy",
             True,
             None,
             230,
+            False,
+            tmp_path / "run" / "outputs" / "3D_trajectory" / "static_plots" / "date-unknown-date__experiment-unknown-experiment__trial-legacy__camera-3D__tag-default__filter-eks__source-legacy__static.png",
+            tmp_path / "run" / "outputs" / "3D_trajectory" / "videos" / "date-unknown-date__experiment-unknown-experiment__trial-legacy__camera-3D__tag-default__filter-eks__source-legacy__trajectory.mp4",
         )
     ]
 

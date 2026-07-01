@@ -77,8 +77,8 @@ The audit pairs each `.avi` in `--raw` with its `.mp4` in `--converted` by match
 These plots are generated to analyze the physical movement of the mouse in triangulated 3D space.
 
 ### `3d_trajectory.mp4`
-* **Trigger:** `behavior-pipeline visualize-3d --trail-len 200`
-* **Output Location:** `outputs/3d_triangulation/`
+* **Trigger:** `behavior-pipeline step visualize-3d --trail-len 200` for batch rendering, or `behavior-pipeline visualize-3d --input ...` for one-off rendering.
+* **Output Location:** Batch rendering writes to `<analysis_root>/outputs/3D_trajectory/videos/`; one-off rendering writes to the command's `--outdir`.
 * **What it plots:** A dynamic rotating 3D video rendering of the triangulated skeleton. The `--trail-len` flag tells the renderer to leave a fading colored "comet tail" tracing the historical coordinates of the paws and head over the previous N frames. 
 * **How to read it:** This is the easiest way to visually verify if the Ensemble Kalman Smoother (EKS) and Anipose triangulation succeeded. If the trails are smooth and physically plausible, your tracking is highly accurate. If the trails are zigzagging randomly across the cage, your model is hallucinating.
 

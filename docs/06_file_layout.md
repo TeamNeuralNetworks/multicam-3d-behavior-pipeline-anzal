@@ -18,9 +18,9 @@ All paths are relative to the locations defined below unless noted otherwise.
     ├── outputs/
     │   ├── hardware_analysis/
     │   │   └── .ingest_complete    ← sentinel written when ingest finishes
-    │   └── 3d_triangulation/       ← visualize-3d default output (relative to cwd)
-    │       ├── 3d_trajectory_static.png
-    │       └── 3d_trajectory.mp4
+    │   └── 3D_trajectory/          ← orchestrated visualize-3d outputs
+    │       ├── static_plots/
+    │       └── videos/
     └── <date>/                     ← e.g. 2024-01-15
         └── <experiment>/
             └── <trial>/            ← trial directory (discovered by get_trial_dirs)
@@ -151,14 +151,20 @@ labeled_videos/
 └── <Cam>_labeled_<tag>.mp4
 ```
 
-### outputs/3d_triangulation (per-trial, from triangulate sidecar)
+### visualize-3d → `<analysis_root>/outputs/3D_trajectory/`
 
 ```
-outputs/3d_triangulation/<tag>/<trial_stem>/
+outputs/3D_trajectory/
+├── static_plots/
+│   └── date-<date>__experiment-<experiment>__trial-<trial>__camera-3D__tag-<tag>__filter-eks__source-<csv>__static.png
+├── videos/
+│   └── date-<date>__experiment-<experiment>__trial-<trial>__camera-3D__tag-<tag>__filter-eks__source-<csv>__trajectory.mp4
 ```
 
-Written alongside pose-3d CSVs by `triangulate`. The standalone `visualize-3d` command
-additionally writes to `{cwd}/outputs/3d_triangulation/` (controlled by `--outdir`).
+Written by `behavior-pipeline step visualize-3d`. The filenames include the
+date, experiment, trial, 3D camera marker, active model tag, EKS filter marker,
+and source CSV stem. The standalone `behavior-pipeline visualize-3d --input ...`
+command still writes to its `--outdir` for one-off rendering.
 
 ---
 
