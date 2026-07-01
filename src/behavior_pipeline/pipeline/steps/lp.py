@@ -873,6 +873,8 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                 output_dirs.append(unique_vid_preds)
 
             vram_wait_start = time.time()
+            _last_concurrency_log = 0.0
+            _last_vram_log = 0.0
             while True:
                 active_procs = []
                 for entry in procs:
@@ -884,10 +886,15 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                 procs = active_procs
 
                 if len(procs) >= max_concurrent_predictions:
-                    logger.info(
-                        "Waiting for prediction concurrency slot. Active: %d/%d",
-                        len(procs), max_concurrent_predictions,
-                    )
+                    _now = time.time()
+                    if _now - _last_concurrency_log >= 60:
+                        for c, proc_slot, p, out_root, t_infos, log_fh, log_path in procs:
+                            logger.info(
+                                "Predicting %s %s — %d trial(s) in progress (log: %s)",
+                                c, orchestrator._model_slot_label(proc_slot),
+                                len(t_infos), log_path,
+                            )
+                        _last_concurrency_log = _now
                     time.sleep(5)
                     continue
 
@@ -904,7 +911,10 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                         "Other processes may still be holding the GPU. "
                         "Set lightning_pose.max_vram_wait_minutes in config.yml to change the limit."
                     )
-                logger.info("Waiting for >3000 MiB VRAM. Active: %d. Free: %s MiB", len(procs), free_vram)
+                _now = time.time()
+                if _now - _last_vram_log >= 60:
+                    logger.info("Waiting for >3000 MiB VRAM. Active: %d. Free: %s MiB", len(procs), free_vram)
+                    _last_vram_log = _now
                 time.sleep(15)
 
             pred_env = {
