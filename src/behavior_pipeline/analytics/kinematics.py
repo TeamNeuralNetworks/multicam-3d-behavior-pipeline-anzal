@@ -74,44 +74,51 @@ _COLORS: Dict[str, str] = {
 }
 
 #: Colormap family by side (left=Blues, right=Greens, head=Reds)
-def _bp_cmap(bp: str) -> str:
-    b = bp.lower()
-    if "head" in b or "bar" in b or "nose" in b or "snout" in b:
-        return "Reds"
-    if "left" in b:
-        return "Blues"
-    if "right" in b:
-        return "Greens"
-    return "Purples"
-
-# Anatomical level → colormap value (0=darkest, 1=lightest).
-# Toes darkest → paw → elbow → shoulder lightest.  Head always bright red.
-_ANATOMICAL_LEVEL: Dict[str, float] = {
-    "toe":      0.15,
-    "paw":      0.35,
-    "wrist":    0.35,
-    "ankle":    0.35,
-    "elbow":    0.58,
-    "knee":     0.58,
-    "shoulder": 0.82,
-    "hip":      0.82,
-    "head":     0.88,
-    "bar":      0.88,
-    "nose":     0.88,
+# Single viridis colormap split by side:
+#   Left  → viridis 0.00–0.45  (dark purple → green)
+#   Right → viridis 0.55–1.00  (light green → yellow)
+# Within each half, anatomical position maps 0 (toe) → 1 (shoulder) linearly.
+# Head/bar = black.
+_ANAT_POS: Dict[str, float] = {
+    "toe":      0.00,
+    "paw":      0.33,
+    "wrist":    0.33,
+    "ankle":    0.33,
+    "elbow":    0.66,
+    "knee":     0.66,
+    "shoulder": 1.00,
+    "hip":      1.00,
 }
 
 def _bp_color(bp: str):
-    """Fixed RGBA color for a bodypart: family by side, shade by anatomical level."""
+    """Return RGBA for a bodypart using a split viridis scheme.
+
+    Left limbs use the dark half (0.00–0.45), right limbs the light half
+    (0.55–1.00). Anatomical level (toe=0, shoulder=1) scales within each half.
+    Head/bar is black.
+    """
     b = bp.lower()
-    cmap = _bp_cmap(bp)
-    for kw, val in _ANATOMICAL_LEVEL.items():
+    if any(k in b for k in ("head", "bar", "nose", "snout")):
+        return (0.0, 0.0, 0.0, 1.0)  # black
+
+    anat = 0.5
+    for kw, val in _ANAT_POS.items():
         if kw in b:
-            return plt.get_cmap(cmap)(val)
-    return plt.get_cmap(cmap)(0.5)
+            anat = val
+            break
+
+    if "left" in b:
+        v = 0.00 + anat * 0.45      # 0.00 (darkest) → 0.45
+    elif "right" in b:
+        v = 0.55 + anat * 0.45      # 0.55 → 1.00 (lightest)
+    else:
+        v = anat * 0.45             # unknown side → left half
+
+    return plt.get_cmap("viridis")(v)
 
 # Keep for video-render paths that still use _CMAPS
 _CMAPS: Dict[str, str] = {
-    "head_bar":  "Reds",
+    "head_bar":  "Greys",
     "left_paw":  "Blues",
     "right_paw": "Greens",
 }
@@ -307,7 +314,10 @@ def _render_static_plot(
         ax.invert_xaxis()
         if invert_z:
             ax.invert_zaxis()
-        ax.set_xlabel("X (mm)"); ax.set_ylabel("Y (mm)"); ax.set_zlabel("Z (mm)")
+        # Z ticks show value ÷ 10 (calibration unit → mm)
+        from matplotlib.ticker import FuncFormatter
+        ax.zaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{x/10:.0f}"))
+        ax.set_xlabel("X"); ax.set_ylabel("Y"); ax.set_zlabel("Z (mm)")
         ax.set_title(view_label, fontsize=9)
         ax.view_init(elev=elev, azim=azim)
         if col == 1:
