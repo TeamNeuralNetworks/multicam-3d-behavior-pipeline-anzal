@@ -269,14 +269,13 @@ def _render_static_plot(
         invert_z = head_z < low_z
 
     # ── Views ─────────────────────────────────────────────────────────────────
-    # FaceCam : elev=20, azim=30 — frontal view. X is inverted to match the
-    #           actual FaceCam perspective (left/right as seen from the camera).
-    # Top-down: elev=90 — bird's eye. X inverted so left is left.
-    # Side    : elev=15, azim=120 — 90° from FaceCam, shows Z structure clearly.
+    # Top-down: elev=90 — bird's eye path view.
+    # Side +85: elev=5, azim=+85 — lateral, headbar up / toes down.
+    # Side -85: elev=5, azim=-85 — opposite lateral, headbar up / toes down.
     views = [
-        ("FaceCam (elev=20, azim=30)", 20,  30),
-        ("Top-down",                   90,   0),
-        ("Side (azim=120)",            15, 120),
+        ("Top-down",  90,   0),
+        ("Side +85°",  5,  85),
+        ("Side -85°",  5, -85),
     ]
 
     fig = plt.figure(figsize=(18, 6))
