@@ -781,14 +781,16 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
         max_concurrent_predictions = 1
     max_concurrent_predictions = max(1, max_concurrent_predictions)
 
-    def _finish_prediction_process(
+    import datetime
+    import uuid
+    from itertools import groupby
+
+    def _finish_prediction_group(
         cam: str,
         proc_slot: int,
         proc: subprocess.Popen,
-        out_dir: Path,
-        t_dir: Path,
-        v_preds: Path,
-        source_stem: str,
+        outputs_root: Path,
+        trial_infos: list,
         log_handle,
         log_path: Path,
     ) -> None:
@@ -796,108 +798,104 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
             log_handle.close()
         if proc.returncode != 0:
             logger.error(
-                "[FAIL] predict for %s in %s: exit %s (log: %s)",
-                cam,
-                t_dir.name,
-                proc.returncode,
-                log_path,
+                "[FAIL] predict %s %s: exit %s (log: %s)",
+                cam, orchestrator._model_slot_label(proc_slot), proc.returncode, log_path,
             )
             raise RuntimeError(
                 f"Prediction subprocess for {cam} {orchestrator._model_slot_label(proc_slot)} "
-                f"in {t_dir.name} failed with exit {proc.returncode}. "
-                f"Prediction log: {log_path}"
+                f"failed with exit {proc.returncode}. Log: {log_path}"
             )
 
-        raw_csv = v_preds / f"{source_stem}.csv"
-        if not raw_csv.exists():
-            raise RuntimeError(
-                f"Prediction subprocess for {cam} {orchestrator._model_slot_label(proc_slot)} "
-                f"in {t_dir.name} exited successfully, but expected CSV "
-                f"was not created: {raw_csv}. Prediction log: {log_path}"
+        slot_label = orchestrator._model_slot_label(proc_slot)
+        for trial_dir, v_preds, source_stem in trial_infos:
+            raw_csv = v_preds / f"{source_stem}.csv"
+            if not raw_csv.exists():
+                raise RuntimeError(
+                    f"Prediction for {cam} {slot_label} in {trial_dir.name} exited OK "
+                    f"but CSV not found: {raw_csv}. Log: {log_path}"
+                )
+            pred_dir = trial_slot_pred_dir(trial_dir, pred_dir_name, slot_label)
+            pred_dir.mkdir(parents=True, exist_ok=True)
+            dest_csv = pred_dir / f"{cam}.csv"
+            shutil.move(str(raw_csv), str(dest_csv))
+            logger.info("  -> Secured CSV into %s", dest_csv)
+            _write_metadata_sidecar(
+                target_filepath=dest_csv,
+                metadata={
+                    "model_tag": pred_dir_name,
+                    "mode": tracking_mode,
+                    "ensemble_slots": [slot_label],
+                    "pipeline_step": "predict",
+                    "timestamp": datetime.datetime.now().isoformat() + "Z",
+                },
             )
-
-        pred_dir = trial_slot_pred_dir(t_dir, pred_dir_name, orchestrator._model_slot_label(proc_slot))
-        pred_dir.mkdir(parents=True, exist_ok=True)
-        dest_csv = pred_dir / f"{cam}.csv"
-        shutil.move(str(raw_csv), str(dest_csv))
-        logger.info("  -> Secured CSV into %s", dest_csv)
-
-        # Add sidecar
-        import datetime
-        _write_metadata_sidecar(
-            target_filepath=dest_csv,
-            metadata={
-                "model_tag": pred_dir_name,
-                "mode": tracking_mode,
-                "ensemble_slots": [orchestrator._model_slot_label(proc_slot)],
-                "pipeline_step": "predict",
-                "timestamp": datetime.datetime.now().isoformat() + "Z"
-            }
-        )
-
-        provenance_file = pred_dir / f"{cam}_model_provenance.txt"
-        try:
-            provenance_file.write_text(
-                f"Model Directory: {cam}\n"
-                f"Model Slot: {orchestrator._model_slot_label(proc_slot)}\n"
-                f"Absolute Path: {out_dir.resolve()}\n"
-                f"Prediction Log: {log_path.resolve()}\n"
-            )
-        except OSError as _prov_err:
-            logger.warning("[predict] Could not write provenance file %s: %s", provenance_file, _prov_err)
-        shutil.rmtree(v_preds)
+            provenance_file = pred_dir / f"{cam}_model_provenance.txt"
+            try:
+                provenance_file.write_text(
+                    f"Model Directory: {cam}\n"
+                    f"Model Slot: {slot_label}\n"
+                    f"Absolute Path: {outputs_root.resolve()}\n"
+                    f"Prediction Log: {log_path.resolve()}\n"
+                )
+            except OSError as _prov_err:
+                logger.warning("[predict] Could not write provenance file %s: %s", provenance_file, _prov_err)
+            shutil.rmtree(v_preds)
 
     max_vram_wait_s = lp_cfg.get("max_vram_wait_minutes", 30) * 60
 
+    # Group consecutive tasks that share the same model (cam + slot + outputs_root)
+    # so the model is loaded once per group rather than once per trial.
+    task_groups = [
+        (key, list(grp))
+        for key, grp in groupby(tasks, key=lambda t: (t[0], t[1], t[6]))
+    ]
+
     procs = []
     try:
-        for cam, slot, i, total_trials, trial_dir, cam_vid, outputs_root in tasks:
+        for (cam, slot, outputs_root), group_tasks in task_groups:
+            slot_label = orchestrator._model_slot_label(slot)
+            n_trials = len(group_tasks)
             logger.info(
-                "Predicting %s %s on trial %d/%d: %s",
-                cam,
-                orchestrator._model_slot_label(slot),
-                i,
-                total_trials,
-                trial_dir.name,
+                "Predicting %s %s — %d trial(s) in one subprocess",
+                cam, slot_label, n_trials,
             )
 
-            trial_slug = _relative_path_slug(trial_dir, analysis_root)
-
-            import uuid
-            unique_vid_preds = outputs_root / f"video_preds_{trial_slug}_{cam}_{uuid.uuid4().hex[:8]}"
-            if unique_vid_preds.exists():
-                shutil.rmtree(unique_vid_preds)
+            trial_infos = []
+            video_files = []
+            output_dirs = []
+            for _, _, i, total_trials, trial_dir, cam_vid, _ in group_tasks:
+                trial_slug = _relative_path_slug(trial_dir, analysis_root)
+                unique_vid_preds = outputs_root / f"video_preds_{trial_slug}_{cam}_{uuid.uuid4().hex[:8]}"
+                if unique_vid_preds.exists():
+                    shutil.rmtree(unique_vid_preds)
+                trial_infos.append((trial_dir, unique_vid_preds, cam_vid.stem))
+                video_files.append(cam_vid)
+                output_dirs.append(unique_vid_preds)
 
             vram_wait_start = time.time()
             while True:
                 active_procs = []
-                for c, proc_slot, p, out_dir, t_dir, v_preds, source_stem, log_fh, log_path in procs:
+                for entry in procs:
+                    c, proc_slot, p, out_root, t_infos, log_fh, log_path = entry
                     if p.poll() is None:
-                        active_procs.append((c, proc_slot, p, out_dir, t_dir, v_preds, source_stem, log_fh, log_path))
+                        active_procs.append(entry)
                     else:
-                        _finish_prediction_process(
-                            c, proc_slot, p, out_dir, t_dir, v_preds, source_stem, log_fh, log_path
-                        )
-
+                        _finish_prediction_group(c, proc_slot, p, out_root, t_infos, log_fh, log_path)
                 procs = active_procs
 
                 if len(procs) >= max_concurrent_predictions:
                     logger.info(
-                        "Waiting for prediction concurrency slot. Active predictions: %d/%d",
-                        len(procs),
-                        max_concurrent_predictions,
+                        "Waiting for prediction concurrency slot. Active: %d/%d",
+                        len(procs), max_concurrent_predictions,
                     )
                     time.sleep(5)
                     continue
 
                 gpu_idx, free_vram, total_vram = orchestrator._select_free_gpu()
-
                 if free_vram >= 3000:
                     break
-
                 if total_vram == 0:
                     raise RuntimeError("No GPU detected or nvidia-smi failed. Lightning Pose prediction requires a GPU.")
-
                 elapsed = time.time() - vram_wait_start
                 if elapsed > max_vram_wait_s:
                     raise RuntimeError(
@@ -906,8 +904,7 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                         "Other processes may still be holding the GPU. "
                         "Set lightning_pose.max_vram_wait_minutes in config.yml to change the limit."
                     )
-
-                logger.info("Waiting for >3000 MiB VRAM. Active predictions: %d. Max free VRAM: %s MiB", len(procs), free_vram)
+                logger.info("Waiting for >3000 MiB VRAM. Active: %d. Free: %s MiB", len(procs), free_vram)
                 time.sleep(15)
 
             pred_env = {
@@ -915,42 +912,29 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                 "CUDA_VISIBLE_DEVICES": gpu_idx,
                 "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD": "1",
             }
-
             cmd = [
                 sys.executable,
-                "-m",
-                "behavior_pipeline.pipeline.lp_predict_video",
+                "-m", "behavior_pipeline.pipeline.lp_predict_video",
                 str(outputs_root),
-                str(cam_vid),
-                "--output_dir",
-                str(unique_vid_preds),
+                *[str(v) for v in video_files],
+                "--output_dirs", *[str(d) for d in output_dirs],
                 "--skip_viz",
             ]
 
-            log_dir = outputs_root / "prediction_logs"
-            log_path = log_dir / f"predict_{trial_slug}.log"
+            log_path = outputs_root / "prediction_logs" / f"predict_{cam}_{slot_label}.log"
             log_path.parent.mkdir(parents=True, exist_ok=True)
             log_fh = log_path.open("w", encoding="utf-8")
-
             try:
-                p = subprocess.Popen(
-                    cmd,
-                    env=pred_env,
-                    stdout=log_fh,
-                    stderr=subprocess.STDOUT
-                )
+                p = subprocess.Popen(cmd, env=pred_env, stdout=log_fh, stderr=subprocess.STDOUT)
             except Exception:
                 log_fh.close()
                 raise
-            procs.append((cam, slot, p, outputs_root, trial_dir, unique_vid_preds, cam_vid.stem, log_fh, log_path))
-
+            procs.append((cam, slot, p, outputs_root, trial_infos, log_fh, log_path))
             time.sleep(5)
 
-        for cam, slot, p, outputs_root, trial_dir, v_preds, source_stem, log_fh, log_path in procs:
+        for cam, slot, p, outputs_root, trial_infos, log_fh, log_path in procs:
             p.wait()
-            _finish_prediction_process(
-                cam, slot, p, outputs_root, trial_dir, v_preds, source_stem, log_fh, log_path
-            )
+            _finish_prediction_group(cam, slot, p, outputs_root, trial_infos, log_fh, log_path)
 
         cameras_predicted = {cam for cam, *_ in tasks}
         trials_predicted = {trial_dir for _, _, _, _, trial_dir, *_ in tasks}
