@@ -323,6 +323,133 @@ def _calibration_preflight(cfg: dict, calib_root: Path, analysis_root: Path) -> 
         logger.info("[calibrate] Videos OK:\n%s", "\n".join(readable))
 
 
+def run_ingest_calibration(
+    source_path: Path,
+    analysis_root: Path,
+    cameras: list,
+    force: bool = False,
+) -> Path:
+    """Convert calibration source videos to H.264 MP4 and scaffold the anipose project.
+
+    Places converted videos at:
+      {analysis_root}/calibration/calibration/{CamName}.mp4
+
+    Generates a config.toml template at:
+      {analysis_root}/calibration/config.toml
+
+    Returns the calibration_root path ({analysis_root}/calibration).
+    """
+    calib_root = analysis_root / "calibration"
+    calib_vid_dir = calib_root / "calibration"
+    calib_vid_dir.mkdir(parents=True, exist_ok=True)
+
+    # MirrorSideCam is auto-split from SideCam during the calibrate step
+    required_cams = [c for c in cameras if c != "MirrorSideCam"]
+    video_exts = {".mp4", ".avi", ".mkv", ".mov", ".mts", ".m2ts", ".ts"}
+
+    # Scan source for camera-named files (case-insensitive stem match)
+    if source_path.is_dir():
+        candidates = [f for f in sorted(source_path.iterdir()) if f.is_file() and f.suffix.lower() in video_exts]
+    elif source_path.suffix.lower() in video_exts and source_path.is_file():
+        candidates = [source_path]
+    else:
+        candidates = []
+
+    source_files: Dict[str, Path] = {}
+    for f in candidates:
+        stem_lower = f.stem.lower()
+        for cam in required_cams:
+            if stem_lower == cam.lower() and cam not in source_files:
+                source_files[cam] = f
+                break
+
+    missing = [c for c in required_cams if c not in source_files]
+    if missing:
+        found_names = "\n".join(f"  {f.name}" for f in candidates) or "  (none)"
+        expected_names = "\n".join(f"  {c}.{{avi,mp4,mkv,mov}}" for c in required_cams)
+        raise FileNotFoundError(
+            f"Calibration videos not found for {len(missing)} camera(s): {', '.join(missing)}\n\n"
+            f"Files found in {source_path}:\n{found_names}\n\n"
+            f"Name your calibration videos to match the camera names in config.yml\n"
+            f"(case-insensitive, any of: .mp4 .avi .mkv .mov .mts):\n{expected_names}"
+        )
+
+    converted: List[str] = []
+    skipped: List[str] = []
+    for cam, src in source_files.items():
+        dst = calib_vid_dir / f"{cam}.mp4"
+        if dst.exists() and not force:
+            logger.info("[calib-ingest] %s already exists — skip (use --force to re-encode)", dst.name)
+            skipped.append(cam)
+            continue
+        logger.info("[calib-ingest] Converting %s -> %s", src.name, dst.name)
+        result = subprocess.run(
+            ["ffmpeg", "-y", "-i", str(src),
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "15",
+             "-an",  # strip audio — calibration videos don't need it
+             str(dst)],
+            capture_output=True, text=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"ffmpeg failed converting {src.name} -> {dst.name}:\n"
+                + result.stderr[-2000:]
+            )
+        converted.append(cam)
+        info = _probe_video_format(dst)
+        if info:
+            logger.info(
+                "[calib-ingest]   ✓ %s: %s %s %s×%s @ %s fps",
+                cam, info.get("codec"), info.get("pix_fmt"), info.get("width"), info.get("height"), info.get("fps"),
+            )
+
+    # Generate config.toml template (only if not already present, unless --force)
+    config_toml = calib_root / "config.toml"
+    if not config_toml.exists() or force:
+        cam_list_toml = ", ".join(f'"{c}"' for c in cameras)
+        config_toml.write_text(
+            "# ─────────────────────────────────────────────────────────────────────\n"
+            "# EDIT REQUIRED: fill in board_size and board_square_side_length below\n"
+            "# before running: behavior-pipeline step calibrate\n"
+            "# ─────────────────────────────────────────────────────────────────────\n\n"
+            "[calibration]\n"
+            'board_type = "checkerboard"\n'
+            "\n"
+            "# board_size: [inner_rows, inner_cols] — count INNER corners, not squares\n"
+            "# Example: a 9-column × 7-row checkerboard has [6, 8] inner corners\n"
+            "board_size = [6, 9]  # <-- REPLACE with your checkerboard inner corner count\n"
+            "\n"
+            "# Physical size of one square in millimetres\n"
+            "board_square_side_length = 20  # <-- REPLACE with actual square size in mm\n\n"
+            "[cameras]\n"
+            f"names = [{cam_list_toml}]\n",
+            encoding="utf-8",
+        )
+        logger.warning(
+            "[calib-ingest] Generated config.toml template at:\n  %s\n\n"
+            "  *** ACTION REQUIRED before running 'calibrate' ***\n\n"
+            "  Edit these two fields to match YOUR checkerboard:\n\n"
+            "    board_size = [inner_rows, inner_cols]\n"
+            "        Count the INNER corners (intersections), not the squares.\n"
+            "        A 9×7 checker = 8×6 inner corners → board_size = [6, 8]\n\n"
+            "    board_square_side_length = <mm>\n"
+            "        Physical size of one square in millimetres.\n\n"
+            "  Then run:\n"
+            "    behavior-pipeline step calibrate",
+            config_toml,
+        )
+    else:
+        logger.info("[calib-ingest] config.toml already exists — not overwriting: %s", config_toml)
+
+    logger.info(
+        "[calib-ingest] Done. %d video(s) converted, %d skipped.\n"
+        "  Calibration videos: %s\n"
+        "  Config template:    %s",
+        len(converted), len(skipped), calib_vid_dir, config_toml,
+    )
+    return calib_root
+
+
 def run_calibrate(cfg, calib_root, analysis_root=None, force=False):
     _require_env("anipose", "calibrate", "anipose")
     if (calib_root / "calibration.toml").exists() and not force:

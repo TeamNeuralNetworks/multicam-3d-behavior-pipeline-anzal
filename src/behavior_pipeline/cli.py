@@ -250,8 +250,9 @@ def main():
             "and converts every .avi directly to H.264 MP4 (CRF 15, GOP 1).\n"
         )
     )
-    ingest_p.add_argument("--dropzone", required=True, type=Path, nargs="+", help="One or more root directories of raw .avi recordings.")
-    ingest_p.add_argument("--output", required=True, type=Path, help="Output root for converted MP4s.")
+    ingest_p.add_argument("--dropzone", required=False, default=None, type=Path, nargs="+", help="One or more root directories of raw .avi recordings (required unless --calibration-source is used).")
+    ingest_p.add_argument("--output", required=False, default=None, type=Path, help="Output root for converted MP4s / analysis root (required).")
+    ingest_p.add_argument("--calibration-source", default=None, type=Path, metavar="DIR", dest="calibration_source", help="Directory containing per-camera calibration videos. Converts them to H.264 and sets up the anipose calibration project under <output>/calibration/ without touching trial data.")
     ingest_p.add_argument("--workers", type=int, default=3, help="Concurrent FFmpeg workers (default: 3).")
     ingest_p.add_argument("--crf", type=int, default=15, help="H.264 CRF (default: 15).")
     ingest_p.add_argument("--gop", type=int, default=1, help="H.264 GOP (default: 1).")
@@ -507,6 +508,51 @@ def main():
     elif args.command == "ingest":
         import datetime
         import re
+
+        # ── Calibration-source mode ───────────────────────────────────────────
+        if getattr(args, "calibration_source", None) is not None:
+            if args.output is None:
+                parser.error("--calibration-source requires --output (the analysis root where calibration/ will be created)")
+            calib_source = args.calibration_source.resolve()
+            if not calib_source.exists():
+                raise FileNotFoundError(f"--calibration-source path not found: {calib_source}")
+            analysis_root_cs = args.output.resolve()
+            config_path_cs = analysis_root_cs / "config.yml"
+            import yaml as _yaml
+            cfg_cs: dict = {}
+            if config_path_cs.exists():
+                with open(config_path_cs) as _f:
+                    cfg_cs = _yaml.safe_load(_f) or {}
+            cameras_cs = cfg_cs.get("cameras", ["FaceCam", "FrontCam", "SideCam", "MirrorSideCam"])
+            from behavior_pipeline.pipeline.steps.anipose import run_ingest_calibration
+            calib_root_cs = run_ingest_calibration(
+                source_path=calib_source,
+                analysis_root=analysis_root_cs,
+                cameras=cameras_cs,
+                force=bool(args.force),
+            )
+            # Persist calibration_root into config.yml
+            if config_path_cs.exists():
+                cfg_cs.setdefault("paths", {})
+                cfg_cs["paths"]["calibration_root"] = str(calib_root_cs)
+                with open(config_path_cs, "w") as _f:
+                    _yaml.dump(cfg_cs, _f, default_flow_style=False, sort_keys=False)
+                logger.info("[calib-ingest] Saved calibration_root to config.yml: %s", calib_root_cs)
+            else:
+                logger.warning(
+                    "[calib-ingest] No config.yml found at %s — skipping automatic calibration_root update.\n"
+                    "  Add this to your config.yml manually:\n"
+                    "    paths:\n"
+                    "      calibration_root: %s",
+                    config_path_cs, calib_root_cs,
+                )
+            return
+
+        # ── Normal ingest mode ────────────────────────────────────────────────
+        if not args.dropzone:
+            parser.error("--dropzone is required (or use --calibration-source to ingest calibration videos)")
+        if args.output is None:
+            parser.error("--output is required")
         args.output.mkdir(parents=True, exist_ok=True)
         # With --force, re-use the most recent existing run_* folder that has
         # real data rather than creating a new timestamp directory.
