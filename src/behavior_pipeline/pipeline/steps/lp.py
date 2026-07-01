@@ -664,8 +664,17 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
     model_root = outputs_base / tag / model_kind
     logger.info("Prediction mode resolved to %s for tag '%s'.", tracking_mode, tag)
 
-    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
-    trial_dirs = get_configured_trial_dirs(analysis_root, cfg)
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, get_trial_dirs
+    trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False)
+    if not trial_dirs:
+        trial_dirs = get_trial_dirs(analysis_root)
+        if trial_dirs:
+            logger.warning(
+                "[predict] Configured trial selectors did not match any trial under %s "
+                "— falling back to all %d discovered trial(s). "
+                "Set annotation.labeling_trials in config.yml to pin specific trials.",
+                analysis_root, len(trial_dirs),
+            )
 
     if not model_root.exists():
         opposite_kind = "single" if model_kind == "multiview" else "multiview"

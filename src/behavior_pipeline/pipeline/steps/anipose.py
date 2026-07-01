@@ -114,9 +114,19 @@ def _coerce_score_threshold(value) -> float:
 
 def run_eks2anipose(cfg, analysis_root):
     from behavior_pipeline.pipeline import format_utils as _fmt
-    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, get_trial_dirs
     from behavior_pipeline.utils.log_utils import run_summary
-    trial_dirs = sorted(get_configured_trial_dirs(analysis_root, cfg))
+    trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False)
+    if not trial_dirs:
+        trial_dirs = get_trial_dirs(analysis_root)
+        if trial_dirs:
+            logger.warning(
+                "[eks2anipose] Configured trial selectors did not match any trial under %s "
+                "— falling back to all %d discovered trial(s). "
+                "Set annotation.labeling_trials in config.yml to pin specific trials.",
+                analysis_root, len(trial_dirs),
+            )
+    trial_dirs = sorted(trial_dirs)
     total_trials = len(trial_dirs)
     if total_trials == 0:
         logger.warning("[eks2anipose] No trial dirs found — nothing was converted.")
@@ -225,8 +235,8 @@ def run_calibrate(cfg, calib_root, force=False):
 
 def run_triangulate(cfg, analysis_root, calib_root, force=False):
     _require_env("anipose", "triangulate", "anipose")
-    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
-    
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, get_trial_dirs
+
     # Auto-resolve calibration paths whether user points to AniposeProject or AniposeProject/calibration
     if (calib_root / "calibration.toml").exists():
         calib_toml = calib_root / "calibration.toml"
@@ -255,7 +265,17 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
 
     pred_dir_name = _prediction_dir_name_from_cfg(cfg)
 
-    trial_dirs = sorted(get_configured_trial_dirs(analysis_root, cfg))
+    trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False)
+    if not trial_dirs:
+        trial_dirs = get_trial_dirs(analysis_root)
+        if trial_dirs:
+            logger.warning(
+                "[triangulate] Configured trial selectors did not match any trial under %s "
+                "— falling back to all %d discovered trial(s). "
+                "Set annotation.labeling_trials in config.yml to pin specific trials.",
+                analysis_root, len(trial_dirs),
+            )
+    trial_dirs = sorted(trial_dirs)
     pose2d_dirs = [trial_pose2d_dir(trial_dir, pred_dir_name) for trial_dir in trial_dirs]
     pose2d_inputs = [
         pose_file
@@ -404,7 +424,8 @@ def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
         (csv_path, analysis_root / "outputs" / "3d_triangulation" / csv_path.stem)
         for csv_path in sorted(root_pose3d_dir.glob("*.csv"))
     ]
-    for trial_dir in sorted(get_configured_trial_dirs(analysis_root, cfg)):
+    _vis_trials = get_configured_trial_dirs(analysis_root, cfg, strict=False) or get_trial_dirs(analysis_root)
+    for trial_dir in sorted(_vis_trials):
         csv_jobs.extend(
             (csv_path, trial_output_3d_dir(trial_dir, pred_dir_name, csv_path.stem))
             for csv_path in sorted(trial_pose3d_dir(trial_dir, pred_dir_name).glob("*.csv"))

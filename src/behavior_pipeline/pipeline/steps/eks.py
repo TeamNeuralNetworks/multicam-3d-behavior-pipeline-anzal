@@ -26,8 +26,18 @@ def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
     tracking_mode = _tracking_mode_from_cfg(cfg)
     selected_slots = None if force is True or force == [] else _parse_model_slots(force, cfg.get("ensemble_size", 5))
 
-    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
-    trial_dirs = sorted(get_configured_trial_dirs(analysis_root, cfg))
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, get_trial_dirs
+    trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False)
+    if not trial_dirs:
+        trial_dirs = get_trial_dirs(analysis_root)
+        if trial_dirs:
+            logger.warning(
+                "[eks] Configured trial selectors did not match any trial under %s "
+                "— falling back to all %d discovered trial(s). "
+                "Set annotation.labeling_trials in config.yml to pin specific trials.",
+                analysis_root, len(trial_dirs),
+            )
+    trial_dirs = sorted(trial_dirs)
     total_trials = len(trial_dirs)
     eks_outputs_written = 0
     skipped_cam_trials = 0
