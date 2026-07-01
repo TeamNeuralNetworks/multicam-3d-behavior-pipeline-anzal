@@ -637,7 +637,11 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
     target_calib_toml = target_calib_dir / "calibration.toml"
 
     anipose_config_data = _load_toml_file(anipose_config)
-    anipose_config_data["nesting"] = 1
+    # Compute nesting depth dynamically from how deep trial dirs are relative to analysis_root.
+    # e.g. run_XXXXXX/YYYY-MM-DD/experiment_N/HH-MM-SS → depth 4
+    nesting = len(trial_dirs[0].relative_to(analysis_root).parts) if trial_dirs else 1
+    anipose_config_data["nesting"] = nesting
+    logger.info("[triangulate] Setting anipose nesting=%d (trial depth from analysis_root).", nesting)
     pipeline_cfg = anipose_config_data.setdefault("pipeline", {})
     pipeline_cfg["pose_2d"] = f"pose-2d/{pred_dir_name}"
     pipeline_cfg["pose_3d"] = f"pose-3d/{pred_dir_name}"
