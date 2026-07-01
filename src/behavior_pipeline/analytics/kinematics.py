@@ -74,47 +74,29 @@ _COLORS: Dict[str, str] = {
 }
 
 #: Colormap family by side (left=Blues, right=Greens, head=Reds)
-# Single viridis colormap split by side:
-#   Left  → viridis 0.00–0.45  (dark purple → green)
-#   Right → viridis 0.55–1.00  (light green → yellow)
-# Within each half, anatomical position maps 0 (toe) → 1 (shoulder) linearly.
+# Viridis value per anatomical level: toe=darkest → shoulder=lightest.
+# Same value for both left and right — darkness encodes anatomy, not side.
 # Head/bar = black.
-_ANAT_POS: Dict[str, float] = {
-    "toe":      0.00,
-    "paw":      0.33,
-    "wrist":    0.33,
-    "ankle":    0.33,
-    "elbow":    0.66,
-    "knee":     0.66,
-    "shoulder": 1.00,
-    "hip":      1.00,
+_ANAT_VIRIDIS: Dict[str, float] = {
+    "toe":      0.05,
+    "paw":      0.28,
+    "wrist":    0.28,
+    "ankle":    0.28,
+    "elbow":    0.55,
+    "knee":     0.55,
+    "shoulder": 0.82,
+    "hip":      0.82,
 }
 
 def _bp_color(bp: str):
-    """Return RGBA for a bodypart using a split viridis scheme.
-
-    Left limbs use the dark half (0.00–0.45), right limbs the light half
-    (0.55–1.00). Anatomical level (toe=0, shoulder=1) scales within each half.
-    Head/bar is black.
-    """
+    """Return RGBA: viridis by anatomical level (toe dark → shoulder light), headbar black."""
     b = bp.lower()
     if any(k in b for k in ("head", "bar", "nose", "snout")):
         return (0.0, 0.0, 0.0, 1.0)  # black
-
-    anat = 0.5
-    for kw, val in _ANAT_POS.items():
+    for kw, v in _ANAT_VIRIDIS.items():
         if kw in b:
-            anat = val
-            break
-
-    if "left" in b:
-        v = 0.00 + anat * 0.45      # 0.00 (darkest) → 0.45
-    elif "right" in b:
-        v = 0.55 + anat * 0.45      # 0.55 → 1.00 (lightest)
-    else:
-        v = anat * 0.45             # unknown side → left half
-
-    return plt.get_cmap("viridis")(v)
+            return plt.get_cmap("viridis")(v)
+    return plt.get_cmap("viridis")(0.5)
 
 # Keep for video-render paths that still use _CMAPS
 _CMAPS: Dict[str, str] = {
