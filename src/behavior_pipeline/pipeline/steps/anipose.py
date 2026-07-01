@@ -450,6 +450,7 @@ def run_ingest_calibration(
             "# EDIT REQUIRED: fill in board_size and board_square_side_length below\n"
             "# before running: behavior-pipeline step calibrate\n"
             "# ─────────────────────────────────────────────────────────────────────\n\n"
+            "nesting = 0\n\n"
             "[calibration]\n"
             'board_type = "checkerboard"\n'
             "\n"
