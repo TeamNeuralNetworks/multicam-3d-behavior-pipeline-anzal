@@ -489,7 +489,7 @@ def _dispatch(
 
     # ── Anipose calibration ────────────────────────────────────────────────────
     if step == "calibrate":
-        return steps.run_calibrate(cfg, calib_root, force=bool(force))
+        return steps.run_calibrate(cfg, calib_root, analysis_root=analysis_root, force=bool(force))
 
     # ── Anipose 3D triangulation ───────────────────────────────────────────────
     if step == "triangulate":

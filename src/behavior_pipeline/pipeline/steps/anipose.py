@@ -176,11 +176,161 @@ def run_eks2anipose(cfg, analysis_root):
         )
     return True
 
-def run_calibrate(cfg, calib_root, force=False):
+def _probe_video_format(path: Path) -> dict:
+    """Return {codec, pix_fmt, width, height, fps} from ffprobe, or {} on failure."""
+    try:
+        out = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=codec_name,pix_fmt,width,height,r_frame_rate",
+             "-of", "csv=p=0", str(path)],
+            text=True, timeout=15, stderr=subprocess.DEVNULL,
+        )
+        parts = [p.strip() for p in out.strip().split(",")]
+        return {
+            "codec":   parts[0] if len(parts) > 0 else "unknown",
+            "pix_fmt": parts[1] if len(parts) > 1 else "unknown",
+            "width":   parts[2] if len(parts) > 2 else "?",
+            "height":  parts[3] if len(parts) > 3 else "?",
+            "fps":     parts[4] if len(parts) > 4 else "?",
+        }
+    except Exception:
+        return {}
+
+
+def _calibration_preflight(cfg: dict, calib_root: Path, analysis_root: Path) -> None:
+    """Validate calibration directory structure and video files.
+
+    Raises FileNotFoundError with a fully actionable message — including the
+    expected directory tree built from the project's camera list — so the user
+    knows exactly what to create and where.
+    """
+    cameras: list = cfg.get("cameras", [])
+    # MirrorSideCam is auto-split from SideCam; never required as a source video.
+    required_cams = [c for c in cameras if c != "MirrorSideCam"]
+
+    # ── Build the expected-structure string from actual camera names ──────────
+    default_calib = analysis_root / "calibration"
+    vid_lines = "\n".join(
+        f"    {'└' if i == len(required_cams) - 1 else '├'}── {c}.mp4"
+        + (" ← combined side+mirror OK, pipeline auto-splits it" if c == "SideCam" else "")
+        for i, c in enumerate(required_cams)
+    )
+    expected = (
+        f"\n  Expected structure:\n\n"
+        f"    {calib_root}/\n"
+        f"    ├── config.toml          ← anipose project config (checkerboard params)\n"
+        f"    └── calibration/         ← one MP4 per camera showing the checkerboard\n"
+        f"{vid_lines}\n\n"
+        f"  Quickest setup:\n"
+        f"    mkdir -p {default_calib}/calibration\n"
+        f"    # copy your checkerboard videos there, then:\n"
+        f"    behavior-pipeline step calibrate --calibration-dir {default_calib}\n\n"
+        f"  Or set calibration_root in config.yml:\n"
+        f"    paths:\n"
+        f"      calibration_root: {default_calib}\n"
+    )
+
+    # ── Check 1: calib_root exists ────────────────────────────────────────────
+    if not calib_root.exists():
+        raise FileNotFoundError(
+            f"Calibration directory not found: {calib_root}\n\n"
+            f"  This path came from config.yml → paths.calibration_root.\n"
+            f"  Either create the directory or pass --calibration-dir to override.\n"
+            + expected
+        )
+
+    # ── Check 2: config.toml (anipose project marker) ────────────────────────
+    if not (calib_root / "config.toml").exists():
+        # Could be the CWD fallback — give a more specific message
+        is_cwd_fallback = calib_root.resolve() == Path(".").resolve()
+        if is_cwd_fallback:
+            raise FileNotFoundError(
+                "Calibration directory is not configured.\n\n"
+                "  No 'calibration_root' is set in config.yml, and the auto-detect\n"
+                f"  path {default_calib} does not exist, so the step fell back to\n"
+                "  the current working directory — which is not a valid anipose project.\n"
+                + expected
+            )
+        raise FileNotFoundError(
+            f"No config.toml found in {calib_root}.\n\n"
+            f"  This directory does not look like an anipose project.\n"
+            f"  config.toml must declare the checkerboard size and camera names.\n"
+            + expected
+        )
+
+    # ── Check 3: calibration/ subfolder ──────────────────────────────────────
+    calib_vid_dir = calib_root / "calibration"
+    if not calib_vid_dir.exists():
+        raise FileNotFoundError(
+            f"No 'calibration/' subfolder found in {calib_root}.\n\n"
+            f"  Anipose expects videos inside a 'calibration/' subdirectory.\n"
+            + expected
+        )
+
+    # ── Check 4: per-camera videos ────────────────────────────────────────────
+    missing = []
+    bad_format = []
+    readable = []
+    for cam in required_cams:
+        # Accept video at calibration/ (preferred) or directly in calib_root
+        vid = calib_vid_dir / f"{cam}.mp4"
+        if not vid.exists():
+            alt = calib_root / f"{cam}.mp4"
+            if alt.exists():
+                vid = alt
+            else:
+                missing.append(cam)
+                continue
+        info = _probe_video_format(vid)
+        if not info:
+            bad_format.append((cam, vid, "unreadable — ffprobe failed"))
+        elif info.get("codec") not in ("h264", "hevc", "h265", "mjpeg", "rawvideo", "mpeg4", "vp9", "av1"):
+            bad_format.append((
+                cam, vid,
+                f"codec={info['codec']} pix_fmt={info['pix_fmt']} "
+                f"{info['width']}×{info['height']} @ {info['fps']} fps",
+            ))
+        else:
+            readable.append(
+                f"    {cam}: {info['codec']} {info['pix_fmt']} "
+                f"{info['width']}×{info['height']} @ {info['fps']} fps  ✓"
+            )
+
+    if missing:
+        cam_list = "\n".join(f"    {c}.mp4" for c in missing)
+        raise FileNotFoundError(
+            f"Missing calibration video(s) for {len(missing)} camera(s):\n\n"
+            f"{cam_list}\n\n"
+            f"  Place them in: {calib_vid_dir}/\n"
+            f"  Videos must be named exactly after the cameras in config.yml.\n\n"
+            f"  If your files are AVI, MKV, or another format, convert first:\n"
+            f"    ffmpeg -i input.avi -c:v libx264 -pix_fmt yuv420p FaceCam.mp4\n"
+            + expected
+        )
+
+    if bad_format:
+        lines = "\n".join(
+            f"    {cam}: {vid.name}  ← {reason}" for cam, vid, reason in bad_format
+        )
+        logger.warning(
+            "[calibrate] %d video(s) may not be readable by anipose:\n%s\n\n"
+            "  Anipose uses OpenCV, which supports H.264 MP4, MJPEG AVI, and most\n"
+            "  common codecs. If calibration fails with 'no frames detected', convert:\n"
+            "    ffmpeg -i input.avi -c:v libx264 -pix_fmt yuv420p {CamName}.mp4",
+            len(bad_format), lines,
+        )
+    elif readable:
+        logger.info("[calibrate] Videos OK:\n%s", "\n".join(readable))
+
+
+def run_calibrate(cfg, calib_root, analysis_root=None, force=False):
     _require_env("anipose", "calibrate", "anipose")
     if (calib_root / "calibration.toml").exists() and not force:
         logger.info("calibration.toml already exists – skipping.")
         return True
+
+    _analysis_root = analysis_root if analysis_root is not None else calib_root.parent
+    _calibration_preflight(cfg, calib_root, _analysis_root)
 
     # Auto-crop calibration videos if needed.
     # Search only at the top level and one level deep (e.g. calibration_root/calibration/SideCam.mp4).
