@@ -33,6 +33,26 @@ _IMAGE_EXTS = {".png", ".jpg", ".jpeg"}
 _FRAME_NUM_RE = re.compile(r"img(\d+)", re.IGNORECASE)
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: Dict[str, threading.RLock] = {}
+
+
+def _thread_lock_for_path(lock_path: Path) -> threading.RLock:
+    """Return a process-local reentrant lock keyed by resolved *lock_path*.
+
+    POSIX ``fcntl`` locks used by ``fasteners.InterProcessLock`` are scoped to
+    processes rather than threads; acquiring this lock as the outer guard
+    serializes concurrent threads within the same process before opening or
+    closing the advisory lock file descriptor.
+    """
+    key = str(lock_path.resolve())
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _THREAD_LOCKS[key] = lock
+        return lock
+
 
 def _frame_sort_key(frame_name: str) -> Tuple[int, int, str]:
     """Deterministic sort key ordering frames numerically by index then name."""
@@ -680,7 +700,7 @@ def save_multicam_frame_annotations(
         )
         lock_path = frame_dir / f".{csv_path.name}.lock"
 
-        with fasteners.InterProcessLock(str(lock_path)):
+        with _thread_lock_for_path(lock_path), fasteners.InterProcessLock(str(lock_path)):
             csv_scorer, csv_bodyparts, rows_by_frame = _parse_existing_csv(csv_path)
             active_scorer = csv_scorer or cam_scorer
 
