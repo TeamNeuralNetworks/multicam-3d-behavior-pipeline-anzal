@@ -19,7 +19,7 @@ sudo apt update && sudo apt install ffmpeg libgl1-mesa-glx libglib2.0-0 -y
 
 | Role | Recommended Conda Name | Registry Key | Primary Packages | Steps Executed in Environment |
 |---|---|---|---|---|
-| **Orchestrator & Web UI (Base)** | `behavior-pipeline` | *(active shell)* | `behavior-pipeline`, `fastapi`, `uvicorn`, `python-multipart`, `pyyaml`, `fasteners`, `pandas`, `numpy<2.0`, `scipy`, `opencv-python`, `scikit-learn`, `tables`, `matplotlib` | `ui`, `ingest`, `adopt`, `preflight`, `dlc-setup` *(native)*, `build-secondary` *(native)*, `repath-dlc`, `extract-outliers`, `build-lp`, `eks2anipose`, `label-videos`, `visualize-3d`, `ssim-audit`, `render`, `evaluate`, `status` |
+| **Orchestrator & Web UI (Base)** | `behavior-pipeline` | *(active shell)* | `behavior-pipeline`, `fastapi`, `uvicorn`, `websockets`, `python-multipart`, `pyyaml`, `fasteners`, `pandas`, `numpy<2.0`, `scipy`, `opencv-python`, `scikit-learn`, `tables`, `matplotlib` | `ui`, `ingest`, `adopt`, `preflight`, `dlc-setup` *(native)*, `build-secondary` *(native)*, `repath-dlc`, `extract-outliers`, `build-lp`, `eks2anipose`, `label-videos`, `visualize-3d`, `ssim-audit`, `render`, `evaluate`, `status` |
 | **DeepLabCut *(Optional)*** | `bp_deeplabcut` | `DEEPLABCUT` | `deeplabcut[gui]`, `napari-deeplabcut` | Legacy Napari CLI steps (`dlc-label`, `label-<camera>`, and DLC-backed `dlc-setup` / `build-secondary`); unnecessary when using the native browser annotator in `behavior-pipeline ui` |
 | **Lightning Pose + EKS** | `bp_lightning-pose-eks` | `lightning-pose` | `lightning-pose`, `ensemble-kalman-smoother` | `train`, `predict`, `eks` |
 | **Anipose** | `bp_anipose` | `anipose` | `anipose`, `aniposelib`, `tables` | `calibrate`, `triangulate` |

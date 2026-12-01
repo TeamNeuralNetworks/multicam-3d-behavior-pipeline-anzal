@@ -22,6 +22,7 @@ dependencies = [
     "ensemble-kalman-smoother",
     "fastapi",
     "uvicorn",
+    "websockets",
     "python-multipart",
 ]
 
