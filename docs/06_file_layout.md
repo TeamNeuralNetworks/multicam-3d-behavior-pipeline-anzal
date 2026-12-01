@@ -1,221 +1,210 @@
-# File Layout Reference
+# File Layout, State Scoping, and Sentinel Reference
 
-Authoritative map of every file and directory written or read by the pipeline.
-All paths are relative to the locations defined below unless noted otherwise.
+Authoritative specification of all directories, data artifacts, provenance sidecars, state keys, and filesystem sentinels read or written by `behavior-pipeline`.
 
 ---
 
-## Top-level layout
+## 1. Top-Level Analysis Layout
 
-```
-<output>/                           ← value passed to --output at ingest time
-├── config.yml                      ← project config; created by ingest, updated by every step
-└── run_YYYYMMDD_HHMMSS/            ← analysis_root; one per ingest run
-    ├── pipeline_state.json         ← step completion tracking (atomic write)
-    ├── config.toml                 ← Anipose config (written/symlinked by triangulate)
-    ├── calibration/                ← symlinked calibration folder (written by triangulate)
-    │   └── calibration.toml
+```text
+<output>/                                          # Passed to --output during ingest
+├── config.yml                                     # Project configuration; created by ingest/adopt, updated by CLI overrides
+├── config.hpc.yml                                 # Optional HPC config snapshot pulled by scripts/sync_from_hpc.sh
+└── run_YYYYMMDD_HHMMSS/                           # Active analysis_root (one per ingest batch)
+    ├── pipeline_state.json                        # Atomic step state manifest (guarded by pipeline_state.json.lock)
+    ├── config.toml                                # Anipose project config written dynamically by step triangulate
+    ├── calibration/                               # Calibration directory (or synchronized copy for Anipose)
+    │   └── calibration.toml                       # Intrinsic and extrinsic camera matrices
+    ├── tracking_export/                           # Optional clean CSV mirror written by scripts/export_tracking_csvs.py
     ├── outputs/
     │   ├── hardware_analysis/
-    │   │   └── .ingest_complete    ← sentinel written when ingest finishes
-    │   └── 3D_trajectory/          ← orchestrated visualize-3d outputs
+    │   │   ├── conversion_ledger.csv              # Per-file transcoding metrics from ingest or adopt
+    │   │   ├── .ingest_complete                   # Sentinel written only upon zero-failure ingest completion
+    │   │   └── crop_statistics_*.png              # Frame-drop scatter from step ingest
+    │   ├── ssim_report.csv                        # Grayscale FFmpeg SSIM report (behavior-pipeline ssim-audit)
+    │   └── 3D_trajectory/                         # Centralized outputs from step visualize-3d
     │       ├── static_plots/
     │       └── videos/
-    └── <date>/                     ← e.g. 2024-01-15
+    └── <YYYY-MM-DD>/                              # Date directory (strictly YYYY-MM-DD during ingest)
         └── <experiment>/
-            └── <trial>/            ← trial directory (discovered by get_trial_dirs)
+            └── <trial>/                           # Trial directory discovered by get_configured_trial_dirs()
                 ├── SideCam.mp4
                 ├── FaceCam.mp4
                 ├── FrontCam.mp4
-                ├── MirrorSideCam.mp4       ← cropped from SideCam by calibrate/anipose
-                ├── .preflight_failed       ← sentinel: this trial is excluded from all steps
-                ├── .smart_sync_applied     ← sentinel: TSV hardware sync was applied
+                ├── <Cam>-relative times.txt       # Hardware frame-timestamp TSVs
+                ├── .preflight_ok                  # Sentinel: trial passed hardware sync check
+                ├── .preflight_failed              # Sentinel: trial excluded from all downstream steps
                 ├── predictions/
                 ├── pose-2d/
                 ├── pose-3d/
-                ├── outputs/
                 └── labeled_videos/
 ```
 
-**When multiple dropzones are ingested**, each source folder is namespaced:
-```
-run_YYYYMMDD_HHMMSS/
-├── day_1/<date>/<experiment>/<trial>/
-└── day_2/<date>/<experiment>/<trial>/
-```
+When multiple `--dropzone` directories are passed to `ingest`, each source root is namespaced beneath `run_YYYYMMDD_HHMMSS/<dropzone_name>/<YYYY-MM-DD>/<experiment>/<trial>/` to prevent trial collisions.
 
 ---
 
-## config.yml keys written automatically
+## 2. `config.yml` Keys Persisted Automatically by the CLI
 
-| Key | Written by | Value |
+| Key | Written By | Stored Value |
 |---|---|---|
-| `paths.analysis_roots.<name>` | `ingest` | Absolute path to the run folder |
-| `paths.active_analysis_root` | `ingest` | Short name of the current run folder (e.g. `run_20240115_143022`) |
-| `paths.active_model_tag` | `step`/`phase` | Base tag **without** `_sv`/`_mv` suffix (e.g. `run_20240115_143022`) |
-| `paths.model_dir` | `step --model-dir` | Absolute path to model outputs |
-| `paths.calibration_root` | `step calibrate --calibration-dir` | Absolute calibration path |
-| `lightning_pose.multiview` | `step --multiview/--singleview` | `true` or `false` |
+| `paths.analysis_roots.<run_name>` | `ingest` | Absolute path to `run_YYYYMMDD_HHMMSS` |
+| `paths.active_analysis_root` | `ingest` | Run identifier string (e.g., `run_20260625_153823`) |
+| `paths.active_model_tag` | `step` / `phase --model-tag` | Base tag **without** `_sv`/`_mv` suffix (e.g., `default`) |
+| `paths.model_dir` | `step` / `phase --model-dir` | Absolute path to model weights root |
+| `paths.calibration_root` | `ingest --calibration-source` / `step --calibration-dir` | Normalized Anipose calibration project root |
+| `lightning_pose.multiview` | `step` / `phase --multiview` or `--singleview` | `true` or `false` |
+| `lightning_pose.multiview_overrides.losses_to_use` | `step` / `phase --use-temporal` | `["pca_multiview", "temporal"]` |
+| `anipose.triangulation.score_threshold` | `step` / `phase --score-threshold` | Float in `[0.0, 1.0]` |
 
-The `_sv` (singleview) or `_mv` (multiview) suffix is appended **at runtime** from the current `lightning_pose.multiview` flag — it is never stored in config.
+The `_sv` (singleview) or `_mv` (multiview) suffix is derived dynamically at runtime from `lightning_pose.multiview` and appended to `paths.active_model_tag` to form the active `<tag>`.
 
 ---
 
-## Shared project outputs (not per-trial)
+## 3. Shared Project and Model Weight Directories
 
-```
-projects/                           ← paths.projects_root in config.yml
-├── <Cam>_DLC-<scorer>-YYYY-MM-DD/  ← primary DLC project (dlc-setup)
+```text
+projects/                                          # paths.projects_root
+├── dlc_source_videos/                             # Collision-safe <trial>_<Cam>.mp4 symlinks
+├── <Cam>_DLC-<scorer>-YYYY-MM-DD/                 # Reference and secondary DLC projects
+│   ├── config.yaml
 │   └── labeled-data/
-│       └── <trial>_<Cam>/
-│           ├── img0000.png
-│           └── CollectedData_<scorer>.csv
-├── <Cam>_secondary_DLC-.../        ← secondary camera projects (build-secondary)
-│   └── labeled-data/
-│       └── <trial>_<Cam>/
-│           └── CollectedData_<scorer>.csv
-├── LP_<Cam>_<tag>/                 ← single-view LP project (build-lp, tag = active_model_tag + _sv)
+│       ├── <trial>_<Cam>/
+│       │   ├── img00000.png
+│       │   └── CollectedData_<scorer>.csv
+│       └── outliers_YYYYMMDD_HHMMSS/              # Deposited by step extract-outliers
+├── LP_<Cam>_<tag>/                                # Single-view LP project (step build-lp)
+│   ├── config.yaml
 │   ├── CollectedData_<Cam>.csv
 │   ├── labeled-data/<trial>_<Cam>/
 │   └── videos/<trial>_<Cam>.mp4
 └── multiview/
-    └── LP_Multiview_<tag>/         ← multiview LP project (build-lp, tag = active_model_tag + _mv)
+    └── LP_Multiview_<tag>/                        # Unified multiview LP project (step build-lp --multiview)
+        ├── config.yaml
         ├── CollectedData_<Cam>.csv
         └── videos/
 
-outputs/                            ← paths.model_dir (default: projects/../outputs)
-└── <tag>/                          ← active_model_tag + _sv or _mv
+outputs/                                           # paths.model_dir (default: <projects_root>/../outputs)
+└── <tag>/                                         # e.g., default_sv or default_mv
     ├── single/
-    │   ├── training_seeds.json     ← persistent per-slot random seeds (train)
-    │   └── model_0/                ← ensemble slot 0 (up to model_4)
-    │       ├── <Cam>/
-    │       │   ├── tb_logs/        ← TensorBoard logs + .ckpt weights
-    │       │   ├── metrics.csv
-    │       │   └── config.yaml
-    │       └── <Cam2>/
+    │   ├── training_seeds.json                    # Persistent per-slot RNG seed pairs
+    │   └── model_<0..4>/                          # Bounded ensemble slots
+    │       └── <Cam>/
+    │           ├── config.yaml
+    │           ├── train_status.json              # Completion state & epoch progress
+    │           ├── train.log
+    │           ├── metrics.csv
+    │           ├── tb_logs/                       # TensorBoard events and .ckpt checkpoints
+    │           └── prediction_logs/
+    │               └── predict_<Cam>_model_<slot>.log
     └── multiview/
         ├── training_seeds.json
-        └── model_0/
-            ├── tb_logs/
+        └── model_<0..4>/
+            ├── config.yaml
+            ├── train_status.json
+            ├── train.log
             ├── metrics.csv
-            └── config.yaml
+            ├── tb_logs/
+            └── prediction_logs/
 ```
 
 ---
 
-## Per-trial outputs
+## 4. Per-Trial Pipeline Outputs
 
-All paths below are relative to a single `<trial>/` directory.
+All paths below are relative to a single `<trial>/` directory:
 
-### predict → `<trial>/predictions/<tag>/`
-
-```
+### 4.1 `step predict` and `step eks` -> `<trial>/predictions/<tag>/`
+```text
 predictions/<tag>/
 ├── model_0/
-│   ├── <Cam>.csv           ← raw LP predictions for slot 0
-│   └── <Cam>.metadata.json
+│   ├── <Cam>.csv                                  # Raw LP 2D predictions for slot 0
+│   ├── <Cam>.metadata.json                        # Provenance sidecar (predict)
+│   ├── <Cam>_model_provenance.txt                 # Checkpoint and prediction log paths
+│   └── <Cam>_eks_input.csv                        # Frozen slot snapshot consumed by step eks
 ├── model_1/
-│   └── <Cam>.csv
-├── <Cam>.csv               ← ensemble mean (averaged across slots; EKS input)
-├── <Cam>_eks.csv           ← Kalman-smoothed EKS output (use this downstream)
-├── <Cam>_eks_model_provenance.txt  ← audit: which slots and weights contributed
-└── <Cam>_eks.metadata.json
+│   └── ...
+├── <Cam>.csv                                      # Ensemble mean across slots (written by step eks)
+├── <Cam>.metadata.json                            # Provenance sidecar (eks)
+├── <Cam>_eks.csv                                  # Paninski Lab EKS smoothed 2D trajectory
+├── <Cam>_eks.metadata.json                        # Provenance sidecar (eks)
+└── <Cam>_eks_model_provenance.txt                 # Audit log of slots, smooth_param, and EKS function
 ```
 
-`<tag>` = `active_model_tag + _sv` or `_mv` depending on `lightning_pose.multiview`.
-
-### eks2anipose → `<trial>/pose-2d/<tag>/`
-
-```
+### 4.2 `step eks2anipose` -> `<trial>/pose-2d/<tag>/`
+```text
 pose-2d/<tag>/
-└── *.h5                    ← Anipose-format 2D pose HDF5 files (one per camera)
+├── <Cam>.h5                                       # Anipose MultiIndex 2D HDF5 (crop-shifted & mirror-flipped)
+└── <Cam>.metadata.json
 ```
 
-Reads from `predictions/<tag>/<Cam>_eks.csv`.  
-Written by `behavior-pipeline step eks2anipose`.
-
-### triangulate → `<trial>/pose-3d/<tag>/`
-
-```
+### 4.3 `step triangulate` -> `<trial>/pose-3d/<tag>/`
+```text
 pose-3d/<tag>/
-└── *.csv                   ← Anipose triangulated 3D coordinates (one CSV per trial)
+├── <stem>.csv                                     # Triangulated 3D coordinates ({bp}_x, {bp}_y, {bp}_z, {bp}_score)
+└── <stem>.metadata.json
 ```
 
-Reads from `pose-2d/<tag>/*.h5`.  
-Written by `behavior-pipeline step triangulate`.
-
-### label-videos → `<trial>/labeled_videos/`
-
-```
+### 4.4 `step label-videos` -> `<trial>/labeled_videos/`
+```text
 labeled_videos/
-└── <Cam>_labeled_<tag>.mp4
+└── <Cam>_eks_raw_models_labeled_<tag>_<mode>_ens<N>.mp4
 ```
 
-### visualize-3d → `<analysis_root>/outputs/3D_trajectory/`
-
-```
+### 4.5 `step visualize-3d` -> `<analysis_root>/outputs/3D_trajectory/`
+```text
 outputs/3D_trajectory/
 ├── static_plots/
-│   └── date-<date>__experiment-<experiment>__trial-<trial>__camera-3D__tag-<tag>__filter-eks__source-<csv>__static.png
-├── videos/
-│   └── date-<date>__experiment-<experiment>__trial-<trial>__camera-3D__tag-<tag>__filter-eks__source-<csv>__trajectory.mp4
-```
-
-Written by `behavior-pipeline step visualize-3d`. The filenames include the
-date, experiment, trial, 3D camera marker, active model tag, EKS filter marker,
-and source CSV stem. The standalone `behavior-pipeline visualize-3d --input ...`
-command still writes to its `--outdir` for one-off rendering.
-
----
-
-## Calibration
-
-```
-<calibration_root>/              ← paths.calibration_root in config.yml
-├── calibration.toml             ← Anipose calibration result (calibrate step)
-├── SideCam.mp4                  ← checkerboard video (input)
-│   or SideCam_combined.mp4      ← backup of original before crop_mirror split
-├── MirrorSideCam.mp4            ← mirror crop derived from SideCam (calibrate step)
-└── config.toml                  ← Anipose project config
-```
-
-`calibrate` is the only step with a filesystem sentinel (`calibration.toml` exists → skip).
-
----
-
-## Analytics outputs
-
-```
-outputs/
-├── summary/
-│   └── crop_statistics_*.png   ← frame-loss scatter (written by ingest)
-├── ssim_report.csv             ← SSIM quality audit (behavior-pipeline ssim-audit)
-└── evaluation/
-    ├── <Cam>_<mode>_error_plot.png
-    ├── summary_<mode>_error_plot.png
-    └── model_comparison_<mode>_error_plot.png
+│   ├── date-<date>__experiment-<exp>__trial-<trial>__camera-3D__tag-<tag>__filter-eks__source-<stem>__static.png
+│   └── date-<date>__experiment-<exp>__trial-<trial>__camera-3D__tag-<tag>__filter-eks__source-<stem>__static.metadata.json
+└── videos/
+    └── date-<date>__experiment-<exp>__trial-<trial>__camera-3D__tag-<tag>__filter-eks__source-<stem>__trajectory.mp4
 ```
 
 ---
 
-## Reserved directory names
+## 5. Calibration Directory Layout
 
-The following names are never treated as trial directories by `get_trial_dirs`:
-
+```text
+<calibration_root>/                                # paths.calibration_root
+├── config.toml                                    # Anipose board parameters & camera names (nesting = 0)
+├── calibration.toml                               # Solved intrinsics & extrinsics (sentinel for step calibrate)
+└── calibration/
+    ├── FaceCam.mp4
+    ├── FrontCam.mp4
+    ├── SideCam.mp4                                # Cropped direct view (after auto-split)
+    ├── SideCam_combined.mp4                       # Original unsplit backup (preserved automatically)
+    └── MirrorSideCam.mp4                          # Cropped/flipped mirror view (derived automatically)
 ```
+
+---
+
+## 6. Reserved Directories, State Scoping, and Sentinels
+
+### Reserved Directory Names (`path_utils.RESERVED_DIRECTORIES`)
+Excluded automatically when scanning for trial directories:
+```text
 labeled_videos   pose-2d   pose-3d   predictions   outputs
-projects   comparisons   calibration   .snakemake
+projects         comparisons         calibration   .snakemake
 ```
 
----
+### State Scoping Rules (`core/config.py`)
 
-## State and sentinels quick-reference
+| Category | Steps | State Behavior in `pipeline_state.json` |
+|---|---|---|
+| `TAG_STEPS` | `build-lp`, `eks2anipose`, `label-videos`, `triangulate`, `visualize-3d` | Keyed as `<step>:<tag>` so switching `--model-tag` or `--singleview`/`--multiview` triggers automatic execution without `--force`. |
+| `REPEATABLE_STEPS` | `train`, `predict`, `eks`, `repath-dlc` | Always dispatch even if previously marked `done` (individual steps check per-slot/per-file completion internally). |
+| Standard Steps | `ingest`, `adopt`, `preflight`, `dlc-setup`, `dlc-label`, `build-secondary`, `label-*`, `extract-outliers`, `calibrate` | Keyed by bare `<step>` name; skipped once `done` unless `--force` is passed. |
 
-| File | Location | Written by | Means |
+### Filesystem Sentinels
+
+| File | Location | Producer | Effect |
 |---|---|---|---|
-| `pipeline_state.json` | `analysis_root/` | every step | step completion tracking |
-| `.ingest_complete` | `analysis_root/outputs/hardware_analysis/` | ingest / adopt | ingest finished (or bootstrapped by `step adopt`) |
-| `.preflight_failed` | `<trial>/` | preflight | trial excluded from all downstream steps |
-| `.smart_sync_applied` | `<trial>/` | ingest | TSV hardware sync applied successfully |
-| `calibration.toml` | `calibration_root/` | calibrate | calibration exists; step is skipped on re-run |
-| `training_seeds.json` | `outputs/<tag>/single/` | train | per-slot random seeds (persistent across re-runs) |
+| `pipeline_state.json` | `<analysis_root>/` | `orchestrator` | Canonical step completion record |
+| `pipeline_state.json.lock` | `<analysis_root>/` | `fasteners.InterProcessLock` | Cross-process write lock for state updates |
+| `.ingest_complete` | `<analysis_root>/outputs/hardware_analysis/` | `ingest` / `adopt` | Marks `ingest` complete on resume |
+| `.preflight_ok` | `<trial>/` | `preflight` | Records successful hardware timestamp verification |
+| `.preflight_failed` | `<trial>/` | `ingest` / `adopt` / `preflight` | Excludes trial from `get_configured_trial_dirs()` across all steps |
+| `calibration.toml` | `<calibration_root>/` | `calibrate` | Sentinel causing `step calibrate` to skip unless `--force` is given |
+| `training_seeds.json` | `outputs/<tag>/{single,multiview}/` | `train` | Persists per-slot PyTorch data/model RNG seeds |
+| `train_status.json` | `outputs/<tag>/{single,multiview}/model_<slot>[/<Cam>]/` | `lp_train_skip_eval` | Records `"COMPLETED"` status and epoch counts verified by `_is_training_complete()` |

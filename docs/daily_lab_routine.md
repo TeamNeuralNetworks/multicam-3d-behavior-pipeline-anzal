@@ -1,126 +1,145 @@
-# Daily Lab Routine: Multicam Behavior Pipeline
+# Operational Runbook: Daily Multi-Camera Tracking Routine
 
-Welcome to your fully automated daily workflow! This guide outlines exactly how a researcher will process a brand new day of data from start to finish.
+This guide outlines the standard operational procedure for processing newly acquired experimental recordings from raw `.avi` capture through calibrated 3D kinematic coordinates, covering both single-workstation execution and split local-workstation / HPC-cluster workflows.
 
-## Phase 1: Data Ingestion & Setup (Local Workstation)
+---
 
-At the end of your recording session, you have a massive folder of raw `.avi` videos on an external hard drive (e.g., `/media/lab/Raw_Data_Monday/`). 
+## 1. Phase 1: Local Data Ingestion and Synchronization Check
 
-You sit down at your workstation and run a single command:
+At the conclusion of an experimental session, raw `.avi` files and Bonsai/Spinnaker `*-relative times.txt` timestamp logs reside in a date-structured dropzone (`<dropzone>/YYYY-MM-DD/<experiment>/<trial>/`).
 
-```bash
-behavior-pipeline ingest --dropzone /media/lab/Raw_Data_Monday --output /home/user/processed_data
-```
-
-You can also gather several raw folders into one processed run:
+Execute ingestion on the local workstation:
 
 ```bash
-behavior-pipeline ingest --dropzone /media/lab/Raw_Data_Monday /media/lab/Raw_Data_Tuesday --output /home/user/processed_data
+conda activate behavior-pipeline
+
+# Single recording directory:
+behavior-pipeline ingest \
+  --dropzone /media/lab/Raw_Data_Session \
+  --output   /data/experiment_root
+
+# Or consolidate multiple recording directories into one run:
+behavior-pipeline ingest \
+  --dropzone /media/lab/Raw_Day1 /media/lab/Raw_Day2 \
+  --output   /data/experiment_root
 ```
 
-**What the code does under the hood:**
-1. It scans your dropzone folder, or all supplied dropzone folders, for any new `.avi` files.
-2. It generates a brand new folder called `/home/user/processed_data/run_YYYYMMDD_HHMMSS` (timestamped exactly when you hit enter).
-3. It spins up parallel FFmpeg workers to compress all `.avi` files to H.264 `.mp4` and drops them perfectly into the new timestamped folder.
-4. **The Magic:** It silently opens your `config.yml` file, registers the new folder under `paths.analysis_roots`, and sets `paths.active_analysis_root` to `run_YYYYMMDD_HHMMSS`. You don't have to touch anything.
+### Underlying Mechanics
+1. Scans every `--dropzone` directory for `YYYY-MM-DD/<experiment>/<trial>/*.avi` files.
+2. Creates `/data/experiment_root/run_YYYYMMDD_HHMMSS/` and transcodes each stream to all-keyframe H.264 `.mp4` (`CRF 15`, `GOP 1`, `yuv420p`) while repairing dropped hardware frames via `--smart-sync`.
+3. Bootstraps or updates `/data/experiment_root/config.yml`, registers the new folder under `paths.analysis_roots`, sets `paths.active_analysis_root`, writes `.ingest_complete`, and automatically runs `step preflight` to verify `<= 2 ms` inter-camera synchronization.
 
-You can then run `behavior-pipeline step preflight` to verify that the cameras were synchronized properly without any temporal drift.
+> **External Pre-Converted MP4s:** If `.mp4` recordings were received pre-converted without running `ingest`, execute `behavior-pipeline step adopt --analysis-root <run_folder>` followed by `behavior-pipeline step preflight`.
 
-> **Received pre-converted MP4s?** If you already have MP4 files but skipped `ingest` (e.g. files converted on another machine or given by a collaborator), run `behavior-pipeline step adopt --analysis-root <folder>` first. It validates the MP4s, flags any sync mismatches, and creates all the side-files that downstream steps expect. You do not need this under normal circumstances.
-
-**Optional — SSIM quality check:**
-You do not need to do this every day, but it is worth running once when you set up a new camera rig, change the CRF compression setting, or suspect encoding artifacts. It pairs each original `.avi` with its converted `.mp4` and measures how faithfully the content was preserved:
-
+### Optional Quality Check (New Rig or Changed CRF Only)
 ```bash
 behavior-pipeline ssim-audit \
-    --raw       /media/lab/Raw_Data_Monday \
-    --converted /home/user/processed_data/run_YYYYMMDD_HHMMSS \
-    --workers   2
+  --raw       /media/lab/Raw_Data_Session \
+  --converted /data/experiment_root/run_YYYYMMDD_HHMMSS \
+  --workers   2
 ```
-
-The report is written to `run_.../outputs/ssim_report.csv`. A score ≥ 0.98 means the compression is visually transparent for pose estimation. If scores fall below 0.95, lower the CRF value in `config.yml` (e.g. from 15 to 12) and re-ingest.
+Verify that `SSIM >= 0.98` in `run_YYYYMMDD_HHMMSS/outputs/ssim_report.csv`.
 
 ---
 
-## Phase 2: Inference & Prediction (HPC Cluster)
+## 2. Phase 2 & 3: Inference, Smoothing, and 3D Reconstruction
 
-Now that the data is compressed and your `config.yml` is automatically pointing to the new timestamped folder, you are ready to predict 2D keypoints using the models you trained months ago!
+Choose **Option A** (local GPU workstation) or **Option B** (remote HPC cluster with scratch-quota management).
+
+### Option A: Single GPU Workstation Execution
 
 ```bash
-# Predict 2D coordinates
-behavior-pipeline step predict
+cd /data/experiment_root
 
-# Smooth the predictions
+# 1. Predict 2D coordinates across ensemble slots and apply Paninski Lab EKS smoothing
+behavior-pipeline step predict --model-tag default --model-dir /data/experiment_root/outputs
 behavior-pipeline step eks
-```
 
-**What the code does under the hood:**
-1. **Prediction Fallback:** It iterates over all your cameras. When it looks for `MirrorSideCam.mp4` and sees you only have a combined `SideCam.mp4`, it doesn't crash! It automatically falls back and runs the prediction on the full combined sensor.
-2. It reads the model weights from your decoupled `outputs/` folder.
-3. It writes per-slot raw predictions into each trial under `predictions/<tag>/model_<slot>/`.
-4. `eks` writes the ensemble mean and smoothed CSVs into `predictions/<tag>/`.
-
-### Active Learning (Optional within Phase 2)
-
-If you notice the model is struggling to predict coordinates accurately on a new mouse, you should trigger the active learning engine to extract the failure cases for relabeling.
-
-```bash
-# Extract high-confidence errors and low-likelihood failures
-behavior-pipeline step extract-outliers --threshold 0.6 --max-frames 50 --jump-threshold 50.0
-```
-
-**What the code does under the hood during `extract-outliers`:**
-1. It scans your freshly generated 2D `.csv` predictions.
-2. It mathematically calculates the pixel-distance every body part moves between frames. If it jumps more than 50 pixels (physically impossible) and the model was confident, it flags it as an error.
-3. It also flags frames where the likelihood drops below `0.6`.
-4. It groups these errors and uses a K-Means diversity algorithm to extract exactly 50 distinct failure frames across all cameras and drops them into your DeepLabCut folders.
-5. You can then run `behavior-pipeline step dlc-label --force` to fix these mistakes in the GUI.
-6. After relabeling, run `build-lp --force` before retraining so the LP project sees the corrected labels.
-
-```bash
-behavior-pipeline step dlc-label --force
-behavior-pipeline step build-lp --singleview --force
-behavior-pipeline step train --singleview --force 0,1,2,3
-behavior-pipeline step predict --singleview --force
-behavior-pipeline step eks --singleview --force
-behavior-pipeline step label-videos --singleview --force
-```
-
-`build-lp` updates `projects/LP_<Cam>_<tag>/...`. Old files under `outputs/` and old videos under `labeled_videos/` are previous downstream artifacts until you regenerate them.
-
----
-
-## Phase 3: 3D Kinematics (Calibration & Triangulation)
-
-Your 2D coordinates are smoothed, so you now want to build the 3D skeleton.
-
-```bash
-# Format coordinates for Anipose
+# 2. Convert smoothed 2D poses to Anipose HDF5 (applies MirrorSideCam crop/flip math)
 behavior-pipeline step eks2anipose
 
-# Calibrate the 3D space
-behavior-pipeline step calibrate
+# 3. Triangulate 3D coordinates using existing calibration and render static 3-view plots
+behavior-pipeline step triangulate --calibration-dir /data/experiment_root/calibration
+behavior-pipeline step visualize-3d --static-only
 
-# Triangulate the 3D points
-behavior-pipeline step triangulate
+# Optional: render 2D diagnostic overlay videos or full 3D animated MP4s
+behavior-pipeline step label-videos
+behavior-pipeline step visualize-3d
 ```
 
-**What the code does under the hood during `eks2anipose` and `calibrate`:**
-1. It reads the `preprocess` block in your `config.yml`.
-2. It mathematically shifts the predicted coordinates from the full sensor space into the isolated mirror crop box (`[720, 0, 1440, 1080]`), mathematically flipping the mirror coordinates so they face the right way.
-3. It packages these perfectly aligned coordinates into an Anipose HDF5 file.
-4. **Physical Auto-Split:** It enters your `Calibration` folder and sees you only have a checkerboard `SideCam.mp4`.
-5. It automatically fires up OpenCV and uses your `config.yml` bounds to physically slice the video into two perfectly dimensioned files (`SideCam_cropped.mp4` and `MirrorSideCam.mp4`), completely hiding the mirror from the main view.
-6. It passes these cleanly separated videos into Anipose, which successfully computes the 3D matrices without ever getting confused by the mirror reflection!
+Note that `--model-tag`, `--model-dir`, and `--calibration-dir` are persisted into `config.yml` on first use and can be omitted on subsequent days.
+
+### Option B: Split Local Workstation + HPC Cluster Execution
+
+When GPU inference runs on an HPC cluster with bounded storage quotas, transfer only untracked trials in manageable chunks:
+
+```bash
+# 1. Local WSL: Push untracked trials up to a disk budget (or --per-group N per experiment)
+./scripts/sync_new_trials_to_hpc.sh --tag default_sv --budget-gb 150
+
+# 2. HPC Cluster (compute job): Run GPU prediction, EKS smoothing, H5 conversion, and 3D triangulation
+cd /path/on/hpc/experiment_root
+behavior-pipeline step predict
+behavior-pipeline step eks
+behavior-pipeline step eks2anipose
+behavior-pipeline step triangulate
+
+# 3. Local WSL: Pull predictions, EKS CSVs, pose-2d H5s, and pose-3d CSVs back locally
+./scripts/sync_from_hpc.sh
+
+# 4. HPC Cluster: Inspect dry-run list, then delete raw videos ONLY for trials with verified pose-3d CSVs
+./scripts/cleanup_hpc_videos.sh --tag default_sv
+./scripts/cleanup_hpc_videos.sh --tag default_sv --yes
+
+# 5. Local WSL: Screen 3D trajectories across all newly tracked trials
+cd /data/experiment_root
+behavior-pipeline step visualize-3d --static-only
+```
+
+Repeat steps 1-4 until `sync_new_trials_to_hpc.sh` reports zero untracked trials remaining. To assemble a clean directory containing only ensemble-level 2D/EKS and 3D CSVs for downstream analysis, run `python scripts/export_tracking_csvs.py` (after setting `ANALYSIS_ROOT` in the script).
 
 ---
 
-## The "I'm in a Rush" Alternative 
+## 3. Active Learning When Tracking Degrades on Novel Subjects
 
-If you don't even want to run the ingest step and just want to predict on a random folder a colleague gave you, you can bypass the config file entirely using the CLI overrides:
+If static 3D plots (`outputs/3D_trajectory/static_plots/`) or diagnostic overlays (`labeled_videos/`) reveal tracking errors on a new subject or lighting condition:
 
 ```bash
-behavior-pipeline step predict --analysis-root /path/to/colleagues_data --model-dir /path/to/my_models
+cd /data/experiment_root
+
+# 1. Extract up to 50 K-Means-diversified low-confidence and kinematic-jump frames
+behavior-pipeline step extract-outliers --threshold 0.6 --jump-threshold 50.0 --max-frames 50
+
+# 2. Annotate the newly extracted frames in Napari on the local workstation
+behavior-pipeline step dlc-label --force
+behavior-pipeline step label-face --force
+behavior-pipeline step label-front --force
+behavior-pipeline step label-mirrorside --force
+
+# 3. Rebuild LP datasets and retrain ensemble slots
+behavior-pipeline step build-lp --singleview --force
+behavior-pipeline step train --singleview --force 0,1,2
+
+# 4. Regenerate downstream predictions, EKS, and 3D trajectories
+behavior-pipeline step predict --singleview --force
+behavior-pipeline step eks --singleview --force
+behavior-pipeline step eks2anipose --singleview --force
+behavior-pipeline step triangulate --singleview --force
+behavior-pipeline step visualize-3d --singleview --static-only --force
 ```
 
-This overrides the config in memory and runs the prediction directly on their folder using your specified models!
+---
+
+## 4. Ad-Hoc Inference on Standalone Directories
+
+To run inference on an external directory of synchronized `.mp4` files without altering your primary `analysis_roots` workflow, pass `--analysis-root` explicitly:
+
+```bash
+behavior-pipeline step adopt --analysis-root /path/to/external_dataset
+behavior-pipeline step predict --analysis-root /path/to/external_dataset --model-dir /path/to/outputs
+behavior-pipeline step eks --analysis-root /path/to/external_dataset
+behavior-pipeline step eks2anipose --analysis-root /path/to/external_dataset
+behavior-pipeline step triangulate --analysis-root /path/to/external_dataset --calibration-dir /path/to/calibration
+```
+
+Use `behavior-pipeline status --analysis-root /path/to/external_dataset` at any point to inspect step completion states.

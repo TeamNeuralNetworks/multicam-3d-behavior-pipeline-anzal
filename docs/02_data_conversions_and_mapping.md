@@ -17,20 +17,15 @@ The ingest step re-encodes to H.264 `.mp4` while preserving spatial fidelity for
 ```bash
 ffmpeg -y \
   -i   "{source.avi}"     \  # Input: MJPEG .avi
-  -vcodec  libx264        \  # Encoder: H.264 via libx264
-  -crf     15             \  # Constant Rate Factor: 15 = near-lossless quality
-                             # (0=lossless, 51=worst; 15 adds ~0.2px pose error vs. raw)
-  -g       1              \  # GOP (Group of Pictures) = 1 = ALL KEYFRAMES
-                             # No B-frames, no P-frames → temporal smearing impossible
-                             # Every frame is independently decodable
-  -pix_fmt yuv420p        \  # Force 4:2:0 chroma subsampling (NOT yuvj420p)
-                             # Required for OpenCV / imageio compatibility downstream
-  -profile:v high         \  # H.264 High Profile → modern decoders only
-  -level:v   4.1          \  # Level 4.1 → max 1920×1080 @ 30fps; broad compatibility
-  -preset    fast         \  # Encoder speed preset: trades file size for encode speed
-                             # "fast" is 2–3× faster than "medium" at ~5% size penalty
-  -movflags +faststart    \  # Move moov atom to start of file → enables HTTP streaming
-                             # and fast seeking in media players
+  -c:v libx264            \  # Encoder: H.264 via libx264
+  -crf 15                 \  # Constant Rate Factor: 15 = near-lossless quality
+                             # (0=lossless, 51=worst; 15 adds <0.2 px pose error vs. raw)
+  -preset slow            \  # Encoder preset (default 'slow' in config_template.yml / --preset)
+  -g   1                  \  # GOP (Group of Pictures) = 1 = ALL KEYFRAMES
+                             # Every frame is an independently decodable I-frame
+  -pix_fmt yuv420p        \  # Force 4:2:0 limited-range YUV (normalizes yuvj420p MJPEG)
+  -fps_mode passthrough   \  # Preserve exact frame timestamps without VFR frame duplication/drop
+  -an                     \  # Strip audio streams
   "{destination.mp4}"
 ```
 
@@ -136,7 +131,7 @@ Before any conversion work begins, `ingest` writes and immediately deletes a tin
 
 `os.access()` is unreliable on WSL → Windows NTFS mounts — it checks POSIX permission bits, which do not reflect Windows Defender Controlled Folder Access (CFA) blocks, OneDrive sync locks, or Windows ACL restrictions. The real write probe catches all three before any conversion starts, rather than partway through a multi-hour batch.
 
-If the probe fails, the pipeline prints a formatted error box naming the exact cause and exits immediately. See [Known Issues §11](known_issues.md#11-wsl--windows-write-permission-failures-cfa--onedrive--acls) for the fix.
+If the probe fails, the pipeline prints a formatted error box naming the exact cause and exits immediately. See [Known Issues Section 11](known_issues.md#11-wsl---windows-ntfs-write-permission-failures-cfa--onedrive--acls) for the resolution.
 
 ### Cross-Filesystem Encode Safety
 
@@ -162,7 +157,7 @@ Every `.avi` file processed — whether it succeeded, failed with a known error,
 | `Total_Process_Time_Seconds` | Wall-clock time for this file's conversion |
 | `CRF` | CRF value used |
 
-> **Note on SSIM:** Structural Similarity (SSIM) is **not** in the conversion ledger. It is computed separately as a post-ingest audit step to keep conversion fast. See `behavior-pipeline ssim-audit` and [`docs/05_analytics_and_plots.md`](05_analytics_and_plots.md#1b-ssim-quality-audit-behavior-pipeline-ssim-audit).
+> **Note on SSIM:** Structural Similarity (SSIM) is **not** in the conversion ledger. It is computed separately as a post-ingest audit step to keep conversion fast. See `behavior-pipeline ssim-audit` and [`docs/05_analytics_and_plots.md`](05_analytics_and_plots.md#12-grayscale-ssim-compression-audit-behavior-pipeline-ssim-audit).
 
 ### Completion Sentinels
 
@@ -330,13 +325,14 @@ projects/LP_SideCam_default_sv/videos/
 
 If two trial folders have the same session name, a short stable hash is added. The final `_<Camera>` suffix is preserved because Lightning Pose's multiview session matching depends on it. Force rebuilding removes obsolete basename-only videos such as `SideCam.mp4` from generated LP video folders.
 
-### Data Immutability
+### Data Immutability and Provenance Artifacts
 
-Raw `.avi` files are **never modified**. The pipeline creates:
+Raw `.avi` files are **never modified**. To maintain auditability across conversions, predictions, and triangulation:
 
-- Non-destructive symlinks into structured output directories
-- `pipeline_state.json` tracks which conversions have completed
-- `audit_manifest.md` logs every file processed with SHA-256 hash
+- Non-destructive symlinks link trial videos into `projects/dlc_source_videos/` and `projects/LP_<Cam>_<tag>/videos/` (repairable across machines via `behavior-pipeline step repath-dlc`).
+- Label readers (`dlc_builder.py` and `lp_builder.py`) prioritize `CollectedData_*.csv` over `.h5` files to avoid PyTables binary compatibility segfaults across environments.
+- `<analysis_root>/pipeline_state.json` records step completion timestamps atomically under an inter-process lock.
+- `<analysis_root>/outputs/hardware_analysis/conversion_ledger.csv` logs per-file frame counts, sizes, and transcoding durations, while `.metadata.json` sidecars and `*_model_provenance.txt` files record exact model checkpoints and ensemble slots alongside every generated prediction and 3D output.
 
 ---
 
@@ -417,9 +413,9 @@ The PCA eigenvectors that are learned as "plausible pose constraints" only make 
 
 | Cam 1 label | Cam 2 label | Outcome |
 |---|---|---|
-| `head_bar` | `head_bar` | ✅ Correct — PCA cross-camera covariance computed |
-| `head_bar` | `Head_bar` | ❌ PCA treats these as different body parts. Cross-camera cov = 0. Multiview loss disabled without error. |
-| `left_paw` | `LeftPaw` | ❌ Same failure. Both views are modelled independently. 3-D reconstruction silently degrades to single-view. |
+| `head_bar` | `head_bar` | Valid: PCA cross-camera covariance is computed accurately. |
+| `head_bar` | `Head_bar` | Invalid: PCA treats these as distinct landmarks; cross-camera covariance is zeroed without raising an error. |
+| `left_paw` | `LeftPaw` | Invalid: Both views are modeled independently and 3D multiview constraints degrade silently. |
 
 There is no exception, no warning from Lightning Pose. The model will train to numerical convergence and produce predictions that look plausible while being geometrically wrong.
 
@@ -439,7 +435,7 @@ The DLC and LP build steps read this list and:
 
 1. **Sync at project creation/reopen:** If `projects/{project}/config.yaml` already exists, its `bodyparts` list is synchronized to the configured list before labeling.
 2. **Propagates at replication:** `dlc_builder.py` copies the `bodyparts` block verbatim from the reference camera config to all secondary camera configs — it does not allow per-camera overrides.
-3. **Filters active bodyparts:** During LP build, bodyparts with fewer than two complete global x/y labels are dropped in memory so empty bodyparts do not poison training.
+3. **Filters active bodyparts:** During LP build, bodyparts with fewer than three complete global x/y labels are dropped in memory so empty or under-sampled bodyparts do not corrupt training splits.
 
 ### Adding or Renaming a Body Part
 

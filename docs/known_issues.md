@@ -1,256 +1,231 @@
-# Known Issues
+# Known Issues and Operational Troubleshooting
 
-This document tracks known edge cases, hardware-specific quirks, and limitations within the Behavior Pipeline Multicam, along with their workarounds or fixes.
+This document catalogs verified platform quirks, mathematical edge cases, and operational failure modes in `behavior-pipeline`, along with their root causes and resolutions.
 
-## 1. WSL "Ghost Directory" Logger Crashes (`FileNotFoundError`)
+---
+
+## 1. WSL "Ghost Directory" Logger Failures (`FileNotFoundError`)
 
 **Symptom:**
-When running the pipeline via Windows Subsystem for Linux (WSL), you may encounter a critical crash immediately upon executing a command:
-```python
+Executing a CLI command inside WSL raises an immediate error before step dispatch:
+```text
 FileNotFoundError: [Errno 2] No such file or directory: '.../pipeline_run.log'
 ```
 
 **Cause:**
-This occurs because your WSL terminal is sitting inside a directory that has been modified, moved, or deleted from the Windows side (e.g., via File Explorer). WSL maintains an expired memory pointer to this "ghost directory." When the pipeline boots up and attempts to create `pipeline_run.log` in the current directory, the underlying OS rejects the file creation because the physical path no longer exists.
+The active WSL shell's working directory was deleted, renamed, or recreated from Windows (e.g., via File Explorer), leaving the shell attached to an unlinked directory inode. Although `log_utils.py` survives initial startup by falling back to `/tmp` until `redirect_log_to(analysis_root)` runs, relative path resolution from a stale CWD will still fail.
 
-**Fix:**
-Doing a simple `cd` is not enough to clear WSL's internal file handle caching. **You must completely close and restart your terminal.** Once restarted, navigate back to your project folder and re-run your command.
-
----
-
-## 2. K-Means Math Failures on Massive Datasets
-
-**Symptom:**
-The `dlc-setup` step crashes with a `ValueError` explaining that K-Means clustering requires at least 2 frames per video.
-
-**Cause:**
-If you process a massive dropzone (e.g., 500 trials) but request a standard number of frames (e.g., `--num-frames 250`), the pipeline divides `250 / 500` which equals `0.5` frames per video. The pipeline safely enforces a minimum of `1` frame per video. However, the K-Means clustering algorithm requires multiple data points to form "clusters" of representative postures. If it only receives exactly 1 frame per video, the math breaks down.
-
-**Fix:**
-You must either:
-1. Increase `annotation.num_frames` in `config.yml` so that it evaluates to at least `2 * n_videos` (e.g., 1000 frames for 500 videos).
-2. Override the selection algorithm in the CLI by passing `--frame-selection uniform`.
+**Resolution:**
+Close and reopen the WSL terminal (or execute `cd / && cd /mnt/c/...` to bind the new inode) and re-run the command.
 
 ---
 
-## 3. MirrorSideCam Fallback Storage
+## 2. K-Means Frame Extraction Bounds on Large Trial Counts
 
 **Symptom:**
-If the pipeline cannot find an explicit `MirrorSideCam.mp4`, it successfully falls back to extracting frames from the combined `SideCam.mp4` video. However, the extracted `.png` images in the DeepLabCut `labeled-data` folder show the entire combined view rather than just the mirror crop.
+`behavior-pipeline step dlc-setup --frame-selection kmean` raises:
+```text
+ValueError: [dlc-setup] K-Means clustering requires at least 2 frames per video.
+```
 
 **Cause:**
-The fallback mechanism uses raw OpenCV indices to extract the exact synchronized frames from the sensor. It does not dynamically apply DeepLabCut's crop logic during raw image extraction. The DLC config crop parameters are correctly patched, so the DLC GUI will properly crop the images when you open it to label, but the raw images on disk remain full-sized.
+`dlc-setup` divides `annotation.num_frames` (default `250`) evenly across `n_videos` (`frames_per_video = max(1, num_frames // n_videos)`). When `n_videos > num_frames // 2` (for example, 200 trials with `num_frames: 250`), `frames_per_video` evaluates to `1`, which cannot form multiple K-Means clusters per video.
 
-**Fix:**
-This is physically harmless and has no effect on training or evaluation. The only side effect is slightly higher `.png` storage space usage on your hard drive. 
+**Resolution:**
+1. Increase `annotation.num_frames` in `config.yml` to at least `2 * n_videos`, or
+2. Use `--frame-selection uniform` for 1-frame-per-trial sampling.
 
 ---
 
-## 4. `dlc-setup --add-frames` Ignores New Videos
+## 3. `MirrorSideCam` Fallback Frame Storage Size
 
 **Symptom:**
-You drop 5 new trial folders into an existing pipeline dropzone and run `behavior-pipeline step dlc-setup --add-frames`. The pipeline successfully extracts new frames, but none of them come from the 5 new videos.
+When `MirrorSideCam.mp4` is absent from trial directories, `build-secondary` extracts synchronized `.png` frames from the combined `SideCam.mp4` sensor at full resolution rather than pre-cropping the `.png` files on disk.
 
 **Cause:**
-The `add-frames` flag triggers DeepLabCut's internal frame extraction engine, which only pulls frames from the specific videos the DeepLabCut project was originally scaffolded with. It does not automatically scaffold or symlink newly discovered videos into the existing project.
+Secondary frame extraction writes raw OpenCV sensor frames so pixel coordinates remain aligned with the full-frame coordinate system used during `predict` and subsequently shifted/flipped by `eks2anipose`.
 
-**Fix:**
-Currently, new videos cannot be automatically retrofitted into an existing DLC project via the CLI. You must either create a new pipeline run, or manually inject the new videos into the DLC project using `deeplabcut.add_new_videos()` in a Python terminal before extracting frames.
+**Resolution:**
+No action is required; training and 3D triangulation account for the full-sensor coordinate space automatically, with only a modest increase in `.png` disk usage under `projects/`.
 
 ---
 
-## 5. Physical Calibration Spatial Coverage — Arena Boundary Distortion
+## 4. `dlc-setup --add-frames` and Newly Added Trial Directories
 
 **Symptom:**
-3D coordinates in the corners and edges of the arena — and especially along the extreme vertical Z-axis (e.g. when the animal rears up on its hind legs) — will be systematically warped or "snap" violently.
+If new trial folders are added after a DLC project already exists, check that `paths.selected_trials` / `annotation.labeling_trials` in `config.yml` includes the new trials before running `dlc-setup --add-frames N`.
 
 **Cause:**
-Anipose's triangulation algorithm applies the calibration matrix fit to the spatial distribution of ChArUco/checkerboard detections. If the calibration video only covers the center of the enclosure, the algorithm has no constraints from the boundary regions and will extrapolate the distortion model beyond its valid domain. The distortion is nonlinear, so poses will appear plausible frame-to-frame in 2D while being absolutely wrong in world coordinates.
+`dlc-setup` patches `video_sets` from `get_configured_trial_dirs(analysis_root, cfg)`. Any trial excluded by configured trial selectors or bearing a `.preflight_failed` sentinel is omitted from `video_sets`.
 
-**Fix:**
-You must move the calibration board through the entire physical 3D volume of the recording arena during recording, including all four corners, the floor, and the maximum vertical height the animal can reach. See `docs/03_anipose_and_3d_rendering.md` for calibration diagnostic procedures.
+**Resolution:**
+Update `selected_trials` (if set) in `config.yml`, verify the new trials pass `behavior-pipeline step preflight`, and then run `dlc-setup --add-frames N` followed by `build-secondary`.
 
 ---
 
-## 6. Relabeled Points Look Old After Rebuilding LP
+## 5. Physical Calibration Volume Coverage and Arena Boundary Distortion
 
 **Symptom:**
-You correct labels in the DLC GUI, run `behavior-pipeline step build-lp --force`, and then still find old coordinates somewhere in the project tree.
+Triangulated 3D trajectories warp near arena corners or exhibit abrupt vertical discontinuities (**Z-snapping**) when the animal rears, despite a calibration reprojection error `< 0.5 px`.
 
 **Cause:**
-There are several legitimate copies of label-like data:
+Lens distortion polynomials `(k1, k2, k3)` and extrinsic parameters are constrained only within the 3D volume spanned by detected checkerboard positions. Extrapolating beyond center-only board detections produces nonlinear boundary warps.
 
-- DLC source labels under `projects/<Cam>_DLC.../labeled-data/<trial>_<Cam>/CollectedData_*.csv`
-- rebuilt LP project labels under `projects/LP_<Cam>_<tag>/CollectedData_<Cam>.csv`
-- multiview LP labels under `projects/multiview/LP_Multiview_<tag>/CollectedData_<Cam>.csv`
-- old training-run copies under `outputs/<tag>/single/model_<slot>/<Cam>/CollectedData_<Cam>.csv`
-- old predictions under `<trial>/predictions/<tag>/`
-- old diagnostic videos under `<trial>/labeled_videos/`
+**Resolution:**
+Record calibration videos sweeping the checkerboard across all four arena corners, perimeter edges, floor level, and maximum vertical reach height. Consult [`docs/03_anipose_and_3d_rendering.md`](03_anipose_and_3d_rendering.md#2-physical-calibration-requirements-full-3d-volume-coverage).
 
-`build-lp` refreshes the LP project under `projects/`. It does not rewrite old `outputs/` model folders, prediction CSVs, EKS outputs, or labeled videos.
+---
 
-**Fix:**
-Check the path and timestamp of the file you are viewing. To update the full downstream chain after relabeling, run:
+## 6. Stale Downstream Artifacts After Relabeling in DeepLabCut
 
+**Symptom:**
+After correcting annotations in Napari and running `behavior-pipeline step build-lp --force`, old coordinates still appear in `outputs/`, `predictions/`, or `labeled_videos/`.
+
+**Cause:**
+For provenance isolation, `build-lp` refreshes `projects/LP_<Cam>_<tag>/` (and `projects/multiview/LP_Multiview_<tag>/` when `--multiview` is passed), without mutating historical model checkpoints or downstream predictions.
+
+**Resolution:**
+Explicitly force-regenerate downstream stages after relabeling:
 ```bash
 behavior-pipeline step build-lp --singleview --force
-behavior-pipeline step train --singleview --force 0,1,2,3
+behavior-pipeline step train --singleview --force 0,1,2
 behavior-pipeline step predict --singleview --force
 behavior-pipeline step eks --singleview --force
+behavior-pipeline step eks2anipose --singleview --force
+behavior-pipeline step triangulate --singleview --force
 behavior-pipeline step label-videos --singleview --force
 ```
 
-If you use multiview, also rebuild/retrain with `--multiview`.
+---
+
+## 7. Fewer Rows in Generated LP CSVs Than Extracted DLC PNGs
+
+**Symptom:**
+`projects/LP_<Cam>_<tag>/CollectedData_<Cam>.csv` contains fewer rows than the number of `.png` files in the corresponding DLC `labeled-data/` folder, or drops a bodypart entirely.
+
+**Cause:**
+1. Any bodypart with **fewer than 3 complete `(x, y)` annotations globally** across all cameras is dropped from the LP dataset (`Bodyparts dropped` in the `build-lp` summary).
+2. Among retained bodyparts, a frame is included in single-view LP training only when every retained bodypart has finite `x` and `y` coordinates on that frame (and across all cameras simultaneously for `multiview`).
+
+**Resolution:**
+Open `behavior-pipeline step dlc-label --force` (and `label-<camera> --force`), complete missing bodypart clicks across at least 3 frames globally, save, and re-run `build-lp --force`.
 
 ---
 
-## 7. LP CSV Has Fewer Frames Than DLC
+## 8. `--singleview` Rebuild Does Not Refresh Multiview Scaffolds
 
 **Symptom:**
-The DLC folder contains 50 labeled images, but `projects/LP_<Cam>_<tag>/CollectedData_<Cam>.csv` contains fewer rows.
+`projects/LP_<Cam>_<tag>/CollectedData_<Cam>.csv` reflects updated labels, while `projects/multiview/LP_Multiview_<tag>/CollectedData_<Cam>.csv` remains unchanged.
 
 **Cause:**
-The LP builder keeps only fully labeled rows for the retained bodyparts. If a frame is missing `left_paw` x/y, for example, that frame is dropped even if `right_paw` and `nose` are labeled.
+Single-view (`_sv`) and multiview (`_mv`) projects are independent scaffolds.
 
-**Fix:**
-Open the DLC GUI, complete the missing bodyparts, save, close the GUI, and rerun:
-
-```bash
-behavior-pipeline step build-lp --singleview --force
-```
-
-For multiview, every camera must have the same frame fully labeled for that frame to survive the multiview scaffold.
+**Resolution:**
+Run `behavior-pipeline step build-lp --multiview --force` whenever multiview datasets also require updating.
 
 ---
 
-## 8. Singleview Rebuild Does Not Refresh Multiview
+## 9. Apparent Small File Sizes of LP Images on Windows Explorer
 
 **Symptom:**
-`projects/LP_<Cam>_<tag>/CollectedData_<Cam>.csv` is updated, but `projects/multiview/LP_Multiview_<tag>/CollectedData_<Cam>.csv` still looks old.
+`.png` files under `projects/LP_<Cam>_<tag>/labeled-data/` appear to be only a few hundred bytes when inspected from Windows tools.
 
 **Cause:**
-`--singleview` rebuilds only the per-camera LP projects. The multiview project is a separate scaffold.
+Under WSL/Linux, `lp_builder.py` creates POSIX symlinks to the source DLC `.png` files whenever supported by the filesystem. Some Windows utilities report the size of the symlink metadata rather than the target image.
 
-**Fix:**
-Run:
-
-```bash
-behavior-pipeline step build-lp --multiview --force
-```
+**Resolution:**
+Inspect targets inside WSL via `ls -lh` — OpenCV and Lightning Pose follow POSIX symlinks transparently.
 
 ---
 
-## 9. Tiny LP Image Files Under WSL / Windows
+## 10. Legacy Basename-Only Videos in Older LP Projects
 
 **Symptom:**
-PNG files inside `projects/LP_<Cam>_<tag>/labeled-data/...` appear to be tiny files, often around a few hundred bytes.
+An older LP project's `videos/` directory contains a single `SideCam.mp4` symlink instead of `<trial>_SideCam.mp4` symlinks.
 
 **Cause:**
-On WSL/Linux, the LP builder uses symlinks for image and video files when possible. The symlink itself is tiny, but it points to the real DLC PNG. Python/OpenCV and Lightning Pose resolve these links correctly. Some Windows tools display the symlink size rather than the target image size.
+Historical builds linked videos by camera basename alone, causing multi-trial filename collisions.
 
-**Fix:**
-Use `ls -l` to inspect the symlink target, or open the image through a tool that follows WSL symlinks. If you need physical copies instead of symlinks on a specific filesystem, build/run from an environment where symlink creation fails or copy the generated project explicitly.
+**Resolution:**
+Run `behavior-pipeline step build-lp --singleview --force` (and/or `--multiview --force`) to replace legacy symlinks with collision-safe `<trial>_<Cam>.mp4` links.
 
 ---
 
-## 10. Old Basename-Only LP Videos
+## 11. WSL -> Windows NTFS Write Permission Failures (CFA / OneDrive / ACLs)
 
 **Symptom:**
-An LP project's `videos/` folder contains only `SideCam.mp4` even though the training run has several trials.
+`ingest` or `preflight` exits immediately with a bordered `WRITE PERMISSION ERROR` referencing `.bp_write_probe`.
 
 **Cause:**
-Older builds used camera basenames for video symlinks. Multi-trial datasets often contain one `SideCam.mp4` per trial, so basename-only storage caused collisions.
+`probe_write_access()` performs a physical file write-and-unlink check on `analysis_root` to detect three Windows-side blocks invisible to POSIX `os.access()`:
+1. **Windows Defender Controlled Folder Access (CFA)** blocking `wsl.exe` / `python` under `Documents` or `Desktop`.
+2. **OneDrive** holding exclusive file sync locks.
+3. **NTFS ACLs** denying write access to the WSL user.
 
-**Fix:**
-Rebuild LP with the current pipeline:
-
-```bash
-behavior-pipeline step build-lp --singleview --force
-```
-
-The current builder writes trial-scoped names such as `09-46-10_SideCam.mp4` and removes obsolete basename-only generated videos.
+**Resolution:**
+Place `analysis_root` outside protected/OneDrive trees (for example, `/mnt/c/data/analysis`), pause OneDrive sync, or allow `wsl.exe` under Windows Defender Controlled Folder Access settings.
 
 ---
 
-## 11. WSL → Windows Write Permission Failures (CFA / OneDrive / ACLs)
+## 12. Headless Matplotlib Backend Errors in Custom Scripts
 
 **Symptom:**
-The pipeline exits immediately before any conversion or preflight work with a message like:
-
-```
-╔══ WRITE PERMISSION ERROR ════════════════════════════════════╗
-║  Cannot write files to:                                      ║
-║    /mnt/c/Users/.../Documents/analysis                       ║
-║  Error: [Errno 13] Permission denied: '.bp_write_probe'      ║
-...
-╚═══════════════════════════════════════════════════════════════╝
-```
+Calling plotting helpers from an external script or notebook in WSL/SSH without `$DISPLAY` raises `_tkinter.TclError` or `Could not load the Qt platform plugin "xcb"`.
 
 **Cause:**
-The pipeline performs a real write-probe (writes and deletes a tiny sentinel file) before starting any file operations. This catches three distinct Windows permission problems that `os.access()` cannot detect:
+`behavior-pipeline` sets `MPLBACKEND=Agg` in `cli.py` prior to all imports, whereas custom Python scripts importing `matplotlib.pyplot` directly may select an interactive GUI backend.
 
-1. **Windows Defender Controlled Folder Access (CFA)** is enabled and blocks WSL processes from writing to protected folders (Documents, Desktop, Pictures). CFA is common on managed lab machines.
-2. **OneDrive sync** has an exclusive lock on the folder while syncing. WSL cannot write into a folder another process has locked.
-3. **Windows ACLs** deny write access to the WSL Linux user even though the POSIX permission bits look fine.
-
-**Fix (choose one):**
-- **Easiest:** Move `analysis_root` outside the protected tree — e.g. `C:\data\analysis` (maps to `/mnt/c/data/analysis` in WSL). Documents, Desktop, and OneDrive-managed folders are the most common CFA targets.
-- **CFA:** Settings → Virus & threat protection → Manage Controlled Folder Access → Add an allowed app → select `python.exe` (the WSL Python binary) or `wsl.exe`.
-- **OneDrive:** Pause OneDrive sync, run the pipeline, then resume. Or configure OneDrive to exclude the analysis folder from sync.
-- **ACLs:** Right-click the folder in Windows Explorer → Properties → Security → Edit → grant your Windows user Full Control, then re-mount in WSL.
+**Resolution:**
+Set `os.environ["MPLBACKEND"] = "Agg"` (or `matplotlib.use("Agg")`) at the top of custom scripts before importing `pyplot` or `behavior_pipeline`.
 
 ---
 
-## 13. Preflight Aborts on a Trial Where Sync TSV Copy Failed
+## 13. Preflight Exclusions Caused by `.preflight_failed` Sentinels
 
 **Symptom:**
-Preflight fails on a specific trial with a message like:
-
-```
-[PREFLIGHT] Skipping trial <trial_name> — .preflight_failed sentinel found (hardware sync TSV copy error during ingest)
-```
+Specific trials are skipped across `dlc-setup`, `predict`, `eks`, and `triangulate` with `[preflight] Excluding trial '<name>' — preflight validation failed.`
 
 **Cause:**
-During ingest, `mirror_aux_files()` copies all `.txt` and `.mat` files from the source trial into the converted destination. If a `*-relative times.txt` file (the hardware sync timestamp log) cannot be copied — typically due to a WSL → Windows NTFS permission error or a full disk — the conversion still completes but preflight cannot verify sync for that trial. A `.preflight_failed` sentinel is written to the destination trial directory to mark this gap explicitly rather than letting preflight silently pass on incomplete data.
+Either (a) `mirror_aux_files()` encountered an `OSError` copying `*-relative times.txt` during `ingest`, (b) `adopt` detected cross-camera MP4 frame mismatches, or (c) `preflight` measured `> 2 ms` inter-camera timestamp drift, writing `.preflight_failed` into that trial folder.
 
-**Fix (ingest-written sentinel — TSV was never copied):**
-1. Find the `.preflight_failed` file: `find <analysis_root> -name ".preflight_failed"`. Its contents name the exact file and error.
-2. Fix the underlying write issue (see §11 for NTFS permission fixes or check disk space).
-3. Re-run `behavior-pipeline ingest` — the smart skip validation will preserve already-converted MP4s and only retry the failed auxiliary copies. Once the TSV is successfully copied, `.preflight_failed` is not written again for that trial.
-4. Re-run `behavior-pipeline step preflight --force`.
-
-**Fix (stale sentinel — underlying problem is already resolved):**
-If the TSV files are now present and the problem no longer exists, stale `.preflight_failed` files from a previous failed run will still block all downstream steps. Clear them and re-validate in one command:
-
+**Resolution:**
+Inspect `<trial>/.preflight_failed`. If the underlying file/permission issue has been resolved, clear stale sentinels and re-validate all trials via:
 ```bash
 behavior-pipeline step preflight --force
 ```
 
-`--force` deletes all `.preflight_failed` sentinels under the analysis root before re-running validation, so every trial gets a fresh check regardless of its prior state.
+---
+
+## 14. WSL2 NVIDIA DALI `NVDEC` Video Reader Crash During `train` or `predict`
+
+**Symptom:**
+Running `step train` or `step predict` on a local WSL2 NVIDIA GPU fails inside `train.log` or `predict_*.log` with a DALI `NVDEC` initialization error or `Operator "readers__Video" not registered for cpu`.
+
+**Cause:**
+WSL2 does not expose hardware NVDEC video decoding to NVIDIA DALI's default `fn.readers.video(device="gpu")` operator, and `fn.readers.video` lacks a CPU backend in DALI `>= 1.x`.
+
+**Resolution:**
+Activate `bp_lightning-pose-eks`, apply the repository's idempotent DALI FFmpeg CPU-reader patch (`fn.experimental.readers.video(device="cpu")` + `.gpu()` transfer), and verify decoding on a sample MP4 before training:
+```bash
+conda activate bp_lightning-pose-eks
+python scripts/patch_dali_wsl2.py
+python scripts/test_dali_video.py /path/to/trial/SideCam.mp4
+```
+When moving an environment back to native Linux / HPC where NVDEC is supported, run `python scripts/patch_dali_wsl2.py --revert`.
 
 ---
 
-## 12. Matplotlib Crashes in WSL (`TclError` / `xcb` Platform Error)
+## 15. Broken Absolute Paths in DLC Projects After Copying Across Machines
 
 **Symptom:**
-Any pipeline step that generates a plot (frame-loss scatter, SSIM report, evaluation raincloud) crashes with one of:
-
-```
-_tkinter.TclError: no display name and no $DISPLAY environment variable
-qt.qpa.plugin: Could not load the Qt platform plugin "xcb"
-```
+Opening `dlc-label` after copying `projects/` from another workstation or OS mount fails to locate `project_path` or `video_sets`.
 
 **Cause:**
-Matplotlib's default backends (`TkAgg`, `Qt5Agg`) require a live graphical display. WSL sessions typically have no `$DISPLAY` set. If any transitive import (DLC, Lightning Pose, scipy) pulls in `matplotlib.pyplot` before the pipeline sets the backend explicitly, all subsequent `plt.figure()` calls fail.
+DeepLabCut stores absolute host paths inside `projects/<Cam>_DLC-.../config.yaml`.
 
-**Fix (already applied in the pipeline):**
-The CLI sets `MPLBACKEND=Agg` as an environment variable before any imports, which forces the non-interactive file-only backend regardless of import order. This is transparent — all plots are saved to disk exactly as before; nothing changes visually.
-
-If you are calling pipeline analytics functions from your own script or Jupyter notebook and hit this error, add the following at the very top of your file before any other imports:
-
-```python
-import os
-os.environ["MPLBACKEND"] = "Agg"
+**Resolution:**
+Run the built-in path repair step (no DeepLabCut installation required):
+```bash
+behavior-pipeline step repath-dlc --projects-root /path/to/projects
 ```
-
-Or equivalently, call `matplotlib.use("Agg")` before the first `import matplotlib.pyplot` statement.
+This rewrites `project_path` to the current on-disk directory and reconstructs `video_sets` from `labeled-data/` subfolders and `dlc_source_videos/` symlinks.

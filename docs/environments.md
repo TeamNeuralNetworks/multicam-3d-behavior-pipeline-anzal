@@ -1,113 +1,108 @@
-# Conda Environments for the Multicam Tracking Pipeline
+# Conda Environment Architecture and Provisioning
 
-The tools in this pipeline have **deeply conflicting Python and CUDA dependencies**. You must use **four isolated conda environments**, one per major tool.
+DeepLabCut, Lightning Pose, and Anipose impose incompatible version constraints across Python, PyTorch, CUDA, NumPy, and GUI toolkits. To prevent dependency conflicts, the pipeline uses **four isolated Conda environments** coordinated by a central environment registry.
 
-## System Prerequisites
+---
 
-Before configuring your Python environments, ensure that you have the **FFmpeg** binaries installed globally on your host machine. The pipeline relies heavily on `ffmpeg` for video transcoding, frame extraction, and 3D rendering.
+## 1. Host System Prerequisites
 
-**On Ubuntu / WSL:**
+Install FFmpeg (`ffmpeg` and `ffprobe`) and OpenGL/GLib runtime libraries at the operating-system level prior to provisioning Conda environments:
+
 ```bash
-sudo apt update && sudo apt install ffmpeg -y
+# Ubuntu / WSL2:
+sudo apt update && sudo apt install ffmpeg libgl1-mesa-glx libglib2.0-0 -y
 ```
 
 ---
 
-**The Easy Way:**
-You no longer need to build these manually! Run the following command:
+## 2. Four-Environment Architecture
+
+| Role | Recommended Conda Name | Registry Key | Primary Packages | Steps Executed in Environment |
+|---|---|---|---|---|
+| **Orchestrator (Base)** | `behavior-pipeline` | *(active shell)* | `behavior-pipeline`, `pyyaml`, `fasteners`, `pandas`, `numpy<2.0`, `scipy`, `opencv-python`, `scikit-learn`, `tables`, `matplotlib` | `ingest`, `adopt`, `preflight`, `repath-dlc`, `extract-outliers`, `build-lp`, `eks2anipose`, `label-videos`, `visualize-3d`, `ssim-audit`, `render`, `evaluate`, `status` |
+| **DeepLabCut** | `bp_deeplabcut` | `DEEPLABCUT` | `deeplabcut[gui]`, `napari-deeplabcut` | `dlc-setup`, `dlc-label`, `build-secondary`, `label-<camera>` |
+| **Lightning Pose + EKS** | `bp_lightning-pose-eks` | `lightning-pose` | `lightning-pose`, `ensemble-kalman-smoother` | `train`, `predict`, `eks` |
+| **Anipose** | `bp_anipose` | `anipose` | `anipose`, `aniposelib`, `tables` | `calibrate`, `triangulate` |
+
+---
+
+## 3. Automated Mapping and Provisioning (`setup-envs`)
+
+Create and activate the orchestrator environment first, install the repository in editable mode, and invoke `setup-envs`:
+
 ```bash
+conda create -n behavior-pipeline python=3.10 -y
+conda activate behavior-pipeline
+pip install -e ".[dev]"
+
 behavior-pipeline setup-envs
 ```
 
-The script will list all Conda environments currently on your system. 
-
-- **If you already ran this setup before**: Find the number next to your existing environments (e.g., `bp_deeplabcut`) and type that number. This instantly maps your existing environment without reinstalling anything.
-- **If this is your first time**: Type `n`. The script will automatically create the isolated Conda environments and securely install the backend ML packages for you via pip. 
+`setup-envs` enumerates all Conda environments discovered on the machine and prompts for each of the three backend keys (`DEEPLABCUT`, `lightning-pose`, `anipose`):
+- **Map an existing environment**: Enter its numeric index from the displayed list. No packages are modified.
+- **Create a new environment**: Enter `n` to provision a fresh Python 3.10 Conda environment and install the required packages via `pip`.
 
 > [!WARNING]
-> If you type `n` but an environment with that name *already exists*, modern Conda will intercept the command and forcefully **update and reinstall** the Python binaries and pip dependencies over your existing environment. Only use `n` if you genuinely want to create a fresh environment or completely re-provision an old one.
+> Selecting `n` when an environment with the default `bp_*` name already exists instructs Conda/pip to reinstall packages into that environment. Select the numeric index whenever mapping an already-working environment.
+
+### Underlying Mechanics of Automatic Environment Switching (`core/env.py`)
+
+`setup-envs` writes the resolved Python interpreter paths to `~/.behavior_pipeline_envs.json`:
+
+```json
+{
+  "DEEPLABCUT": {
+    "name": "bp_deeplabcut",
+    "path": "/home/user/miniconda3/envs/bp_deeplabcut/bin/python"
+  },
+  "lightning-pose": {
+    "name": "bp_lightning-pose-eks",
+    "path": "/home/user/miniconda3/envs/bp_lightning-pose-eks/bin/python"
+  },
+  "anipose": {
+    "name": "bp_anipose",
+    "path": "/home/user/miniconda3/envs/bp_anipose/bin/python"
+  }
+}
+```
+
+When an orchestrator step invokes `_require_env(module_name, step, env_pkg_name)`:
+1. It attempts `__import__(module_name)` in the current interpreter.
+2. On `ImportError`, it reads `~/.behavior_pipeline_envs.json`, prepends `<env_root>/bin` to `PATH`, `<env_root>/lib` to `LD_LIBRARY_PATH`, and `<repo_root>/src` to `PYTHONPATH` (so `behavior_pipeline` does not need to be `pip install`ed inside every sub-environment), and replaces the current process via `os.execve(python_bin, [python_bin, "-m", "behavior_pipeline.cli", ...], env)`.
+3. If `sys.executable` already matches `python_bin` and `ImportError` still occurs, `_build_env_command()` aborts immediately with a diagnostic error to prevent infinite re-exec loops.
 
 ---
 
-## Manual Specifications (For Reference)
+## 4. Manual Environment Specifications (Reference)
 
-## Environment Specifications
+If provisioning manually on a restricted cluster without interactive prompts, create the three sub-environments as follows and then map them via `behavior-pipeline setup-envs`:
 
-> **Note (Linux / hpc-glogin):** The actual conda environment names differ from
-> the canonical names shown below. Use these on this machine:
->
-> | Canonical name | Actual name on hpc-glogin | Version |
-> |---|---|---|
-> | `dlc` | `bp_deeplabcut` | DLC 3.0.0rc13 |
-> | `lightning_pose_env` | `bp_lightning-pose-eks` | Lightning Pose 2.1.1 + EKS |
-
----
-
-### 1. `bp_deeplabcut` — DeepLabCut
-
+### 4.1 `bp_deeplabcut` (Local Workstation Only)
 ```bash
-# Create the environment with Python 3.10
 conda create -n bp_deeplabcut python=3.10 -y
 conda activate bp_deeplabcut
-pip install deeplabcut[gui]       # GUI build required for dlc-label step
-
+pip install "deeplabcut[gui]"
 python -c "import deeplabcut; print(deeplabcut.__version__)"
 ```
 
-**Used for:** labelling frames, training DLC networks, running inference to
-generate the 3-header-row output CSVs stored in `03_DLC/`.
-
----
-
-### 2. `bp_lightning-pose-eks` — Lightning Pose + Ensemble Kalman Smoother
-
+### 4.2 `bp_lightning-pose-eks` (Local GPU or HPC)
 ```bash
 conda create -n bp_lightning-pose-eks python=3.10 -y
 conda activate bp_lightning-pose-eks
 pip install lightning-pose ensemble-kalman-smoother
-# Verify:
 python -c "import lightning_pose, eks; print('LP and EKS OK')"
 ```
 
-**Used for:** training the pose estimation network with `litpose train`, running inference to generate raw CSVs, and executing the official Paninski EKS single-camera smoother to produce temporally smoothed output CSVs.
+**WSL2 GPU Requirement**: On Windows Subsystem for Linux (WSL2), apply the FFmpeg CPU DALI reader patch after installing `lightning-pose`:
+```bash
+conda activate bp_lightning-pose-eks
+python scripts/patch_dali_wsl2.py
+```
 
----
-
-### 3. `bp_anipose` — Anipose 3-D Triangulation
-
+### 4.3 `bp_anipose` (Local Workstation or HPC)
 ```bash
 conda create -n bp_anipose python=3.10 -y
 conda activate bp_anipose
 pip install anipose tables
-
-# To get the absolute newest version directly from git if pip fails:
-#   conda install -c conda-forge aniposelib
-#   pip install git+https://github.com/lambdaloop/anipose.git
 anipose --version
 ```
-
-**Used for:** camera calibration (`anipose calibrate`), 3-D triangulation
-(`anipose triangulate`), and 3-D angle/distance computation from the H5 files
-stored in `06_Anipose/`.
-
----
-
-## Switching Between Environments
-
-```bash
-# Activate the environment you need:
-conda activate bp_deeplabcut               # for DLC work
-conda activate bp_lightning-pose-eks    # for LP training / inference & EKS smoothing
-conda activate bp_anipose                  # for 3-D triangulation
-
-# Return to base:
-conda deactivate
-```
-
----
-
-## Automatic Environment Routing
-
-The new `behavior-pipeline` CLI handles environment routing automatically. Once you have run `behavior-pipeline setup-envs` to map your environments, you no longer need to manually manage environment variables for the main pipeline steps.
-
-The CLI will dynamically activate the correct Conda environment behind the scenes (e.g., using `lp` during training and `anipose` during 3D triangulation).
