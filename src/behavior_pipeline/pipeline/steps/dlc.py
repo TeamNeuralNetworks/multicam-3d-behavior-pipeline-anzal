@@ -1,4 +1,5 @@
 from behavior_pipeline.pipeline import orchestrator
+import json
 import logging
 from typing import Optional, List, Dict
 import re
@@ -17,7 +18,106 @@ from behavior_pipeline.pipeline import dlc_builder as _dlc
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_REQUIRE_ENV = _require_env
+
+
+def _is_deeplabcut_importable() -> bool:
+    """Return True if ``deeplabcut`` can be imported in the active Python process."""
+    try:
+        __import__("deeplabcut")
+        return True
+    except ImportError:
+        return False
+
+
+def _has_valid_dlc_env(registry_path: Optional[Path] = None) -> bool:
+    """Return True if ``~/.behavior_pipeline_envs.json`` registers a valid DEEPLABCUT binary."""
+    reg_path = (
+        Path(registry_path)
+        if registry_path is not None
+        else (Path.home() / ".behavior_pipeline_envs.json")
+    )
+    if not reg_path.is_file():
+        return False
+    try:
+        registry = json.loads(reg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(registry, dict):
+        return False
+    entry = registry.get("DEEPLABCUT")
+    if not isinstance(entry, dict):
+        return False
+    python_bin = entry.get("path")
+    if not python_bin or not isinstance(python_bin, str):
+        return False
+    bin_path = Path(python_bin)
+    if not bin_path.is_file():
+        return False
+    try:
+        if bin_path.resolve() == Path(sys.executable).resolve():
+            return False
+    except OSError:
+        return False
+    return True
+
+
+def _should_use_native_extractor(
+    cfg: Optional[dict],
+    ann_cfg: Optional[dict] = None,
+) -> bool:
+    """Determine whether frame extraction should execute via ``native_extractor``."""
+    backend = str(
+        (ann_cfg or {}).get("backend")
+        or ((cfg or {}).get("annotation") or {}).get("backend")
+        or ""
+    ).strip().lower()
+    if backend == "native":
+        return True
+    if _require_env is not _DEFAULT_REQUIRE_ENV:
+        return False
+    if not _is_deeplabcut_importable() and not _has_valid_dlc_env():
+        return True
+    return False
+
+
 def run_dlc_setup(cfg, paths, ref_cam, projects_root, analysis_root, ann_cfg, frame_selection, add_frames, force=False):
+    if _should_use_native_extractor(cfg, ann_cfg):
+        from behavior_pipeline.pipeline import native_extractor as _native
+
+        merged_cfg = dict(cfg or {})
+        merged_cfg["reference_camera"] = ref_cam
+        merged_ann = dict(merged_cfg.get("annotation") or {})
+        if ann_cfg:
+            merged_ann.update(ann_cfg)
+        merged_cfg["annotation"] = merged_ann
+
+        logger.info("[dlc-setup] Executing native DeepLabCut-free reference frame extraction.")
+        summary = _native.scaffold_and_extract_reference(
+            analysis_root=analysis_root,
+            projects_root=projects_root,
+            cfg=merged_cfg,
+            frame_selection=frame_selection,
+            num_frames=merged_ann.get("num_frames"),
+            add_frames=add_frames,
+            force=force,
+        )
+        bodyparts = _require_configured_bodyparts(merged_cfg)
+        n_videos = summary["trials_processed"]
+        frames_per_video = summary["frames_per_video"]
+        run_summary.add_custom_metric("Camera", ref_cam)
+        run_summary.add_custom_metric(
+            "Bodyparts configured",
+            f"{len(bodyparts)}  ({', '.join(bodyparts)})",
+        )
+        run_summary.add_custom_metric("Trials Used", str(n_videos))
+        run_summary.add_custom_metric(
+            "Frames Target",
+            f"{frames_per_video * n_videos} ({frames_per_video} per video)",
+        )
+        run_summary.add_custom_metric("Backend", "native")
+        return True
+
     from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, get_trial_dirs
 
     trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False)
@@ -416,6 +516,46 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
 
 
 def run_build_secondary(analysis_root, projects_root, paths, ref_cam, cfg=None, force=False):
+    if _should_use_native_extractor(cfg):
+        from behavior_pipeline.pipeline import native_extractor as _native
+        from behavior_pipeline.utils.path_utils import robust_resolve
+
+        merged_cfg = dict(cfg or {})
+        if not merged_cfg.get("cameras"):
+            raw_cfg_path = (
+                (paths or {}).get("config_path")
+                or merged_cfg.get("paths", {}).get("config_path")
+                or (Path(analysis_root) / "config.yml")
+            )
+            cfg_file_path = (
+                robust_resolve(str(raw_cfg_path))
+                if not isinstance(raw_cfg_path, Path)
+                else raw_cfg_path
+            )
+            if cfg_file_path.is_file():
+                with cfg_file_path.open("r", encoding="utf-8") as fh:
+                    file_cfg = yaml.safe_load(fh) or {}
+                for key, val in file_cfg.items():
+                    merged_cfg.setdefault(key, val)
+        merged_cfg["reference_camera"] = ref_cam
+
+        logger.info("[build-secondary] Executing native DeepLabCut-free secondary frame extraction.")
+        _native.scaffold_and_extract_secondary(
+            analysis_root=analysis_root,
+            projects_root=projects_root,
+            cfg=merged_cfg,
+            force=force,
+        )
+        cameras = list(merged_cfg.get("cameras", []))
+        secondary_cameras = [c for c in cameras if c != ref_cam]
+        built = [c for c in secondary_cameras if any(projects_root.glob(f"{c}*/config.yaml"))]
+        run_summary.add_custom_metric(
+            "Secondary cameras built",
+            f"{len(built)}  ({', '.join(built)})" if built else "0",
+        )
+        run_summary.add_custom_metric("Backend", "native")
+        return True
+
     _require_env("deeplabcut", "build-secondary", "DEEPLABCUT")
     from behavior_pipeline.pipeline import dlc_builder as _dlc
     _dlc.auto_build_dlc(

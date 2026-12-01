@@ -153,16 +153,27 @@ def _collect_mp4s_for_camera(analysis_root: Path, camera_name: str) -> List[Path
     return sorted(mp4s)
 
 
-def _resolve_secondary_video(trial_dir: Path, sec_camera: str) -> tuple[Optional[Path], bool]:
+def _resolve_secondary_video(
+    trial_dir: Path,
+    sec_camera: str,
+    cfg: Optional[dict] = None,
+) -> tuple[Optional[Path], bool]:
     """
     Return the video to use for a secondary camera.
 
-    MirrorSideCam can be labeled from the combined SideCam video when no
-    physically split MirrorSideCam.mp4 exists.
+    MirrorSideCam (and configured virtual cameras) can be labeled from the
+    combined physical source camera video when no physically split MP4 exists.
     """
     sec_video = trial_dir / f"{sec_camera}.mp4"
     if sec_video.exists():
         return sec_video, False
+
+    if cfg:
+        from behavior_pipeline.pipeline.native_extractor import resolve_camera_video_path
+
+        resolved, used_fb = resolve_camera_video_path(trial_dir, sec_camera, cfg)
+        if resolved is not None:
+            return resolved, used_fb
 
     if sec_camera == "MirrorSideCam":
         fallback = trial_dir / "SideCam.mp4"
@@ -756,6 +767,38 @@ def auto_build_dlc(
     """
     import re as _re
     import shutil as _shutil
+    from behavior_pipeline.pipeline.steps.dlc import (
+        _has_valid_dlc_env,
+        _is_deeplabcut_importable,
+    )
+
+    analysis_root = Path(analysis_root).resolve()
+    projects_root = Path(projects_root).resolve()
+    config_path   = Path(config_path).resolve()
+
+    file_cfg: dict = {}
+    if config_path.is_file():
+        with config_path.open("r", encoding="utf-8") as fh:
+            file_cfg = yaml.safe_load(fh) or {}
+    elif cfg is None:
+        raise FileNotFoundError(f"Config file not found: {config_path}")
+
+    pipeline_cfg = _merge_config(file_cfg, cfg or {})
+    backend = str((pipeline_cfg.get("annotation") or {}).get("backend") or "").strip().lower()
+
+    if backend == "native" or (not _is_deeplabcut_importable() and not _has_valid_dlc_env()):
+        from behavior_pipeline.pipeline import native_extractor as _native
+
+        native_cfg = dict(pipeline_cfg)
+        native_cfg["reference_camera"] = ref_camera
+        logger.info("[BUILD-DLC] Delegating secondary frame extraction to native_extractor.")
+        _native.scaffold_and_extract_secondary(
+            analysis_root=analysis_root,
+            projects_root=projects_root,
+            cfg=native_cfg,
+            force=force,
+        )
+        return
 
     # ── Late import: DLC is only available in the dlc conda environment ───────
     try:
@@ -768,10 +811,6 @@ def auto_build_dlc(
             "    python run_pipeline.py build-dlc ..."
         ) from exc
 
-    analysis_root = Path(analysis_root).resolve()
-    projects_root = Path(projects_root).resolve()
-    config_path   = Path(config_path).resolve()
-
     logger.info("=" * 72)
     logger.info("  DLC Auto-Builder")
     logger.info("  analysis_root : %s", analysis_root)
@@ -779,11 +818,6 @@ def auto_build_dlc(
     logger.info("  config        : %s", config_path)
     logger.info("  ref_camera    : %s", ref_camera)
     logger.info("=" * 72)
-
-    # ── Load config ───────────────────────────────────────────────────────────
-    with config_path.open("r", encoding="utf-8") as fh:
-        file_cfg = yaml.safe_load(fh) or {}
-    pipeline_cfg = _merge_config(file_cfg, cfg or {})
 
     cameras = list(pipeline_cfg.get("cameras") or [])
     if not cameras:
@@ -950,7 +984,11 @@ def auto_build_dlc(
                 dlc_cfg_path=ref_dlc_config,
             )
                 
-            sec_video, used_mirror_fallback = _resolve_secondary_video(match_tdir, sec_cam)
+            sec_video, used_mirror_fallback = _resolve_secondary_video(
+                match_tdir,
+                sec_cam,
+                cfg=pipeline_cfg,
+            )
             if sec_video is None:
                 logger.warning("Video not found for '%s' in trial dir %s", sec_cam, match_tdir)
                 continue
