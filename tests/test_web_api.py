@@ -792,7 +792,10 @@ def test_peer_module_schemas_and_error_propagation(web_env, monkeypatch: pytest.
     fake_compute.env_manager = fake_env_mgr
     fake_ssh_sync.cleanup_remote_tracked_videos = _peer_cleanup
 
+    import behavior_pipeline as _bp_pkg
+
     monkeypatch.setitem(sys.modules, "behavior_pipeline.compute", fake_compute)
+    monkeypatch.setattr(_bp_pkg, "compute", fake_compute, raising=False)
     monkeypatch.setitem(sys.modules, "behavior_pipeline.compute.profiles", fake_profiles)
     monkeypatch.setitem(sys.modules, "behavior_pipeline.compute.ssh_sync", fake_ssh_sync)
     monkeypatch.setitem(sys.modules, "behavior_pipeline.compute.backlog_runner", fake_backlog)
