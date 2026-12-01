@@ -38,7 +38,7 @@ from behavior_pipeline.core.hardware import (
 from behavior_pipeline.core.utils import _filename_token, _prediction_dir_name_from_cfg, _tracking_mode_from_cfg, _relative_path_slug, _write_metadata_sidecar, probe_write_access
 
 __all__ = [
-    'run_step', '_dispatch', '_write_metadata_sidecar', '_require_env',
+    'run_step', 'run_phase', '_dispatch', '_write_metadata_sidecar', '_require_env',
     'init_dynamic_steps', 'load_config', 'resolve_paths', 'PHASE_STEPS',
     'INTERACTIVE_STEPS', 'REPEATABLE_STEPS', 'TAG_STEPS', 'ALL_STEPS', '_parse_model_slots',
     '_is_training_complete', '_available_model_slots', '_select_next_training_slot',
@@ -105,11 +105,109 @@ STATE_FILENAME = "pipeline_state.json"
 STATE_VERSION  = 1
 MAX_MODEL_SLOTS = 5
 
-# Ordered step names in each phase.
-PHASE_STEPS: Dict[str, List[str]] = {}
-INTERACTIVE_STEPS: set = set()
-config.ALL_STEPS: List[str] = []
-REPEATABLE_STEPS: set = {"train", "predict", "eks"}
+
+def run_phase(
+    phase: str,
+    cfg: dict,
+    paths: dict,
+    state: dict,
+    repo_root: Path,
+    force: bool | list = False,
+    stop_before: Optional[str] = None,
+    visualize_3d_options: dict | None = None,
+) -> None:
+    """
+    Run all non-interactive steps in *phase* sequentially.
+
+    Interactive steps (DLC GUI labeling) are announced with instructions and
+    then the process exits with code 0 so the operator can execute the GUI
+    step manually and resume the phase afterward.
+    """
+    steps_in_phase = PHASE_STEPS.get(phase)
+    if steps_in_phase is None:
+        raise ValueError(f"Unknown phase: {phase!r}. Valid phases: {list(PHASE_STEPS)}")
+
+    cams = cfg.get("cameras", [])
+    ref_cam = cfg.get("reference_camera", cams[0] if cams else "SideCam")
+    alias_groups: Dict[str, List[str]] = {}
+    alias_to_cam: Dict[str, str] = {}
+    for c in cams:
+        if c != ref_cam:
+            aliases = camera_label_step_names(c)
+            alias_groups[c] = aliases
+            for alias in aliases:
+                alias_to_cam[alias] = c
+
+    handled_cams: set[str] = set()
+
+    for step in steps_in_phase:
+        if stop_before and step == stop_before:
+            logger.info("Stopping before step '%s' as requested.", stop_before)
+            break
+
+        # Standalone migration/bootstrap helpers are only run explicitly via `step`.
+        if step == "repath-dlc":
+            continue
+        if step == "adopt" and (
+            step_done(state, "ingest") or _sentinel_exists("ingest", paths, cfg)
+        ):
+            logger.info("[SKIP] adopt — ingest already complete.")
+            continue
+        if step == "extract-outliers":
+            analysis_root = paths.get("analysis_root")
+            has_preds = bool(analysis_root and Path(analysis_root).exists() and any(Path(analysis_root).rglob("predictions/*/*.csv")))
+            if not has_preds:
+                logger.info("[SKIP] extract-outliers — no predictions found yet.")
+                continue
+
+        if step in INTERACTIVE_STEPS and step != "extract-outliers":
+            if step in alias_to_cam:
+                cam_name = alias_to_cam[step]
+                if cam_name in handled_cams:
+                    continue
+                handled_cams.add(cam_name)
+                if not force and any(step_done(state, a) for a in alias_groups[cam_name]):
+                    logger.info("[SKIP] %s — marked done in state file.", step)
+                    continue
+            else:
+                if step_done(state, step) and not force:
+                    logger.info("[SKIP] %s — marked done in state file.", step)
+                    continue
+
+            dlc_env = cfg.get("envs", {}).get("dlc", "bp_deeplabcut")
+            logger.info(
+                "\n" + "=" * 72 + "\n"
+                "  INTERACTIVE STEP REQUIRED: %s\n"
+                "  Run the interactive labeling step on a machine with a display:\n\n"
+                "      conda activate %s\n"
+                "      behavior-pipeline step %s\n\n"
+                "  Save labels and close the GUI window when done.\n"
+                "  Then re-run:  behavior-pipeline phase %s\n"
+                + "=" * 72,
+                step, dlc_env, step, phase,
+            )
+            sys.exit(0)
+
+        ok = run_step(
+            step,
+            cfg,
+            paths,
+            state,
+            repo_root,
+            force=force,
+            visualize_3d_options=visualize_3d_options,
+        )
+        if not ok:
+            logger.error("Phase '%s' aborted at step '%s'.", phase, step)
+            sys.exit(1)
+
+    logger.info("\n  Phase '%s' complete.", phase)
+
+    if phase == "local":
+        logger.info(
+            "\n  Next: synchronize projects/ and data to HPC if using split workflow,\n"
+            "  then run:  behavior-pipeline phase hpc\n"
+        )
 
 def run_step(
     step: str,

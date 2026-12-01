@@ -894,14 +894,13 @@ def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
     failure_count = 0
     done_count = 0
 
-    with concurrent.futures.ProcessPoolExecutor(max_workers=outer_workers) as pool:
-        future_to_csv = {pool.submit(_visualize_3d_one_job, arg): arg for arg in worker_args}
-        for future in concurrent.futures.as_completed(future_to_csv):
+    if outer_workers <= 1:
+        for arg in worker_args:
             done_count += 1
             try:
-                res = future.result()
+                res = _visualize_3d_one_job(arg)
             except Exception as exc:
-                csv_name = Path(future_to_csv[future][0]).name
+                csv_name = Path(arg[0]).name
                 logger.error("[visualize-3d] Worker crash for '%s': %s", csv_name, exc)
                 failure_count += 1
                 continue
@@ -911,6 +910,24 @@ def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
             else:
                 failure_count += 1
                 logger.error("[visualize-3d] Failed '%s': %s", res["csv"], res["error"])
+    else:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=outer_workers) as pool:
+            future_to_csv = {pool.submit(_visualize_3d_one_job, arg): arg for arg in worker_args}
+            for future in concurrent.futures.as_completed(future_to_csv):
+                done_count += 1
+                try:
+                    res = future.result()
+                except Exception as exc:
+                    csv_name = Path(future_to_csv[future][0]).name
+                    logger.error("[visualize-3d] Worker crash for '%s': %s", csv_name, exc)
+                    failure_count += 1
+                    continue
+                if res["ok"]:
+                    success_count += 1
+                    logger.info("[visualize-3d] %d/%d  %s", done_count, len(csv_jobs), res["csv"])
+                else:
+                    failure_count += 1
+                    logger.error("[visualize-3d] Failed '%s': %s", res["csv"], res["error"])
 
     if success_count == 0:
         raise RuntimeError(f"visualize-3d failed for all {failure_count} pose-3d CSV file(s).")

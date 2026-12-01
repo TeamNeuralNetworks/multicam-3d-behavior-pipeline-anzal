@@ -167,7 +167,7 @@ def test_dispatch_passes_force_to_ingest_and_calibrate(monkeypatch, tmp_path: Pa
         seen["ingest"] = kwargs["force"]
         return [], {}
 
-    def fake_calibrate(cfg, calib_root, force=False):
+    def fake_calibrate(cfg, calib_root, analysis_root=None, force=False):
         seen["calibrate"] = force
         return True
 
@@ -455,11 +455,14 @@ def test_predict_bare_force_runs_all_completed_slots_with_internal_launcher(monk
     def fake_popen(cmd, env, stdout, stderr):
         popen_calls.append(cmd)
         popen_envs.append(env)
-        output_dir = Path(cmd[cmd.index("--output_dir") + 1])
-        output_dirs.append(output_dir)
-        video_path = Path(cmd[4])
-        output_dir.mkdir(parents=True, exist_ok=True)
-        (output_dir / f"{video_path.stem}.csv").write_text("predictions\n", encoding="utf-8")
+        out_idx = cmd.index("--output_dirs")
+        end_idx = cmd.index("--skip_viz") if "--skip_viz" in cmd else len(cmd)
+        video_paths = [Path(p) for p in cmd[4:out_idx]]
+        out_paths = [Path(p) for p in cmd[out_idx + 1 : end_idx]]
+        for vp, od in zip(video_paths, out_paths):
+            output_dirs.append(od)
+            od.mkdir(parents=True, exist_ok=True)
+            (od / f"{vp.stem}.csv").write_text("predictions\n", encoding="utf-8")
         return FakeProc()
 
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.dlc._require_env", lambda *args, **kwargs: None)
@@ -492,7 +495,7 @@ def test_predict_bare_force_runs_all_completed_slots_with_internal_launcher(monk
     for cmd in popen_calls:
         assert cmd[1:3] == ["-m", "behavior_pipeline.pipeline.lp_predict_video"]
         assert "--skip_viz" in cmd
-        assert "--output_dir" in cmd
+        assert "--output_dirs" in cmd
         assert "--overrides" not in cmd
         assert not any(part.startswith("+eval.predict_vids_dir=") for part in cmd)
 
@@ -532,10 +535,11 @@ def test_predict_multiview_uses_shared_model_root_for_all_cameras(monkeypatch, t
 
     def fake_popen(cmd, env, stdout, stderr):
         popen_calls.append(cmd)
-        output_dir = Path(cmd[cmd.index("--output_dir") + 1])
-        video_path = Path(cmd[4])
-        output_dir.mkdir(parents=True, exist_ok=True)
-        (output_dir / f"{video_path.stem}.csv").write_text("predictions\n", encoding="utf-8")
+        out_idx = cmd.index("--output_dirs")
+        end_idx = cmd.index("--skip_viz") if "--skip_viz" in cmd else len(cmd)
+        for vp, od in zip([Path(p) for p in cmd[4:out_idx]], [Path(p) for p in cmd[out_idx + 1 : end_idx]]):
+            od.mkdir(parents=True, exist_ok=True)
+            (od / f"{vp.stem}.csv").write_text("predictions\n", encoding="utf-8")
         return FakeProc()
 
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.dlc._require_env", lambda *args, **kwargs: None)
@@ -618,7 +622,7 @@ def test_predict_fails_when_subprocess_creates_no_csv(monkeypatch, tmp_path: Pat
         "calibration_root": tmp_path,
     }
 
-    with pytest.raises(RuntimeError, match="expected CSV was not created.*Prediction log"):
+    with pytest.raises(RuntimeError, match="CSV not found:.*Log:"):
         orchestrator._dispatch("predict", cfg, paths, tmp_path, force=True)
 
 
@@ -683,7 +687,7 @@ def test_predict_logs_failed_subprocess_and_limits_concurrency(monkeypatch, tmp_
         "calibration_root": tmp_path,
     }
 
-    with pytest.raises(RuntimeError, match="Prediction log"):
+    with pytest.raises(RuntimeError, match="Log:"):
         orchestrator._dispatch("predict", cfg, paths, tmp_path, force=True)
 
     log_file = model_dir / "prediction_logs" / next((model_dir / "prediction_logs").iterdir()).name
@@ -743,10 +747,11 @@ def test_predict_default_concurrency_waits_for_active_process(monkeypatch, tmp_p
 
     def fake_popen(cmd, env, stdout, stderr):
         nonlocal active, max_active
-        output_dir = Path(cmd[cmd.index("--output_dir") + 1])
-        video_path = Path(cmd[4])
-        output_dir.mkdir(parents=True, exist_ok=True)
-        (output_dir / f"{video_path.stem}.csv").write_text("predictions\n", encoding="utf-8")
+        out_idx = cmd.index("--output_dirs")
+        end_idx = cmd.index("--skip_viz") if "--skip_viz" in cmd else len(cmd)
+        for vp, od in zip([Path(p) for p in cmd[4:out_idx]], [Path(p) for p in cmd[out_idx + 1 : end_idx]]):
+            od.mkdir(parents=True, exist_ok=True)
+            (od / f"{vp.stem}.csv").write_text("predictions\n", encoding="utf-8")
         active += 1
         max_active = max(max_active, active)
         return FakeProc()
@@ -812,11 +817,12 @@ def test_predict_uses_relative_path_slug_for_duplicate_trial_names(monkeypatch, 
             pass
 
     def fake_popen(cmd, env, stdout, stderr):
-        output_dir = Path(cmd[cmd.index("--output_dir") + 1])
-        output_dirs.append(output_dir)
-        video_path = Path(cmd[4])
-        output_dir.mkdir(parents=True, exist_ok=True)
-        (output_dir / f"{video_path.stem}.csv").write_text("predictions\n", encoding="utf-8")
+        out_idx = cmd.index("--output_dirs")
+        end_idx = cmd.index("--skip_viz") if "--skip_viz" in cmd else len(cmd)
+        for vp, od in zip([Path(p) for p in cmd[4:out_idx]], [Path(p) for p in cmd[out_idx + 1 : end_idx]]):
+            output_dirs.append(od)
+            od.mkdir(parents=True, exist_ok=True)
+            (od / f"{vp.stem}.csv").write_text("predictions\n", encoding="utf-8")
         return FakeProc()
 
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.dlc._require_env", lambda *args, **kwargs: None)
@@ -883,11 +889,12 @@ def test_predict_respects_configured_trial_subset(monkeypatch, tmp_path: Path):
             pass
 
     def fake_popen(cmd, env, stdout, stderr):
-        output_dir = Path(cmd[cmd.index("--output_dir") + 1])
-        video_path = Path(cmd[4])
-        predicted_videos.append(video_path.parent.name)
-        output_dir.mkdir(parents=True, exist_ok=True)
-        (output_dir / f"{video_path.stem}.csv").write_text("predictions\n", encoding="utf-8")
+        out_idx = cmd.index("--output_dirs")
+        end_idx = cmd.index("--skip_viz") if "--skip_viz" in cmd else len(cmd)
+        for vp, od in zip([Path(p) for p in cmd[4:out_idx]], [Path(p) for p in cmd[out_idx + 1 : end_idx]]):
+            predicted_videos.append(vp.parent.name)
+            od.mkdir(parents=True, exist_ok=True)
+            (od / f"{vp.stem}.csv").write_text("predictions\n", encoding="utf-8")
         return FakeProc()
 
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.dlc._require_env", lambda *args, **kwargs: None)
@@ -950,10 +957,11 @@ def test_predict_mirrorside_fallback_saves_camera_named_csv(monkeypatch, tmp_pat
             pass
 
     def fake_popen(cmd, env, stdout, stderr):
-        output_dir = Path(cmd[cmd.index("--output_dir") + 1])
-        video_path = Path(cmd[4])
-        output_dir.mkdir(parents=True, exist_ok=True)
-        (output_dir / f"{video_path.stem}.csv").write_text("predictions\n", encoding="utf-8")
+        out_idx = cmd.index("--output_dirs")
+        end_idx = cmd.index("--skip_viz") if "--skip_viz" in cmd else len(cmd)
+        for vp, od in zip([Path(p) for p in cmd[4:out_idx]], [Path(p) for p in cmd[out_idx + 1 : end_idx]]):
+            od.mkdir(parents=True, exist_ok=True)
+            (od / f"{vp.stem}.csv").write_text("predictions\n", encoding="utf-8")
         return FakeProc()
 
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.dlc._require_env", lambda *args, **kwargs: None)
@@ -1575,8 +1583,8 @@ def test_visualize_3d_discovers_per_trial_pose3d(monkeypatch, tmp_path: Path):
             None,
             230,
             False,
-            tmp_path / "run" / "outputs" / "3D_trajectory" / "static_plots" / "date-unknown-date__experiment-unknown-experiment__trial-trial-01__camera-3D__tag-default__filter-eks__source-trial-01__static.png",
-            tmp_path / "run" / "outputs" / "3D_trajectory" / "videos" / "date-unknown-date__experiment-unknown-experiment__trial-trial-01__camera-3D__tag-default__filter-eks__source-trial-01__trajectory.mp4",
+            tmp_path / "run" / "outputs" / "3D_trajectory" / "static_plots" / "date-unknown-date__experiment-unknown-experiment__trial-trial_01__camera-3D__tag-default__filter-eks__source-trial_01__static.png",
+            tmp_path / "run" / "outputs" / "3D_trajectory" / "videos" / "date-unknown-date__experiment-unknown-experiment__trial-trial_01__camera-3D__tag-default__filter-eks__source-trial_01__trajectory.mp4",
         )
     ]
 
@@ -1722,3 +1730,83 @@ def test_same_tag_does_not_rerun_tag_step(monkeypatch, tmp_path: Path):
     # Second run with same tag — state says done → must skip
     orchestrator.run_step("eks2anipose", cfg, paths, state, tmp_path, force=False)
     assert len(dispatched) == 1  # no second dispatch
+
+
+def test_orchestrator_exposes_phase_and_repeatable_steps():
+    from behavior_pipeline.core import config as core_config
+
+    assert set(orchestrator.PHASE_STEPS.keys()) == {"local", "hpc", "3d"}
+    assert orchestrator.PHASE_STEPS is core_config.PHASE_STEPS
+    assert orchestrator.ALL_STEPS is core_config.ALL_STEPS
+    assert len(orchestrator.ALL_STEPS) > 0
+    assert "repath-dlc" in orchestrator.REPEATABLE_STEPS
+
+
+def test_run_phase_executes_steps_and_stops_at_interactive(monkeypatch, tmp_path: Path):
+    executed = []
+
+    def fake_run_step(step, cfg, paths, state, repo_root, **kwargs):
+        if orchestrator.step_done(state, step):
+            return True
+        executed.append(step)
+        orchestrator.mark_step(state, step, "done")
+        return True
+
+    monkeypatch.setattr(orchestrator, "run_step", fake_run_step)
+
+    cfg = {"cameras": ["SideCam", "FaceCam"], "reference_camera": "SideCam"}
+    orchestrator.init_dynamic_steps(cfg)
+    paths = {"analysis_root": tmp_path, "calibration_root": tmp_path}
+    state_data = {"steps": {}}
+
+    with pytest.raises(SystemExit) as excinfo:
+        orchestrator.run_phase("local", cfg, paths, state_data, tmp_path)
+    assert excinfo.value.code == 0
+    assert executed == ["ingest", "preflight", "dlc-setup"]
+
+    # Once dlc-label is marked done, resuming phase local runs build-secondary and pauses at label-face
+    orchestrator.mark_step(state_data, "dlc-label", "done")
+    executed.clear()
+    with pytest.raises(SystemExit) as excinfo2:
+        orchestrator.run_phase("local", cfg, paths, state_data, tmp_path)
+    assert excinfo2.value.code == 0
+    assert executed == ["build-secondary"]
+
+    # Marking one camera alias done skips all aliases for that camera and finishes build-lp
+    orchestrator.mark_step(state_data, "label-face", "done")
+    executed.clear()
+    orchestrator.run_phase("local", cfg, paths, state_data, tmp_path)
+    assert executed == ["build-lp"]
+
+
+def test_train_skips_cleanly_when_requested_slots_complete(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.lp._require_env", lambda *args, **kwargs: None)
+    projects_root = tmp_path / "projects"
+    lp_dir = projects_root / "LP_FaceCam_default"
+    lp_dir.mkdir(parents=True)
+    (lp_dir / "config.yaml").write_text("training:\n  max_epochs: 1\n", encoding="utf-8")
+
+    outputs_root = tmp_path / "outputs"
+    slot0_dir = outputs_root / "default" / "single" / "model_0" / "FaceCam"
+    slot0_dir.mkdir(parents=True)
+    (slot0_dir / "config.yaml").write_text("training:\n  max_epochs: 1\n", encoding="utf-8")
+    (slot0_dir / "train_status.json").write_text(
+        '{"status": "COMPLETED", "progress": {"completed": 1, "total": 1}}',
+        encoding="utf-8",
+    )
+    (slot0_dir / "model.ckpt").touch()
+
+    cfg = {
+        "cameras": ["FaceCam"],
+        "paths": {"active_analysis_root": "default"},
+    }
+    paths = {
+        "analysis_root": tmp_path,
+        "projects_root": projects_root,
+        "model_dir": outputs_root,
+        "raw_root": tmp_path,
+        "calibration_root": tmp_path,
+    }
+
+    assert orchestrator._dispatch("train", cfg, paths, tmp_path, force=False, train_n=1) is True
+

@@ -242,11 +242,11 @@ This section describes exactly what the pipeline does when labeling is incomplet
 
 DLC stores NaN for any bodypart the user did not click in a given frame. At `build-lp`, the pipeline scans every `CollectedData_*.csv` across all cameras and counts non-NaN complete (x+y) label pairs **per bodypart globally**:
 
-- **Bodypart with ≥ 2 complete labels globally** → kept in the LP project; frames where that bodypart is NaN are silently dropped from training for that frame only.
-- **Bodypart with < 2 complete labels globally** → dropped from the LP project entirely. LP will not train or predict for it. Shown in the summary box as `Bodyparts dropped: N (nose, ear)`. Your `config.yml` is not modified.
-- **No bodyparts survive** → `build-lp` raises a hard error: `"No active bodyparts have at least 2 complete x/y labels."` Nothing is built.
+- **Bodypart with ≥ 3 complete labels globally** → kept in the LP project; frames where that bodypart is NaN are silently dropped from training for that frame only.
+- **Bodypart with < 3 complete labels globally** → dropped from the LP project entirely. LP will not train or predict for it. Shown in the summary box as `Bodyparts dropped: N (nose, ear)`. Your `config.yml` is not modified.
+- **No bodyparts survive** → `build-lp` raises a hard error: `"No active bodyparts have at least 3 complete x/y labels across all cameras."` Nothing is built.
 
-**What to do:** Open the DLC GUI for the affected camera, complete the missing bodypart in at least 2 frames across any trial, save, and re-run `build-lp --force`.
+**What to do:** Open the DLC GUI for the affected camera, complete the missing bodypart in at least 3 frames across any trial, save, and re-run `build-lp --force`.
 
 ### Unlabeled trials (GUI closed without saving, or trial never opened)
 
@@ -286,7 +286,7 @@ Multiview training requires **all** cameras to have LP projects — the combined
 | Situation | build-lp behaviour | What you see |
 |---|---|---|
 | Bodypart missing in some frames | NaN rows dropped per frame | Normal, silent |
-| Bodypart has <2 labels globally | Dropped from LP project | `Bodyparts dropped: N (name)` in summary |
+| Bodypart has <3 labels globally | Dropped from LP project | `Bodyparts dropped: N (name)` in summary |
 | No bodyparts survive at all | Hard error | RuntimeError, nothing built |
 | Trial never labeled | Trial contributes 0 frames | `Labeled trials per cam: 8/12` in summary |
 | Camera never labeled | Camera skipped | `Cameras skipped: 1 (FrontCam)` in summary |

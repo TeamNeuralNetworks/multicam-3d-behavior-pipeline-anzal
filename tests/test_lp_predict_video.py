@@ -49,7 +49,7 @@ def test_lp_predict_video_uses_explicit_output_dir(monkeypatch, tmp_path: Path):
             "lp_predict_video",
             str(model_dir),
             str(video_file),
-            "--output_dir",
+            "--output_dirs",
             str(output_dir),
             "--overrides",
             "data.csv_file=/tmp/dummy.csv",

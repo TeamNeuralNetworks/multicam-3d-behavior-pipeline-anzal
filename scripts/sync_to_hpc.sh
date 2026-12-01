@@ -137,5 +137,5 @@ Update paths in config.yml:
     config_path:   /home2020/home/inci/akannamk/anthim_data/config.yml
 
 Then fix DLC project paths for the new machine:
-  behavior-pipeline repath-dlc
+  behavior-pipeline step repath-dlc
 MSG

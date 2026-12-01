@@ -2,9 +2,15 @@ import json
 import logging
 import os
 import tempfile
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict
+
+try:
+    import fasteners
+except ImportError:  # pragma: no cover
+    fasteners = None
 
 from .config import ALL_STEPS, PHASE_STEPS
 
@@ -45,21 +51,27 @@ def save_state(state: dict, repo_root: Path) -> None:
     except OSError as exc:
         logger.warning("Could not create state directory %s (%s) — state not saved.", path.parent, exc)
         return
-    # Write atomically: serialise to a sibling temp file then rename over the
-    # real path.  A plain open("w") truncates before writing, so a kill/crash
-    # mid-write leaves a zero-byte (invalid JSON) state file.  rename() is
-    # atomic on POSIX; on Windows it replaces atomically from Python 3.3+.
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".state_tmp_", suffix=".json")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(state, fh, indent=2)
-        Path(tmp).replace(path)
-    except Exception:
+    lock_ctx = (
+        fasteners.InterProcessLock(f"{path}.lock")
+        if fasteners is not None
+        else nullcontext()
+    )
+    with lock_ctx:
+        # Write atomically: serialise to a sibling temp file then rename over the
+        # real path.  A plain open("w") truncates before writing, so a kill/crash
+        # mid-write leaves a zero-byte (invalid JSON) state file.  rename() is
+        # atomic on POSIX; on Windows it replaces atomically from Python 3.3+.
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".state_tmp_", suffix=".json")
         try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(state, fh, indent=2)
+            Path(tmp).replace(path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
 def mark_step(state: dict, step: str, status: str) -> None:
     state["steps"].setdefault(step, {})["status"] = status

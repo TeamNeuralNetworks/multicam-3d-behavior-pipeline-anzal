@@ -115,10 +115,13 @@ def test_predict_pristine_config_override(monkeypatch, tmp_path):
 
     def fake_popen(cmd, env, stdout, stderr):
         popen_calls.append(cmd)
-        output_dir = Path(cmd[cmd.index("--output_dir") + 1])
-        video_path = Path(cmd[4])
-        output_dir.mkdir(parents=True, exist_ok=True)
-        (output_dir / f"{video_path.stem}.csv").write_text("predictions\n", encoding="utf-8")
+        out_idx = cmd.index("--output_dirs")
+        end_idx = cmd.index("--skip_viz") if "--skip_viz" in cmd else len(cmd)
+        video_paths = [Path(p) for p in cmd[4:out_idx]]
+        out_paths = [Path(p) for p in cmd[out_idx + 1 : end_idx]]
+        for vp, od in zip(video_paths, out_paths):
+            od.mkdir(parents=True, exist_ok=True)
+            (od / f"{vp.stem}.csv").write_text("predictions\n", encoding="utf-8")
         return FakeProc()
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
@@ -130,7 +133,7 @@ def test_predict_pristine_config_override(monkeypatch, tmp_path):
     cmd_args = popen_calls[0]
     cmd_str = " ".join(cmd_args)
     assert "behavior_pipeline.pipeline.lp_predict_video" in cmd_str
-    assert "--output_dir" in cmd_args
+    assert "--output_dirs" in cmd_args
     assert "data.csv_file=" not in cmd_str
 
 

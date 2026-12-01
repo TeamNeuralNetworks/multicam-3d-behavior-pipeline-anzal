@@ -48,7 +48,7 @@ def main():
         if dst.exists() and dst.stat().st_mtime >= src.stat().st_mtime:
             skipped += 1
             continue
-        shutil.copy2(src, dst)
+        shutil.copyfile(src, dst)
         copied += 1
 
     print(f"Done. Copied: {copied}  |  Already up-to-date: {skipped}")

@@ -236,7 +236,7 @@ behavior-pipeline step extract-outliers --threshold 0.6 --max-frames 50
 
 - **Time:** Not computationally heavy
 - **Environment:** Activates `bp_lightning-pose-eks`
-- **Under the Hood:** Parses the DLC `CollectedData_*.csv` annotations and reformats them into Lightning Pose datasets. Before building, it audits all labeled CSVs across every camera and auto-drops any bodypart that has fewer than 2 complete (x+y) label pairs globally. A frame is then kept only when every **retained** bodypart has complete x/y coordinates for that frame. The end-of-step summary box reports dropped bodyparts, skipped cameras, and labeled trial counts per camera so you know exactly what went into training. See [Handling Partial Data](docs/04_active_learning_and_training.md#handling-partial-data) for the full decision flow.
+- **Under the Hood:** Parses the DLC `CollectedData_*.csv` annotations and reformats them into Lightning Pose datasets. Before building, it audits all labeled CSVs across every camera and auto-drops any bodypart that has fewer than 3 complete (x+y) label pairs globally. A frame is then kept only when every **retained** bodypart has complete x/y coordinates for that frame. The end-of-step summary box reports dropped bodyparts, skipped cameras, and labeled trial counts per camera so you know exactly what went into training. See [Handling Partial Data](docs/04_active_learning_and_training.md#handling-partial-data) for the full decision flow.
 
 ```bash
 behavior-pipeline step build-lp --singleview

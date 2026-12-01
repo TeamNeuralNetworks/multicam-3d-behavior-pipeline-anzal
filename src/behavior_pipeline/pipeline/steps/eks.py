@@ -77,18 +77,16 @@ def _eks_one_job(args: tuple) -> dict:
             for src in raw_sources:
                 try:
                     df_cols = tuple(pd.read_csv(src, header=[0, 1, 2], nrows=0).columns)
-                    if base_columns is None:
-                        base_columns = df_cols
-                    elif df_cols != base_columns:
-                        raise ValueError(
-                            f"Column mismatch between {raw_sources[0].parent.name} and "
-                            f"{src.parent.name} for {cam} in {trial_dir.name}. "
-                            "EKS cannot ensemble them — bodyparts or model structures differ."
-                        )
-                except ValueError:
-                    raise
                 except Exception:
-                    pass
+                    continue
+                if base_columns is None:
+                    base_columns = df_cols
+                elif df_cols != base_columns:
+                    raise ValueError(
+                        f"Column mismatch between {raw_sources[0].parent.name} and "
+                        f"{src.parent.name} for {cam} in {trial_dir.name}. "
+                        "EKS cannot ensemble them — bodyparts or model structures differ."
+                    )
 
         source_records = []
         for raw_source in raw_sources:
@@ -212,35 +210,50 @@ def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
     trials_with_output: set = set()
     failures: list = []
 
-    with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers) as pool:
-        future_to_job = {pool.submit(_eks_one_job, job): job for job in jobs}
-        done_count = 0
-        for future in concurrent.futures.as_completed(future_to_job):
-            done_count += 1
-            job = future_to_job[future]
-            trial_dir_str, cam = job[0], job[1]
-            trial_name = Path(trial_dir_str).name
+    def _record_eks_result(done_count: int, job: tuple, res: dict) -> None:
+        nonlocal eks_outputs_written, skipped_cam_trials
+        trial_dir_str, cam = job[0], job[1]
+        trial_name = Path(trial_dir_str).name
+        if not res["ok"]:
+            logger.error("[eks] Failed %s / %s: %s", trial_name, cam, res.get("error"))
+            failures.append((trial_name, cam, res.get("error", "unknown")))
+        elif res.get("error") == "no_csvs":
+            logger.warning("[eks] No prediction CSVs for camera '%s' in trial '%s' — skipping.", cam, trial_name)
+            skipped_cam_trials += 1
+        elif res.get("wrote"):
+            logger.info(
+                "[eks] %d/%d  %s / %s → %s",
+                done_count, n_jobs, trial_name, cam, res.get("eks_csv", ""),
+            )
+            eks_outputs_written += 1
+            cameras_smoothed.add(cam)
+            trials_with_output.add(trial_name)
+
+    if n_workers <= 1:
+        for done_count, job in enumerate(jobs, 1):
+            trial_name, cam = Path(job[0]).name, job[1]
             try:
-                res = future.result()
+                res = _eks_one_job(job)
             except Exception as exc:
                 logger.error("[eks] Unexpected worker crash for %s / %s: %s", trial_name, cam, exc)
                 failures.append((trial_name, cam, str(exc)))
                 continue
-
-            if not res["ok"]:
-                logger.error("[eks] Failed %s / %s: %s", trial_name, cam, res.get("error"))
-                failures.append((trial_name, cam, res.get("error", "unknown")))
-            elif res.get("error") == "no_csvs":
-                logger.warning("[eks] No prediction CSVs for camera '%s' in trial '%s' — skipping.", cam, trial_name)
-                skipped_cam_trials += 1
-            elif res.get("wrote"):
-                logger.info(
-                    "[eks] %d/%d  %s / %s → %s",
-                    done_count, n_jobs, trial_name, cam, res.get("eks_csv", ""),
-                )
-                eks_outputs_written += 1
-                cameras_smoothed.add(cam)
-                trials_with_output.add(trial_name)
+            _record_eks_result(done_count, job, res)
+    else:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers) as pool:
+            future_to_job = {pool.submit(_eks_one_job, job): job for job in jobs}
+            done_count = 0
+            for future in concurrent.futures.as_completed(future_to_job):
+                done_count += 1
+                job = future_to_job[future]
+                trial_name, cam = Path(job[0]).name, job[1]
+                try:
+                    res = future.result()
+                except Exception as exc:
+                    logger.error("[eks] Unexpected worker crash for %s / %s: %s", trial_name, cam, exc)
+                    failures.append((trial_name, cam, str(exc)))
+                    continue
+                _record_eks_result(done_count, job, res)
 
     if failures:
         fail_lines = "\n".join(f"  {t}/{c}: {e}" for t, c, e in failures)

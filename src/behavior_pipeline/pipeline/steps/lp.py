@@ -356,7 +356,13 @@ def _query_process_vram() -> dict:
         return {}
 
 
-def _wait_for_vram_settle(orchestrator, gpu_idx: str, poll_interval: int = 10, timeout: int = 600) -> None:
+def _wait_for_vram_settle(
+    orchestrator,
+    gpu_idx: str,
+    poll_interval: int = 10,
+    timeout: int = 600,
+    proc: subprocess.Popen | None = None,
+) -> None:
     """Block until the freshly launched training process has fully loaded onto the GPU.
 
     Pins monitoring to *gpu_idx* (the GPU the job was launched on) so readings
@@ -391,6 +397,9 @@ def _wait_for_vram_settle(orchestrator, gpu_idx: str, poll_interval: int = 10, t
     start_time = time.time()
     deadline = start_time + timeout
     while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            logger.debug("[train] Training subprocess exited before VRAM settle completed.")
+            return
         time.sleep(poll_interval)
         used_now, _ = _query_gpu_vram(gpu_idx)
         claimed   = used_now - used_before
@@ -471,7 +480,9 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
         target_count = train_n if train_n is not None else 1
         selected_slots = orchestrator._select_training_slots_for_count(base_model_dirs, target_count, orchestrator.MAX_MODEL_SLOTS)
         if not selected_slots:
-            completed_count = len(orchestrator._complete_training_slots(base_model_dirs))
+            completed_count = len(
+                orchestrator._complete_training_slots(base_model_dirs, orchestrator.MAX_MODEL_SLOTS)
+            )
             if completed_count >= target_count:
                 logger.info(
                     "[SKIP] train — %d/%d requested model slot(s) are already complete.",
@@ -658,8 +669,9 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
 
             # Poll until VRAM stops moving (settled) before considering the next
             # camera — avoids launching a second job before the first has claimed
-            # its peak memory. Hard timeout: 5 minutes.
-            _wait_for_vram_settle(orchestrator, gpu_idx)
+            # its peak memory. Skip on GPUs smaller than 6000 MiB (batch-size squeeze path).
+            if total_vram >= 6000:
+                _wait_for_vram_settle(orchestrator, gpu_idx, proc=p)
 
         # Wait for all remaining processes to finish before returning
         for cam, p, log_fh, output_dir in procs:
@@ -775,8 +787,8 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                 continue
 
             total_trials = len(trial_dirs)
-            for i, trial_dir in enumerate(sorted(trial_dirs), 1):
-                for cam in cameras_list:
+            for cam in cameras_list:
+                for i, trial_dir in enumerate(sorted(trial_dirs), 1):
                     cam_vid = trial_dir / f"{cam}.mp4"
                     if not cam_vid.exists():
                         if cam == "MirrorSideCam" and (trial_dir / "SideCam.mp4").exists():
@@ -971,7 +983,8 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                     if p_.poll() is None:
                         active_procs.append(entry)
                     else:
-                        peak = _pid_peak_vram.pop(p_.pid, 0)
+                        pid_ = getattr(p_, "pid", None)
+                        peak = _pid_peak_vram.pop(pid_, 0) if pid_ is not None else 0
                         if peak:
                             _peak_model_vram = max(_peak_model_vram, peak)
                         _finish_prediction_group(c_, slot_, p_, out_root, t_infos, log_fh_, log_path_)
@@ -995,10 +1008,11 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                 proc_vrams = _query_process_vram()
                 for entry in procs:
                     _, _, p_, *_ = entry
-                    cur = proc_vrams.get(p_.pid, 0)
-                    if cur:
-                        _pid_peak_vram[p_.pid] = max(_pid_peak_vram.get(p_.pid, 0), cur)
-                        _peak_model_vram = max(_peak_model_vram, _pid_peak_vram[p_.pid])
+                    pid_ = getattr(p_, "pid", None)
+                    cur = proc_vrams.get(pid_, 0) if pid_ is not None else 0
+                    if cur and pid_ is not None:
+                        _pid_peak_vram[pid_] = max(_pid_peak_vram.get(pid_, 0), cur)
+                        _peak_model_vram = max(_peak_model_vram, _pid_peak_vram[pid_])
 
                 # --- Pre-calibration gate: hold to one process until footprint is known ---
                 if _peak_model_vram == 0 and _observed_model_vram == 0 and procs:
@@ -1088,6 +1102,9 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                 _settle_start = time.time()
                 logger.info("[predict] Waiting for %s %s to claim VRAM on GPU %s…", cam, slot_label, gpu_idx)
                 while time.time() < _settle_deadline:
+                    if p.poll() is not None:
+                        logger.debug("[predict] %s %s exited before VRAM settle completed.", cam, slot_label)
+                        break
                     time.sleep(5)
                     _settle_now, _ = _query_gpu_vram(gpu_idx)
                     _rise = _settle_now - pre_launch_used
@@ -1137,7 +1154,8 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                 if p_.poll() is None:
                     active.append(entry)
                 else:
-                    peak = _pid_peak_vram.pop(p_.pid, 0)
+                    pid_ = getattr(p_, "pid", None)
+                    peak = _pid_peak_vram.pop(pid_, 0) if pid_ is not None else 0
                     if peak:
                         _peak_model_vram = max(_peak_model_vram, peak)
                     _finish_prediction_group(c_, slot_, p_, out_root, t_infos, log_fh_, log_path_)
