@@ -765,6 +765,8 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
 
     selected_slots = None if force is True or force == [] else orchestrator._parse_model_slots(force, max_slots)
 
+    from behavior_pipeline.core.virtual_cameras import resolve_camera_video
+
     tasks = []
     if tracking_mode == "multiview":
         base_model_dir = (model_root, None)
@@ -789,13 +791,16 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
             total_trials = len(trial_dirs)
             for cam in cameras_list:
                 for i, trial_dir in enumerate(sorted(trial_dirs), 1):
-                    cam_vid = trial_dir / f"{cam}.mp4"
-                    if not cam_vid.exists():
-                        if cam == "MirrorSideCam" and (trial_dir / "SideCam.mp4").exists():
-                            logger.info("MirrorSideCam.mp4 not found for prediction. Falling back to SideCam.mp4")
-                            cam_vid = trial_dir / "SideCam.mp4"
-                        else:
-                            continue
+                    cam_vid = resolve_camera_video(trial_dir, cam, cfg)
+                    if cam_vid is None:
+                        continue
+                    if cam_vid.stem != cam:
+                        logger.info(
+                            "%s.mp4 not found for prediction in '%s'; falling back to %s.",
+                            cam,
+                            trial_dir.name,
+                            cam_vid.name,
+                        )
                     tasks.append((cam, slot, i, total_trials, trial_dir, cam_vid, outputs_root))
     else:
         base_model_dirs = [(model_root, cam) for cam in cameras_list]
@@ -823,13 +828,16 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
 
                 total_trials = len(trial_dirs)
                 for i, trial_dir in enumerate(sorted(trial_dirs), 1):
-                    cam_vid = trial_dir / f"{cam}.mp4"
-                    if not cam_vid.exists():
-                        if cam == "MirrorSideCam" and (trial_dir / "SideCam.mp4").exists():
-                            logger.info("MirrorSideCam.mp4 not found for prediction. Falling back to SideCam.mp4")
-                            cam_vid = trial_dir / "SideCam.mp4"
-                        else:
-                            continue
+                    cam_vid = resolve_camera_video(trial_dir, cam, cfg)
+                    if cam_vid is None:
+                        continue
+                    if cam_vid.stem != cam:
+                        logger.info(
+                            "%s.mp4 not found for prediction in '%s'; falling back to %s.",
+                            cam,
+                            trial_dir.name,
+                            cam_vid.name,
+                        )
 
                     tasks.append((cam, slot, i, total_trials, trial_dir, cam_vid, outputs_root))
 

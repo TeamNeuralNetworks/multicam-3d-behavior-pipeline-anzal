@@ -356,29 +356,38 @@ def eks_to_anipose_h5(
         )
     data = data.loc[:, anipose_cols]
 
-    # --- Apply crop shifting if cfg is provided ---
+    # --- Apply virtual/cropped camera coordinate transformation if cfg is provided ---
     if cfg is not None:
-        from behavior_pipeline.pipeline import preprocess
-        cam_name = input_csv.stem.replace("_eks", "")
-        if cam_name in ["SideCam", "MirrorSideCam"]:
+        from behavior_pipeline.core.virtual_cameras import (
+            get_virtual_cameras,
+            transform_virtual_2d_coords,
+        )
+
+        cam_name = input_csv.stem[:-4] if input_csv.stem.endswith("_eks") else input_csv.stem
+        specs = get_virtual_cameras(cfg)
+        spec = specs.get(cam_name)
+        if spec is not None and (
+            spec.crop is not None or spec.flip_horizontal or spec.flip_vertical
+        ):
             try:
-                d_crop, m_crop, flip = preprocess.load_crop_config(cfg)
                 x_cols = [c for c in data.columns if c[2] == "x"]
                 y_cols = [c for c in data.columns if c[2] == "y"]
-                if cam_name == "SideCam":
-                    data[x_cols] -= d_crop[0]
-                    data[y_cols] -= d_crop[1]
-                    logger.info("Applied SideCam direct crop shift.")
-                elif cam_name == "MirrorSideCam":
-                    data[x_cols] -= m_crop[0]
-                    data[y_cols] -= m_crop[1]
-                    if flip:
-                        w = m_crop[2] - m_crop[0]
-                        data[x_cols] = w - data[x_cols]
-                    logger.info("Applied MirrorSideCam crop shift and flip.")
+                if x_cols and y_cols:
+                    data[x_cols], data[y_cols] = transform_virtual_2d_coords(
+                        data[x_cols], data[y_cols], spec
+                    )
+                    logger.info(
+                        "Applied virtual camera coordinate transform for '%s' "
+                        "(source='%s', crop=%s, flip_horizontal=%s, flip_vertical=%s).",
+                        cam_name,
+                        spec.source_camera,
+                        spec.crop,
+                        spec.flip_horizontal,
+                        spec.flip_vertical,
+                    )
             except Exception as e:
-                logger.warning("Failed to apply crop shift: %s", e)
-    # ----------------------------------------------
+                logger.warning("Failed to apply crop shift for '%s': %s", cam_name, e)
+    # ---------------------------------------------------------------------------------
 
     # Write HDF5 atomically: write to a temp file then rename so a killed
     # process never leaves a half-written H5 at the real output path.
