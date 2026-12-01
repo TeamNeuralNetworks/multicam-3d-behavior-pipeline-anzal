@@ -1,6 +1,8 @@
 # Operational Runbook: Daily Multi-Camera Tracking Routine
 
-This guide outlines the standard operational procedure for processing newly acquired experimental recordings from raw `.avi` capture through calibrated 3D kinematic coordinates, covering both single-workstation execution and split local-workstation / HPC-cluster workflows.
+This guide outlines the standard operational procedure for processing newly acquired experimental recordings from raw video capture (`.avi`, `.mp4`, `.mkv`, `.mov`) through calibrated 3D kinematic coordinates, covering both the browser control plane (`behavior-pipeline ui`) and command-line execution across local workstations and HPC clusters.
+
+> **Browser Control Plane:** Every workflow below (ingestion, `sync.mode` configuration, virtual-camera mirror cropping, synchronized multi-camera labeling, quota-aware Slurm HPC batching, static report inspection, and `avialsync` export) can be executed interactively by launching `behavior-pipeline ui --config /data/experiment_root/config.yml --open-browser`. Interactive 2D/3D video-trajectory playback is delegated to [`TeamNeuralNetworks/avialsync`](https://github.com/TeamNeuralNetworks/avialsync) via the exported `<analysis_root>/tracking_export/` directory.
 
 ---
 

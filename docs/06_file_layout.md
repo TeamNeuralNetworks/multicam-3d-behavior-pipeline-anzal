@@ -7,15 +7,21 @@ Authoritative specification of all directories, data artifacts, provenance sidec
 ## 1. Top-Level Analysis Layout
 
 ```text
+~/.behavior_pipeline/                              # Host-level Web Platform and compute state
+├── web_state.db                                   # WAL-mode SQLite store (projects, jobs, job_logs, backlog_runs)
+└── compute_profiles.json                          # Saved local, SSH, and HPC ComputeProfile definitions
+
 <output>/                                          # Passed to --output during ingest
-├── config.yml                                     # Project configuration; created by ingest/adopt, updated by CLI overrides
-├── config.hpc.yml                                 # Optional HPC config snapshot pulled by scripts/sync_from_hpc.sh
+├── config.yml                                     # Project configuration; created by ingest/adopt, updated by CLI/Web UI
+├── config.hpc.yml                                 # Optional HPC config snapshot pulled by ssh_sync / sync_from_hpc.sh
 └── run_YYYYMMDD_HHMMSS/                           # Active analysis_root (one per ingest batch)
     ├── pipeline_state.json                        # Atomic step state manifest (guarded by pipeline_state.json.lock)
     ├── config.toml                                # Anipose project config written dynamically by step triangulate
     ├── calibration/                               # Calibration directory (or synchronized copy for Anipose)
     │   └── calibration.toml                       # Intrinsic and extrinsic camera matrices
-    ├── tracking_export/                           # Optional clean CSV mirror written by scripts/export_tracking_csvs.py
+    ├── tracking_export/                           # Clean export bundle for TeamNeuralNetworks/avialsync
+    │   ├── avialsync_manifest.json                # Trial video + calibration_toml + bodyparts manifest (Web UI View 5)
+    │   └── <trial_slug>__<tag>__pose3d.csv        # Ensemble-level 3D CSVs (or mirrored 2D/3D CSVs via export_tracking_csvs.py)
     ├── outputs/
     │   ├── hardware_analysis/
     │   │   ├── conversion_ledger.csv              # Per-file transcoding metrics from ingest or adopt
@@ -44,18 +50,22 @@ When multiple `--dropzone` directories are passed to `ingest`, each source root 
 
 ---
 
-## 2. `config.yml` Keys Persisted Automatically by the CLI
+## 2. `config.yml` Keys Persisted Automatically by CLI and Web Platform
 
 | Key | Written By | Stored Value |
 |---|---|---|
 | `paths.analysis_roots.<run_name>` | `ingest` | Absolute path to `run_YYYYMMDD_HHMMSS` |
-| `paths.active_analysis_root` | `ingest` | Run identifier string (e.g., `run_20260625_153823`) |
-| `paths.active_model_tag` | `step` / `phase --model-tag` | Base tag **without** `_sv`/`_mv` suffix (e.g., `default`) |
+| `paths.active_analysis_root` | `ingest` / Web UI | Run identifier string (e.g., `run_20260625_153823`) |
+| `paths.selected_trials` | Web UI View 1 | Optional list of trial selectors scoping `get_configured_trial_dirs()` |
+| `paths.active_model_tag` | `step` / `phase --model-tag` / Web UI | Base tag **without** `_sv`/`_mv` suffix (e.g., `default`) |
 | `paths.model_dir` | `step` / `phase --model-dir` | Absolute path to model weights root |
-| `paths.calibration_root` | `ingest --calibration-source` / `step --calibration-dir` | Normalized Anipose calibration project root |
-| `lightning_pose.multiview` | `step` / `phase --multiview` or `--singleview` | `true` or `false` |
+| `paths.calibration_root` | `ingest --calibration-source` / `step --calibration-dir` / Web UI | Normalized Anipose calibration project root |
+| `virtual_cameras.<ViewName>` | Web UI View 2 (`crop_drawer.js`) | `{source_camera, crop: [x1, y1, x2, y2], flip_horizontal, flip_vertical}` |
+| `sync` | Web UI View 2 | `{mode, pattern, delimiter, timestamp_col, frame_col, time_unit, tolerance_ms}` |
+| `compute_profiles` | Web UI View 4 (optional project scope) | Project-scoped `ComputeProfile` list |
+| `lightning_pose.multiview` | `step` / `phase --multiview` or `--singleview` / Web UI | `true` or `false` |
 | `lightning_pose.multiview_overrides.losses_to_use` | `step` / `phase --use-temporal` | `["pca_multiview", "temporal"]` |
-| `anipose.triangulation.score_threshold` | `step` / `phase --score-threshold` | Float in `[0.0, 1.0]` |
+| `anipose.triangulation.score_threshold` | `step` / `phase --score-threshold` / Web UI | Float in `[0.0, 1.0]` |
 
 The `_sv` (singleview) or `_mv` (multiview) suffix is derived dynamically at runtime from `lightning_pose.multiview` and appended to `paths.active_model_tag` to form the active `<tag>`.
 

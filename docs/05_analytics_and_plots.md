@@ -105,3 +105,11 @@ The `behavior_pipeline.analytics` package produces quantitative error distributi
 | `Error` | Euclidean pixel distance relative to `--baseline` |
 | `Trial` | Trial directory name (enables mixed-effects modeling with `Trial` as a random effect) |
 | `Smoothing` | `raw` or `eks` |
+
+---
+
+## 4. Browser Diagnostics and `avialsync` Export (`behavior-pipeline ui` View 5)
+
+All static PNG diagnostics (`outputs/3D_trajectory/static_plots/`, `outputs/3d_triangulation/`, `outputs/evaluation/`, `outputs/hardware_analysis/`, and `outputs/summary/`), per-epoch `metrics.csv` training/validation loss curves, `conversion_ledger.csv` tables, and `ssim_report.csv` audits can be inspected directly in **View 5 (Diagnostics & Export)** of `behavior-pipeline ui`.
+
+Interactive 2D/3D synchronized trajectory-video playback is delegated to [`TeamNeuralNetworks/avialsync`](https://github.com/TeamNeuralNetworks/avialsync). Triggering **Export for `avialsync`** (`POST /api/reports/export-avialsync`) copies verified `pose-3d` CSVs and writes `avialsync_manifest.json` into `<analysis_root>/tracking_export/` for direct loading in `avialsync`.

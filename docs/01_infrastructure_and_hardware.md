@@ -10,14 +10,15 @@ Each pipeline step and standalone command has explicit display, CPU, and GPU req
 
 | Command / Step | Hardware Requirement | Conda Environment | Execution Host |
 |---|---|---|---|
+| `behavior-pipeline ui` | CPU, HTTP/WebSocket port (no X11 required) | `behavior-pipeline` | Local or SSH Tunnel |
 | `behavior-pipeline ingest` | Multi-core CPU, high disk I/O | `behavior-pipeline` | Local or HPC |
 | `behavior-pipeline step adopt` | Multi-core CPU (`ffprobe`) | `behavior-pipeline` | Local or HPC |
-| `behavior-pipeline step preflight` | CPU, lightweight header/TSV I/O | `behavior-pipeline` | Local or HPC |
-| `behavior-pipeline step dlc-setup` | CPU (no interactive GUI required) | `bp_deeplabcut` | Local (recommended) |
+| `behavior-pipeline step preflight` | CPU, lightweight header/sidecar I/O | `behavior-pipeline` | Local or HPC |
+| `behavior-pipeline step dlc-setup` | CPU (no interactive GUI required) | `behavior-pipeline` *(native)* or `bp_deeplabcut` | Local or Headless |
 | `behavior-pipeline step repath-dlc` | CPU (YAML path rewrite only) | `behavior-pipeline` | Local or HPC |
-| `behavior-pipeline step dlc-label` | Active display server (Napari/Qt) | `bp_deeplabcut` | **Local Only** |
-| `behavior-pipeline step build-secondary` | Multi-core CPU (OpenCV frame seek) | `bp_deeplabcut` | Local |
-| `behavior-pipeline step label-<camera>` | Active display server (Napari/Qt) | `bp_deeplabcut` | **Local Only** |
+| `behavior-pipeline step dlc-label` | Active display server (Napari/Qt; bypassed when labeling in `ui`) | `bp_deeplabcut` | **Local Only** |
+| `behavior-pipeline step build-secondary` | Multi-core CPU (OpenCV frame seek) | `behavior-pipeline` *(native)* or `bp_deeplabcut` | Local or Headless |
+| `behavior-pipeline step label-<camera>` | Active display server (Napari/Qt; bypassed when labeling in `ui`) | `bp_deeplabcut` | **Local Only** |
 | `behavior-pipeline step extract-outliers` | CPU (`scikit-learn` K-Means + OpenCV) | `behavior-pipeline` | Local or HPC |
 | `behavior-pipeline step build-lp` | CPU (CSV/symlink assembly) | `behavior-pipeline` | Local or HPC |
 | `behavior-pipeline step train` | NVIDIA GPU (`>= 6000 MiB` VRAM; `< 6000 MiB` halves batch) | `bp_lightning-pose-eks` | Local GPU or **HPC** |
@@ -31,12 +32,19 @@ Each pipeline step and standalone command has explicit display, CPU, and GPU req
 | `behavior-pipeline ssim-audit` | Multi-core CPU (FFmpeg `ssim`) | `behavior-pipeline` | Local or HPC |
 | `behavior-pipeline render` / `evaluate` | CPU (`matplotlib` / OpenCV / FFmpeg) | `behavior-pipeline` | Local or HPC |
 
-### State Portability and Local-to-HPC Synchronization
+### State Portability, Compute Profiles, and Local-to-HPC Synchronization
 
 Step completion is tracked per analysis root in `<analysis_root>/pipeline_state.json`. Writes to `pipeline_state.json` acquire an inter-process file lock (`fasteners.InterProcessLock`) and serialize through a sibling temporary file (`tempfile.mkstemp` + atomic `Path.replace`) so neither concurrent processes nor unexpected termination can corrupt the manifest. Steps whose outputs live inside tag-namespaced directories (`build-lp`, `eks2anipose`, `label-videos`, `triangulate`, `visualize-3d`) record completion under `<step>:<tag>` (`TAG_STEPS` in `core/config.py`), ensuring tag switches automatically trigger re-execution without requiring `--force`.
 
-Rather than constructing ad-hoc `rsync` commands manually, the repository provides four coordinated scripts in [`scripts/`](../scripts/):
+Distributed execution and quota-bounded HPC batching are supported both programmatically (`behavior_pipeline.compute` + `behavior-pipeline ui` View 4) and via standalone shell scripts (`scripts/`):
 
+#### Programmatic Compute Profiles and `BacklogCoordinator` (`behavior_pipeline.compute`)
+- **Declarative Compute Profiles (`compute/profiles.py`)**: Stored in `~/.behavior_pipeline/compute_profiles.json` (overridable via `BEHAVIOR_PIPELINE_PROFILES_PATH`) or project `config.yml` (`compute_profiles`). Each `ComputeProfile` declares `kind` (`local`, `ssh`, or `hpc`), SSH connection parameters (`host`, `port`, `user`, `ssh_key_path`, `use_control_master`, `remote_data_root`, `remote_pipeline_root`, `env_activate`), and HPC batch scheduler directives (`scheduler`: `slurm`, `sge`, `pbs`, or `custom`, along with `partition`, `account`, `qos`, `gpus`, `gpu_type`, `cpus_per_task`, `mem_gb`, `walltime`, `module_loads`, and `extra_directives`).
+- **Multiplexed SSH and `rsync` Engine (`compute/ssh_sync.py`)**: Establishes non-interactive OpenSSH `ControlMaster` sockets (`/tmp/bp_ctl_<user>_<hash>`, `ControlPersist=10m`, `BatchMode=yes`). `select_untracked_trials()` scans `get_configured_trial_dirs()` for trials lacking valid local `pose-3d/<tag>/*.csv` files and subsets them by `budget_gb` or stratified `per_group` count. `sync_results_from_remote()` pulls model checkpoints, `predictions/`, `pose-2d/`, `pose-3d/`, `calibration.toml`, and `pipeline_state.json` while saving the remote `config.yml` as `config.hpc.yml` so local paths are never overwritten.
+- **Iterative Backlog Coordinator (`compute/backlog_runner.py`)**: Automates the multi-batch quota loop (`select untracked chunk -> rsync to remote -> submit scheduler script via sbatch/qsub -> poll squeue/sacct or qstat until terminal -> rsync results locally -> optional verified video cleanup`) until zero untracked trials remain, persisting batch and trial counts in `web_state.db`.
+- **Two-Step Safe Remote Video Cleanup (`cleanup_remote_tracked_videos`)**: Defaults to `confirm_delete=False` (dry-run preview). Enforces `validate_remote_data_root()` against shallow or system directories, verifies that a non-empty `pose-3d/<tag>/*.csv` exists on the remote filesystem for each candidate trial, and restricts deletion strictly to top-level (`maxdepth 1`) trial video files when `confirm_delete=True`.
+
+#### Standalone Shell Synchronization Scripts (`scripts/`)
 1. **`scripts/sync_to_hpc.sh`**: Opens a single SSH `ControlMaster` socket and transfers DLC-selected trial directories, `projects/` (excluding host-specific `dlc_source_videos/` symlinks), repository source code, `calibration/`, `config.yml`, and `pipeline_state.json` to the HPC cluster. After transfer, execute `pip install -e .` and `behavior-pipeline step repath-dlc` on the remote host if DLC YAML paths need updating.
 2. **`scripts/sync_new_trials_to_hpc.sh`**: Scans local `run_*` directories for trials that do not yet have local `pose-3d/<tag>/*.csv` outputs and uploads only untracked trials. Supports `--budget-gb N` (sequentially filling up to `N` GB) or `--per-group N` (selecting the first `N` untracked trials per experiment directory for balanced coverage across recording days).
 3. **`scripts/sync_from_hpc.sh`**: Pulls trained weights, `outputs/`, per-trial `predictions/`, `pose-2d/`, `pose-3d/`, `calibration.toml`, and `pipeline_state.json` back to the local workstation while saving the remote configuration separately as `config.hpc.yml` so local paths in `config.yml` are preserved.
@@ -44,17 +52,18 @@ Rather than constructing ad-hoc `rsync` commands manually, the repository provid
 
 ---
 
-## 2. Display Server Isolation and Headless Guards
+## 2. Display Server Isolation, Web Subprocess Architecture, and Headless Guards
 
 ### Underlying Problem
 
-Interactive annotation steps (`dlc-label` and `label-<camera>`) launch `napari-deeplabcut` (`deeplabcut.label_frames` + `napari.run()`), which requires an active graphical display server (X11/Wayland/WSLg). In addition, transitive imports of `matplotlib.pyplot` on headless SSH or Slurm compute nodes fail with `_tkinter.TclError` or Qt `xcb` plugin errors if an interactive backend is selected by default.
+Legacy CLI annotation steps (`dlc-label` and `label-<camera>`) launch `napari-deeplabcut` (`deeplabcut.label_frames` + `napari.run()`), which requires an active graphical display server (X11/Wayland/WSLg). In addition, transitive imports of `matplotlib.pyplot` on headless SSH or Slurm compute nodes fail with `_tkinter.TclError` or Qt `xcb` plugin errors if an interactive backend is selected by default.
 
 ### Architectural Mitigations
 
 1. **Global Non-Interactive Matplotlib Backend**: `behavior_pipeline/cli.py` sets `os.environ.setdefault("MPLBACKEND", "Agg")` prior to importing any pipeline or third-party scientific modules, guaranteeing headless safety for all plotting and analytics steps.
-2. **Phase Isolation**: Interactive GUI steps are confined strictly to `phase local` (`INTERACTIVE_STEPS`). When `behavior-pipeline phase local` encounters an uncompleted GUI step, it prints explicit operator instructions and exits cleanly (`exit 0`) rather than attempting headless GUI initialization.
-3. **Software OpenGL Fallbacks for WSLg**: During `dlc-label`, the child Napari environment sets `QT_OPENGL=software`, `LIBGL_ALWAYS_SOFTWARE=1`, and `MESA_LOADER_DRIVER_OVERRIDE=llvmpipe` by default so Qt/VisPy rendering remains stable inside WSL2/WSLg and virtualized displays.
+2. **Browser-Native Annotation and Subprocess Isolation (`behavior_pipeline/web/`)**: `behavior-pipeline ui` eliminates local X11/Qt requirements by serving a pure HTML5 `<canvas>` control plane over HTTP (`FastAPI` + `Uvicorn`). Pipeline jobs launched from the UI are spawned via `subprocess.Popen([sys.executable, "-m", "behavior_pipeline.cli", ...])` inside `web/jobs.py` so downstream `os.execve` Conda environment transitions occur exclusively inside child processes without replacing the Uvicorn server. Job metadata and output lines persist in WAL-mode SQLite (`~/.behavior_pipeline/web_state.db`) and stream over `/ws/events`. Interactive 2D/3D video-trajectory playback is delegated externally to [`TeamNeuralNetworks/avialsync`](https://github.com/TeamNeuralNetworks/avialsync) via `<analysis_root>/tracking_export/`.
+3. **Phase Isolation**: Interactive Napari GUI steps are confined strictly to `phase local` (`INTERACTIVE_STEPS`). When `behavior-pipeline phase local` encounters an uncompleted GUI step, it prints explicit operator instructions and exits cleanly (`exit 0`) rather than attempting headless GUI initialization.
+4. **Software OpenGL Fallbacks for WSLg**: During `dlc-label`, the child Napari environment sets `QT_OPENGL=software`, `LIBGL_ALWAYS_SOFTWARE=1`, and `MESA_LOADER_DRIVER_OVERRIDE=llvmpipe` by default so Qt/VisPy rendering remains stable inside WSL2/WSLg and virtualized displays.
 
 ---
 
@@ -137,9 +146,27 @@ Because `behavior-pipeline` resolves `bp_lightning-pose-eks` and `bp_anipose` fr
 
 ---
 
-## 6. Single-Sensor Dual-View Mirror Optics
+## 6. Declarative N-View Virtual Cameras and Mirror Optics (`core/virtual_cameras.py`)
 
-Recording rigs that capture two perspectives on a single sensor via an angled mirror (for example, `SideCam` + `MirrorSideCam` inside `SideCam.mp4`) are handled without duplicating raw trial videos on disk. Configure bounding boxes in `config.yml`:
+Recording rigs that capture multiple perspectives on one or more physical sensors via mirrors (for example, direct and reflected views inside `SideCam.mp4`, or multi-mirror arenas) are configured declaratively without duplicating raw trial videos on disk. Configure `virtual_cameras` in `config.yml` (or draw bounding boxes interactively in `behavior-pipeline ui` View 2 via `crop_drawer.js`):
+
+```yaml
+virtual_cameras:
+  SideCam:
+    source_camera: SideCam
+    crop: [0, 0, 720, 1080]          # [x1, y1, x2, y2] in source_camera pixels (width = x2 - x1, height = y2 - y1)
+    flip_horizontal: false
+    flip_vertical: false
+  MirrorSideCam:
+    source_camera: SideCam
+    crop: [720, 0, 1440, 1080]       # [x1, y1, x2, y2] bounding box in uncropped SideCam.mp4
+    flip_horizontal: true            # Reflect cropped region left-to-right
+    flip_vertical: false             # Optional top-to-bottom reflection
+```
+
+### Backward Compatibility with Legacy `preprocess` Configs
+
+When `virtual_cameras` is omitted from `config.yml`, `get_virtual_cameras()` synthesizes `VirtualViewSpec` definitions automatically from legacy `SideCam` / `MirrorSideCam` and `preprocess` (`direct_crop`, `mirror_crop`, `mirror_flip`) entries:
 
 ```yaml
 preprocess:
@@ -148,7 +175,9 @@ preprocess:
   mirror_flip: true                   # Horizontally reflect mirror x-coordinates
 ```
 
-1. **Annotation Fallback (`dlc-setup` / `build-secondary`)**: When `MirrorSideCam.mp4` is absent, frame extraction reads from `SideCam.mp4`.
-2. **Inference Fallback (`predict` / `label-videos`)**: Prediction runs on `SideCam.mp4` and stores full-sensor coordinates under `<trial>/predictions/<tag>/model_<slot>/MirrorSideCam.csv`.
-3. **Coordinate Transformation (`eks2anipose`)**: `format_utils.py` subtracts the crop origin and applies horizontal reflection (`mirror_flip: true`) when writing `<trial>/pose-2d/<tag>/MirrorSideCam.h5` and `SideCam.h5`.
-4. **Calibration Video Splitting (`calibrate`)**: Anipose requires physically distinct checkerboard videos to estimate separate intrinsic matrices. During `step calibrate`, if `MirrorSideCam.mp4` is missing in the calibration directory, `preprocess.crop_mirror()` splits `SideCam.mp4` into cropped `SideCam.mp4` and `MirrorSideCam.mp4` while preserving the original recording as `SideCam_combined.mp4`.
+### Downstream Virtual Camera Pipeline Behavior
+
+1. **Annotation Fallback (`native_extractor`, `dlc-setup`, `build-secondary`)**: When `<VirtualCam>.mp4` is absent from a trial directory, `resolve_camera_video()` reads frames directly from `<source_camera>.mp4`.
+2. **Inference Fallback (`predict` / `label-videos`)**: Prediction executes on `<source_camera>.mp4` and stores full-sensor coordinates under `<trial>/predictions/<tag>/model_<slot>/<VirtualCam>.csv`.
+3. **Coordinate Transformation (`eks2anipose`)**: `transform_virtual_2d_coords()` subtracts the crop origin `(x - x1, y - y1)` and applies `flip_horizontal` (`width - x_shifted`) and/or `flip_vertical` (`height - y_shifted`) when writing `<trial>/pose-2d/<tag>/<Cam>.h5`.
+4. **Calibration Video Splitting (`calibrate`)**: Anipose requires physically distinct checkerboard videos per view to solve separate intrinsic matrices. During `step calibrate`, `split_virtual_calibration_videos()` splits each combined `<SourceCam>.mp4` into its direct-cropped `<SourceCam>.mp4` and derived `<VirtualCam>.mp4` streams while preserving the unsplit source recording as `<SourceCam>_combined.mp4`.

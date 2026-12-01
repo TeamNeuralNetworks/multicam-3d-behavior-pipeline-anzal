@@ -27,15 +27,27 @@ Each invocation creates a timestamped `run_YYYYMMDD_HHMMSS/` directory, register
 
 ---
 
-## 2. Initial Frame Sampling and Multi-View Synchronization (`dlc-setup`, `build-secondary`)
+## 2. Initial Frame Sampling and Multi-View Synchronization (`behavior-pipeline ui` or DLC CLI)
 
-Perform initial DeepLabCut scaffolding on your primary archive conversion:
+Multi-camera frame extraction and keypoint labeling can be performed either natively in the browser (`behavior-pipeline ui` View 3, without installing `bp_deeplabcut`) or via the legacy DeepLabCut/Napari CLI steps:
+
+### Option A: Native Browser Extraction and Multi-Camera Labeling (`native_extractor` + `annotation_store`)
+
+```bash
+behavior-pipeline ui --config /data/experiment/config.yml --open-browser
+```
+
+1. In **View 3 (Multi-Cam Annotator)**, select `uniform`, `kmean`, or `mixed` sampling (or pass `annotation.backend: native` in `config.yml` when running `step dlc-setup` / `step build-secondary`).
+2. `native_extractor.py` samples reference frames via OpenCV and `scikit-learn` (`64x64` grayscale appearance `KMeans`), replicates identical frame indices across all secondary and virtual cameras in parallel (`resolve_camera_video_path()`), and writes DLC-schema `projects/<Cam>_DLC-.../` directories without importing `deeplabcut`.
+3. Annotate all camera views simultaneously on synchronized HTML5 canvases; `annotation_store.py` saves coordinates atomically under `threading.RLock` + `fasteners.InterProcessLock` to 3-level MultiIndex `CollectedData_<scorer>.csv` files (`("labeled-data", "<trial>_<Cam>", "imgNNNNN.png")`) directly compatible with `step build-lp`.
+
+### Option B: DeepLabCut / Napari CLI Scaffolding (`dlc-setup`, `build-secondary`)
 
 ```bash
 # Extract initial reference-camera frames using a 50/50 uniform + K-Means split:
 behavior-pipeline step dlc-setup --frame-selection mixed
 
-# Label reference camera frames in Napari (isolated per-trial loop):
+# Label reference camera frames in Napari (isolated per-trial loop; requires bp_deeplabcut):
 behavior-pipeline step dlc-label
 
 # Replicate exact labeled frame indices across all secondary cameras:
@@ -46,6 +58,8 @@ behavior-pipeline step label-face
 behavior-pipeline step label-front
 behavior-pipeline step label-mirrorside
 ```
+
+*(Note: If `bp_deeplabcut` is not registered in `~/.behavior_pipeline_envs.json`, `step dlc-setup` and `step build-secondary` automatically fall back to `native_extractor.py`.)*
 
 ### Frame Sampling Modes (`--frame-selection`)
 - `uniform` *(default)*: Evenly spaced temporal sampling across each trial video.

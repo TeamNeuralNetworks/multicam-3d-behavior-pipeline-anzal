@@ -35,9 +35,9 @@ behavior-pipeline step calibrate --calibration-dir /path/to/calibration
 Note that `_resolve_calib_root()` normalizes any of the following `--calibration-dir` inputs to the Anipose calibration project root: the project directory itself, its `calibration/` video subdirectory, `config.toml`, or a video file inside it.
 
 Before invoking `anipose calibrate`, `_calibration_preflight()` verifies that:
-- `config.toml` and the `calibration/` video subfolder exist.
-- Every physical camera (`cameras` excluding `MirrorSideCam`) has a readable video file in a supported codec.
-- If `MirrorSideCam` is configured and `MirrorSideCam.mp4` is not yet present, `preprocess.crop_mirror()` splits `SideCam.mp4` into cropped `SideCam.mp4` and `MirrorSideCam.mp4` while preserving the unsplit source as `SideCam_combined.mp4`.
+- `config.toml` and the `calibration/` video subfolder exist (configurable either manually or via the Rig & Calibration TOML Wizard in `behavior-pipeline ui` View 2).
+- Every physical camera (`cameras` excluding derived `virtual_cameras` views) has a readable video file in a supported codec.
+- For all configured `virtual_cameras` (or legacy `SideCam` / `MirrorSideCam` `preprocess` bounds), `split_virtual_calibration_videos()` (`core/virtual_cameras.py`) splits combined physical recordings into direct-cropped `<SourceCam>.mp4` and derived `<VirtualCam>.mp4` streams while preserving the unsplit source recording as `<SourceCam>_combined.mp4`.
 
 Anipose then executes four internal stages:
 1. **Board Detection**: `findChessboardCorners` (checkerboard) or `detectMarkers` + `estimatePoseBoard` (ChArUco) per frame.
@@ -168,3 +168,11 @@ behavior-pipeline visualize-3d --input /path/to/pose-3d/default_sv/trial.csv --a
 ```
 
 For interactive 3D camera-angle exploration in a browser, run `python scripts/inspect_3d_orientation.py <path/to/pose-3d.csv>` to export an interactive Plotly HTML viewer alongside multi-angle azimuth/elevation sheets.
+
+### Synchronized 2D/3D Trajectory-Video Playback via `avialsync`
+
+The Web Platform (`behavior-pipeline ui`, View 5: Diagnostics & Export) intentionally displays static diagnostic plots and tabular ledgers rather than embedding a redundant browser video player. For interactive frame-synchronized 2D multi-camera video and 3D skeletal trajectory playback:
+
+1. Trigger **Export for `avialsync`** in `behavior-pipeline ui` View 5 (`POST /api/reports/export-avialsync`) or run `python scripts/export_tracking_csvs.py`.
+2. The exporter writes clean ensemble-level `pose-3d` CSVs (`<trial_slug>__<tag>__pose3d.csv`) and `<analysis_root>/tracking_export/avialsync_manifest.json` (recording `calibration_toml`, `bodyparts`, `cameras`, and resolved per-camera video paths).
+3. Load `<analysis_root>/tracking_export/` directly in [`TeamNeuralNetworks/avialsync`](https://github.com/TeamNeuralNetworks/avialsync).
