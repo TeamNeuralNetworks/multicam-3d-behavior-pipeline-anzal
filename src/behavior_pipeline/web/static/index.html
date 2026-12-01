@@ -332,6 +332,34 @@
     </div>
   </div>
 
+  <!-- Sheet 6: Remote HPC Session Log & tmux Reconnect Viewer -->
+  <div id="modal-remote-logs" class="hig-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="remote-logs-title">
+    <div class="hig-sheet sheet-lg">
+      <div class="sheet-header">
+        <div class="inline-row">
+          <h3 id="remote-logs-title">Remote Session Logs</h3>
+          <span id="remote-logs-mode-pill" class="hig-pill pill-neutral">Slurm</span>
+          <span id="remote-logs-status-pill" class="hig-pill pill-running">RUNNING</span>
+        </div>
+        <div class="inline-row">
+          <button id="btn-refresh-remote-logs" class="btn btn-secondary btn-sm" type="button">Refresh Output</button>
+          <button class="sheet-close" data-close-modal="modal-remote-logs" type="button" aria-label="Close">&times;</button>
+        </div>
+      </div>
+      <div class="sheet-body">
+        <div id="remote-logs-attach-bar" class="hpc-login-box hidden" style="margin-bottom: 14px;">
+          <div class="inline-row" style="justify-content: space-between; margin-bottom: 6px;">
+            <strong style="font-size: 13px;">Interactive Terminal Attachment (tmux)</strong>
+            <button id="btn-copy-tmux-attach" class="btn btn-secondary btn-sm" type="button">Copy Attach Command</button>
+          </div>
+          <code id="remote-logs-attach-cmd" class="cmd-copy-line"></code>
+        </div>
+        <div id="remote-logs-path" class="mono-caption" style="margin-bottom: 8px;"></div>
+        <pre id="remote-logs-output" class="code-block" style="max-height: 360px; overflow-y: auto;">Loading remote output...</pre>
+      </div>
+    </div>
+  </div>
+
   <script type="module" src="/static/app.js"></script>
 </body>
 </html>

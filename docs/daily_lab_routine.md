@@ -2,7 +2,7 @@
 
 This guide outlines the standard operational procedure for processing newly acquired experimental recordings from raw video capture (`.avi`, `.mp4`, `.mkv`, `.mov`) through calibrated 3D kinematic coordinates, covering both the browser control plane (`behavior-pipeline ui`) and command-line execution across local workstations and HPC clusters.
 
-> **Browser Control Plane:** Every workflow below (rig setup, virtual-camera mirror cropping, video ingestion, `sync.mode` verification, synchronized multi-camera labeling, local or Slurm HPC training and quota-aware batch tracking, camera calibration, 3D triangulation, static report inspection, and `avialsync` export) is organized chronologically across the 8-step top navigation bar (`1. Rig` through `8. Export`) plus the `System` environment sheet in `behavior-pipeline ui --config /data/experiment_root/config.yml --open-browser`. Interactive 2D/3D video-trajectory playback is delegated to [`TeamNeuralNetworks/avialsync`](https://github.com/TeamNeuralNetworks/avialsync) via the exported `<analysis_root>/tracking_export/` directory.
+> **Browser Control Plane:** Every workflow below (rig setup, virtual-camera mirror cropping, video ingestion, `sync.mode` verification, synchronized multi-camera labeling, local/WSL or remote HPC Conda environment mapping, 2FA/SSH `ControlMaster` session login, disconnect-safe `tmux`/Slurm training and tracking, camera calibration, 3D triangulation, static report inspection, and `avialsync` export) is organized chronologically across the 8-step top navigation bar (`1. Rig` through `8. Export`) plus the `System` and `Manage Servers...` sheets in `behavior-pipeline ui --config /data/experiment_root/config.yml --open-browser`. See [`docs/07_web_ui_and_hpc_sessions.md`](07_web_ui_and_hpc_sessions.md) for the visual walkthrough and HPC reconnection guide. Interactive 2D/3D video-trajectory playback is delegated to [`TeamNeuralNetworks/avialsync`](https://github.com/TeamNeuralNetworks/avialsync) via the exported `<analysis_root>/tracking_export/` directory.
 
 ---
 
@@ -73,7 +73,16 @@ Note that `--model-tag`, `--model-dir`, and `--calibration-dir` are persisted in
 
 ### Option B: Split Local Workstation + HPC Cluster Execution
 
-When GPU inference runs on an HPC cluster with bounded storage quotas, transfer only untracked trials in manageable chunks:
+When GPU inference runs on an HPC cluster or remote SSH GPU server, choose either the disconnect-safe browser workflow or the standalone shell synchronization utilities:
+
+#### Browser Workflow (Disconnect-Safe `tmux` / Slurm Sessions)
+1. Open **Manage Servers...** in `behavior-pipeline ui`, configure the cluster host and Slurm/SSH settings, and click **Connect SSH Session** (if the cluster enforces Duo/2FA, execute the displayed `ssh -MNf -o ControlPersist=12h -S ...` command once in a local terminal so the Web UI reuses the multiplexed socket for 12 hours).
+2. In **System** -> **Remote Server / HPC**, click **Scan Remote Environments** and **Save Remote Mapping** once to bind `Lightning Pose + EKS` and `Anipose 3D` in the cluster's `~/.behavior_pipeline_envs.json`.
+3. Navigate to Step 5 (**Track**), select **Remote Session (tmux / Slurm)** (for a single detached batch) or **Quota-Batched HPC Loop** (for multi-chunk `--budget-gb` / `--per-group` streaming), and submit. Closing the browser tab or stopping `behavior-pipeline ui` does not interrupt Slurm or detached `tmux` execution.
+4. Reopen Step 5 at any later time and click **Refresh / Reconnect HPC** to inspect live tailed output (**Logs**), attach via `tmux`, or click **Pull Results** once `status` reaches `COMPLETED` (see [`docs/07_web_ui_and_hpc_sessions.md`](07_web_ui_and_hpc_sessions.md)).
+
+#### Shell Script Workflow (Bounded Scratch Quotas)
+When coordinating manually from the command line, transfer only untracked trials in manageable chunks:
 
 ```bash
 # 1. Local WSL: Push untracked trials up to a disk budget (or --per-group N per experiment)
