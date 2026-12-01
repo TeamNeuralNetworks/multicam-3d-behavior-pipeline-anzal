@@ -1,0 +1,727 @@
+"""
+Non-interactive Conda environment discovery, role mapping, package provisioning,
+and WSL2 NVIDIA DALI software video reader patch management.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Callable
+
+logger = logging.getLogger(__name__)
+
+ROLE_SPECS: dict[str, dict[str, Any]] = {
+    "lightning-pose": {
+        "canonical_key": "lightning-pose",
+        "display_name": "Lightning Pose + EKS",
+        "default_env_name": "bp_lightning-pose-eks",
+        "required": True,
+        "packages": ["lightning-pose", "ensemble-kalman-smoother", "numpy<2.0.0"],
+    },
+    "anipose": {
+        "canonical_key": "anipose",
+        "display_name": "Anipose 3D",
+        "default_env_name": "bp_anipose",
+        "required": True,
+        "packages": ["anipose", "tables", "numpy<2.0.0"],
+    },
+    "DEEPLABCUT": {
+        "canonical_key": "DEEPLABCUT",
+        "display_name": "DeepLabCut (Optional Legacy)",
+        "default_env_name": "bp_deeplabcut",
+        "required": False,
+        "packages": ["deeplabcut[gui]", "tensorflow", "numpy<2.0.0"],
+    },
+}
+
+_ROLE_ALIASES: dict[str, str] = {
+    "lightning-pose": "lightning-pose",
+    "lightning_pose": "lightning-pose",
+    "lightning-pose-eks": "lightning-pose",
+    "bp_lightning-pose-eks": "lightning-pose",
+    "lp": "lightning-pose",
+    "anipose": "anipose",
+    "bp_anipose": "anipose",
+    "deeplabcut": "DEEPLABCUT",
+    "bp_deeplabcut": "DEEPLABCUT",
+    "dlc": "DEEPLABCUT",
+}
+
+ORIGINAL_DALI_BLOCK: str = (
+    '        video = fn.readers.video(\n'
+    '            device="gpu",\n'
+    '            filenames=filename_list,\n'
+    '            random_shuffle=random_shuffle,\n'
+    '            sequence_length=sequence_length,\n'
+    '            step=step,\n'
+    '            pad_sequences=pad_sequences,\n'
+    '            initial_fill=initial_fill,\n'
+    '            normalized=False,\n'
+    '            name=f"{name}_{f}",\n'
+    '            dtype=types.DALIDataType.FLOAT,\n'
+    '            pad_last_batch=pad_last_batch,  # Important for context loaders\n'
+    '            file_list_include_preceding_frame=True,  # to get rid of dali warnings\n'
+    '            skip_vfr_check=skip_vfr_check,\n'
+    '        )\n'
+    '        orig_size = fn.shapes(video)'
+)
+
+WRONG_DALI_PATCH_BLOCK: str = (
+    '        video = fn.readers.video(\n'
+    '            device="cpu",  # WSL2: NVDEC unavailable; read on CPU then move to GPU\n'
+    '            filenames=filename_list,\n'
+    '            random_shuffle=random_shuffle,\n'
+    '            sequence_length=sequence_length,\n'
+    '            step=step,\n'
+    '            pad_sequences=pad_sequences,\n'
+    '            initial_fill=initial_fill,\n'
+    '            normalized=False,\n'
+    '            name=f"{name}_{f}",\n'
+    '            dtype=types.DALIDataType.FLOAT,\n'
+    '            pad_last_batch=pad_last_batch,  # Important for context loaders\n'
+    '            file_list_include_preceding_frame=True,  # to get rid of dali warnings\n'
+    '            skip_vfr_check=skip_vfr_check,\n'
+    '        )\n'
+    '        video = video.gpu()  # WSL2: NVDEC unavailable, move CPU-decoded frames to GPU\n'
+    '        orig_size = fn.shapes(video)'
+)
+
+CORRECT_DALI_PATCH_BLOCK: str = (
+    '        video = fn.experimental.readers.video(\n'
+    '            device="cpu",  # WSL2: fn.readers.video has no cpu backend; use experimental\n'
+    '            filenames=filename_list,\n'
+    '            random_shuffle=random_shuffle,\n'
+    '            sequence_length=sequence_length,\n'
+    '            step=step,\n'
+    '            pad_mode="constant" if pad_sequences else "none",\n'
+    '            initial_fill=initial_fill,\n'
+    '            name=f"{name}_{f}",\n'
+    '            pad_last_batch=pad_last_batch,\n'
+    '        )\n'
+    '        video = fn.cast(video, dtype=types.DALIDataType.FLOAT)\n'
+    '        video = video.gpu()\n'
+    '        orig_size = fn.shapes(video)'
+)
+
+
+def _emit_log(on_log: Callable[[str], None] | None, message: str) -> None:
+    logger.info("%s", message)
+    if on_log is not None:
+        on_log(message)
+
+
+def _resolve_registry_path(registry_path: Path | str | None = None) -> Path:
+    if registry_path is not None:
+        return Path(registry_path)
+    return Path.home() / ".behavior_pipeline_envs.json"
+
+
+def normalize_role_key(role_key: str) -> str:
+    """Normalize a user-provided environment role identifier to its canonical registry key."""
+    raw = str(role_key or "").strip()
+    if raw in ROLE_SPECS:
+        return raw
+    lowered = raw.lower()
+    if lowered in _ROLE_ALIASES:
+        return _ROLE_ALIASES[lowered]
+    raise ValueError(
+        f"Unsupported environment role '{role_key}'. "
+        f"Expected one of {tuple(ROLE_SPECS.keys())}."
+    )
+
+
+def _detect_wsl2() -> bool:
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    proc_version = Path("/proc/version")
+    if proc_version.is_file():
+        try:
+            content = proc_version.read_text(encoding="utf-8", errors="ignore").lower()
+            return "microsoft" in content or "wsl" in content
+        except OSError:
+            return False
+    return False
+
+
+def _python_in_conda_prefix(prefix: Path) -> Path:
+    posix_py = prefix / "bin" / "python"
+    win_py = prefix / "python.exe"
+    if posix_py.is_file():
+        return posix_py
+    if win_py.is_file():
+        return win_py
+    return win_py if sys.platform == "win32" else posix_py
+
+
+def _discover_conda_envs() -> tuple[bool, list[dict[str, Any]]]:
+    try:
+        proc = subprocess.run(
+            ["conda", "env", "list", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False, []
+
+    if proc.returncode != 0:
+        return False, []
+
+    try:
+        payload = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError:
+        return False, []
+
+    raw_envs = payload.get("envs", [])
+    if not isinstance(raw_envs, list):
+        return True, []
+
+    discovered: list[dict[str, Any]] = []
+    for idx, raw_prefix in enumerate(raw_envs):
+        p = Path(str(raw_prefix))
+        env_name = p.name
+        if idx == 0 and "envs" not in p.parts:
+            env_name = "base"
+        py_bin = _python_in_conda_prefix(p)
+        discovered.append(
+            {
+                "name": env_name,
+                "prefix": str(p),
+                "python_path": str(py_bin),
+                "exists": py_bin.is_file(),
+            }
+        )
+    return True, discovered
+
+
+def _query_nvidia_gpus() -> list[dict[str, Any]]:
+    if not shutil.which("nvidia-smi"):
+        return []
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,name,memory.total,memory.free,driver_version",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+
+    if proc.returncode != 0:
+        return []
+
+    gpus: list[dict[str, Any]] = []
+    for line in proc.stdout.splitlines():
+        cols = [c.strip() for c in line.split(",")]
+        if len(cols) < 2 or not cols[0]:
+            continue
+        gpus.append(
+            {
+                "index": int(cols[0]) if cols[0].isdigit() else cols[0],
+                "name": cols[1],
+                "memory_total_mb": int(cols[2]) if len(cols) > 2 and cols[2].isdigit() else None,
+                "memory_free_mb": int(cols[3]) if len(cols) > 3 and cols[3].isdigit() else None,
+                "driver_version": cols[4] if len(cols) > 4 else None,
+            }
+        )
+    return gpus
+
+
+def _read_registry(registry_path: Path) -> tuple[dict[str, Any], str | None]:
+    if not registry_path.is_file():
+        return {}, None
+    try:
+        data = json.loads(registry_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data, None
+        return {}, "Environment registry root is not a JSON object."
+    except (OSError, json.JSONDecodeError) as exc:
+        return {}, f"Failed to parse environment registry: {exc}"
+
+
+def _write_registry(registry_path: Path, data: dict[str, Any]) -> None:
+    registry_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=registry_path.parent, prefix=".envs_tmp_", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=4)
+        Path(tmp_name).replace(registry_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def inspect_environments(registry_path: Path | None = None) -> dict[str, Any]:
+    """
+    Inspect local Conda environments, pipeline role mappings, FFmpeg binaries, and GPUs.
+    """
+    reg_path = _resolve_registry_path(registry_path)
+    conda_ok, conda_envs = _discover_conda_envs()
+    registry_data, registry_error = _read_registry(reg_path)
+
+    mappings: dict[str, dict[str, Any]] = {}
+    for role_key, spec in ROLE_SPECS.items():
+        entry = registry_data.get(role_key)
+        if isinstance(entry, dict) and entry.get("path"):
+            py_str = str(entry["path"])
+            name_str = str(entry.get("name") or "")
+            exists = Path(py_str).is_file()
+            mappings[role_key] = {
+                "role": role_key,
+                "display_name": spec["display_name"],
+                "required": spec["required"],
+                "mapped": True,
+                "name": name_str or None,
+                "path": py_str,
+                "valid": exists,
+            }
+        else:
+            mappings[role_key] = {
+                "role": role_key,
+                "display_name": spec["display_name"],
+                "required": spec["required"],
+                "mapped": False,
+                "name": None,
+                "path": None,
+                "valid": False,
+            }
+
+    ffmpeg_path = shutil.which("ffmpeg")
+    ffprobe_path = shutil.which("ffprobe")
+    gpus = _query_nvidia_gpus()
+
+    return {
+        "registry_path": str(reg_path),
+        "registry_error": registry_error,
+        "conda_available": conda_ok,
+        "conda_envs": conda_envs,
+        "mappings": mappings,
+        "ffmpeg": {"available": ffmpeg_path is not None, "path": ffmpeg_path},
+        "ffprobe": {"available": ffprobe_path is not None, "path": ffprobe_path},
+        "gpus": gpus,
+        "is_wsl2": _detect_wsl2(),
+    }
+
+
+def _infer_env_name_from_python(py_path: Path) -> str:
+    if py_path.parent.name.lower() in {"bin", "scripts"}:
+        return py_path.parent.parent.name
+    return py_path.parent.name
+
+
+def map_environment(
+    role_key: str,
+    python_path: str,
+    env_name: str | None = None,
+    registry_path: Path | None = None,
+) -> dict[str, Any]:
+    """
+    Bind a pipeline role (``lightning-pose``, ``anipose``, ``DEEPLABCUT``) to a Python binary.
+
+    If ``python_path`` points to a Conda environment prefix directory, the
+    interpreter path (``bin/python`` or ``python.exe``) is resolved automatically.
+    """
+    canonical_role = normalize_role_key(role_key)
+    raw_target = str(python_path or "").strip()
+    if not raw_target:
+        raise ValueError("python_path must be a non-empty string.")
+
+    candidate = Path(raw_target)
+    if candidate.is_dir():
+        candidate = _python_in_conda_prefix(candidate)
+
+    resolved_name = (
+        str(env_name).strip()
+        if env_name is not None and str(env_name).strip()
+        else _infer_env_name_from_python(candidate)
+    )
+
+    reg_path = _resolve_registry_path(registry_path)
+    registry_data, _ = _read_registry(reg_path)
+    entry = {"name": resolved_name, "path": str(candidate)}
+    registry_data[canonical_role] = entry
+    _write_registry(reg_path, registry_data)
+
+    return {
+        "ok": True,
+        "role": canonical_role,
+        "name": resolved_name,
+        "path": str(candidate),
+        "valid": candidate.is_file(),
+        "entry": entry,
+        "registry_path": str(reg_path),
+    }
+
+
+def provision_environment(
+    role_key: str,
+    on_log: Callable[[str], None] | None = None,
+    registry_path: Path | None = None,
+    *,
+    env_name: str | None = None,
+    python_version: str = "3.10",
+) -> dict[str, Any]:
+    """
+    Non-interactively create a Conda environment, install required packages, and register it.
+    """
+    canonical_role = normalize_role_key(role_key)
+    spec = ROLE_SPECS[canonical_role]
+    target_env_name = (
+        str(env_name).strip()
+        if env_name is not None and str(env_name).strip()
+        else str(spec["default_env_name"])
+    )
+    packages: list[str] = list(spec["packages"])
+    commands: list[list[str]] = []
+
+    conda_ok, existing_envs = _discover_conda_envs()
+    existing_by_name = {item["name"]: item for item in existing_envs}
+
+    if target_env_name not in existing_by_name:
+        create_cmd = ["conda", "create", "-n", target_env_name, f"python={python_version}", "-y"]
+        commands.append(create_cmd)
+        _emit_log(on_log, f"Creating Conda environment '{target_env_name}' (Python {python_version})...")
+        try:
+            proc_create = subprocess.run(
+                create_cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError as exc:
+            err = f"Failed to execute conda create: {exc}"
+            _emit_log(on_log, err)
+            return {
+                "ok": False,
+                "role": canonical_role,
+                "env_name": target_env_name,
+                "python_path": None,
+                "commands": commands,
+                "error": err,
+            }
+        if proc_create.returncode != 0:
+            err = proc_create.stderr.strip() or f"conda create failed with code {proc_create.returncode}"
+            _emit_log(on_log, err)
+            return {
+                "ok": False,
+                "role": canonical_role,
+                "env_name": target_env_name,
+                "python_path": None,
+                "commands": commands,
+                "error": err,
+            }
+
+    pip_cmd = ["conda", "run", "-n", target_env_name, "pip", "install", *packages]
+    commands.append(pip_cmd)
+    _emit_log(
+        on_log,
+        f"Installing packages for role '{canonical_role}' into '{target_env_name}': {', '.join(packages)}",
+    )
+    try:
+        proc_pip = subprocess.run(
+            pip_cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        err = f"Failed to execute conda run pip install: {exc}"
+        _emit_log(on_log, err)
+        return {
+            "ok": False,
+            "role": canonical_role,
+            "env_name": target_env_name,
+            "python_path": None,
+            "commands": commands,
+            "error": err,
+        }
+
+    if proc_pip.returncode != 0:
+        err = proc_pip.stderr.strip() or f"pip install failed with code {proc_pip.returncode}"
+        _emit_log(on_log, err)
+        return {
+            "ok": False,
+            "role": canonical_role,
+            "env_name": target_env_name,
+            "python_path": None,
+            "commands": commands,
+            "error": err,
+        }
+
+    _, refreshed_envs = _discover_conda_envs()
+    resolved_py: str | None = None
+    for item in refreshed_envs:
+        if item["name"] == target_env_name:
+            resolved_py = item["python_path"]
+            break
+
+    if not resolved_py:
+        resolved_py = f"conda run -n {target_env_name} python"
+
+    mapping = map_environment(
+        canonical_role,
+        resolved_py,
+        env_name=target_env_name,
+        registry_path=registry_path,
+    )
+    _emit_log(on_log, f"Registered '{canonical_role}' -> {resolved_py}.")
+    return {
+        "ok": True,
+        "role": canonical_role,
+        "env_name": target_env_name,
+        "python_path": resolved_py,
+        "mapping": mapping,
+        "commands": commands,
+        "error": None,
+    }
+
+
+def detect_dali_patch_state(source_text: str) -> str:
+    """Classify the state of ``lightning_pose/data/dali.py`` source text."""
+    if CORRECT_DALI_PATCH_BLOCK in source_text:
+        return "patched"
+    if WRONG_DALI_PATCH_BLOCK in source_text:
+        return "wrong_patch"
+    if ORIGINAL_DALI_BLOCK in source_text:
+        return "original"
+    return "unknown"
+
+
+def _locate_lightning_pose_dali_py(
+    registry_path: Path,
+    explicit_dali_py: Path | None = None,
+) -> tuple[Path | None, str | None]:
+    if explicit_dali_py is not None:
+        p = Path(explicit_dali_py)
+        if p.is_file():
+            return p, None
+        return p, f"Specified dali.py path does not exist: {p}"
+
+    registry_data, reg_err = _read_registry(registry_path)
+    if reg_err:
+        return None, reg_err
+
+    lp_entry = registry_data.get("lightning-pose")
+    if not isinstance(lp_entry, dict) or not lp_entry.get("path"):
+        return None, "Role 'lightning-pose' is not mapped in the environment registry."
+
+    py_path = Path(str(lp_entry["path"]))
+    if py_path.parent.name.lower() in {"bin", "scripts"}:
+        env_root = py_path.parent.parent
+    else:
+        env_root = py_path.parent
+
+    # 1. Direct filesystem lookup inside standard Conda site-packages layouts
+    candidates: list[Path] = []
+    posix_lib = env_root / "lib"
+    if posix_lib.is_dir():
+        candidates.extend(
+            sorted(posix_lib.glob("python*/site-packages/lightning_pose/data/dali.py"))
+        )
+    win_site = env_root / "Lib" / "site-packages" / "lightning_pose" / "data" / "dali.py"
+    if win_site.is_file():
+        candidates.append(win_site)
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate, None
+
+    # 2. Fallback to querying importlib inside the mapped interpreter (for editable installs)
+    if py_path.is_file():
+        try:
+            proc = subprocess.run(
+                [
+                    str(py_path),
+                    "-c",
+                    (
+                        "import importlib.util; "
+                        "s = importlib.util.find_spec('lightning_pose.data.dali'); "
+                        "print(s.origin if s and s.origin else '')"
+                    ),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode == 0:
+                origin = proc.stdout.strip().splitlines()[-1].strip() if proc.stdout.strip() else ""
+                if origin and Path(origin).is_file():
+                    return Path(origin), None
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    return None, f"Could not locate lightning_pose/data/dali.py under '{env_root}'."
+
+
+def get_wsl2_dali_status(
+    registry_path: Path | None = None,
+    *,
+    dali_py_path: Path | None = None,
+) -> dict[str, Any]:
+    """
+    Inspect whether the mapped ``lightning-pose`` environment has the WSL2 DALI CPU patch applied.
+    """
+    reg_path = _resolve_registry_path(registry_path)
+    dali_path, loc_err = _locate_lightning_pose_dali_py(reg_path, explicit_dali_py=dali_py_path)
+    is_wsl2 = _detect_wsl2()
+
+    if dali_path is None or not dali_path.is_file():
+        state = (
+            "unmapped"
+            if loc_err and "not mapped" in loc_err
+            else "not_found"
+        )
+        return {
+            "ok": False,
+            "available": False,
+            "patched": False,
+            "state": state,
+            "dali_py_path": str(dali_path) if dali_path else None,
+            "is_wsl2": is_wsl2,
+            "message": loc_err or "lightning_pose/data/dali.py was not found.",
+        }
+
+    text = dali_path.read_text(encoding="utf-8")
+    state = detect_dali_patch_state(text)
+    messages = {
+        "patched": (
+            "WSL2 patch active: DALI uses fn.experimental.readers.video(device='cpu') "
+            "with explicit FLOAT cast and GPU transfer."
+        ),
+        "original": "Unpatched: DALI uses default fn.readers.video(device='gpu') NVDEC reader.",
+        "wrong_patch": (
+            "Legacy incompatible patch detected: fn.readers.video(device='cpu') is unsupported; "
+            "apply the WSL2 patch to upgrade to fn.experimental.readers.video."
+        ),
+        "unknown": "Unrecognized dali.py video reader block; manual inspection required.",
+    }
+    return {
+        "ok": state in {"patched", "original", "wrong_patch"},
+        "available": True,
+        "patched": state == "patched",
+        "state": state,
+        "dali_py_path": str(dali_path),
+        "is_wsl2": is_wsl2,
+        "message": messages[state],
+    }
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".dali_tmp_", suffix=".py")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        Path(tmp_name).replace(path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def set_wsl2_dali_patch(
+    enable: bool,
+    registry_path: Path | None = None,
+    *,
+    dali_py_path: Path | None = None,
+) -> dict[str, Any]:
+    """
+    Apply (``enable=True``) or revert (``enable=False``) the WSL2 DALI video reader patch.
+    """
+    reg_path = _resolve_registry_path(registry_path)
+    dali_path, loc_err = _locate_lightning_pose_dali_py(reg_path, explicit_dali_py=dali_py_path)
+
+    if dali_path is None or not dali_path.is_file():
+        state = "unmapped" if loc_err and "not mapped" in loc_err else "not_found"
+        return {
+            "ok": False,
+            "patched": False,
+            "state": state,
+            "previous_state": state,
+            "changed": False,
+            "dali_py_path": str(dali_path) if dali_path else None,
+            "error": loc_err or "lightning_pose/data/dali.py was not found.",
+        }
+
+    text = dali_path.read_text(encoding="utf-8")
+    prev_state = detect_dali_patch_state(text)
+
+    if prev_state == "unknown":
+        return {
+            "ok": False,
+            "patched": False,
+            "state": "unknown",
+            "previous_state": "unknown",
+            "changed": False,
+            "dali_py_path": str(dali_path),
+            "error": (
+                f"Target video reader block was not recognized in {dali_path}; "
+                "refusing to modify file."
+            ),
+        }
+
+    if enable:
+        if prev_state == "patched":
+            return {
+                "ok": True,
+                "patched": True,
+                "state": "patched",
+                "previous_state": "patched",
+                "changed": False,
+                "dali_py_path": str(dali_path),
+                "error": None,
+            }
+        source_block = ORIGINAL_DALI_BLOCK if prev_state == "original" else WRONG_DALI_PATCH_BLOCK
+        updated = text.replace(source_block, CORRECT_DALI_PATCH_BLOCK, 1)
+        _atomic_write_text(dali_path, updated)
+        return {
+            "ok": True,
+            "patched": True,
+            "state": "patched",
+            "previous_state": prev_state,
+            "changed": True,
+            "dali_py_path": str(dali_path),
+            "error": None,
+        }
+
+    # enable is False -> revert to ORIGINAL_DALI_BLOCK
+    if prev_state == "original":
+        return {
+            "ok": True,
+            "patched": False,
+            "state": "original",
+            "previous_state": "original",
+            "changed": False,
+            "dali_py_path": str(dali_path),
+            "error": None,
+        }
+
+    source_block = CORRECT_DALI_PATCH_BLOCK if prev_state == "patched" else WRONG_DALI_PATCH_BLOCK
+    updated = text.replace(source_block, ORIGINAL_DALI_BLOCK, 1)
+    _atomic_write_text(dali_path, updated)
+    return {
+        "ok": True,
+        "patched": False,
+        "state": "original",
+        "previous_state": prev_state,
+        "changed": True,
+        "dali_py_path": str(dali_path),
+        "error": None,
+    }

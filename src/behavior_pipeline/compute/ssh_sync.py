@@ -1,0 +1,1204 @@
+"""
+SSH connection multiplexing, rsync data transfer, untracked trial selection,
+and remote video cleanup utilities for distributed pipeline execution.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import datetime, timezone
+import hashlib
+import json
+import logging
+import os
+import posixpath
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+from behavior_pipeline.compute.profiles import ComputeProfile
+from behavior_pipeline.utils.path_utils import (
+    RESERVED_DIRECTORIES,
+    configured_trial_selectors,
+    get_configured_trial_dirs,
+    robust_resolve,
+    trial_pose3d_dir,
+)
+
+logger = logging.getLogger(__name__)
+
+VIDEO_EXTENSIONS: tuple[str, ...] = (".mp4", ".avi", ".mkv", ".mov")
+_SAFE_MODEL_TAG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_FORBIDDEN_REMOTE_ROOTS: frozenset[str] = frozenset(
+    {"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/opt", "/proc", "/root", "/run", "/sbin", "/scratch", "/srv", "/sys", "/tmp", "/usr", "/var"}
+)
+
+
+def _ensure_profile(profile: ComputeProfile | Mapping[str, Any]) -> ComputeProfile:
+    return profile if isinstance(profile, ComputeProfile) else ComputeProfile.from_dict(profile)
+
+
+def _emit_log(on_log: Callable[[str], None] | None, message: str) -> None:
+    logger.info("%s", message)
+    if on_log is not None:
+        on_log(message)
+
+
+def validate_remote_data_root(remote_data_root: str) -> str:
+    """Validate that a remote POSIX data root is absolute and safely scoped."""
+    raw = str(remote_data_root or "").strip()
+    if not raw:
+        raise ValueError("Profile 'remote_data_root' must be configured for remote operations.")
+    normalized = posixpath.normpath(raw)
+    if not normalized.startswith("/"):
+        raise ValueError(
+            f"Profile 'remote_data_root' must be an absolute POSIX path, received '{raw}'."
+        )
+    parts = [segment for segment in normalized.split("/") if segment]
+    if normalized in _FORBIDDEN_REMOTE_ROOTS or len(parts) < 2:
+        raise ValueError(
+            f"Refusing to operate on shallow or system-level remote_data_root '{normalized}'."
+        )
+    return normalized
+
+
+def validate_model_tag(model_tag: str) -> str:
+    """Validate that a model tag is a single safe directory token."""
+    cleaned = str(model_tag or "").strip()
+    if not cleaned or not _SAFE_MODEL_TAG_RE.match(cleaned) or ".." in cleaned:
+        raise ValueError(
+            f"Invalid model_tag '{model_tag}'. Expected alphanumeric/underscore/hyphen characters only."
+        )
+    return cleaned
+
+
+def remote_target(profile: ComputeProfile | Mapping[str, Any]) -> str:
+    """Construct the ``[user@]host`` target specifier for SSH and rsync."""
+    prof = _ensure_profile(profile)
+    if prof.kind == "local":
+        raise ValueError("Cannot build an SSH target string for a 'local' compute profile.")
+    if not prof.host:
+        raise ValueError(f"ComputeProfile '{prof.id}' has no SSH 'host' configured.")
+    return f"{prof.user}@{prof.host}" if prof.user else prof.host
+
+
+def control_socket_path(profile: ComputeProfile | Mapping[str, Any]) -> str:
+    """Return a deterministic, length-bounded POSIX ControlMaster socket path."""
+    prof = _ensure_profile(profile)
+    ident = f"{prof.user}@{prof.host}:{prof.port}"
+    digest = hashlib.sha1(ident.encode("utf-8")).hexdigest()[:12]
+    user_slug = re.sub(r"[^A-Za-z0-9_-]+", "", prof.user)[:16] or "ssh"
+    return f"/tmp/bp_ctl_{user_slug}_{digest}"
+
+
+def build_ssh_options(
+    profile: ComputeProfile | Mapping[str, Any],
+    *,
+    socket_path: str | None = None,
+) -> list[str]:
+    """Construct standard non-interactive OpenSSH CLI flags for a ComputeProfile."""
+    prof = _ensure_profile(profile)
+    opts: list[str] = ["-p", str(prof.port)]
+    if prof.ssh_key_path:
+        expanded_key = os.path.expanduser(prof.ssh_key_path)
+        opts.extend(["-i", expanded_key])
+    if prof.use_control_master:
+        sock = socket_path or control_socket_path(prof)
+        opts.extend(
+            [
+                "-o",
+                "ControlMaster=auto",
+                "-o",
+                f"ControlPath={sock}",
+                "-o",
+                "ControlPersist=10m",
+            ]
+        )
+    opts.extend(
+        [
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            "ConnectTimeout=15",
+        ]
+    )
+    return opts
+
+
+def open_master_connection(
+    profile: ComputeProfile | Mapping[str, Any],
+    *,
+    socket_path: str | None = None,
+    timeout: int = 30,
+) -> dict[str, Any]:
+    """Establish a multiplexed OpenSSH ControlMaster background connection."""
+    prof = _ensure_profile(profile)
+    target = remote_target(prof)
+    sock = socket_path or control_socket_path(prof)
+    opts = build_ssh_options(prof, socket_path=sock)
+    cmd = ["ssh", *opts, "-nNf", target]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return {
+            "ok": proc.returncode == 0,
+            "socket_path": sock,
+            "command": cmd,
+            "returncode": proc.returncode,
+            "stdout": proc.stdout.strip(),
+            "stderr": proc.stderr.strip(),
+        }
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "ok": False,
+            "socket_path": sock,
+            "command": cmd,
+            "returncode": -1,
+            "stdout": "",
+            "stderr": str(exc),
+        }
+
+
+def close_master_connection(
+    profile: ComputeProfile | Mapping[str, Any],
+    *,
+    socket_path: str | None = None,
+    timeout: int = 15,
+) -> dict[str, Any]:
+    """Close an active OpenSSH ControlMaster socket if present."""
+    prof = _ensure_profile(profile)
+    target = remote_target(prof)
+    sock = socket_path or control_socket_path(prof)
+    cmd = ["ssh", "-p", str(prof.port), "-S", sock, "-O", "exit", target]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return {
+            "ok": proc.returncode == 0,
+            "socket_path": sock,
+            "command": cmd,
+            "returncode": proc.returncode,
+            "stderr": proc.stderr.strip(),
+        }
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "ok": False,
+            "socket_path": sock,
+            "command": cmd,
+            "returncode": -1,
+            "stderr": str(exc),
+        }
+
+
+def ssh_exec(
+    profile: ComputeProfile | Mapping[str, Any],
+    remote_cmd: str,
+    *,
+    socket_path: str | None = None,
+    timeout: int = 120,
+    check: bool = False,
+    stdin_text: str | None = None,
+) -> dict[str, Any]:
+    """Execute a shell command on a remote SSH/HPC profile and capture output."""
+    prof = _ensure_profile(profile)
+    target = remote_target(prof)
+    opts = build_ssh_options(prof, socket_path=socket_path)
+    cmd = ["ssh", *opts, target, remote_cmd]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        result = {
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+            "command": cmd,
+        }
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        result = {
+            "ok": False,
+            "returncode": -1,
+            "stdout": "",
+            "stderr": str(exc),
+            "command": cmd,
+        }
+
+    if check and not result["ok"]:
+        raise RuntimeError(
+            f"Remote SSH command failed (exit {result['returncode']}): {result['stderr'].strip()}"
+        )
+    return result
+
+
+def parse_df_pk_output(df_stdout: str) -> dict[str, Any]:
+    """Parse POSIX ``df -Pk`` output into total, used, and available byte counts."""
+    lines = [line.strip() for line in (df_stdout or "").splitlines() if line.strip()]
+    if len(lines) < 2:
+        return {"free_bytes": None, "free_gb": None, "total_bytes": None, "used_percent": None}
+
+    # POSIX df -P guarantees one filesystem record per line after the header
+    tokens = lines[-1].split()
+    if len(tokens) < 5:
+        return {"free_bytes": None, "free_gb": None, "total_bytes": None, "used_percent": None}
+
+    try:
+        total_kb = int(tokens[1])
+        avail_kb = int(tokens[3])
+        cap_raw = tokens[4].rstrip("%")
+        used_pct = float(cap_raw) if cap_raw.isdigit() else None
+        free_bytes = avail_kb * 1024
+        total_bytes = total_kb * 1024
+        return {
+            "free_bytes": free_bytes,
+            "free_gb": round(free_bytes / (1024 ** 3), 2),
+            "total_bytes": total_bytes,
+            "used_percent": used_pct,
+        }
+    except ValueError:
+        return {"free_bytes": None, "free_gb": None, "total_bytes": None, "used_percent": None}
+
+
+def _expected_scheduler_binary(profile: ComputeProfile) -> str | None:
+    if profile.kind != "hpc":
+        return None
+    if profile.scheduler == "slurm":
+        return "sbatch"
+    if profile.scheduler in {"sge", "pbs"}:
+        return "qsub"
+    if profile.scheduler == "custom" and profile.custom_submit_cmd:
+        parts = shlex.split(profile.custom_submit_cmd)
+        return parts[0] if parts else None
+    return None
+
+
+def test_compute_profile(
+    profile: ComputeProfile | Mapping[str, Any],
+    *,
+    timeout: int = 30,
+) -> dict[str, Any]:
+    """
+    Validate connectivity, disk capacity, GPUs, scheduler CLI, and pipeline installation.
+
+    Supports both ``local`` and remote (``ssh`` / ``hpc``) profiles.
+    """
+    prof = _ensure_profile(profile)
+    errors: list[str] = []
+
+    if prof.kind == "local":
+        usage = shutil.disk_usage(Path.cwd())
+        bp_path = shutil.which("behavior-pipeline")
+        gpus: list[str] = []
+        if shutil.which("nvidia-smi"):
+            try:
+                gpu_proc = subprocess.run(
+                    ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                if gpu_proc.returncode == 0:
+                    gpus = [ln.strip() for ln in gpu_proc.stdout.splitlines() if ln.strip()]
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        return {
+            "ok": True,
+            "profile_id": prof.id,
+            "kind": prof.kind,
+            "ssh_reachable": True,
+            "free_bytes": usage.free,
+            "free_gb": round(usage.free / (1024 ** 3), 2),
+            "total_bytes": usage.total,
+            "gpu_available": len(gpus) > 0,
+            "gpus": gpus,
+            "scheduler_available": True,
+            "scheduler_binary": None,
+            "pipeline_available": bp_path is not None,
+            "pipeline_path": bp_path,
+            "errors": errors,
+        }
+
+    if not prof.host:
+        return {
+            "ok": False,
+            "profile_id": prof.id,
+            "kind": prof.kind,
+            "ssh_reachable": False,
+            "free_bytes": None,
+            "free_gb": None,
+            "total_bytes": None,
+            "gpu_available": False,
+            "gpus": [],
+            "scheduler_available": False,
+            "scheduler_binary": None,
+            "pipeline_available": False,
+            "pipeline_path": None,
+            "errors": ["SSH host is empty."],
+        }
+
+    sched_bin = _expected_scheduler_binary(prof)
+    disk_target = shlex.quote(prof.remote_data_root) if prof.remote_data_root else "$HOME"
+
+    activate_snippet = ""
+    if prof.env_activate:
+        if "conda activate" in prof.env_activate:
+            activate_snippet = (
+                'if command -v conda >/dev/null 2>&1; then eval "$(conda shell.bash hook)"; fi; '
+                f"{prof.env_activate} >/dev/null 2>&1 || true; "
+            )
+        else:
+            activate_snippet = f"{prof.env_activate} >/dev/null 2>&1 || true; "
+
+    sched_probe = (
+        f"command -v {shlex.quote(sched_bin)} 2>/dev/null || true"
+        if sched_bin
+        else "echo NOT_REQUIRED"
+    )
+
+    probe_script = (
+        "echo __BP_SSH_OK__; "
+        f"mkdir -p {disk_target} 2>/dev/null || true; "
+        "echo __BP_DF_START__; "
+        f"df -Pk {disk_target} 2>/dev/null || df -Pk $HOME 2>/dev/null || true; "
+        "echo __BP_GPU_START__; "
+        "nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null || true; "
+        "echo __BP_SCHED_START__; "
+        f"{sched_probe}; "
+        "echo __BP_PIPE_START__; "
+        f"{activate_snippet}command -v behavior-pipeline 2>/dev/null || true; "
+        "echo __BP_END__"
+    )
+
+    res = ssh_exec(prof, f"bash -lc {shlex.quote(probe_script)}", timeout=timeout)
+    if not res["ok"] or "__BP_SSH_OK__" not in res["stdout"]:
+        err_msg = res["stderr"].strip() or "SSH probe failed to reach remote host."
+        errors.append(err_msg)
+        return {
+            "ok": False,
+            "profile_id": prof.id,
+            "kind": prof.kind,
+            "ssh_reachable": False,
+            "free_bytes": None,
+            "free_gb": None,
+            "total_bytes": None,
+            "gpu_available": False,
+            "gpus": [],
+            "scheduler_available": False,
+            "scheduler_binary": None,
+            "pipeline_available": False,
+            "pipeline_path": None,
+            "errors": errors,
+        }
+
+    def _extract_section(stdout: str, start_marker: str, end_marker: str) -> str:
+        if start_marker not in stdout or end_marker not in stdout:
+            return ""
+        after = stdout.split(start_marker, 1)[1]
+        return after.split(end_marker, 1)[0].strip()
+
+    df_section = _extract_section(res["stdout"], "__BP_DF_START__", "__BP_GPU_START__")
+    gpu_section = _extract_section(res["stdout"], "__BP_GPU_START__", "__BP_SCHED_START__")
+    sched_section = _extract_section(res["stdout"], "__BP_SCHED_START__", "__BP_PIPE_START__")
+    pipe_section = _extract_section(res["stdout"], "__BP_PIPE_START__", "__BP_END__")
+
+    df_info = parse_df_pk_output(df_section)
+    gpus = [ln.strip() for ln in gpu_section.splitlines() if ln.strip()]
+
+    if sched_bin is None:
+        scheduler_available = True
+        scheduler_path = None
+    else:
+        scheduler_path = sched_section.splitlines()[0].strip() if sched_section else None
+        scheduler_available = bool(scheduler_path)
+        if not scheduler_available:
+            errors.append(f"Scheduler binary '{sched_bin}' was not found on remote host.")
+
+    pipeline_path = pipe_section.splitlines()[0].strip() if pipe_section else None
+    pipeline_available = bool(pipeline_path)
+    if not pipeline_available:
+        errors.append("Remote 'behavior-pipeline' executable was not found in PATH.")
+
+    overall_ok = scheduler_available and (df_info["free_bytes"] is not None)
+    return {
+        "ok": overall_ok,
+        "profile_id": prof.id,
+        "kind": prof.kind,
+        "ssh_reachable": True,
+        "free_bytes": df_info["free_bytes"],
+        "free_gb": df_info["free_gb"],
+        "total_bytes": df_info["total_bytes"],
+        "used_percent": df_info["used_percent"],
+        "gpu_available": len(gpus) > 0,
+        "gpus": gpus,
+        "scheduler_available": scheduler_available,
+        "scheduler_binary": scheduler_path,
+        "pipeline_available": pipeline_available,
+        "pipeline_path": pipeline_path,
+        "errors": errors,
+    }
+
+
+# Prevent pytest from collecting this public API helper as a test case when imported into test modules.
+test_compute_profile.__test__ = False  # type: ignore[attr-defined]
+
+
+def has_valid_pose3d_csv(trial_dir: Path, model_tag: str) -> bool:
+    """Return True iff ``trial_dir/pose-3d/<model_tag>`` contains a non-empty CSV file."""
+    pose3d_dir = trial_pose3d_dir(Path(trial_dir), model_tag)
+    if not pose3d_dir.is_dir():
+        return False
+    for csv_path in pose3d_dir.glob("*.csv"):
+        try:
+            if csv_path.is_file() and csv_path.stat().st_size > 0:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _directory_size_bytes(directory: Path) -> int:
+    total = 0
+    for dirpath, _, filenames in os.walk(directory):
+        base = Path(dirpath)
+        for fname in filenames:
+            fpath = base / fname
+            try:
+                if not fpath.is_symlink():
+                    total += fpath.stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def _discover_candidate_trials(local_data_root: Path, cfg: dict | None = None) -> list[Path]:
+    """
+    Discover valid trial directories under ``local_data_root`` honoring project rules.
+
+    Delegates primary discovery to ``get_configured_trial_dirs`` so ``selected_trials``
+    and ``.preflight_failed`` sentinels are respected, while extending video detection
+    to ``.mkv`` and ``.mov`` files when no explicit trial selector filter is active.
+    """
+    if not local_data_root.exists() or not local_data_root.is_dir():
+        return []
+
+    configured = get_configured_trial_dirs(local_data_root, cfg, strict=False)
+    by_resolved: dict[Path, Path] = {p.resolve(): p for p in configured}
+
+    if not configured_trial_selectors(cfg):
+        for dirpath, dirnames, filenames in os.walk(local_data_root):
+            dirnames[:] = [d for d in dirnames if d not in RESERVED_DIRECTORIES]
+            current = Path(dirpath)
+            if (current / ".preflight_failed").exists():
+                continue
+            has_video = any(f.lower().endswith(VIDEO_EXTENSIONS) for f in filenames)
+            if has_video:
+                by_resolved.setdefault(current.resolve(), current)
+
+    root_resolved = local_data_root.resolve()
+    if len(by_resolved) > 1 and root_resolved in by_resolved:
+        del by_resolved[root_resolved]
+
+    return sorted(by_resolved.values(), key=lambda p: p.as_posix())
+
+
+def select_untracked_trials(
+    local_data_root: Path | str,
+    model_tag: str,
+    budget_gb: float | None = None,
+    per_group: int | None = None,
+    *,
+    cfg: dict | None = None,
+) -> dict[str, Any]:
+    """
+    Select local trial directories lacking non-empty ``pose-3d/<model_tag>/*.csv`` outputs.
+
+    Parameters
+    ----------
+    local_data_root : Path | str
+        Local root directory containing ``run_*`` trees or direct trial directories.
+    model_tag : str
+        Active prediction tag namespace under ``pose-3d/<model_tag>``.
+    budget_gb : float | None, optional
+        Sequential transfer cap in decimal gigabytes (``1e9`` bytes). Mutually
+        exclusive with ``per_group``.
+    per_group : int | None, optional
+        Maximum number of untracked trials selected from each immediate parent
+        experiment directory. Mutually exclusive with ``budget_gb``.
+    cfg : dict | None, optional
+        Optional project configuration dictionary passed to ``get_configured_trial_dirs``.
+
+    Returns
+    -------
+    dict[str, Any]
+        ``{"selected": list[Path], "total_untracked": int, "selected_bytes": int, "remaining": int}``
+    """
+    if budget_gb is not None and per_group is not None:
+        raise ValueError(
+            "Parameters 'budget_gb' and 'per_group' are mutually exclusive; provide at most one."
+        )
+    if budget_gb is not None and float(budget_gb) <= 0:
+        raise ValueError(f"budget_gb must be strictly positive, received {budget_gb}.")
+    if per_group is not None and int(per_group) <= 0:
+        raise ValueError(f"per_group must be a positive integer, received {per_group}.")
+
+    tag = validate_model_tag(model_tag)
+    root = (
+        local_data_root
+        if isinstance(local_data_root, Path) and local_data_root.is_absolute()
+        else robust_resolve(str(local_data_root))
+    )
+
+    all_trials = _discover_candidate_trials(root, cfg=cfg)
+    untracked = [t for t in all_trials if not has_valid_pose3d_csv(t, tag)]
+    total_untracked = len(untracked)
+
+    if per_group is not None:
+        limit_n = int(per_group)
+        groups: dict[Path, list[Path]] = defaultdict(list)
+        for trial_path in untracked:
+            groups[trial_path.parent].append(trial_path)
+
+        selected: list[Path] = []
+        for parent_dir in sorted(groups.keys(), key=lambda p: p.as_posix()):
+            ordered_group = sorted(groups[parent_dir], key=lambda p: p.as_posix())
+            selected.extend(ordered_group[:limit_n])
+        selected.sort(key=lambda p: p.as_posix())
+        selected_bytes = sum(_directory_size_bytes(p) for p in selected)
+
+    elif budget_gb is not None:
+        budget_bytes = float(budget_gb) * 1e9
+        cumulative = 0
+        selected = []
+        for trial_path in untracked:
+            trial_bytes = _directory_size_bytes(trial_path)
+            if cumulative + trial_bytes > budget_bytes:
+                break
+            cumulative += trial_bytes
+            selected.append(trial_path)
+        selected_bytes = cumulative
+
+    else:
+        selected = list(untracked)
+        selected_bytes = sum(_directory_size_bytes(p) for p in selected)
+
+    return {
+        "selected": selected,
+        "total_untracked": total_untracked,
+        "selected_bytes": int(selected_bytes),
+        "remaining": total_untracked - len(selected),
+    }
+
+
+def _format_local_rsync_path(path: Path) -> str:
+    """Format a local path for rsync while avoiding colon ambiguity on Windows drives."""
+    raw = path.as_posix()
+    if len(raw) >= 3 and raw[1] == ":" and raw[2] == "/":
+        drive = raw[0].lower()
+        rest = raw[3:]
+        return f"/mnt/{drive}/{rest}"
+    return raw
+
+
+def build_rsync_base_args(
+    profile: ComputeProfile | Mapping[str, Any],
+    *,
+    socket_path: str | None = None,
+    dry_run: bool = False,
+) -> list[str]:
+    """Construct standard resumable rsync flags with multiplexed SSH transport."""
+    prof = _ensure_profile(profile)
+    ssh_opts = build_ssh_options(prof, socket_path=socket_path)
+    ssh_cmd = " ".join(["ssh", *(shlex.quote(opt) for opt in ssh_opts)])
+    args = [
+        "rsync",
+        "-avz",
+        "--progress",
+        "--stats",
+        "--partial",
+        "--append-verify",
+        "-e",
+        ssh_cmd,
+    ]
+    if dry_run:
+        args.append("--dry-run")
+    return args
+
+
+def _run_rsync_command(
+    cmd: list[str],
+    *,
+    on_log: Callable[[str], None] | None = None,
+    tolerate_missing_source: bool = False,
+) -> dict[str, Any]:
+    _emit_log(on_log, f"Executing: {' '.join(cmd)}")
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        err = f"Failed to launch rsync: {exc}"
+        _emit_log(on_log, err)
+        return {"ok": False, "returncode": -1, "stdout": "", "stderr": err}
+
+    if proc.stdout:
+        for line in proc.stdout.splitlines():
+            if line.strip() and on_log is not None:
+                on_log(line)
+
+    # Rsync exit code 23 indicates partial transfer due to vanished/missing optional source
+    if proc.returncode == 0 or (tolerate_missing_source and proc.returncode == 23):
+        return {
+            "ok": True,
+            "returncode": proc.returncode,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+        }
+
+    err_text = proc.stderr.strip() or f"rsync exited with status {proc.returncode}"
+    _emit_log(on_log, f"Rsync error: {err_text}")
+    return {
+        "ok": False,
+        "returncode": proc.returncode,
+        "stdout": proc.stdout,
+        "stderr": err_text,
+    }
+
+
+def sync_trials_to_remote(
+    profile: ComputeProfile | Mapping[str, Any],
+    local_data_root: Path | str,
+    trial_dirs: Sequence[Path | str],
+    include_projects: bool = False,
+    include_calibration: bool = False,
+    dry_run: bool = False,
+    on_log: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """
+    Upload selected trial directories and optional project artifacts to a remote host.
+
+    Excludes ``dlc_source_videos/`` local symlinks when ``include_projects=True`` and
+    synchronizes ``config.yml`` and ``pipeline_state.json`` when present under
+    ``local_data_root``.
+    """
+    prof = _ensure_profile(profile)
+    target = remote_target(prof)
+    remote_root = validate_remote_data_root(prof.remote_data_root)
+    local_root = (
+        Path(local_data_root).resolve()
+        if isinstance(local_data_root, Path) and local_data_root.is_absolute()
+        else robust_resolve(str(local_data_root))
+    )
+    local_root_rsync = _format_local_rsync_path(local_root).rstrip("/")
+
+    relative_trials: list[str] = []
+    for item in trial_dirs:
+        t_path = Path(item).resolve()
+        try:
+            rel = t_path.relative_to(local_root).as_posix()
+        except ValueError as exc:
+            raise ValueError(
+                f"Trial directory '{t_path}' does not reside under local_data_root '{local_root}'."
+            ) from exc
+        relative_trials.append(rel)
+
+    rsync_base = build_rsync_base_args(prof, dry_run=dry_run)
+    commands: list[list[str]] = []
+    errors: list[str] = []
+
+    if relative_trials:
+        fd, manifest_name = tempfile.mkstemp(prefix="bp_trials_", suffix=".txt")
+        manifest_path = Path(manifest_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write("\n".join(relative_trials) + "\n")
+            manifest_arg = _format_local_rsync_path(manifest_path)
+            cmd_trials = [
+                *rsync_base,
+                "--recursive",
+                f"--files-from={manifest_arg}",
+                f"{local_root_rsync}/",
+                f"{target}:{remote_root}/",
+            ]
+            commands.append(cmd_trials)
+            res = _run_rsync_command(cmd_trials, on_log=on_log)
+            if not res["ok"]:
+                errors.append(res["stderr"])
+        finally:
+            try:
+                manifest_path.unlink()
+            except OSError:
+                pass
+
+    if include_projects:
+        projects_dir = local_root / "projects"
+        if projects_dir.is_dir():
+            cmd_projects = [
+                *rsync_base,
+                "--recursive",
+                "--exclude",
+                "dlc_source_videos/",
+                f"{_format_local_rsync_path(projects_dir).rstrip('/')}/",
+                f"{target}:{remote_root}/projects/",
+            ]
+            commands.append(cmd_projects)
+            res = _run_rsync_command(cmd_projects, on_log=on_log)
+            if not res["ok"]:
+                errors.append(res["stderr"])
+
+    if include_calibration:
+        calib_dir = local_root / "calibration"
+        if calib_dir.is_dir():
+            cmd_calib = [
+                *rsync_base,
+                "--recursive",
+                f"{_format_local_rsync_path(calib_dir).rstrip('/')}/",
+                f"{target}:{remote_root}/calibration/",
+            ]
+            commands.append(cmd_calib)
+            res = _run_rsync_command(cmd_calib, on_log=on_log)
+            if not res["ok"]:
+                errors.append(res["stderr"])
+
+    meta_sources: list[str] = []
+    for meta_name in ("config.yml", "pipeline_state.json"):
+        candidate = local_root / meta_name
+        if candidate.is_file():
+            meta_sources.append(_format_local_rsync_path(candidate))
+
+    if meta_sources:
+        cmd_meta = [
+            *rsync_base,
+            *meta_sources,
+            f"{target}:{remote_root}/",
+        ]
+        commands.append(cmd_meta)
+        res = _run_rsync_command(cmd_meta, on_log=on_log)
+        if not res["ok"]:
+            errors.append(res["stderr"])
+
+    return {
+        "ok": len(errors) == 0,
+        "dry_run": dry_run,
+        "trials_synced": len(relative_trials),
+        "relative_trials": relative_trials,
+        "commands": commands,
+        "errors": errors,
+    }
+
+
+def sync_results_from_remote(
+    profile: ComputeProfile | Mapping[str, Any],
+    local_data_root: Path | str,
+    pull_models: bool = True,
+    dry_run: bool = False,
+    on_log: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """
+    Download trained weights, predictions, calibration, and state from a remote host.
+
+    Protects the local ``config.yml`` by excluding it from recursive pulls and
+    downloading the remote ``config.yml`` exclusively to ``config.hpc.yml``.
+    """
+    prof = _ensure_profile(profile)
+    target = remote_target(prof)
+    remote_root = validate_remote_data_root(prof.remote_data_root)
+    local_root = (
+        Path(local_data_root).resolve()
+        if isinstance(local_data_root, Path) and local_data_root.is_absolute()
+        else robust_resolve(str(local_data_root))
+    )
+    local_root.mkdir(parents=True, exist_ok=True)
+    local_root_rsync = _format_local_rsync_path(local_root).rstrip("/")
+
+    rsync_base = build_rsync_base_args(prof, dry_run=dry_run)
+    commands: list[list[str]] = []
+    errors: list[str] = []
+
+    if pull_models:
+        cmd_models = [
+            *rsync_base,
+            "--recursive",
+            "--exclude",
+            "labeled-data/",
+            "--exclude",
+            "dlc_source_videos/",
+            "--exclude",
+            "*.mp4",
+            f"{target}:{remote_root}/projects/",
+            f"{local_root_rsync}/projects/",
+        ]
+        commands.append(cmd_models)
+        res = _run_rsync_command(cmd_models, on_log=on_log, tolerate_missing_source=True)
+        if not res["ok"]:
+            errors.append(res["stderr"])
+
+    cmd_outputs = [
+        *rsync_base,
+        "--recursive",
+        f"{target}:{remote_root}/outputs/",
+        f"{local_root_rsync}/outputs/",
+    ]
+    commands.append(cmd_outputs)
+    res_outputs = _run_rsync_command(cmd_outputs, on_log=on_log, tolerate_missing_source=True)
+    if not res_outputs["ok"]:
+        errors.append(res_outputs["stderr"])
+
+    cmd_trials = [
+        *rsync_base,
+        "--recursive",
+        "--exclude",
+        "*.mp4",
+        "--exclude",
+        "*.avi",
+        "--exclude",
+        "*.mkv",
+        "--exclude",
+        "*.mov",
+        "--exclude",
+        "prediction_logs/",
+        "--exclude",
+        "tb_logs/",
+        "--exclude",
+        "projects/",
+        "--exclude",
+        "outputs/",
+        "--exclude",
+        "calibration/",
+        "--exclude",
+        "slurm_logs/",
+        "--exclude",
+        "config.yml",
+        "--exclude",
+        "pipeline_state.json",
+        f"{target}:{remote_root}/",
+        f"{local_root_rsync}/",
+    ]
+    commands.append(cmd_trials)
+    res_trials = _run_rsync_command(cmd_trials, on_log=on_log)
+    if not res_trials["ok"]:
+        errors.append(res_trials["stderr"])
+
+    cmd_calib = [
+        *rsync_base,
+        "--recursive",
+        "--exclude",
+        "*.mp4",
+        "--exclude",
+        "*.avi",
+        "--exclude",
+        "*.mkv",
+        f"{target}:{remote_root}/calibration/",
+        f"{local_root_rsync}/calibration/",
+    ]
+    commands.append(cmd_calib)
+    res_calib = _run_rsync_command(cmd_calib, on_log=on_log, tolerate_missing_source=True)
+    if not res_calib["ok"]:
+        errors.append(res_calib["stderr"])
+
+    hpc_cfg_dest = f"{local_root_rsync}/config.hpc.yml"
+    cmd_cfg = [
+        *rsync_base,
+        f"{target}:{remote_root}/config.yml",
+        hpc_cfg_dest,
+    ]
+    commands.append(cmd_cfg)
+    res_cfg = _run_rsync_command(cmd_cfg, on_log=on_log, tolerate_missing_source=True)
+    if not res_cfg["ok"]:
+        errors.append(res_cfg["stderr"])
+
+    cmd_state = [
+        *rsync_base,
+        f"{target}:{remote_root}/pipeline_state.json",
+        f"{local_root_rsync}/pipeline_state.json",
+    ]
+    commands.append(cmd_state)
+    res_state = _run_rsync_command(cmd_state, on_log=on_log, tolerate_missing_source=True)
+    if not res_state["ok"]:
+        errors.append(res_state["stderr"])
+
+    return {
+        "ok": len(errors) == 0,
+        "dry_run": dry_run,
+        "commands": commands,
+        "remote_config_saved_as": str(local_root / "config.hpc.yml"),
+        "errors": errors,
+    }
+
+
+def scan_tracked_trial_videos(
+    data_root: Path,
+    model_tag: str,
+    *,
+    confirm_delete: bool = False,
+) -> dict[str, Any]:
+    """
+    Inspect or delete top-level camera videos inside tracked trial directories under ``data_root``.
+
+    Safety invariants:
+      1. ``data_root`` must exist as a directory.
+      2. A trial directory is eligible ONLY when ``pose-3d/<model_tag>/*.csv``
+         currently exists and has size strictly greater than 0 bytes.
+      3. Only regular files at ``maxdepth 1`` directly inside the trial directory
+         matching ``.mp4``, ``.avi``, ``.mkv``, or ``.mov`` are eligible. Nested
+         subdirectories (such as ``labeled_videos/``, ``pose-2d/``, ``pose-3d/``,
+         ``predictions/``, ``outputs/``) and symlinks are never touched.
+      4. ``confirm_delete`` defaults to ``False`` (dry-run preview).
+    """
+    tag = validate_model_tag(model_tag)
+    resolved_root = Path(data_root).resolve()
+    if not resolved_root.is_dir():
+        raise FileNotFoundError(f"Data root does not exist: {resolved_root}")
+
+    do_delete = bool(confirm_delete)
+    matched_trials: list[str] = []
+    file_details: list[dict[str, Any]] = []
+    total_bytes = 0
+
+    for dirpath, dirnames, _ in os.walk(resolved_root):
+        current = Path(dirpath)
+        if current.name == tag and current.parent.name == "pose-3d":
+            dirnames[:] = []
+            trial_dir = current.parent.parent
+            try:
+                trial_dir.resolve().relative_to(resolved_root)
+            except ValueError:
+                continue
+            if trial_dir.name in RESERVED_DIRECTORIES:
+                continue
+
+            has_nonempty_csv = any(
+                f.is_file() and not f.is_symlink() and f.stat().st_size > 0
+                for f in current.glob("*.csv")
+            )
+            if not has_nonempty_csv:
+                continue
+
+            trial_videos: list[Path] = []
+            for entry in sorted(trial_dir.iterdir(), key=lambda p: p.name):
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                if entry.suffix.lower() in VIDEO_EXTENSIONS:
+                    trial_videos.append(entry)
+
+            if not trial_videos:
+                continue
+
+            matched_trials.append(str(trial_dir))
+            for vid_path in trial_videos:
+                size_b = vid_path.stat().st_size
+                total_bytes += size_b
+                deleted_flag = False
+                if do_delete:
+                    vid_path.unlink()
+                    deleted_flag = True
+                file_details.append(
+                    {
+                        "path": str(vid_path),
+                        "size_bytes": size_b,
+                        "deleted": deleted_flag,
+                    }
+                )
+
+    timestamp = datetime.now(tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    log_path = resolved_root / f"cleanup_hpc_videos_{timestamp}.log"
+    try:
+        log_lines = [item["path"] for item in file_details]
+        log_path.write_text("\n".join(log_lines) + ("\n" if log_lines else ""), encoding="utf-8")
+        log_file_str: str | None = str(log_path)
+    except OSError:
+        log_file_str = None
+
+    return {
+        "ok": True,
+        "dry_run": not do_delete,
+        "confirm_delete": do_delete,
+        "model_tag": tag,
+        "trials_matched": len(matched_trials),
+        "files": [item["path"] for item in file_details],
+        "file_details": file_details,
+        "would_free_bytes": total_bytes,
+        "freed_bytes": total_bytes if do_delete else 0,
+        "log_file": log_file_str,
+    }
+
+
+_REMOTE_CLEANUP_PYTHON = """
+import json, os, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+data_root = Path(sys.argv[1]).resolve()
+model_tag = sys.argv[2]
+do_delete = sys.argv[3] == "DELETE"
+exts = {".mp4", ".avi", ".mkv", ".mov"}
+reserved = {
+    "labeled_videos", "pose-2d", "pose-3d", "predictions",
+    "outputs", "projects", "comparisons", "calibration", ".snakemake",
+}
+
+if not data_root.is_dir():
+    print(json.dumps({"ok": False, "error": f"Remote data_root does not exist: {data_root}"}))
+    sys.exit(2)
+
+matched_trials = []
+file_details = []
+total_bytes = 0
+
+for dirpath, dirnames, _ in os.walk(data_root):
+    current = Path(dirpath)
+    if current.name == model_tag and current.parent.name == "pose-3d":
+        dirnames[:] = []
+        trial_dir = current.parent.parent
+        try:
+            trial_dir.resolve().relative_to(data_root)
+        except ValueError:
+            continue
+        if trial_dir.name in reserved:
+            continue
+        has_csv = any(
+            f.is_file() and not f.is_symlink() and f.stat().st_size > 0
+            for f in current.glob("*.csv")
+        )
+        if not has_csv:
+            continue
+        vids = [
+            e for e in sorted(trial_dir.iterdir(), key=lambda p: p.name)
+            if not e.is_symlink() and e.is_file() and e.suffix.lower() in exts
+        ]
+        if not vids:
+            continue
+        matched_trials.append(str(trial_dir))
+        for v in vids:
+            sz = v.stat().st_size
+            total_bytes += sz
+            if do_delete:
+                v.unlink()
+            file_details.append({"path": str(v), "size_bytes": sz, "deleted": do_delete})
+
+ts = datetime.now(tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+log_path = data_root / f"cleanup_hpc_videos_{ts}.log"
+log_str = None
+try:
+    lines = [d["path"] for d in file_details]
+    log_path.write_text("\\n".join(lines) + ("\\n" if lines else ""), encoding="utf-8")
+    log_str = str(log_path)
+except OSError:
+    pass
+
+print(json.dumps({
+    "ok": True,
+    "dry_run": not do_delete,
+    "confirm_delete": do_delete,
+    "model_tag": model_tag,
+    "trials_matched": len(matched_trials),
+    "files": [d["path"] for d in file_details],
+    "file_details": file_details,
+    "would_free_bytes": total_bytes,
+    "freed_bytes": total_bytes if do_delete else 0,
+    "log_file": log_str,
+}))
+""".strip()
+
+
+def cleanup_remote_tracked_videos(
+    profile: ComputeProfile | Mapping[str, Any],
+    model_tag: str,
+    confirm_delete: bool = False,
+    on_log: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """
+    Preview or delete raw top-level trial videos on a remote host for tracked trials.
+
+    Defaults strictly to dry-run mode (``confirm_delete=False``). Deletion occurs
+    only when ``confirm_delete=True`` and ``pose-3d/<model_tag>/*.csv`` is non-empty
+    on the remote filesystem at the moment of inspection.
+    """
+    prof = _ensure_profile(profile)
+    if prof.kind not in {"ssh", "hpc"}:
+        raise ValueError(
+            "cleanup_remote_tracked_videos is restricted to remote 'ssh' and 'hpc' profiles."
+        )
+
+    remote_root = validate_remote_data_root(prof.remote_data_root)
+    tag = validate_model_tag(model_tag)
+    do_delete = bool(confirm_delete)
+    mode_flag = "DELETE" if do_delete else "DRY_RUN"
+
+    _emit_log(
+        on_log,
+        f"Remote video cleanup ({mode_flag}) on {remote_target(prof)}:{remote_root} for tag '{tag}'.",
+    )
+
+    remote_cmd = (
+        f"python3 - - {shlex.quote(remote_root)} {shlex.quote(tag)} {mode_flag}"
+    )
+    # Note: python3 - arg1 arg2 reads script from stdin while populating sys.argv[1..]
+    remote_cmd = f"python3 - {shlex.quote(remote_root)} {shlex.quote(tag)} {mode_flag}"
+    res = ssh_exec(prof, remote_cmd, stdin_text=_REMOTE_CLEANUP_PYTHON)
+
+    if not res["ok"]:
+        err = res["stderr"].strip() or res["stdout"].strip() or "Remote cleanup command failed."
+        _emit_log(on_log, f"Remote video cleanup failed: {err}")
+        return {
+            "ok": False,
+            "dry_run": not do_delete,
+            "confirm_delete": do_delete,
+            "model_tag": tag,
+            "trials_matched": 0,
+            "files": [],
+            "file_details": [],
+            "would_free_bytes": 0,
+            "freed_bytes": 0,
+            "log_file": None,
+            "error": err,
+        }
+
+    lines = [ln.strip() for ln in res["stdout"].splitlines() if ln.strip()]
+    if not lines:
+        return {
+            "ok": False,
+            "dry_run": not do_delete,
+            "confirm_delete": do_delete,
+            "model_tag": tag,
+            "trials_matched": 0,
+            "files": [],
+            "file_details": [],
+            "would_free_bytes": 0,
+            "freed_bytes": 0,
+            "log_file": None,
+            "error": "Remote cleanup returned empty output.",
+        }
+
+    payload = json.loads(lines[-1])
+    summary = (
+        f"Remote cleanup {'deleted' if do_delete else 'identified'} "
+        f"{len(payload.get('files', []))} video file(s) across "
+        f"{payload.get('trials_matched', 0)} tracked trial(s) "
+        f"({payload.get('would_free_bytes', 0) / (1024 ** 3):.2f} GiB)."
+    )
+    _emit_log(on_log, summary)
+    return payload

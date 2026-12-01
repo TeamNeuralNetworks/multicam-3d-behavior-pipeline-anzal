@@ -1,0 +1,488 @@
+"""
+Offline unit tests for untracked trial selection, rsync command construction,
+remote video cleanup safety guards, Conda environment management, WSL2 DALI
+patch state transitions, and repository rule compliance.
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from behavior_pipeline.compute import (
+    CORRECT_DALI_PATCH_BLOCK,
+    ORIGINAL_DALI_BLOCK,
+    WRONG_DALI_PATCH_BLOCK,
+    ComputeProfile,
+    cleanup_remote_tracked_videos,
+    close_master_connection,
+    default_local_profile,
+    get_wsl2_dali_status,
+    inspect_environments,
+    map_environment,
+    open_master_connection,
+    provision_environment,
+    scan_tracked_trial_videos,
+    select_untracked_trials,
+    set_wsl2_dali_patch,
+    sync_results_from_remote,
+    sync_trials_to_remote,
+    test_compute_profile,
+)
+
+
+def _remote_profile(**overrides: Any) -> ComputeProfile:
+    data: dict[str, Any] = {
+        "id": "hpc_cluster",
+        "name": "HPC Cluster",
+        "kind": "hpc",
+        "host": "cluster.university.edu",
+        "port": 22,
+        "user": "scientist",
+        "ssh_key_path": "/home/scientist/.ssh/hpc_ed25519",
+        "remote_data_root": "/scratch/scientist/behavior_data",
+        "remote_pipeline_root": "/home/scientist/Behavior_Pipeline_Multicam",
+        "env_activate": "conda activate behavior_pipeline",
+        "scheduler": "slurm",
+    }
+    data.update(overrides)
+    return ComputeProfile(**data)
+
+
+def test_select_untracked_trials_modes_and_exclusions(tmp_path: Path) -> None:
+    root = tmp_path / "anthime_data"
+    run_a = root / "run_20260625_153823"
+
+    # Group 1: 3 untracked trials (500 bytes each)
+    for idx in (1, 2, 3):
+        t = run_a / "2026-06-25" / "exp_01" / f"trial_{idx:02d}"
+        t.mkdir(parents=True)
+        (t / "SideCam.mp4").write_bytes(b"a" * 500)
+
+    # Group 2: 2 untracked trials (500 bytes each) + 1 already-tracked + 1 empty-csv + 1 preflight_failed
+    for idx in (1, 2):
+        t = run_a / "2026-06-26" / "exp_02" / f"trial_{idx:02d}"
+        t.mkdir(parents=True)
+        (t / "FrontCam.mkv").write_bytes(b"b" * 500)
+
+    tracked = run_a / "2026-06-26" / "exp_02" / "trial_tracked"
+    (tracked / "pose-3d" / "default_sv").mkdir(parents=True)
+    (tracked / "SideCam.mp4").write_bytes(b"c" * 500)
+    (tracked / "pose-3d" / "default_sv" / "triangulated.csv").write_text(
+        "frame,x,y,z\n0,1,2,3\n", encoding="utf-8"
+    )
+
+    empty_csv_trial = run_a / "2026-06-26" / "exp_02" / "trial_zero_csv"
+    (empty_csv_trial / "pose-3d" / "default_sv").mkdir(parents=True)
+    (empty_csv_trial / "SideCam.mp4").write_bytes(b"d" * 500)
+    (empty_csv_trial / "pose-3d" / "default_sv" / "triangulated.csv").write_bytes(b"")
+
+    failed_preflight = run_a / "2026-06-26" / "exp_02" / "trial_bad_sync"
+    failed_preflight.mkdir(parents=True)
+    (failed_preflight / "SideCam.mp4").write_bytes(b"e" * 500)
+    (failed_preflight / ".preflight_failed").write_text("drift > 2ms\n", encoding="utf-8")
+
+    # Reserved directories containing videos MUST be ignored
+    for reserved_name in ("labeled_videos", "calibration", "projects", "outputs"):
+        res_dir = run_a / reserved_name
+        res_dir.mkdir(parents=True)
+        (res_dir / "preview.mp4").write_bytes(b"z" * 500)
+
+    # 1. Select all untracked: 3 in exp_01 + 2 in exp_02 + 1 zero-byte CSV = 6
+    res_all = select_untracked_trials(root, "default_sv")
+    assert res_all["total_untracked"] == 6
+    assert len(res_all["selected"]) == 6
+    assert res_all["remaining"] == 0
+    assert res_all["selected_bytes"] == 3000
+    selected_names = {p.name for p in res_all["selected"]}
+    assert "trial_tracked" not in selected_names
+    assert "trial_bad_sync" not in selected_names
+    assert "trial_zero_csv" in selected_names
+
+    # 2. Sequential budget cap: 1200 bytes (1.2e-6 GB) -> fits first 2 trials (1000 bytes), leaves 4
+    res_budget = select_untracked_trials(root, "default_sv", budget_gb=1.2e-6)
+    assert res_budget["total_untracked"] == 6
+    assert len(res_budget["selected"]) == 2
+    assert res_budget["selected_bytes"] == 1000
+    assert res_budget["remaining"] == 4
+    assert all("exp_01" in p.as_posix() for p in res_budget["selected"])
+
+    # 3. Per-group sampling: per_group=1 picks 1 from exp_01 and 1 from exp_02 = 2 trials
+    res_group = select_untracked_trials(root, "default_sv", per_group=1)
+    assert res_group["total_untracked"] == 6
+    assert len(res_group["selected"]) == 2
+    assert res_group["remaining"] == 4
+    parents = {p.parent.name for p in res_group["selected"]}
+    assert parents == {"exp_01", "exp_02"}
+
+    # 4. Mutually exclusive guard
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        select_untracked_trials(root, "default_sv", budget_gb=1.0, per_group=2)
+
+    # 5. Configured trial selector filtering (Rule 14 compliance)
+    cfg_filtered = {"paths": {"selected_trials": ["run_20260625_153823/2026-06-25/exp_01/trial_02"]}}
+    res_cfg = select_untracked_trials(root, "default_sv", cfg=cfg_filtered)
+    assert [p.name for p in res_cfg["selected"]] == ["trial_02"]
+
+
+def test_rsync_upload_and_download_command_construction_and_config_protection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prof = _remote_profile()
+    local_root = tmp_path / "local_analysis"
+    trial_dir = local_root / "run_01" / "trial_01"
+    trial_dir.mkdir(parents=True)
+    (trial_dir / "SideCam.mp4").write_bytes(b"video")
+
+    (local_root / "projects" / "dlc_source_videos").mkdir(parents=True)
+    (local_root / "calibration").mkdir(parents=True)
+    local_cfg = local_root / "config.yml"
+    local_cfg.write_text("paths:\n  analysis_root: /local/path\n", encoding="utf-8")
+    (local_root / "pipeline_state.json").write_text('{"version": 1, "steps": {}}\n', encoding="utf-8")
+
+    executed_rsync_cmds: list[list[str]] = []
+
+    def fake_subprocess_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        executed_rsync_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="sent 100 bytes\n", stderr="")
+
+    monkeypatch.setattr("behavior_pipeline.compute.ssh_sync.subprocess.run", fake_subprocess_run)
+
+    up_res = sync_trials_to_remote(
+        prof,
+        local_root,
+        [trial_dir],
+        include_projects=True,
+        include_calibration=True,
+        dry_run=True,
+    )
+    assert up_res["ok"] is True
+    assert up_res["trials_synced"] == 1
+    assert up_res["relative_trials"] == ["run_01/trial_01"]
+    assert len(executed_rsync_cmds) == 4  # trials, projects, calibration, config+state
+    assert all("--partial" in cmd and "--append-verify" in cmd and "--dry-run" in cmd for cmd in executed_rsync_cmds)
+    projects_up_cmd = executed_rsync_cmds[1]
+    assert "dlc_source_videos/" in projects_up_cmd
+
+    executed_rsync_cmds.clear()
+    down_res = sync_results_from_remote(prof, local_root, pull_models=True, dry_run=False)
+    assert down_res["ok"] is True
+    assert len(executed_rsync_cmds) == 6
+
+    # Model download excludes labeled-data/, dlc_source_videos/, and *.mp4
+    models_cmd = executed_rsync_cmds[0]
+    assert "labeled-data/" in models_cmd
+    assert "dlc_source_videos/" in models_cmd
+    assert "*.mp4" in models_cmd
+
+    # Trial results download excludes raw videos AND excludes config.yml
+    trials_down_cmd = executed_rsync_cmds[2]
+    for pattern in ("*.mp4", "*.avi", "*.mkv", "*.mov", "config.yml"):
+        assert pattern in trials_down_cmd
+
+    # Remote config.yml is downloaded to config.hpc.yml, never overwriting local config.yml
+    cfg_down_cmd = executed_rsync_cmds[4]
+    assert cfg_down_cmd[-2].endswith(":/scratch/scientist/behavior_data/config.yml")
+    assert cfg_down_cmd[-1].endswith("/config.hpc.yml")
+    assert local_cfg.read_text(encoding="utf-8") == "paths:\n  analysis_root: /local/path\n"
+
+
+def test_test_compute_profile_ssh_diagnostics(monkeypatch: pytest.MonkeyPatch) -> None:
+    prof = _remote_profile()
+    sample_stdout = (
+        "__BP_SSH_OK__\n"
+        "__BP_DF_START__\n"
+        "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+        "/dev/nvme0n1 1073741824 536870912 536870912 50% /scratch\n"
+        "__BP_GPU_START__\n"
+        "NVIDIA A100-SXM4-80GB, 81920 MiB\n"
+        "__BP_SCHED_START__\n"
+        "/usr/bin/sbatch\n"
+        "__BP_PIPE_START__\n"
+        "/home/scientist/miniconda3/envs/behavior_pipeline/bin/behavior-pipeline\n"
+        "__BP_END__\n"
+    )
+    monkeypatch.setattr(
+        "behavior_pipeline.compute.ssh_sync.ssh_exec",
+        lambda *a, **kw: {"ok": True, "returncode": 0, "stdout": sample_stdout, "stderr": ""},
+    )
+
+    diag = test_compute_profile(prof)
+    assert diag["ok"] is True
+    assert diag["ssh_reachable"] is True
+    assert diag["free_gb"] == 512.0
+    assert diag["gpu_available"] is True
+    assert diag["gpus"] == ["NVIDIA A100-SXM4-80GB, 81920 MiB"]
+    assert diag["scheduler_available"] is True
+    assert diag["scheduler_binary"] == "/usr/bin/sbatch"
+    assert diag["pipeline_available"] is True
+
+    # Local profile diagnostics and SSH ControlMaster open/close helpers
+    local_diag = test_compute_profile(default_local_profile())
+    assert local_diag["ok"] is True
+    assert local_diag["ssh_reachable"] is True
+    assert local_diag["free_bytes"] > 0
+
+    ssh_calls: list[list[str]] = []
+
+    def fake_master_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        ssh_calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("behavior_pipeline.compute.ssh_sync.subprocess.run", fake_master_run)
+    opened = open_master_connection(prof)
+    assert opened["ok"] is True
+    assert "-nNf" in ssh_calls[0]
+    assert "ControlMaster=auto" in ssh_calls[0]
+
+    closed = close_master_connection(prof, socket_path=opened["socket_path"])
+    assert closed["ok"] is True
+    assert "-O" in ssh_calls[1] and "exit" in ssh_calls[1]
+
+
+def test_remote_video_cleanup_safety_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote_root = tmp_path / "remote_hpc_data"
+
+    # 1. Eligible tracked trial: has non-empty pose-3d/default_sv/out.csv, top-level videos + nested overlay
+    tracked = remote_root / "run_01" / "trial_tracked"
+    (tracked / "pose-3d" / "default_sv").mkdir(parents=True)
+    (tracked / "pose-3d" / "default_sv" / "out.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    vid_mp4 = tracked / "SideCam.mp4"
+    vid_avi = tracked / "FaceCam.avi"
+    vid_mp4.write_bytes(b"1" * 1024)
+    vid_avi.write_bytes(b"2" * 2048)
+    nested_overlay = tracked / "labeled_videos" / "SideCam_labeled.mp4"
+    nested_overlay.parent.mkdir(parents=True)
+    nested_overlay.write_bytes(b"keep_overlay" * 100)
+
+    # 2. Untracked trial: NO pose-3d -> top-level video MUST NOT be touched
+    untracked = remote_root / "run_01" / "trial_untracked"
+    untracked.mkdir(parents=True)
+    untracked_vid = untracked / "SideCam.mp4"
+    untracked_vid.write_bytes(b"keep_raw" * 100)
+
+    # 3. Empty CSV trial: 0-byte pose-3d CSV -> top-level video MUST NOT be touched
+    zero_csv = remote_root / "run_01" / "trial_zero_csv"
+    (zero_csv / "pose-3d" / "default_sv").mkdir(parents=True)
+    (zero_csv / "pose-3d" / "default_sv" / "out.csv").write_bytes(b"")
+    zero_vid = zero_csv / "SideCam.mp4"
+    zero_vid.write_bytes(b"keep_zero" * 100)
+
+    # Dry-run preview (confirm_delete=False): zero files deleted!
+    preview = scan_tracked_trial_videos(remote_root, "default_sv", confirm_delete=False)
+    assert preview["ok"] is True
+    assert preview["dry_run"] is True
+    assert preview["trials_matched"] == 1
+    assert preview["would_free_bytes"] == 3072
+    assert preview["freed_bytes"] == 0
+    assert vid_mp4.exists() and vid_avi.exists()
+    assert nested_overlay.exists()
+    assert untracked_vid.exists()
+    assert zero_vid.exists()
+
+    # Confirmed deletion (confirm_delete=True): ONLY tracked maxdepth-1 videos deleted
+    deleted = scan_tracked_trial_videos(remote_root, "default_sv", confirm_delete=True)
+    assert deleted["ok"] is True
+    assert deleted["dry_run"] is False
+    assert deleted["freed_bytes"] == 3072
+    assert not vid_mp4.exists()
+    assert not vid_avi.exists()
+    assert nested_overlay.exists()
+    assert untracked_vid.exists()
+    assert zero_vid.exists()
+    assert deleted["log_file"] is not None and Path(deleted["log_file"]).is_file()
+
+    # Profile & path safety checks on cleanup_remote_tracked_videos
+    local_prof = ComputeProfile(id="local", name="Local", kind="local")
+    with pytest.raises(ValueError, match="remote"):
+        cleanup_remote_tracked_videos(local_prof, "default_sv")
+
+    shallow_prof = _remote_profile(remote_data_root="/scratch")
+    with pytest.raises(ValueError, match="shallow"):
+        cleanup_remote_tracked_videos(shallow_prof, "default_sv")
+
+    prof = _remote_profile()
+    with pytest.raises(ValueError, match="model_tag"):
+        cleanup_remote_tracked_videos(prof, "../escape")
+
+    # End-to-end SSH wrapper dry-run by default
+    captured_ssh: list[str] = []
+
+    def fake_ssh(profile: Any, cmd: str, **kwargs: Any) -> dict[str, Any]:
+        captured_ssh.append(cmd)
+        payload = {
+            "ok": True,
+            "dry_run": True,
+            "confirm_delete": False,
+            "model_tag": "default_sv",
+            "trials_matched": 2,
+            "files": ["/scratch/scientist/behavior_data/run_1/t1/SideCam.mp4"],
+            "file_details": [{"path": "/scratch/scientist/behavior_data/run_1/t1/SideCam.mp4", "size_bytes": 4096, "deleted": False}],
+            "would_free_bytes": 4096,
+            "freed_bytes": 0,
+            "log_file": "/scratch/scientist/behavior_data/cleanup.log",
+        }
+        return {"ok": True, "returncode": 0, "stdout": json.dumps(payload) + "\n", "stderr": ""}
+
+    monkeypatch.setattr("behavior_pipeline.compute.ssh_sync.ssh_exec", fake_ssh)
+    ssh_preview = cleanup_remote_tracked_videos(prof, "default_sv")
+    assert ssh_preview["dry_run"] is True
+    assert ssh_preview["freed_bytes"] == 0
+    assert "DRY_RUN" in captured_ssh[0]
+
+
+def test_env_manager_inspect_map_and_provision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry_file = tmp_path / ".behavior_pipeline_envs.json"
+    fake_conda_root = tmp_path / "miniconda3"
+    lp_env = fake_conda_root / "envs" / "bp_lightning-pose-eks"
+    lp_py = lp_env / "bin" / "python"
+    lp_py.parent.mkdir(parents=True)
+    lp_py.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    anipose_env = fake_conda_root / "envs" / "bp_anipose"
+    anipose_py = anipose_env / "bin" / "python"
+    anipose_py.parent.mkdir(parents=True)
+    anipose_py.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    conda_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        conda_cmds.append(list(cmd))
+        if cmd[:3] == ["conda", "env", "list"]:
+            out = json.dumps({"envs": [str(fake_conda_root), str(lp_env), str(anipose_env)]})
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        if cmd[0] == "nvidia-smi":
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="0, NVIDIA RTX 4090, 24564, 22100, 550.54\n", stderr=""
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr("behavior_pipeline.compute.env_manager.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        "behavior_pipeline.compute.env_manager.shutil.which",
+        lambda name: f"/usr/bin/{name}" if name in {"ffmpeg", "ffprobe", "nvidia-smi"} else None,
+    )
+
+    # Map lightning-pose by Conda prefix directory; verify DEEPLABCUT remains optional
+    mapped = map_environment("lightning-pose", str(lp_env), registry_path=registry_file)
+    assert mapped["ok"] is True
+    assert mapped["role"] == "lightning-pose"
+    assert mapped["path"] == str(lp_py)
+    assert mapped["valid"] is True
+
+    info = inspect_environments(registry_path=registry_file)
+    assert info["conda_available"] is True
+    assert len(info["conda_envs"]) == 3
+    assert info["mappings"]["lightning-pose"]["mapped"] is True
+    assert info["mappings"]["lightning-pose"]["valid"] is True
+    assert info["mappings"]["lightning-pose"]["required"] is True
+    assert info["mappings"]["DEEPLABCUT"]["mapped"] is False
+    assert info["mappings"]["DEEPLABCUT"]["required"] is False
+    assert info["ffmpeg"]["available"] is True
+    assert info["ffprobe"]["available"] is True
+    assert info["gpus"][0]["name"] == "NVIDIA RTX 4090"
+
+    # Non-interactive provisioning for a fresh environment
+    prov = provision_environment(
+        "anipose",
+        registry_path=registry_file,
+        env_name="bp_anipose_new",
+    )
+    assert prov["ok"] is True
+    assert any(c[:3] == ["conda", "create", "-n"] for c in prov["commands"])
+    assert any("anipose" in c for c in prov["commands"])
+
+    with pytest.raises(ValueError, match="Unsupported environment role"):
+        map_environment("unknown_framework", str(lp_py), registry_path=registry_file)
+
+
+def test_wsl2_dali_patch_state_machine(tmp_path: Path) -> None:
+    registry_file = tmp_path / ".behavior_pipeline_envs.json"
+
+    # 1. Unmapped state
+    unmapped_status = get_wsl2_dali_status(registry_path=registry_file)
+    assert unmapped_status["ok"] is False
+    assert unmapped_status["state"] == "unmapped"
+
+    # Create mock Conda lightning-pose layout with site-packages/lightning_pose/data/dali.py
+    lp_env = tmp_path / "envs" / "bp_lightning-pose-eks"
+    lp_py = lp_env / "bin" / "python"
+    lp_py.parent.mkdir(parents=True)
+    lp_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    dali_py = lp_env / "lib" / "python3.10" / "site-packages" / "lightning_pose" / "data" / "dali.py"
+    dali_py.parent.mkdir(parents=True)
+
+    header = "from nvidia.dali import fn, types\n\ndef build_pipe():\n    if True:\n"
+    footer = "\n    return video\n"
+    dali_py.write_text(header + ORIGINAL_DALI_BLOCK + footer, encoding="utf-8")
+
+    map_environment("lightning-pose", str(lp_py), registry_path=registry_file)
+
+    # 2. Original unpatched state
+    st_orig = get_wsl2_dali_status(registry_path=registry_file)
+    assert st_orig["ok"] is True
+    assert st_orig["patched"] is False
+    assert st_orig["state"] == "original"
+
+    # 3. Apply WSL2 patch: original -> patched
+    applied = set_wsl2_dali_patch(True, registry_path=registry_file)
+    assert applied["ok"] is True
+    assert applied["patched"] is True
+    assert applied["state"] == "patched"
+    assert applied["changed"] is True
+    assert "fn.experimental.readers.video" in dali_py.read_text(encoding="utf-8")
+
+    # 4. Idempotent re-apply: patched -> patched (changed=False)
+    reapplied = set_wsl2_dali_patch(True, registry_path=registry_file)
+    assert reapplied["ok"] is True
+    assert reapplied["patched"] is True
+    assert reapplied["changed"] is False
+
+    # 5. Revert for native Linux / HPC: patched -> original
+    reverted = set_wsl2_dali_patch(False, registry_path=registry_file)
+    assert reverted["ok"] is True
+    assert reverted["patched"] is False
+    assert reverted["state"] == "original"
+    assert reverted["changed"] is True
+    assert dali_py.read_text(encoding="utf-8") == header + ORIGINAL_DALI_BLOCK + footer
+
+    # 6. Upgrade legacy wrong patch -> correct experimental reader patch
+    dali_py.write_text(header + WRONG_DALI_PATCH_BLOCK + footer, encoding="utf-8")
+    st_wrong = get_wsl2_dali_status(registry_path=registry_file)
+    assert st_wrong["state"] == "wrong_patch"
+    assert st_wrong["patched"] is False
+
+    upgraded = set_wsl2_dali_patch(True, registry_path=registry_file)
+    assert upgraded["ok"] is True
+    assert upgraded["previous_state"] == "wrong_patch"
+    assert upgraded["state"] == "patched"
+    assert upgraded["changed"] is True
+    assert CORRECT_DALI_PATCH_BLOCK in dali_py.read_text(encoding="utf-8")
+
+    # 7. Unknown file contents refused safely without modifying file
+    unknown_content = "# custom modified dali file\n"
+    dali_py.write_text(unknown_content, encoding="utf-8")
+    refused = set_wsl2_dali_patch(True, registry_path=registry_file)
+    assert refused["ok"] is False
+    assert refused["state"] == "unknown"
+    assert dali_py.read_text(encoding="utf-8") == unknown_content
+
+
+def test_zero_emojis_and_pure_ascii_in_compute_subsystem() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    targets = list((repo_root / "src" / "behavior_pipeline" / "compute").glob("*.py")) + [
+        repo_root / "tests" / "test_compute_profiles_and_slurm.py",
+        repo_root / "tests" / "test_compute_sync_and_env.py",
+    ]
+    assert len(targets) == 7
+    for file_path in targets:
+        content = file_path.read_text(encoding="utf-8")
+        non_ascii = [ch for ch in content if ord(ch) > 127]
+        assert not non_ascii, f"Non-ASCII characters found in {file_path}: {non_ascii[:10]}"
