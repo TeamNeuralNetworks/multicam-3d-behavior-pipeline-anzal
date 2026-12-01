@@ -159,46 +159,222 @@ def _python_in_conda_prefix(prefix: Path) -> Path:
     return win_py if sys.platform == "win32" else posix_py
 
 
+def _conda_binaries_in_root(conda_root: Path) -> list[Path]:
+    return [
+        conda_root / "bin" / "conda",
+        conda_root / "condabin" / "conda",
+        conda_root / "Scripts" / "conda.exe",
+        conda_root / "condabin" / "conda.bat",
+    ]
+
+
+def _inferred_conda_roots_from_python(executable: str | Path | None = None) -> list[Path]:
+    raw_exe = Path(executable) if executable is not None else Path(sys.executable)
+    candidates: list[Path] = [raw_exe]
+    try:
+        resolved_exe = raw_exe.resolve()
+        if resolved_exe != raw_exe:
+            candidates.append(resolved_exe)
+    except OSError:
+        pass
+
+    roots: list[Path] = []
+    seen: set[str] = set()
+    for exe_path in candidates:
+        parts = exe_path.parts
+        if "envs" in parts:
+            idx = parts.index("envs")
+            if idx > 0:
+                root = Path(*parts[:idx])
+                key = str(root)
+                if key not in seen:
+                    seen.add(key)
+                    roots.append(root)
+        else:
+            parent = exe_path.parent
+            maybe_root = parent.parent if parent.name.lower() in {"bin", "scripts"} else parent
+            key = str(maybe_root)
+            if key not in seen and (
+                (maybe_root / "conda-meta").is_dir() or (maybe_root / "envs").is_dir()
+            ):
+                seen.add(key)
+                roots.append(maybe_root)
+    return roots
+
+
+def _standard_conda_roots() -> list[Path]:
+    home = Path.home()
+    return [
+        home / "miniconda3",
+        home / "miniforge3",
+        home / "mambaforge",
+        home / "anaconda3",
+        Path("/opt/conda"),
+    ]
+
+
+def _find_conda_executable() -> str | None:
+    """
+    Locate a usable Conda or Mamba executable even when Conda is absent from PATH.
+
+    Resolution order:
+      1. ``CONDA_EXE`` environment variable (if the file exists).
+      2. ``shutil.which("conda")`` or ``shutil.which("mamba")``.
+      3. Conda installation root inferred from ``sys.executable`` (e.g. ``<root>/envs/<name>/bin/python``).
+      4. Standard user and system installation directories (``~/miniconda3``, ``~/miniforge3``,
+         ``~/mambaforge``, ``~/anaconda3``, ``/opt/conda``).
+    """
+    env_conda = os.environ.get("CONDA_EXE", "").strip()
+    if env_conda:
+        env_path = Path(env_conda).expanduser()
+        if env_path.is_file():
+            return str(env_path)
+
+    which_bin = shutil.which("conda") or shutil.which("mamba")
+    if which_bin:
+        return which_bin
+
+    for root in _inferred_conda_roots_from_python():
+        for candidate in _conda_binaries_in_root(root):
+            if candidate.is_file():
+                return str(candidate)
+
+    for std_root in _standard_conda_roots():
+        candidate = std_root / "bin" / "conda"
+        if candidate.is_file():
+            return str(candidate)
+        win_candidate = std_root / "Scripts" / "conda.exe"
+        if win_candidate.is_file():
+            return str(win_candidate)
+
+    return None
+
+
+def _candidate_conda_roots(conda_exe: str | None = None) -> list[Path]:
+    roots: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(root: Path) -> None:
+        key = str(root)
+        if key and key not in seen:
+            seen.add(key)
+            roots.append(root)
+
+    if conda_exe:
+        exe_p = Path(conda_exe).expanduser()
+        if exe_p.parent.name.lower() in {"bin", "condabin", "scripts"}:
+            _add(exe_p.parent.parent)
+
+    for root in _inferred_conda_roots_from_python():
+        _add(root)
+
+    conda_prefix = os.environ.get("CONDA_PREFIX", "").strip()
+    if conda_prefix:
+        pref_p = Path(conda_prefix).expanduser()
+        if "envs" in pref_p.parts:
+            idx = pref_p.parts.index("envs")
+            if idx > 0:
+                _add(Path(*pref_p.parts[:idx]))
+        else:
+            _add(pref_p)
+
+    for std_root in _standard_conda_roots():
+        _add(std_root)
+
+    return roots
+
+
+def _scan_conda_roots_on_disk(roots: list[Path]) -> list[dict[str, Any]]:
+    discovered: list[dict[str, Any]] = []
+    seen_prefixes: set[str] = set()
+
+    for root in roots:
+        envs_dir = root / "envs"
+        if not envs_dir.is_dir():
+            continue
+
+        base_py = _python_in_conda_prefix(root)
+        base_key = str(root)
+        if base_key not in seen_prefixes and (base_py.is_file() or (root / "conda-meta").is_dir()):
+            seen_prefixes.add(base_key)
+            discovered.append(
+                {
+                    "name": "base",
+                    "prefix": str(root),
+                    "python_path": str(base_py),
+                    "exists": base_py.is_file(),
+                }
+            )
+
+        try:
+            children = sorted(envs_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+
+        for child in children:
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            prefix_key = str(child)
+            if prefix_key in seen_prefixes:
+                continue
+            seen_prefixes.add(prefix_key)
+            py_bin = _python_in_conda_prefix(child)
+            discovered.append(
+                {
+                    "name": child.name,
+                    "prefix": str(child),
+                    "python_path": str(py_bin),
+                    "exists": py_bin.is_file(),
+                }
+            )
+
+    return discovered
+
+
 def _discover_conda_envs() -> tuple[bool, list[dict[str, Any]]]:
+    conda_exe = _find_conda_executable()
+    cmd_bin = conda_exe or "conda"
+    cli_ok = False
+    discovered: list[dict[str, Any]] = []
+
     try:
         proc = subprocess.run(
-            ["conda", "env", "list", "--json"],
+            [cmd_bin, "env", "list", "--json"],
             capture_output=True,
             text=True,
             timeout=30,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return False, []
+        if proc.returncode == 0:
+            payload = json.loads(proc.stdout or "{}")
+            raw_envs = payload.get("envs", [])
+            if isinstance(raw_envs, list):
+                cli_ok = True
+                for idx, raw_prefix in enumerate(raw_envs):
+                    p = Path(str(raw_prefix))
+                    env_name = p.name
+                    if idx == 0 and "envs" not in p.parts:
+                        env_name = "base"
+                    py_bin = _python_in_conda_prefix(p)
+                    discovered.append(
+                        {
+                            "name": env_name,
+                            "prefix": str(p),
+                            "python_path": str(py_bin),
+                            "exists": py_bin.is_file(),
+                        }
+                    )
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        cli_ok = False
 
-    if proc.returncode != 0:
-        return False, []
+    if cli_ok and discovered:
+        return True, discovered
 
-    try:
-        payload = json.loads(proc.stdout or "{}")
-    except json.JSONDecodeError:
-        return False, []
+    disk_envs = _scan_conda_roots_on_disk(_candidate_conda_roots(conda_exe))
+    if disk_envs:
+        return True, disk_envs
 
-    raw_envs = payload.get("envs", [])
-    if not isinstance(raw_envs, list):
-        return True, []
-
-    discovered: list[dict[str, Any]] = []
-    for idx, raw_prefix in enumerate(raw_envs):
-        p = Path(str(raw_prefix))
-        env_name = p.name
-        if idx == 0 and "envs" not in p.parts:
-            env_name = "base"
-        py_bin = _python_in_conda_prefix(p)
-        discovered.append(
-            {
-                "name": env_name,
-                "prefix": str(p),
-                "python_path": str(py_bin),
-                "exists": py_bin.is_file(),
-            }
-        )
-    return True, discovered
+    return bool(cli_ok or conda_exe), discovered
 
 
 def _query_nvidia_gpus() -> list[dict[str, Any]]:
@@ -304,6 +480,7 @@ def inspect_environments(registry_path: Path | None = None) -> dict[str, Any]:
     ffmpeg_path = shutil.which("ffmpeg")
     ffprobe_path = shutil.which("ffprobe")
     gpus = _query_nvidia_gpus()
+    is_wsl2 = _detect_wsl2()
 
     return {
         "registry_path": str(reg_path),
@@ -314,8 +491,14 @@ def inspect_environments(registry_path: Path | None = None) -> dict[str, Any]:
         "ffmpeg": {"available": ffmpeg_path is not None, "path": ffmpeg_path},
         "ffprobe": {"available": ffprobe_path is not None, "path": ffprobe_path},
         "gpus": gpus,
-        "is_wsl2": _detect_wsl2(),
+        "is_wsl2": is_wsl2,
+        "host_platform": "wsl2" if is_wsl2 else sys.platform,
     }
+
+
+def inspect_environment_status(registry_path: Path | None = None) -> dict[str, Any]:
+    """Alias for ``inspect_environments`` returning host platform and WSL2 detection metadata."""
+    return inspect_environments(registry_path=registry_path)
 
 
 def _infer_env_name_from_python(py_path: Path) -> str:
@@ -389,11 +572,12 @@ def provision_environment(
     packages: list[str] = list(spec["packages"])
     commands: list[list[str]] = []
 
+    conda_bin = _find_conda_executable() or "conda"
     conda_ok, existing_envs = _discover_conda_envs()
     existing_by_name = {item["name"]: item for item in existing_envs}
 
     if target_env_name not in existing_by_name:
-        create_cmd = ["conda", "create", "-n", target_env_name, f"python={python_version}", "-y"]
+        create_cmd = [conda_bin, "create", "-n", target_env_name, f"python={python_version}", "-y"]
         commands.append(create_cmd)
         _emit_log(on_log, f"Creating Conda environment '{target_env_name}' (Python {python_version})...")
         try:
@@ -426,7 +610,7 @@ def provision_environment(
                 "error": err,
             }
 
-    pip_cmd = ["conda", "run", "-n", target_env_name, "pip", "install", *packages]
+    pip_cmd = [conda_bin, "run", "-n", target_env_name, "pip", "install", *packages]
     commands.append(pip_cmd)
     _emit_log(
         on_log,

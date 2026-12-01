@@ -99,15 +99,39 @@ class WebDatabase:
                     finished_at TEXT,
                     summary_json TEXT NOT NULL DEFAULT '{}'
                 );
+
+                CREATE TABLE IF NOT EXISTS remote_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    profile_id TEXT NOT NULL,
+                    config_path TEXT,
+                    model_tag TEXT,
+                    mode TEXT NOT NULL,
+                    remote_job_id TEXT NOT NULL,
+                    tmux_session TEXT,
+                    remote_script_path TEXT,
+                    remote_log_path TEXT,
+                    steps_json TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'RUNNING',
+                    exit_code TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    summary_json TEXT NOT NULL DEFAULT '{}'
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_remote_sessions_profile_updated
+                    ON remote_sessions(profile_id, updated_at DESC);
                 """
             )
-            # Mark any orphaned running jobs from a previous server lifetime as interrupted
+            # Mark only orphaned local subprocess jobs from a previous server lifetime as interrupted.
+            # Remote SSH/HPC jobs (remote_job_id set or non-local profile) continue executing independently.
             conn.execute(
                 """
                 UPDATE jobs
                    SET status = 'interrupted',
                        finished_at = ?
-                 WHERE status IN ('running', 'cancelling', 'queued')
+                 WHERE LOWER(status) IN ('running', 'cancelling', 'queued')
+                   AND profile_id = 'local'
+                   AND (remote_job_id IS NULL OR remote_job_id = '')
                 """,
                 (_utc_now_iso(),),
             )
@@ -398,4 +422,137 @@ class WebDatabase:
             d["summary"] = json.loads(d.get("summary_json") or "{}")
         except json.JSONDecodeError:
             d["summary"] = {}
+        return d
+
+    # -- Disconnect-Safe Remote Sessions ---------------------------------------
+
+    def upsert_remote_session(
+        self,
+        session_id: str,
+        *,
+        profile_id: str,
+        remote_job_id: str,
+        mode: str,
+        config_path: Optional[str] = None,
+        model_tag: Optional[str] = None,
+        tmux_session: Optional[str] = None,
+        remote_script_path: Optional[str] = None,
+        remote_log_path: Optional[str] = None,
+        steps: Optional[List[str]] = None,
+        status: str = "RUNNING",
+        exit_code: Optional[str] = None,
+        summary: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        now = _utc_now_iso()
+        has_steps = 1 if steps is not None else 0
+        steps_str = json.dumps([str(s) for s in (steps or [])])
+        has_summary = 1 if summary is not None else 0
+        summary_str = json.dumps(summary or {})
+
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO remote_sessions (
+                    session_id, profile_id, config_path, model_tag,
+                    mode, remote_job_id, tmux_session, remote_script_path,
+                    remote_log_path, steps_json, status, exit_code,
+                    created_at, updated_at, summary_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    profile_id = excluded.profile_id,
+                    config_path = COALESCE(excluded.config_path, remote_sessions.config_path),
+                    model_tag = COALESCE(excluded.model_tag, remote_sessions.model_tag),
+                    mode = excluded.mode,
+                    remote_job_id = excluded.remote_job_id,
+                    tmux_session = COALESCE(excluded.tmux_session, remote_sessions.tmux_session),
+                    remote_script_path = COALESCE(excluded.remote_script_path, remote_sessions.remote_script_path),
+                    remote_log_path = COALESCE(excluded.remote_log_path, remote_sessions.remote_log_path),
+                    steps_json = CASE WHEN ? THEN excluded.steps_json ELSE remote_sessions.steps_json END,
+                    status = excluded.status,
+                    exit_code = COALESCE(excluded.exit_code, remote_sessions.exit_code),
+                    updated_at = excluded.updated_at,
+                    summary_json = CASE WHEN ? THEN excluded.summary_json ELSE remote_sessions.summary_json END
+                """,
+                (
+                    session_id,
+                    profile_id,
+                    config_path,
+                    model_tag,
+                    mode,
+                    remote_job_id,
+                    tmux_session,
+                    remote_script_path,
+                    remote_log_path,
+                    steps_str,
+                    status,
+                    exit_code,
+                    now,
+                    now,
+                    summary_str,
+                    has_steps,
+                    has_summary,
+                ),
+            )
+            conn.commit()
+        return self.get_remote_session(session_id) or {}
+
+    def get_remote_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM remote_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            return self._deserialize_remote_session(row) if row else None
+
+    def list_remote_sessions(
+        self,
+        profile_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            if profile_id:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM remote_sessions
+                     WHERE profile_id = ?
+                     ORDER BY updated_at DESC, created_at DESC
+                     LIMIT ?
+                    """,
+                    (profile_id, int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM remote_sessions
+                     ORDER BY updated_at DESC, created_at DESC
+                     LIMIT ?
+                    """,
+                    (int(limit),),
+                ).fetchall()
+            return [self._deserialize_remote_session(r) for r in rows]
+
+    def delete_remote_session(self, session_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM remote_sessions WHERE session_id = ?",
+                (session_id,),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    @staticmethod
+    def _deserialize_remote_session(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        try:
+            parsed_steps = json.loads(d.get("steps_json") or "[]")
+            d["steps"] = [str(s) for s in parsed_steps] if isinstance(parsed_steps, list) else []
+        except json.JSONDecodeError:
+            d["steps"] = []
+        try:
+            parsed_summary = json.loads(d.get("summary_json") or "{}")
+            d["summary"] = parsed_summary if isinstance(parsed_summary, dict) else {}
+        except json.JSONDecodeError:
+            d["summary"] = {}
+        d.setdefault("tmux_attach_cmd", d["summary"].get("tmux_attach_cmd"))
         return d
