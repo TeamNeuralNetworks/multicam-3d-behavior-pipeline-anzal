@@ -28,7 +28,7 @@ sudo apt update && sudo apt install ffmpeg libgl1-mesa-glx libglib2.0-0 -y
 
 ## 3. Automated Mapping and Provisioning (`setup-envs` and `behavior-pipeline ui`)
 
-Create and activate the orchestrator environment first, install the repository in editable mode, and map or provision sub-environments either interactively via `setup-envs` or from **View 6 (Environments & Health)** in `behavior-pipeline ui`:
+Create and activate the orchestrator environment first, install the repository in editable mode, and map or provision sub-environments either interactively via `setup-envs` or from the **`System & Environments`** sheet (`System` button in the top header of `behavior-pipeline ui`):
 
 ```bash
 conda create -n behavior-pipeline python=3.10 -y
@@ -37,6 +37,14 @@ pip install -e ".[dev]"
 
 behavior-pipeline setup-envs
 ```
+
+### Selecting Local / WSL2 vs. Remote HPC Environments in `behavior-pipeline ui`
+
+Opening **System** in `behavior-pipeline ui` exposes a segmented host selector (**`This Machine (Local / WSL)`** | **`Remote Server / HPC`**; see [`docs/07_web_ui_and_hpc_sessions.md`](07_web_ui_and_hpc_sessions.md)):
+- **`This Machine (Local / WSL)`**: Automatically locates Conda installations even when `behavior-pipeline ui` is invoked directly via an environment binary without `conda` on `PATH` (checking `CONDA_EXE`, `PATH`, `sys.executable` prefix inference, and standard `~/miniconda3`, `~/miniforge3`, `~/mambaforge`, `~/anaconda3`, and `/opt/conda` `envs/*` directories), displays a `WSL2` or `Local` host badge, maps or provisions `Lightning Pose + EKS`, `Anipose 3D`, and optional `DeepLabCut`, and toggles the WSL2 NVIDIA DALI CPU video reader patch.
+- **`Remote Server / HPC`**: Connects over a multiplexed SSH session (`ControlPersist=12h`), scans all Conda environments installed on the selected SSH GPU server or Slurm cluster (`GET /api/compute/profiles/{id}/environments`), and persists **Save Remote Mapping** selections for `Lightning Pose + EKS` and `Anipose 3D` atomically to the remote host's `~/.behavior_pipeline_envs.json` (`POST /api/compute/profiles/{id}/environments/map`).
+
+### CLI Interactive Mapper (`setup-envs`)
 
 `setup-envs` enumerates all Conda environments discovered on the machine and prompts for each of the three backend keys (`DEEPLABCUT`, `lightning-pose`, `anipose`):
 - **Map an existing environment**: Enter its numeric index from the displayed list. No packages are modified.

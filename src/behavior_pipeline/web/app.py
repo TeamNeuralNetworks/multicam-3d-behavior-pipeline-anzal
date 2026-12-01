@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 import yaml
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -237,6 +237,32 @@ class DaliToggleRequest(BaseModel):
 class ExportAvialsyncRequest(BaseModel):
     config_path: Optional[str] = None
     model_tag: Optional[str] = None
+
+
+class RemoteEnvMapRequest(BaseModel):
+    role: str
+    python_path: str
+    config_path: Optional[str] = None
+
+
+class ProfileSessionActionRequest(BaseModel):
+    config_path: Optional[str] = None
+    profile: Optional[Dict[str, Any]] = None
+
+
+class LaunchRemoteSessionRequest(BaseModel):
+    profile_id: str
+    steps: List[str] = Field(default_factory=list)
+    config_path: Optional[str] = None
+    session_mode: Optional[str] = None
+    sync_before_submit: bool = True
+    extra_cli_args: List[str] = Field(default_factory=list)
+    job_name: str = "bp_run"
+    trial_rel_paths: Optional[List[str]] = None
+
+
+class SessionActionRequest(BaseModel):
+    config_path: Optional[str] = None
 
 
 # ==============================================================================
@@ -1602,6 +1628,497 @@ def create_app(
     @app.post("/api/compute/test-profile")
     def test_profile_endpoint(req: TestProfileRequest) -> Dict[str, Any]:
         return adapters.test_compute_profile(req.profile)
+
+    def _optional_active_config(explicit: Optional[str] = None) -> Optional[Path]:
+        if explicit:
+            p = Path(explicit).expanduser().resolve()
+            if not p.exists():
+                raise HTTPException(status_code=404, detail=f"config.yml not found: {p}")
+            app_state["active_config"] = p
+            return p
+        if app_state["active_config"] and app_state["active_config"].exists():
+            return app_state["active_config"]
+        cwd_cfg = (Path.cwd() / "config.yml").resolve()
+        if cwd_cfg.exists():
+            return cwd_cfg
+        for proj in db.list_projects():
+            cand = Path(proj["config_path"])
+            if cand.exists():
+                return cand.resolve()
+        return None
+
+    def _resolve_profile_by_id(
+        profile_id: str,
+        config_path: Optional[str] = None,
+        override: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        cfg_path = _optional_active_config(config_path)
+        profiles = {p["id"]: p for p in adapters.load_compute_profiles(cfg_path)}
+        stored = profiles.get(profile_id)
+        if override:
+            merged = dict(stored or {})
+            merged.update(override)
+            merged["id"] = profile_id
+            return merged
+        if stored is None:
+            raise HTTPException(status_code=404, detail=f"Compute profile '{profile_id}' not found.")
+        return dict(stored)
+
+    def _enrich_remote_session_dict(
+        sess: Dict[str, Any],
+        profiles_by_id: Dict[str, Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        out = dict(sess)
+        if not isinstance(out.get("steps"), list):
+            try:
+                out["steps"] = json.loads(out.get("steps_json") or "[]")
+            except Exception:
+                out["steps"] = []
+        if not isinstance(out.get("summary"), dict):
+            try:
+                out["summary"] = json.loads(out.get("summary_json") or "{}")
+            except Exception:
+                out["summary"] = {}
+
+        summary = out["summary"]
+        attach_cmd = out.get("tmux_attach_cmd") or summary.get("tmux_attach_cmd")
+        prof = profiles_by_id.get(str(out.get("profile_id") or "")) or {}
+        if not attach_cmd and out.get("tmux_session") and prof.get("host"):
+            port_part = f"-p {int(prof.get('port') or 22)} "
+            key_part = f"-i {prof['ssh_key_path']} " if prof.get("ssh_key_path") else ""
+            target = f"{prof['user']}@{prof['host']}" if prof.get("user") else str(prof["host"])
+            attach_cmd = f'ssh -t {port_part}{key_part}{target} "tmux attach -t {out["tmux_session"]}"'
+        out["tmux_attach_cmd"] = attach_cmd
+        out["job_name"] = (
+            out.get("job_name")
+            or summary.get("job_name")
+            or out.get("tmux_session")
+            or out.get("remote_job_id")
+            or out.get("session_id")
+        )
+        out["profile_name"] = prof.get("name") or out.get("profile_id")
+        return out
+
+    def _persist_session_record(
+        raw_item: Dict[str, Any],
+        *,
+        default_profile_id: str,
+        default_cfg_path: Optional[Path] = None,
+        default_tag: Optional[str] = None,
+        existing_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        prof_id = str(raw_item.get("profile_id") or default_profile_id)
+        r_job_id = str(
+            raw_item.get("remote_job_id")
+            or raw_item.get("job_id")
+            or raw_item.get("tmux_session")
+            or raw_item.get("name")
+            or raw_item.get("session_id")
+            or uuid.uuid4().hex[:10]
+        )
+        sid = str(raw_item.get("session_id") or f"{prof_id}:{r_job_id}")
+        prev = (existing_by_id or {}).get(sid) or {}
+        mode_val = str(raw_item.get("mode") or prev.get("mode") or "slurm")
+        status_val = str(raw_item.get("status") or raw_item.get("state") or prev.get("status") or "RUNNING")
+        tmux_val = raw_item.get("tmux_session") or prev.get("tmux_session") or (r_job_id if mode_val == "tmux" else None)
+
+        raw_steps = raw_item.get("steps")
+        if not isinstance(raw_steps, list):
+            prev_steps = prev.get("steps")
+            if isinstance(prev_steps, list):
+                raw_steps = prev_steps
+            else:
+                try:
+                    raw_steps = json.loads(prev.get("steps_json") or "[]")
+                except Exception:
+                    raw_steps = []
+
+        prev_summary = prev.get("summary") if isinstance(prev.get("summary"), dict) else {}
+        if not prev_summary and prev.get("summary_json"):
+            try:
+                prev_summary = json.loads(prev["summary_json"])
+            except Exception:
+                prev_summary = {}
+        merged_summary = dict(prev_summary)
+        if isinstance(raw_item.get("summary"), dict):
+            merged_summary.update(raw_item["summary"])
+        if raw_item.get("name"):
+            merged_summary.setdefault("job_name", str(raw_item["name"]))
+        if raw_item.get("elapsed") is not None:
+            merged_summary["elapsed"] = raw_item["elapsed"]
+        if raw_item.get("tmux_attach_cmd"):
+            merged_summary["tmux_attach_cmd"] = raw_item["tmux_attach_cmd"]
+
+        exit_raw = raw_item.get("exit_code", prev.get("exit_code"))
+        exit_str = str(exit_raw) if exit_raw is not None else None
+
+        return db.upsert_remote_session(
+            sid,
+            profile_id=prof_id,
+            remote_job_id=r_job_id,
+            mode=mode_val,
+            config_path=raw_item.get("config_path")
+            or prev.get("config_path")
+            or (str(default_cfg_path) if default_cfg_path else None),
+            model_tag=raw_item.get("model_tag") or prev.get("model_tag") or default_tag,
+            tmux_session=tmux_val,
+            remote_script_path=raw_item.get("remote_script_path") or prev.get("remote_script_path"),
+            remote_log_path=raw_item.get("remote_log_path") or prev.get("remote_log_path"),
+            steps=raw_steps,
+            status=status_val,
+            exit_code=exit_str,
+            summary=merged_summary,
+        )
+
+    # -- Remote HPC Conda Environments & SSH ControlMaster Session Login -------
+
+    @app.get("/api/compute/profiles/{profile_id}/environments")
+    def get_remote_profile_environments(
+        profile_id: str,
+        config_path: Optional[str] = Query(default=None),
+    ) -> Dict[str, Any]:
+        profile = _resolve_profile_by_id(profile_id, config_path=config_path)
+        try:
+            return adapters.inspect_remote_environments(profile)
+        except AttributeError as exc:
+            raise HTTPException(status_code=501, detail=f"Remote environment inspection unavailable: {exc}") from exc
+
+    @app.post("/api/compute/profiles/{profile_id}/environments/map")
+    def map_remote_profile_environment(
+        profile_id: str,
+        req: RemoteEnvMapRequest,
+    ) -> Dict[str, Any]:
+        profile = _resolve_profile_by_id(profile_id, config_path=req.config_path)
+        try:
+            return adapters.save_remote_environment_mapping(profile, req.role, req.python_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except AttributeError as exc:
+            raise HTTPException(status_code=501, detail=f"Remote environment mapping unavailable: {exc}") from exc
+
+    @app.get("/api/compute/profiles/{profile_id}/session-status")
+    def get_profile_session_status_endpoint(
+        profile_id: str,
+        config_path: Optional[str] = Query(default=None),
+    ) -> Dict[str, Any]:
+        profile = _resolve_profile_by_id(profile_id, config_path=config_path)
+        try:
+            return adapters.check_profile_session_status(profile)
+        except AttributeError as exc:
+            raise HTTPException(status_code=501, detail=f"SSH session status check unavailable: {exc}") from exc
+
+    @app.post("/api/compute/profiles/{profile_id}/connect")
+    def connect_profile_session_endpoint(
+        profile_id: str,
+        req: Optional[ProfileSessionActionRequest] = Body(default=None),
+    ) -> Dict[str, Any]:
+        cfg_arg = req.config_path if req else None
+        prof_override = req.profile if req else None
+        profile = _resolve_profile_by_id(profile_id, config_path=cfg_arg, override=prof_override)
+        try:
+            return adapters.connect_profile_session(profile)
+        except AttributeError as exc:
+            raise HTTPException(status_code=501, detail=f"SSH session connection unavailable: {exc}") from exc
+
+    @app.post("/api/compute/profiles/{profile_id}/disconnect")
+    def disconnect_profile_session_endpoint(
+        profile_id: str,
+        req: Optional[ProfileSessionActionRequest] = Body(default=None),
+    ) -> Dict[str, Any]:
+        cfg_arg = req.config_path if req else None
+        prof_override = req.profile if req else None
+        profile = _resolve_profile_by_id(profile_id, config_path=cfg_arg, override=prof_override)
+        try:
+            return adapters.disconnect_profile_session(profile)
+        except AttributeError as exc:
+            raise HTTPException(status_code=501, detail=f"SSH session disconnect unavailable: {exc}") from exc
+
+    # -- Disconnect-Safe Detached Remote `tmux` & Slurm Sessions ---------------
+
+    @app.get("/api/compute/sessions")
+    def list_detached_remote_sessions(
+        profile_id: Optional[str] = Query(default=None),
+        refresh: bool = Query(default=False),
+        config_path: Optional[str] = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> Dict[str, Any]:
+        cfg_path = _optional_active_config(config_path)
+        default_tag: Optional[str] = None
+        if cfg_path and cfg_path.exists():
+            try:
+                default_tag = _effective_prediction_tag(_read_yaml_config(cfg_path))
+            except Exception:
+                default_tag = None
+
+        profiles_by_id = {p["id"]: p for p in adapters.load_compute_profiles(cfg_path)}
+        if not hasattr(db, "list_remote_sessions"):
+            return {"sessions": []}
+
+        tracked = db.list_remote_sessions(profile_id=profile_id, limit=limit)
+        if refresh and hasattr(adapters, "poll_and_discover_remote_sessions"):
+            existing_by_id = {str(s.get("session_id")): s for s in tracked if s.get("session_id")}
+            if profile_id:
+                target_prof = profiles_by_id.get(profile_id)
+                target_profiles = [target_prof] if target_prof and target_prof.get("kind") != "local" else []
+            else:
+                target_profiles = [
+                    p for p in profiles_by_id.values() if p.get("kind") != "local" and p.get("host")
+                ]
+
+            for prof in target_profiles:
+                pid = prof["id"]
+                prof_tracked = [s for s in tracked if s.get("profile_id") == pid]
+                poll_res = adapters.poll_and_discover_remote_sessions(prof, prof_tracked)
+                for upd in poll_res.get("updated_sessions") or []:
+                    saved = _persist_session_record(
+                        upd,
+                        default_profile_id=pid,
+                        default_cfg_path=cfg_path,
+                        default_tag=default_tag,
+                        existing_by_id=existing_by_id,
+                    )
+                    existing_by_id[str(saved.get("session_id"))] = saved
+                for disc in poll_res.get("discovered_untracked") or []:
+                    saved = _persist_session_record(
+                        disc,
+                        default_profile_id=pid,
+                        default_cfg_path=cfg_path,
+                        default_tag=default_tag,
+                        existing_by_id=existing_by_id,
+                    )
+                    existing_by_id[str(saved.get("session_id"))] = saved
+
+            tracked = db.list_remote_sessions(profile_id=profile_id, limit=limit)
+
+        return {"sessions": [_enrich_remote_session_dict(s, profiles_by_id) for s in tracked]}
+
+    @app.post("/api/compute/sessions/launch")
+    def launch_detached_remote_session_endpoint(req: LaunchRemoteSessionRequest) -> Dict[str, Any]:
+        cleaned_steps = [str(s).strip() for s in (req.steps or []) if str(s).strip()]
+        if not cleaned_steps:
+            raise HTTPException(status_code=400, detail="steps must contain at least one pipeline step.")
+
+        cfg_path = _optional_active_config(req.config_path)
+        cfg_dict: Optional[Dict[str, Any]] = None
+        local_analysis_root: Optional[Path] = None
+        model_tag: Optional[str] = None
+        if cfg_path and cfg_path.exists():
+            cfg_dict = _read_yaml_config(cfg_path)
+            paths_map = _resolve_cfg_paths_anchored(cfg_dict, cfg_path)
+            local_analysis_root = paths_map["analysis_root"]
+            model_tag = _effective_prediction_tag(cfg_dict)
+
+        profiles_by_id = {p["id"]: p for p in adapters.load_compute_profiles(cfg_path)}
+        base_profile = profiles_by_id.get(req.profile_id)
+        if base_profile is None:
+            raise HTTPException(status_code=404, detail=f"Compute profile '{req.profile_id}' not found.")
+        if base_profile.get("kind") == "local":
+            raise HTTPException(status_code=400, detail="Detached remote sessions require an SSH or HPC profile.")
+
+        launch_profile = dict(base_profile)
+        if req.session_mode:
+            launch_profile["session_mode"] = req.session_mode
+
+        try:
+            launch_res = adapters.launch_detached_remote_session(
+                launch_profile,
+                steps=cleaned_steps,
+                local_analysis_root=local_analysis_root,
+                config_dict=cfg_dict,
+                extra_cli_args=list(req.extra_cli_args or []),
+                job_name=req.job_name or "bp_run",
+                sync_before_submit=bool(req.sync_before_submit),
+                trial_rel_paths=req.trial_rel_paths,
+            )
+        except AttributeError as exc:
+            raise HTTPException(status_code=501, detail=f"Detached remote session launch unavailable: {exc}") from exc
+
+        if isinstance(launch_res, dict) and launch_res.get("ok") is False:
+            raise HTTPException(
+                status_code=400,
+                detail=str(launch_res.get("error") or "Detached remote session launch failed."),
+            )
+
+        session_id = str(launch_res.get("session_id") or uuid.uuid4().hex[:12])
+        remote_job_id = str(launch_res.get("remote_job_id") or launch_res.get("tmux_session") or session_id)
+        mode_val = str(launch_res.get("mode") or launch_profile.get("session_mode") or "auto")
+        summary_meta: Dict[str, Any] = {
+            "job_name": req.job_name or "bp_run",
+            "tmux_attach_cmd": launch_res.get("tmux_attach_cmd"),
+            "extra_cli_args": list(req.extra_cli_args or []),
+        }
+
+        saved_raw = db.upsert_remote_session(
+            session_id,
+            profile_id=req.profile_id,
+            remote_job_id=remote_job_id,
+            mode=mode_val,
+            config_path=str(cfg_path) if cfg_path else None,
+            model_tag=model_tag,
+            tmux_session=launch_res.get("tmux_session"),
+            remote_script_path=launch_res.get("remote_script_path"),
+            remote_log_path=launch_res.get("remote_log_path"),
+            steps=cleaned_steps,
+            status=str(launch_res.get("status") or "RUNNING"),
+            summary=summary_meta,
+        )
+        enriched = _enrich_remote_session_dict(saved_raw, profiles_by_id)
+        hub.publish({"type": "remote_session_update", "session": enriched})
+        return {"session": enriched}
+
+    @app.post("/api/compute/sessions/{session_id}/poll")
+    def poll_remote_session_endpoint(
+        session_id: str,
+        req: Optional[SessionActionRequest] = Body(default=None),
+    ) -> Dict[str, Any]:
+        if not hasattr(db, "get_remote_session"):
+            raise HTTPException(status_code=501, detail="Remote session store unavailable.")
+        session = db.get_remote_session(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail=f"Remote session '{session_id}' not found.")
+
+        cfg_path = _optional_active_config((req.config_path if req else None) or session.get("config_path"))
+        profiles_by_id = {p["id"]: p for p in adapters.load_compute_profiles(cfg_path)}
+        profile = profiles_by_id.get(session["profile_id"])
+        if profile is None:
+            raise HTTPException(status_code=404, detail=f"Compute profile '{session['profile_id']}' not found.")
+
+        try:
+            poll_res = adapters.poll_and_discover_remote_sessions(profile, [session])
+        except AttributeError as exc:
+            raise HTTPException(status_code=501, detail=f"Remote session polling unavailable: {exc}") from exc
+
+        updated_list = poll_res.get("updated_sessions") or []
+        matched = next((u for u in updated_list if u.get("session_id") == session_id), None)
+        if matched is None and updated_list:
+            matched = updated_list[0]
+
+        if matched is not None:
+            saved = _persist_session_record(
+                matched,
+                default_profile_id=session["profile_id"],
+                default_cfg_path=cfg_path,
+                default_tag=session.get("model_tag"),
+                existing_by_id={session_id: session},
+            )
+        else:
+            saved = session
+
+        enriched = _enrich_remote_session_dict(saved, profiles_by_id)
+        hub.publish({"type": "remote_session_update", "session": enriched})
+        return {
+            "ok": bool(poll_res.get("ok", True)),
+            "session": enriched,
+            "error": poll_res.get("error"),
+        }
+
+    @app.get("/api/compute/sessions/{session_id}/logs")
+    def get_remote_session_logs_endpoint(
+        session_id: str,
+        tail_lines: int = Query(default=160, ge=1, le=5000),
+        config_path: Optional[str] = Query(default=None),
+    ) -> Dict[str, Any]:
+        if not hasattr(db, "get_remote_session"):
+            raise HTTPException(status_code=501, detail="Remote session store unavailable.")
+        session = db.get_remote_session(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail=f"Remote session '{session_id}' not found.")
+
+        cfg_path = _optional_active_config(config_path or session.get("config_path"))
+        profiles_by_id = {p["id"]: p for p in adapters.load_compute_profiles(cfg_path)}
+        profile = profiles_by_id.get(session["profile_id"])
+        if profile is None:
+            raise HTTPException(status_code=404, detail=f"Compute profile '{session['profile_id']}' not found.")
+
+        enriched = _enrich_remote_session_dict(session, profiles_by_id)
+        try:
+            log_res = adapters.read_remote_session_logs(profile, enriched, tail_lines=tail_lines)
+        except AttributeError as exc:
+            raise HTTPException(status_code=501, detail=f"Remote session log reader unavailable: {exc}") from exc
+
+        return {
+            "session_id": session_id,
+            "session": enriched,
+            **log_res,
+            "tmux_attach_cmd": log_res.get("tmux_attach_cmd") or enriched.get("tmux_attach_cmd"),
+        }
+
+    @app.post("/api/compute/sessions/{session_id}/pull")
+    def pull_remote_session_results_endpoint(
+        session_id: str,
+        req: Optional[SessionActionRequest] = Body(default=None),
+    ) -> Dict[str, Any]:
+        if not hasattr(db, "get_remote_session"):
+            raise HTTPException(status_code=501, detail="Remote session store unavailable.")
+        session = db.get_remote_session(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail=f"Remote session '{session_id}' not found.")
+
+        cfg_path = _resolve_active_config((req.config_path if req else None) or session.get("config_path"))
+        cfg = _read_yaml_config(cfg_path)
+        paths_map = _resolve_cfg_paths_anchored(cfg, cfg_path)
+        analysis_root = paths_map["analysis_root"]
+
+        profiles_by_id = {p["id"]: p for p in adapters.load_compute_profiles(cfg_path)}
+        profile = profiles_by_id.get(session["profile_id"])
+        if profile is None:
+            raise HTTPException(status_code=404, detail=f"Compute profile '{session['profile_id']}' not found.")
+
+        try:
+            pull_res = adapters.pull_remote_session_results(profile, analysis_root)
+        except AttributeError as exc:
+            raise HTTPException(status_code=501, detail=f"Remote result synchronization unavailable: {exc}") from exc
+
+        hub.publish({"type": "step_state", "source": "remote_pull", "session_id": session_id})
+        return {
+            "session_id": session_id,
+            "analysis_root": str(analysis_root),
+            **pull_res,
+        }
+
+    @app.post("/api/compute/sessions/{session_id}/cancel")
+    def cancel_remote_session_endpoint(
+        session_id: str,
+        req: Optional[SessionActionRequest] = Body(default=None),
+    ) -> Dict[str, Any]:
+        if not hasattr(db, "get_remote_session"):
+            raise HTTPException(status_code=501, detail="Remote session store unavailable.")
+        session = db.get_remote_session(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail=f"Remote session '{session_id}' not found.")
+
+        cfg_path = _optional_active_config((req.config_path if req else None) or session.get("config_path"))
+        profiles_by_id = {p["id"]: p for p in adapters.load_compute_profiles(cfg_path)}
+        profile = profiles_by_id.get(session["profile_id"])
+        if profile is None:
+            raise HTTPException(status_code=404, detail=f"Compute profile '{session['profile_id']}' not found.")
+
+        enriched_prev = _enrich_remote_session_dict(session, profiles_by_id)
+        try:
+            cancel_res = adapters.cancel_detached_remote_session(profile, enriched_prev)
+        except AttributeError as exc:
+            raise HTTPException(status_code=501, detail=f"Remote session cancellation unavailable: {exc}") from exc
+
+        new_status = str(cancel_res.get("status") or "CANCELLED")
+        saved = _persist_session_record(
+            {**session, "status": new_status},
+            default_profile_id=session["profile_id"],
+            default_cfg_path=cfg_path,
+            default_tag=session.get("model_tag"),
+            existing_by_id={session_id: session},
+        )
+        enriched = _enrich_remote_session_dict(saved, profiles_by_id)
+        hub.publish({"type": "remote_session_update", "session": enriched})
+        return {"session": enriched, **cancel_res}
+
+    @app.delete("/api/compute/sessions/{session_id}")
+    def delete_remote_session_endpoint(session_id: str) -> Dict[str, Any]:
+        if not hasattr(db, "delete_remote_session"):
+            raise HTTPException(status_code=501, detail="Remote session store unavailable.")
+        deleted = db.delete_remote_session(session_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Remote session '{session_id}' not found.")
+        return {"ok": True, "deleted": session_id}
 
     @app.post("/api/hpc/backlog/preview")
     def preview_backlog_selection(req: BacklogPreviewRequest) -> Dict[str, Any]:

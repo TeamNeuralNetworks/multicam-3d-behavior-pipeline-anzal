@@ -112,6 +112,7 @@ def web_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             "client": client,
             "workspace": workspace,
             "cfg_path": cfg_path,
+            "db_file": db_file,
             "trial_1": trial_1,
             "trial_2": trial_2,
             "registry_file": registry_file,
@@ -954,3 +955,405 @@ def test_peer_module_schemas_and_error_propagation(web_env, monkeypatch: pytest.
             break
         time.sleep(0.05)
     assert client.get(f"/api/jobs/{prov_jid}").json()["job"]["status"] == "failed"
+
+
+def test_remote_environments_and_ssh_session_login_endpoints(web_env, monkeypatch: pytest.MonkeyPatch):
+    """Verify remote HPC Conda discovery/mapping and SSH ControlMaster 2FA login routes."""
+    from behavior_pipeline.web import adapters
+
+    client: TestClient = web_env["client"]
+    cfg_path: Path = web_env["cfg_path"]
+
+    hpc_profile = {
+        "id": "duo-hpc",
+        "name": "Institutional Duo Slurm",
+        "kind": "hpc",
+        "host": "login.hpc.university.edu",
+        "user": "researcher",
+        "port": 22,
+        "session_mode": "auto",
+        "remote_data_root": "/scratch/researcher/data",
+        "remote_pipeline_root": "/home/researcher/behavior_pipeline",
+        "scheduler": "slurm",
+    }
+    save_prof = client.post(
+        "/api/compute/profiles",
+        json={"config_path": str(cfg_path), "profile": hpc_profile},
+    )
+    assert save_prof.status_code == 200
+
+    mapped_calls = []
+
+    def _fake_inspect_remote_envs(profile_dict):
+        return {
+            "ok": True,
+            "profile_id": profile_dict["id"],
+            "host": profile_dict["host"],
+            "conda_available": True,
+            "tmux_available": True,
+            "discovered_envs": [
+                {
+                    "name": "bp_lightning-pose-eks",
+                    "prefix": "/home/researcher/miniconda3/envs/bp_lightning-pose-eks",
+                    "python_path": "/home/researcher/miniconda3/envs/bp_lightning-pose-eks/bin/python",
+                },
+                {
+                    "name": "bp_anipose",
+                    "prefix": "/home/researcher/miniconda3/envs/bp_anipose",
+                    "python_path": "/home/researcher/miniconda3/envs/bp_anipose/bin/python",
+                },
+            ],
+            "roles": {
+                "lightning-pose": {
+                    "role": "lightning-pose",
+                    "label": "Lightning Pose + EKS",
+                    "required": True,
+                    "python_path": "",
+                    "exists": False,
+                },
+                "anipose": {
+                    "role": "anipose",
+                    "label": "Anipose 3D",
+                    "required": True,
+                    "python_path": "",
+                    "exists": False,
+                },
+            },
+            "gpus": ["NVIDIA A100-SXM4-80GB"],
+            "error": None,
+        }
+
+    def _fake_save_remote_env_map(profile_dict, role: str, python_path: str):
+        if role not in {"lightning-pose", "anipose", "DEEPLABCUT"}:
+            raise ValueError(f"Invalid role: {role}")
+        mapped_calls.append((profile_dict["id"], role, python_path))
+        return {
+            "ok": True,
+            "profile_id": profile_dict["id"],
+            "role": role,
+            "python_path": python_path,
+        }
+
+    login_cmd_expected = (
+        "ssh -MNf -o ControlPersist=12h -S /tmp/bp_ctl_researcher -p 22 researcher@login.hpc.university.edu"
+    )
+    auth_completed = {"done": False}
+
+    def _fake_session_status(profile_dict):
+        return {
+            "ok": True,
+            "profile_id": profile_dict["id"],
+            "kind": profile_dict["kind"],
+            "connected": auth_completed["done"],
+            "multiplex_active": auth_completed["done"],
+            "socket_path": "/tmp/bp_ctl_researcher",
+            "interactive_login_cmd": login_cmd_expected,
+            "tmux_available": True,
+            "scheduler_available": True,
+            "message": "Multiplexed SSH active." if auth_completed["done"] else "Not authenticated.",
+        }
+
+    def _fake_connect_session(profile_dict):
+        if not auth_completed["done"]:
+            return {
+                "ok": False,
+                "connected": False,
+                "multiplex_active": False,
+                "auth_required": True,
+                "socket_path": "/tmp/bp_ctl_researcher",
+                "interactive_login_cmd": login_cmd_expected,
+                "message": "Interactive 2FA / Duo prompt required in terminal.",
+            }
+        return {
+            "ok": True,
+            "connected": True,
+            "multiplex_active": True,
+            "auth_required": False,
+            "socket_path": "/tmp/bp_ctl_researcher",
+            "interactive_login_cmd": login_cmd_expected,
+            "message": "Multiplexed SSH socket connected.",
+        }
+
+    def _fake_disconnect_session(_profile_dict):
+        auth_completed["done"] = False
+        return {
+            "ok": True,
+            "socket_path": "/tmp/bp_ctl_researcher",
+            "message": "Closed ControlMaster socket.",
+        }
+
+    monkeypatch.setattr(adapters, "inspect_remote_environments", _fake_inspect_remote_envs, raising=False)
+    monkeypatch.setattr(adapters, "save_remote_environment_mapping", _fake_save_remote_env_map, raising=False)
+    monkeypatch.setattr(adapters, "check_profile_session_status", _fake_session_status, raising=False)
+    monkeypatch.setattr(adapters, "connect_profile_session", _fake_connect_session, raising=False)
+    monkeypatch.setattr(adapters, "disconnect_profile_session", _fake_disconnect_session, raising=False)
+
+    # 1. Remote environment inspection & mapping
+    missing_env = client.get("/api/compute/profiles/nonexistent-server/environments")
+    assert missing_env.status_code == 404
+
+    rem_envs = client.get("/api/compute/profiles/duo-hpc/environments")
+    assert rem_envs.status_code == 200
+    rdata = rem_envs.json()
+    assert rdata["ok"] is True
+    assert rdata["conda_available"] is True
+    assert rdata["tmux_available"] is True
+    assert len(rdata["discovered_envs"]) == 2
+
+    map_ok = client.post(
+        "/api/compute/profiles/duo-hpc/environments/map",
+        json={
+            "role": "lightning-pose",
+            "python_path": "/home/researcher/miniconda3/envs/bp_lightning-pose-eks/bin/python",
+        },
+    )
+    assert map_ok.status_code == 200
+    assert mapped_calls[-1] == (
+        "duo-hpc",
+        "lightning-pose",
+        "/home/researcher/miniconda3/envs/bp_lightning-pose-eks/bin/python",
+    )
+
+    map_bad = client.post(
+        "/api/compute/profiles/duo-hpc/environments/map",
+        json={"role": "invalid_role", "python_path": "/usr/bin/python3"},
+    )
+    assert map_bad.status_code == 400
+
+    # 2. SSH ControlMaster status, 2FA auth_required flow, connect, and disconnect
+    st_init = client.get("/api/compute/profiles/duo-hpc/session-status")
+    assert st_init.status_code == 200
+    assert st_init.json()["connected"] is False
+    assert "ControlPersist=12h" in st_init.json()["interactive_login_cmd"]
+
+    conn_2fa = client.post("/api/compute/profiles/duo-hpc/connect", json={})
+    assert conn_2fa.status_code == 200
+    assert conn_2fa.json()["auth_required"] is True
+    assert conn_2fa.json()["interactive_login_cmd"] == login_cmd_expected
+
+    # Simulate completing terminal 2FA login
+    auth_completed["done"] = True
+    conn_ok = client.post("/api/compute/profiles/duo-hpc/connect", json={})
+    assert conn_ok.status_code == 200
+    assert conn_ok.json()["connected"] is True
+    assert conn_ok.json()["multiplex_active"] is True
+    assert conn_ok.json()["auth_required"] is False
+
+    disc_ok = client.post("/api/compute/profiles/duo-hpc/disconnect", json={})
+    assert disc_ok.status_code == 200
+    assert disc_ok.json()["ok"] is True
+    assert client.get("/api/compute/profiles/duo-hpc/session-status").json()["connected"] is False
+
+
+def test_detached_remote_sessions_restart_survival_reconnect_logs_pull_and_cancel(
+    web_env,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify detached tmux/Slurm launch, SQLite survival across UI shutdown, discovery, logs, pull, and cancel."""
+    from behavior_pipeline.web import adapters
+
+    cfg_path: Path = web_env["cfg_path"]
+    workspace: Path = web_env["workspace"]
+    db_file: Path = web_env["db_file"]
+
+    ssh_profile = {
+        "id": "ssh-gpu-box",
+        "name": "Lab SSH GPU Server",
+        "kind": "ssh",
+        "host": "gpu01.lab.org",
+        "user": "neuro",
+        "port": 2222,
+        "session_mode": "auto",
+        "remote_data_root": "/data/neuro/exp",
+        "remote_pipeline_root": "/home/neuro/behavior_pipeline",
+    }
+
+    captured_launch_calls = []
+
+    def _fake_launch_detached(
+        profile_dict,
+        *,
+        steps,
+        local_analysis_root=None,
+        config_dict=None,
+        extra_cli_args=None,
+        job_name="bp_run",
+        sync_before_submit=True,
+        trial_rel_paths=None,
+    ):
+        captured_launch_calls.append(
+            {
+                "profile_id": profile_dict["id"],
+                "session_mode": profile_dict.get("session_mode"),
+                "steps": list(steps),
+                "local_analysis_root": local_analysis_root,
+                "has_cfg": isinstance(config_dict, dict),
+                "extra_cli_args": list(extra_cli_args or []),
+                "job_name": job_name,
+                "sync_before_submit": sync_before_submit,
+                "trial_rel_paths": trial_rel_paths,
+            }
+        )
+        return {
+            "ok": True,
+            "session_id": "sess_detached_01",
+            "profile_id": profile_dict["id"],
+            "mode": "tmux",
+            "remote_job_id": "bp_train_20261201T180000Z",
+            "tmux_session": "bp_train_20261201T180000Z",
+            "tmux_attach_cmd": 'ssh -t -p 2222 neuro@gpu01.lab.org "tmux attach -t bp_train_20261201T180000Z"',
+            "remote_script_path": "/data/neuro/exp/.bp_jobs/bp_train_20261201T180000Z.sh",
+            "remote_log_path": "/data/neuro/exp/.bp_jobs/bp_train_20261201T180000Z.out",
+            "status": "RUNNING",
+            "error": None,
+        }
+
+    monkeypatch.setattr(adapters, "launch_detached_remote_session", _fake_launch_detached, raising=False)
+
+    client1: TestClient = web_env["client"]
+    save_prof = client1.post(
+        "/api/compute/profiles",
+        json={"config_path": str(cfg_path), "profile": ssh_profile},
+    )
+    assert save_prof.status_code == 200
+
+    # Reject local profile for detached remote session launch
+    local_reject = client1.post(
+        "/api/compute/sessions/launch",
+        json={"profile_id": "local", "steps": ["train"], "config_path": str(cfg_path)},
+    )
+    assert local_reject.status_code == 400
+
+    launch_resp = client1.post(
+        "/api/compute/sessions/launch",
+        json={
+            "profile_id": "ssh-gpu-box",
+            "steps": ["train"],
+            "config_path": str(cfg_path),
+            "session_mode": "tmux",
+            "sync_before_submit": True,
+            "extra_cli_args": ["--multiview", "--n", "3"],
+            "job_name": "bp_train",
+        },
+    )
+    assert launch_resp.status_code == 200, launch_resp.text
+    launched_sess = launch_resp.json()["session"]
+    assert launched_sess["session_id"] == "sess_detached_01"
+    assert launched_sess["status"] == "RUNNING"
+    assert launched_sess["mode"] == "tmux"
+    assert "tmux attach -t bp_train_20261201T180000Z" in launched_sess["tmux_attach_cmd"]
+    assert captured_launch_calls[-1]["session_mode"] == "tmux"
+    assert captured_launch_calls[-1]["local_analysis_root"] == workspace.resolve()
+    assert captured_launch_calls[-1]["extra_cli_args"] == ["--multiview", "--n", "3"]
+
+    # Simulate closing the browser AND restarting `behavior-pipeline ui` on the same SQLite database
+    app_restarted = create_app(default_config=cfg_path, db_path=db_file)
+    with TestClient(app_restarted) as client2:
+        persisted = client2.get("/api/compute/sessions")
+        assert persisted.status_code == 200
+        sessions_after_restart = persisted.json()["sessions"]
+        matched = next(s for s in sessions_after_restart if s["session_id"] == "sess_detached_01")
+        assert matched["status"] == "RUNNING"
+        assert matched["remote_job_id"] == "bp_train_20261201T180000Z"
+
+        # Mock live poll + discovery of an untracked Slurm batch session
+        def _fake_poll_and_discover(profile_dict, tracked_sessions):
+            assert profile_dict["id"] == "ssh-gpu-box"
+            updated = []
+            for ts in tracked_sessions:
+                if ts["session_id"] == "sess_detached_01":
+                    updated.append({**ts, "status": "COMPLETED", "exit_code": "0"})
+                else:
+                    updated.append(ts)
+            discovered = [
+                {
+                    "remote_job_id": "551902",
+                    "name": "bp_track_batch",
+                    "mode": "slurm",
+                    "state": "RUNNING",
+                    "elapsed": "00:42:19",
+                    "tmux_attach_cmd": None,
+                }
+            ]
+            return {
+                "ok": True,
+                "updated_sessions": updated,
+                "discovered_untracked": discovered,
+                "error": None,
+            }
+
+        captured_log_calls = []
+        captured_pull_calls = []
+        captured_cancel_calls = []
+
+        def _fake_read_logs(profile_dict, session_dict, tail_lines: int = 160):
+            captured_log_calls.append((profile_dict["id"], session_dict["session_id"], tail_lines))
+            return {
+                "ok": True,
+                "lines": "Epoch 299/300 - val_loss: 1.84\nTraining complete.",
+                "remote_log_path": session_dict.get("remote_log_path") or "/data/neuro/exp/.bp_jobs/out.log",
+                "tmux_attach_cmd": session_dict.get("tmux_attach_cmd"),
+                "error": None,
+            }
+
+        def _fake_pull_results(profile_dict, local_analysis_root: Path):
+            captured_pull_calls.append((profile_dict["id"], Path(local_analysis_root)))
+            return {
+                "ok": True,
+                "stdout": "receiving incremental file list\ntrial_01/pose-3d/default_mv/trial_01.csv",
+                "stderr": "",
+                "error": None,
+            }
+
+        def _fake_cancel_session(profile_dict, session_dict):
+            captured_cancel_calls.append((profile_dict["id"], session_dict["remote_job_id"]))
+            return {
+                "ok": True,
+                "status": "CANCELLED",
+                "message": f"Cancelled {session_dict['remote_job_id']}",
+            }
+
+        monkeypatch.setattr(adapters, "poll_and_discover_remote_sessions", _fake_poll_and_discover, raising=False)
+        monkeypatch.setattr(adapters, "read_remote_session_logs", _fake_read_logs, raising=False)
+        monkeypatch.setattr(adapters, "pull_remote_session_results", _fake_pull_results, raising=False)
+        monkeypatch.setattr(adapters, "cancel_detached_remote_session", _fake_cancel_session, raising=False)
+
+        refreshed = client2.get("/api/compute/sessions", params={"profile_id": "ssh-gpu-box", "refresh": "true"})
+        assert refreshed.status_code == 200
+        ref_list = refreshed.json()["sessions"]
+        s_done = next(s for s in ref_list if s["session_id"] == "sess_detached_01")
+        assert s_done["status"] == "COMPLETED"
+        s_disc = next(s for s in ref_list if s["remote_job_id"] == "551902")
+        assert s_disc["mode"] == "slurm"
+        assert s_disc["status"] == "RUNNING"
+
+        # Single-session poll endpoint
+        poll_one = client2.post("/api/compute/sessions/sess_detached_01/poll", json={})
+        assert poll_one.status_code == 200
+        assert poll_one.json()["session"]["status"] == "COMPLETED"
+
+        # Live remote log tailing + tmux attach command
+        logs_resp = client2.get("/api/compute/sessions/sess_detached_01/logs", params={"tail_lines": 80})
+        assert logs_resp.status_code == 200
+        assert "Epoch 299/300" in logs_resp.json()["lines"]
+        assert "tmux attach" in logs_resp.json()["tmux_attach_cmd"]
+        assert captured_log_calls[-1] == ("ssh-gpu-box", "sess_detached_01", 80)
+
+        # Pull remote results into local analysis_root
+        pull_resp = client2.post("/api/compute/sessions/sess_detached_01/pull", json={"config_path": str(cfg_path)})
+        assert pull_resp.status_code == 200
+        assert pull_resp.json()["ok"] is True
+        assert captured_pull_calls[-1] == ("ssh-gpu-box", workspace.resolve())
+
+        # Cancel discovered Slurm session and verify DB update
+        disc_sid = s_disc["session_id"]
+        cancel_resp = client2.post(f"/api/compute/sessions/{disc_sid}/cancel", json={})
+        assert cancel_resp.status_code == 200
+        assert cancel_resp.json()["session"]["status"] == "CANCELLED"
+        assert captured_cancel_calls[-1] == ("ssh-gpu-box", "551902")
+
+        del_sess = client2.delete(f"/api/compute/sessions/{disc_sid}")
+        assert del_sess.status_code == 200
+        remaining_ids = [s["session_id"] for s in client2.get("/api/compute/sessions").json()["sessions"]]
+        assert disc_sid not in remaining_ids
+

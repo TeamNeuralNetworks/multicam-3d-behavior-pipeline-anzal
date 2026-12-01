@@ -5,6 +5,7 @@ import {
   escapeHtml,
   focusJobInTerminal,
   getStepStatus,
+  openComputeProfilesModal,
   openLightbox,
   refreshPipelineStatus,
   renderStepFooter,
@@ -14,6 +15,11 @@ import {
 } from "./app.js";
 
 const CURVE_COLORS = ["#0071e3", "#ff3b30", "#34c759", "#af52de", "#ff9f0a", "#30b0c7"];
+
+let envScope = "local"; // "local" | "remote"
+let cachedLocalEnvInfo = null;
+let remoteEnvProfiles = [];
+let selectedRemoteEnvProfileId = "";
 
 export function initReportsAndEnvs() {
   mountStep7Triangulate();
@@ -151,34 +157,71 @@ function mountStep8Export() {
 function mountEnvsSheet() {
   const mount = document.getElementById("envs-sheet-mount");
   mount.innerHTML = `
-    <div id="env-health-cards" class="form-grid-3" style="margin-bottom: 14px; gap: 10px;"></div>
-
-    <div class="form-field" style="margin-bottom: 12px;">
-      <span class="field-title">Isolated Conda Environments</span>
-      <div id="env-roles-container" style="display: flex; flex-direction: column; gap: 8px; margin-top: 6px;"></div>
+    <div class="inline-row" style="justify-content: space-between; margin-bottom: 16px;">
+      <div class="segmented-control" role="tablist" aria-label="Environment execution host">
+        <button type="button" class="seg-btn active" data-env-scope="local">This Machine (Local / WSL)</button>
+        <button type="button" class="seg-btn" data-env-scope="remote">Remote Server / HPC</button>
+      </div>
+      <span id="env-host-badge" class="hig-pill pill-neutral">Local</span>
     </div>
 
-    <div class="switch-row" style="align-items: flex-start; flex-direction: column; gap: 8px; padding: 12px 14px;">
-      <div class="inline-row" style="width: 100%; justify-content: space-between;">
-        <div>
-          <div class="switch-row-title">WSL2 NVIDIA DALI CPU Video Reader Patch</div>
-          <div class="switch-row-desc">Enable on Windows WSL2 hosts lacking hardware NVDEC video decoding; keep native GPU reader on Linux and HPC nodes.</div>
-        </div>
-        <span id="dali-status-pill" class="hig-pill pill-neutral">Checking</span>
+    <div id="env-local-pane">
+      <div id="env-health-cards" class="form-grid-3" style="margin-bottom: 14px; gap: 10px;"></div>
+
+      <div class="form-field" style="margin-bottom: 12px;">
+        <span class="field-title">Isolated Conda Environments</span>
+        <div id="env-roles-container" style="display: flex; flex-direction: column; gap: 8px; margin-top: 6px;"></div>
       </div>
-      <div class="inline-row" style="width: 100%; justify-content: space-between;">
-        <span id="dali-status-detail" class="mono-caption" style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;"></span>
-        <div class="inline-row">
-          <button id="btn-dali-apply" class="btn btn-primary btn-sm" type="button">Apply WSL2 CPU Patch</button>
-          <button id="btn-dali-revert" class="btn btn-secondary btn-sm" type="button">Use Native GPU Reader</button>
+
+      <div class="switch-row" style="align-items: flex-start; flex-direction: column; gap: 8px; padding: 12px 14px;">
+        <div class="inline-row" style="width: 100%; justify-content: space-between;">
+          <div>
+            <div class="switch-row-title">WSL2 NVIDIA DALI CPU Video Reader Patch</div>
+            <div class="switch-row-desc">Enable on Windows WSL2 hosts lacking hardware NVDEC video decoding; keep native GPU reader on Linux and HPC nodes.</div>
+          </div>
+          <span id="dali-status-pill" class="hig-pill pill-neutral">Checking</span>
+        </div>
+        <div class="inline-row" style="width: 100%; justify-content: space-between;">
+          <span id="dali-status-detail" class="mono-caption" style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;"></span>
+          <div class="inline-row">
+            <button id="btn-dali-apply" class="btn btn-primary btn-sm" type="button">Apply WSL2 CPU Patch</button>
+            <button id="btn-dali-revert" class="btn btn-secondary btn-sm" type="button">Use Native GPU Reader</button>
+          </div>
         </div>
       </div>
+
+      <details class="hig-disclosure" style="margin-top: 10px; padding-top: 10px;">
+        <summary>Detected NVIDIA GPUs</summary>
+        <div id="env-gpus-wrap" class="disclosure-body"></div>
+      </details>
     </div>
 
-    <details class="hig-disclosure" style="margin-top: 10px; padding-top: 10px;">
-      <summary>Detected NVIDIA GPUs</summary>
-      <div id="env-gpus-wrap" class="disclosure-body"></div>
-    </details>
+    <div id="env-remote-pane" class="hidden">
+      <div class="form-field" style="margin-bottom: 14px;">
+        <label for="remote-env-profile-select">Target Server</label>
+        <div class="input-action-row">
+          <select id="remote-env-profile-select"></select>
+          <button id="btn-scan-remote-envs" class="btn btn-primary btn-sm" type="button">Scan Remote Environments</button>
+          <button id="btn-remote-env-manage-servers" class="btn btn-secondary btn-sm" type="button">Manage Servers...</button>
+        </div>
+      </div>
+
+      <div id="remote-env-health-cards" class="form-grid-4" style="margin-bottom: 14px; gap: 10px;"></div>
+
+      <div id="remote-env-status-banner" class="disclosure-body hidden" style="margin-top: 0; margin-bottom: 12px; padding: 12px 14px;"></div>
+
+      <div class="form-field" style="margin-bottom: 12px;">
+        <span class="field-title">Remote HPC Conda Role Mappings (~/.behavior_pipeline_envs.json)</span>
+        <div id="remote-env-roles-container" style="display: flex; flex-direction: column; gap: 8px; margin-top: 6px;"></div>
+      </div>
+
+      <details class="hig-disclosure" style="margin-top: 10px; padding-top: 10px;">
+        <summary>Remote Login / Compute Node GPUs</summary>
+        <div id="remote-env-gpus-wrap" class="disclosure-body">
+          <p class="subtle-caption" style="margin: 0;">Scan a remote server to inspect visible GPUs.</p>
+        </div>
+      </details>
+    </div>
   `;
 }
 
@@ -388,29 +431,343 @@ function renderCsvPreview(containerId, csvObj, emptyMessage) {
 
 // -- System & Conda Environments Sheet ----------------------------------------
 
+function renderMiniHealthCard(title, ok, detail, okLabel = "Ready", missingLabel = "Missing") {
+  return `
+    <div class="disclosure-body" style="margin-top: 0; padding: 10px 14px;">
+      <div class="inline-row" style="justify-content: space-between; margin-bottom: 2px;">
+        <strong style="font-size: 13px;">${escapeHtml(title)}</strong>
+        <span class="hig-pill ${ok ? "pill-done" : "pill-pending"}">${escapeHtml(ok ? okLabel : missingLabel)}</span>
+      </div>
+      <div class="subtle-caption">${escapeHtml(detail)}</div>
+    </div>
+  `;
+}
+
+function updateEnvHostBadge() {
+  const badge = document.getElementById("env-host-badge");
+  if (!badge) return;
+  if (envScope === "remote") {
+    const prof = remoteEnvProfiles.find((p) => p.id === selectedRemoteEnvProfileId);
+    if (prof && prof.host) {
+      badge.className = "hig-pill pill-running";
+      badge.textContent = prof.user ? `${prof.user}@${prof.host}` : prof.host;
+    } else {
+      badge.className = "hig-pill pill-neutral";
+      badge.textContent = "Remote HPC";
+    }
+    return;
+  }
+
+  const info = cachedLocalEnvInfo || {};
+  const isWsl = Boolean(info.is_wsl2 || info.host_platform === "wsl2");
+  badge.className = `hig-pill ${isWsl ? "pill-running" : "pill-neutral"}`;
+  badge.textContent = isWsl ? "WSL2" : "Local";
+}
+
+function setEnvScope(scope) {
+  envScope = scope === "remote" ? "remote" : "local";
+  document.querySelectorAll("[data-env-scope]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.envScope === envScope);
+  });
+  document.getElementById("env-local-pane").classList.toggle("hidden", envScope !== "local");
+  document.getElementById("env-remote-pane").classList.toggle("hidden", envScope !== "remote");
+  updateEnvHostBadge();
+  if (envScope === "remote") {
+    refreshRemoteEnvProfilesAndScan({ autoScan: true });
+  }
+}
+
+async function refreshRemoteEnvProfilesAndScan({ autoScan = false } = {}) {
+  try {
+    const q = state.activeConfigPath ? `?config_path=${encodeURIComponent(state.activeConfigPath)}` : "";
+    const profResp = await apiGet(`/api/compute/profiles${q}`);
+    const allProfs = profResp.profiles || [];
+    remoteEnvProfiles = allProfs.filter((p) => p.kind !== "local");
+
+    const sel = document.getElementById("remote-env-profile-select");
+    const scanBtn = document.getElementById("btn-scan-remote-envs");
+    sel.innerHTML = "";
+
+    if (remoteEnvProfiles.length === 0) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "No remote SSH / HPC servers configured";
+      sel.appendChild(opt);
+      sel.disabled = true;
+      scanBtn.disabled = true;
+      selectedRemoteEnvProfileId = "";
+      updateEnvHostBadge();
+      renderEmptyRemoteEnvState(
+        "No remote SSH or HPC server profiles are configured yet. Open Manage Servers to add your cluster host and authenticate once."
+      );
+      return;
+    }
+
+    sel.disabled = false;
+    scanBtn.disabled = false;
+    for (const p of remoteEnvProfiles) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = `${p.name} (${p.host || p.kind.toUpperCase()})`;
+      sel.appendChild(opt);
+    }
+
+    if (!remoteEnvProfiles.some((p) => p.id === selectedRemoteEnvProfileId)) {
+      selectedRemoteEnvProfileId = remoteEnvProfiles[0].id;
+    }
+    sel.value = selectedRemoteEnvProfileId;
+    updateEnvHostBadge();
+
+    if (autoScan && selectedRemoteEnvProfileId) {
+      await scanRemoteEnvironments();
+    }
+  } catch (err) {
+    showToast(`Could not load remote servers: ${err.message}`, true);
+  }
+}
+
+function renderEmptyRemoteEnvState(message) {
+  const healthCards = document.getElementById("remote-env-health-cards");
+  const banner = document.getElementById("remote-env-status-banner");
+  const rolesContainer = document.getElementById("remote-env-roles-container");
+
+  healthCards.innerHTML =
+    renderMiniHealthCard("SSH Session", false, "Not connected", "Connected", "Offline") +
+    renderMiniHealthCard("Remote Conda", false, "Scan required", "Ready", "Pending") +
+    renderMiniHealthCard("tmux", false, "Detached sessions", "Ready", "Pending") +
+    renderMiniHealthCard("Remote GPUs", false, "Login / compute node", "Visible", "Pending");
+
+  banner.classList.remove("hidden");
+  banner.innerHTML = `
+    <div class="inline-row" style="justify-content: space-between;">
+      <span class="subtle-caption">${escapeHtml(message)}</span>
+      <button type="button" class="btn btn-secondary btn-sm" id="btn-banner-open-servers">Manage Servers &amp; SSH Login...</button>
+    </div>
+  `;
+  const btn = document.getElementById("btn-banner-open-servers");
+  if (btn) {
+    btn.addEventListener("click", () => {
+      document.getElementById("modal-system-envs").classList.add("hidden");
+      openComputeProfilesModal();
+    });
+  }
+  rolesContainer.innerHTML = "";
+}
+
+export async function scanRemoteEnvironments() {
+  const profileId = document.getElementById("remote-env-profile-select").value || selectedRemoteEnvProfileId;
+  if (!profileId) {
+    showToast("Add or select a remote server profile first.", true);
+    return;
+  }
+  selectedRemoteEnvProfileId = profileId;
+  updateEnvHostBadge();
+
+  const scanBtn = document.getElementById("btn-scan-remote-envs");
+  const prevText = scanBtn.textContent;
+  scanBtn.disabled = true;
+  scanBtn.textContent = "Scanning...";
+
+  try {
+    const q = state.activeConfigPath ? `?config_path=${encodeURIComponent(state.activeConfigPath)}` : "";
+    const [sessInfo, remInfo] = await Promise.all([
+      apiGet(`/api/compute/profiles/${encodeURIComponent(profileId)}/session-status${q}`).catch(() => ({ ok: false, connected: false })),
+      apiGet(`/api/compute/profiles/${encodeURIComponent(profileId)}/environments${q}`),
+    ]);
+
+    const healthCards = document.getElementById("remote-env-health-cards");
+    const banner = document.getElementById("remote-env-status-banner");
+    const rolesContainer = document.getElementById("remote-env-roles-container");
+    const gpuWrap = document.getElementById("remote-env-gpus-wrap");
+
+    const sshConnected = Boolean(remInfo.ok || sessInfo.connected || sessInfo.multiplex_active);
+    const discovered = (remInfo.discovered_envs || []).map((e) => {
+      const prefix = e.prefix || e.path || "";
+      const py = e.python_path || e.python || (prefix ? `${prefix.replace(/\/$/, "")}/bin/python` : "");
+      const name = e.name || (prefix ? prefix.split("/").pop() : py);
+      return { name, prefix, python_path: py };
+    });
+    const rGpus = remInfo.gpus || [];
+    const gpuDetail = rGpus.length > 0
+      ? `${rGpus.length} GPU(s) visible (${typeof rGpus[0] === "string" ? rGpus[0] : (rGpus[0].name || "NVIDIA GPU")})`
+      : "Allocated via Slurm compute nodes";
+
+    healthCards.innerHTML =
+      renderMiniHealthCard(
+        "SSH Session",
+        sshConnected,
+        sessInfo.multiplex_active ? "Multiplexed socket active" : (sshConnected ? (remInfo.host || "Reachable") : "Authenticate in Manage Servers"),
+        "Connected",
+        "Login Needed"
+      ) +
+      renderMiniHealthCard(
+        "Remote Conda",
+        Boolean(remInfo.conda_available || discovered.length > 0),
+        `${discovered.length} environment(s) discovered`,
+        "Ready",
+        "Missing"
+      ) +
+      renderMiniHealthCard(
+        "tmux",
+        Boolean(remInfo.tmux_available ?? sessInfo.tmux_available),
+        "Disconnect-safe SSH sessions",
+        "Available",
+        "Missing"
+      ) +
+      renderMiniHealthCard(
+        "Remote GPUs",
+        rGpus.length > 0,
+        gpuDetail,
+        "Detected",
+        "Queue Only"
+      );
+
+    if (!remInfo.ok) {
+      banner.classList.remove("hidden");
+      banner.innerHTML = `
+        <div class="inline-row" style="justify-content: space-between;">
+          <span class="subtle-caption">${escapeHtml(remInfo.error || sessInfo.message || "SSH authentication is required before scanning remote Conda environments.")}</span>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-banner-login-ssh">Open SSH / 2FA Login</button>
+        </div>
+      `;
+      document.getElementById("btn-banner-login-ssh").addEventListener("click", () => {
+        document.getElementById("modal-system-envs").classList.add("hidden");
+        openComputeProfilesModal();
+      });
+    } else {
+      banner.classList.add("hidden");
+      banner.innerHTML = "";
+    }
+
+    const rawRoles = remInfo.roles || {};
+    const remoteRoleDefs = [
+      {
+        key: "lightning-pose",
+        defaultLabel: "Lightning Pose + EKS",
+        hint: "GPU training, batched video inference, and Ensemble Kalman Smoothing",
+      },
+      {
+        key: "anipose",
+        defaultLabel: "Anipose 3D",
+        hint: "Multi-camera calibration and 3D triangulation",
+      },
+    ];
+
+    rolesContainer.innerHTML = "";
+    for (const def of remoteRoleDefs) {
+      const roleObj = rawRoles[def.key] || {};
+      const curPy = roleObj.python_path || roleObj.path || "";
+      const isMapped = Boolean(roleObj.exists ?? roleObj.valid ?? curPy);
+      const label = roleObj.label || roleObj.display_name || def.defaultLabel;
+
+      const opts = [
+        `<option value="">Select remote HPC Conda environment...</option>`,
+        ...discovered.map(
+          (e) =>
+            `<option value="${escapeHtml(e.python_path)}" ${
+              e.python_path === curPy ? "selected" : ""
+            }>${escapeHtml(e.name)}${e.prefix ? " (" + escapeHtml(e.prefix) + ")" : ""}</option>`
+        ),
+      ].join("");
+
+      const rowCard = document.createElement("div");
+      rowCard.className = "disclosure-body";
+      rowCard.style.marginTop = "0";
+      rowCard.style.padding = "12px 14px";
+      rowCard.innerHTML = `
+        <div class="inline-row" style="justify-content: space-between; margin-bottom: 6px;">
+          <div>
+            <div class="inline-row" style="gap: 8px;">
+              <strong>${escapeHtml(label)}</strong>
+              <span class="hig-pill ${isMapped ? "pill-done" : "pill-neutral"}">${isMapped ? "Mapped on HPC" : "Unmapped"}</span>
+            </div>
+            <div class="subtle-caption">${escapeHtml(def.hint)}</div>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm btn-save-remote-map">Save Remote Mapping</button>
+        </div>
+        <div class="form-grid-2" style="gap: 10px;">
+          <select class="rem-env-sel" aria-label="Discovered remote Conda environment">${opts}</select>
+          <input type="text" class="rem-py-input" value="${escapeHtml(curPy)}" placeholder="/home/user/miniconda3/envs/bp_.../bin/python" aria-label="Remote Python interpreter path" />
+        </div>
+      `;
+
+      const selEl = rowCard.querySelector(".rem-env-sel");
+      const pyInp = rowCard.querySelector(".rem-py-input");
+      selEl.addEventListener("change", () => {
+        if (selEl.value) pyInp.value = selEl.value;
+      });
+
+      rowCard.querySelector(".btn-save-remote-map").addEventListener("click", async () => {
+        const pyPath = pyInp.value.trim();
+        if (!pyPath) {
+          showToast("Select a remote Conda environment or enter its Python binary path.", true);
+          return;
+        }
+        try {
+          const mapRes = await apiPost(
+            `/api/compute/profiles/${encodeURIComponent(profileId)}/environments/map`,
+            {
+              role: def.key,
+              python_path: pyPath,
+              config_path: state.activeConfigPath,
+            }
+          );
+          if (mapRes && mapRes.ok === false) {
+            throw new Error(mapRes.error || mapRes.message || "Failed to save remote mapping.");
+          }
+          showToast(`Saved remote ${def.defaultLabel} mapping to ~/.behavior_pipeline_envs.json.`);
+          await scanRemoteEnvironments();
+        } catch (err) {
+          showToast(`Remote mapping failed: ${err.message}`, true);
+        }
+      });
+
+      rolesContainer.appendChild(rowCard);
+    }
+
+    if (rGpus.length === 0) {
+      gpuWrap.innerHTML = `<p class="subtle-caption" style="margin: 0;">No GPUs visible on login host (expected on Slurm login nodes where GPUs are allocated via sbatch).</p>`;
+    } else {
+      gpuWrap.innerHTML = `
+        <div class="chip-list" style="margin-bottom: 0;">
+          ${rGpus
+            .map((g, idx) => {
+              const text = typeof g === "string" ? g : `${g.name || "GPU " + idx}${g.memory_total_mib ? " (" + g.memory_total_mib + " MiB)" : ""}`;
+              return `<span class="chip">${escapeHtml(text)}</span>`;
+            })
+            .join("")}
+        </div>
+      `;
+    }
+  } catch (err) {
+    showToast(`Could not scan remote environments: ${err.message}`, true);
+  } finally {
+    scanBtn.disabled = false;
+    scanBtn.textContent = prevText;
+  }
+}
+
 export async function refreshEnvsView() {
   try {
     const info = await apiGet("/api/environments");
+    cachedLocalEnvInfo = info;
+    updateEnvHostBadge();
 
     const healthCards = document.getElementById("env-health-cards");
-    const miniCard = (title, ok, detail) => `
-      <div class="disclosure-body" style="margin-top: 0; padding: 10px 14px;">
-        <div class="inline-row" style="justify-content: space-between; margin-bottom: 2px;">
-          <strong style="font-size: 13px;">${escapeHtml(title)}</strong>
-          <span class="hig-pill ${ok ? "pill-done" : "pill-pending"}">${ok ? "Ready" : "Missing"}</span>
-        </div>
-        <div class="subtle-caption">${escapeHtml(detail)}</div>
-      </div>
-    `;
     const gpus = info.gpus || [];
     const gpuSummary = gpus.length > 0
       ? `${gpus[0].name} (${gpus[0].memory_used_mib}/${gpus[0].memory_total_mib} MiB)`
       : "No NVIDIA GPU detected";
+    const isWsl = Boolean(info.is_wsl2 || info.host_platform === "wsl2");
 
     healthCards.innerHTML =
-      miniCard("Conda", info.conda_available, `${(info.discovered_envs || []).length} environment(s) found`) +
-      miniCard("FFmpeg", info.ffmpeg_available && info.ffprobe_available, "Video transcoding & probing") +
-      miniCard("GPU Accelerator", gpus.length > 0, gpuSummary);
+      renderMiniHealthCard(
+        "Conda",
+        Boolean(info.conda_available || (info.discovered_envs || []).length > 0),
+        `${(info.discovered_envs || []).length} environment(s) on ${isWsl ? "WSL2" : "local"} host`
+      ) +
+      renderMiniHealthCard("FFmpeg", info.ffmpeg_available && info.ffprobe_available, "Video transcoding & probing") +
+      renderMiniHealthCard("GPU Accelerator", gpus.length > 0, gpuSummary);
 
     const rolesContainer = document.getElementById("env-roles-container");
     rolesContainer.innerHTML = "";
@@ -515,6 +872,10 @@ export async function refreshEnvsView() {
           </table>
         </div>
       `;
+    }
+
+    if (envScope === "remote") {
+      await refreshRemoteEnvProfilesAndScan({ autoScan: false });
     }
   } catch (err) {
     showToast(`Could not inspect system environments: ${err.message}`, true);
@@ -636,8 +997,33 @@ function bindReportsAndEnvsEvents() {
     }
   });
 
-  // System Sheet controls
-  document.getElementById("btn-refresh-envs").addEventListener("click", refreshEnvsView);
+  // System Sheet controls (Local / WSL vs Remote Server / HPC)
+  document.querySelectorAll("[data-env-scope]").forEach((btn) => {
+    btn.addEventListener("click", () => setEnvScope(btn.dataset.envScope));
+  });
+
+  document.getElementById("remote-env-profile-select").addEventListener("change", (ev) => {
+    selectedRemoteEnvProfileId = ev.target.value;
+    updateEnvHostBadge();
+    if (selectedRemoteEnvProfileId) {
+      scanRemoteEnvironments();
+    }
+  });
+
+  document.getElementById("btn-scan-remote-envs").addEventListener("click", scanRemoteEnvironments);
+
+  document.getElementById("btn-remote-env-manage-servers").addEventListener("click", () => {
+    document.getElementById("modal-system-envs").classList.add("hidden");
+    openComputeProfilesModal();
+  });
+
+  document.getElementById("btn-refresh-envs").addEventListener("click", () => {
+    if (envScope === "remote") {
+      refreshRemoteEnvProfilesAndScan({ autoScan: true });
+    } else {
+      refreshEnvsView();
+    }
+  });
 
   document.getElementById("btn-dali-apply").addEventListener("click", async () => {
     try {

@@ -20,7 +20,10 @@ let hpcProfiles = [];
 let selectedProfileId = "local";
 let trainRunOn = "local"; // "local" | "remote"
 let trainViewMode = "multiview"; // "multiview" | "singleview"
-let trackMode = "local"; // "local" | "hpc"
+let trackMode = "local"; // "local" | "remote_session" | "hpc"
+let remoteSessions = [];
+let sessionStatusByProfile = {};
+let activeLogModalSessionId = null;
 
 export function initHpcCoordinator() {
   mountStep4Train();
@@ -36,7 +39,7 @@ function mountStep4Train() {
       <div>
         <div class="step-eyebrow">Step 4 of 8</div>
         <h1 id="heading-step-train">Train Pose Model</h1>
-        <p class="step-subtitle">Train a multi-camera or single-camera Lightning Pose ensemble locally or submit to a remote GPU cluster.</p>
+        <p class="step-subtitle">Train a multi-camera or single-camera Lightning Pose ensemble locally or submit a disconnect-safe job to a remote GPU server or HPC cluster.</p>
       </div>
     </div>
 
@@ -51,11 +54,34 @@ function mountStep4Train() {
         </div>
       </div>
 
-      <div id="train-remote-row" class="form-field hidden">
-        <label for="train-profile-select">Target Server</label>
-        <div class="input-action-row">
-          <select id="train-profile-select"></select>
-          <button id="btn-train-manage-servers" class="btn btn-secondary" type="button">Manage Servers...</button>
+      <div id="train-remote-row" class="server-status-strip hidden">
+        <div class="server-strip-top">
+          <div class="server-strip-controls">
+            <label for="train-profile-select" class="field-title" style="margin-right: 4px;">Target Server</label>
+            <select id="train-profile-select" aria-label="Training target server"></select>
+            <span id="train-conn-pill" class="hig-pill pill-neutral">
+              <span class="health-dot dot-warn" aria-hidden="true"></span>
+              <span>Checking</span>
+            </span>
+          </div>
+          <div class="inline-row">
+            <button id="btn-train-connect" class="btn btn-secondary btn-sm" type="button">Connect</button>
+            <button id="btn-train-manage-servers" class="btn btn-secondary btn-sm" type="button">Manage Servers...</button>
+          </div>
+        </div>
+        <div class="server-strip-top">
+          <span class="persistence-note-pill">Survives closing browser &amp; UI via Slurm / detached tmux</span>
+          <div class="inline-row">
+            <select id="train-session-mode" class="btn-sm" style="height: 30px; font-size: 12.5px;" aria-label="Session persistence mode">
+              <option value="">Profile Default Mode</option>
+              <option value="slurm">Slurm Batch (sbatch)</option>
+              <option value="tmux">Detached tmux Session</option>
+            </select>
+            <label class="checkbox-row" style="font-size: 12.5px;">
+              <input type="checkbox" id="train-sync-before" checked />
+              <span>Sync dataset &amp; config first</span>
+            </label>
+          </div>
         </div>
       </div>
 
@@ -121,6 +147,18 @@ function mountStep4Train() {
       </div>
     </div>
 
+    <!-- Disconnect-Safe Remote HPC Sessions Card (Step 4) -->
+    <div id="train-sessions-card" class="hig-card hidden">
+      <div class="card-header-row">
+        <div>
+          <h3>Remote HPC Sessions (Reconnect &amp; Logs)</h3>
+          <p class="field-hint">Detached Slurm and tmux sessions continue running if you close this browser tab or stop the local Web UI.</p>
+        </div>
+        <button id="btn-train-refresh-sessions" class="btn btn-secondary btn-sm" type="button">Refresh / Reconnect HPC</button>
+      </div>
+      <div id="train-sessions-list" class="session-list"></div>
+    </div>
+
     <!-- Training Convergence Card (Strictly hidden until metrics.csv exists) -->
     <div id="train-loss-card" class="hig-card hidden">
       <div class="card-header-row">
@@ -141,7 +179,7 @@ function mountStep5Track() {
       <div>
         <div class="step-eyebrow">Step 5 of 8</div>
         <h1 id="heading-step-track">Predict &amp; Smooth 2D Trajectories</h1>
-        <p class="step-subtitle">Run batched 2D pose inference, Ensemble Kalman Smoothing, and export 2D coordinates across verified trials.</p>
+        <p class="step-subtitle">Run batched 2D pose inference, Ensemble Kalman Smoothing, and export 2D coordinates locally or on a remote HPC cluster.</p>
       </div>
     </div>
 
@@ -169,12 +207,13 @@ function mountStep5Track() {
         <div>
           <div class="segmented-control" role="tablist" aria-label="Tracking execution mode">
             <button type="button" class="seg-btn active" data-track-mode="local">This Machine</button>
-            <button type="button" class="seg-btn" data-track-mode="hpc">Automated HPC Batch Loop</button>
+            <button type="button" class="seg-btn" data-track-mode="remote_session">Remote Session (tmux / Slurm)</button>
+            <button type="button" class="seg-btn" data-track-mode="hpc">Quota-Batched HPC Loop</button>
           </div>
         </div>
       </div>
 
-      <!-- Local / Single-Batch Execution Pane -->
+      <!-- Pane 1: Local Execution -->
       <div id="track-local-pane">
         <p id="track-local-summary" class="subtle-caption" style="margin-top: 8px;">
           Sequentially executes 2D ensemble prediction, Kalman smoothing, and Anipose 2D formatting on all selected trials.
@@ -220,17 +259,83 @@ function mountStep5Track() {
         </div>
       </div>
 
-      <!-- Automated Quota-Aware HPC Batch Loop Pane -->
+      <!-- Pane 2: Disconnect-Safe Remote Session (tmux / Slurm) -->
+      <div id="track-remote-session-pane" class="hidden">
+        <div class="server-status-strip" style="margin-top: 8px;">
+          <div class="server-strip-top">
+            <div class="server-strip-controls">
+              <label for="track-session-profile-select" class="field-title" style="margin-right: 4px;">Target Server</label>
+              <select id="track-session-profile-select" aria-label="Remote tracking server"></select>
+              <span id="track-session-conn-pill" class="hig-pill pill-neutral">
+                <span class="health-dot dot-warn" aria-hidden="true"></span>
+                <span>Checking</span>
+              </span>
+            </div>
+            <div class="inline-row">
+              <button id="btn-track-session-connect" class="btn btn-secondary btn-sm" type="button">Connect</button>
+              <button id="btn-track-session-manage-servers" class="btn btn-secondary btn-sm" type="button">Manage Servers...</button>
+            </div>
+          </div>
+          <div class="server-strip-top">
+            <span class="persistence-note-pill">Survives closing browser &amp; UI via Slurm / detached tmux</span>
+            <div class="inline-row">
+              <select id="track-session-mode" class="btn-sm" style="height: 30px; font-size: 12.5px;" aria-label="Tracking session persistence mode">
+                <option value="">Profile Default Mode</option>
+                <option value="slurm">Slurm Batch (sbatch)</option>
+                <option value="tmux">Detached tmux Session</option>
+              </select>
+              <label class="checkbox-row" style="font-size: 12.5px;">
+                <input type="checkbox" id="track-session-sync" checked />
+                <span>Sync trials &amp; config first</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-field">
+          <span class="field-title">Pipeline Steps in Detached Session</span>
+          <div class="inline-row" style="margin-top: 4px;">
+            <label class="checkbox-row"><input type="checkbox" class="track-remote-step-cb" value="predict" checked /> Predict</label>
+            <label class="checkbox-row"><input type="checkbox" class="track-remote-step-cb" value="eks" checked /> Smooth (EKS)</label>
+            <label class="checkbox-row"><input type="checkbox" class="track-remote-step-cb" value="eks2anipose" checked /> Format 2D</label>
+            <label class="checkbox-row"><input type="checkbox" class="track-remote-step-cb" value="triangulate" /> Triangulate 3D</label>
+            <label class="checkbox-row" style="margin-left: 8px;">
+              <input type="checkbox" id="track-remote-force" />
+              <span>Force re-run</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="cta-row">
+          <span class="subtle-caption">Submits a detached cluster or tmux session; reconnect later to inspect logs or pull results.</span>
+          <button id="btn-submit-detached-track" class="btn btn-primary" type="button">Submit Detached Tracking</button>
+        </div>
+      </div>
+
+      <!-- Pane 3: Automated Quota-Aware HPC Batch Loop -->
       <div id="track-hpc-pane" class="hidden">
-        <div class="form-grid-3" style="margin-top: 12px;">
-          <div class="form-field">
-            <label for="backlog-profile-select">Server</label>
-            <div class="input-action-row">
-              <select id="backlog-profile-select"></select>
+        <div class="server-status-strip" style="margin-top: 8px;">
+          <div class="server-strip-top">
+            <div class="server-strip-controls">
+              <label for="backlog-profile-select" class="field-title" style="margin-right: 4px;">Target Server</label>
+              <select id="backlog-profile-select" aria-label="Backlog target server"></select>
+              <span id="backlog-conn-pill" class="hig-pill pill-neutral">
+                <span class="health-dot dot-warn" aria-hidden="true"></span>
+                <span>Checking</span>
+              </span>
+            </div>
+            <div class="inline-row">
+              <button id="btn-backlog-connect" class="btn btn-secondary btn-sm" type="button">Connect</button>
               <button id="btn-track-manage-servers" class="btn btn-secondary btn-sm" type="button">Manage Servers...</button>
             </div>
           </div>
+          <div class="server-strip-top">
+            <span class="persistence-note-pill">Survives closing browser &amp; UI via Slurm / detached tmux</span>
+            <span class="subtle-caption">Streams untracked chunks within remote scratch storage limits</span>
+          </div>
+        </div>
 
+        <div class="form-grid-2" style="margin-top: 12px;">
           <div class="form-field">
             <label for="backlog-limit-mode">Batch Policy</label>
             <select id="backlog-limit-mode">
@@ -304,6 +409,18 @@ function mountStep5Track() {
       </div>
     </div>
 
+    <!-- Disconnect-Safe Remote HPC Sessions Card (Step 5) -->
+    <div id="track-sessions-card" class="hig-card hidden">
+      <div class="card-header-row">
+        <div>
+          <h3>Remote HPC Sessions (Reconnect &amp; Logs)</h3>
+          <p class="field-hint">Inspect live Slurm or tmux jobs, attach from a terminal, or pull completed predictions and 3D coordinates.</p>
+        </div>
+        <button id="btn-track-refresh-sessions" class="btn btn-secondary btn-sm" type="button">Refresh / Reconnect HPC</button>
+      </div>
+      <div id="track-sessions-list" class="session-list"></div>
+    </div>
+
     ${renderStepFooter("step-train", "Train", "step-calibrate", "Calibrate")}
   `;
 }
@@ -314,7 +431,7 @@ function mountComputeProfilesSheet() {
     <div class="card-header-row">
       <div class="inline-row">
         <label for="hpc-profile-select" class="field-title">Saved Server</label>
-        <select id="hpc-profile-select" style="min-width: 220px;"></select>
+        <select id="hpc-profile-select" style="min-width: 230px;"></select>
       </div>
       <button id="btn-hpc-new-profile" class="btn btn-secondary btn-sm" type="button">New Server Profile</button>
     </div>
@@ -332,32 +449,72 @@ function mountComputeProfilesSheet() {
         <label for="prof-kind">Server Type</label>
         <select id="prof-kind">
           <option value="local">Local Workstation</option>
-          <option value="ssh">Remote SSH Workstation</option>
-          <option value="hpc">HPC Cluster Scheduler</option>
+          <option value="ssh">SSH GPU Server</option>
+          <option value="hpc">HPC Cluster (Slurm / SGE / PBS)</option>
         </select>
       </div>
     </div>
 
     <div id="prof-ssh-section" class="hidden">
+      <div class="hig-section-label">Connection &amp; Session Login</div>
       <div class="form-grid-3">
         <div class="form-field">
-          <label for="prof-host">SSH Host</label>
+          <label for="prof-host">Host</label>
           <input id="prof-host" type="text" placeholder="login.hpc.university.edu" />
         </div>
         <div class="form-field">
           <label for="prof-user">Username &amp; Port</label>
           <div class="input-action-row">
             <input id="prof-user" type="text" placeholder="researcher" />
-            <input id="prof-port" type="number" class="input-xs" value="22" />
+            <input id="prof-port" type="number" class="input-xs" value="22" aria-label="SSH port" />
           </div>
         </div>
         <div class="form-field">
-          <label for="prof-key">SSH Key Path (Optional)</label>
-          <input id="prof-key" type="text" placeholder="~/.ssh/id_ed25519" />
+          <label for="prof-key">SSH Key Path</label>
+          <input id="prof-key" type="text" placeholder="~/.ssh/id_ed25519 (optional)" />
         </div>
       </div>
 
-      <div class="form-grid-3">
+      <div class="form-grid-2">
+        <div class="form-field">
+          <label for="prof-session-mode">Session Persistence Mode</label>
+          <select id="prof-session-mode">
+            <option value="auto">Auto (Slurm / Detached tmux)</option>
+            <option value="slurm">Slurm Batch (sbatch)</option>
+            <option value="tmux">Detached tmux Session</option>
+            <option value="nohup">Background nohup</option>
+          </select>
+        </div>
+        <div class="form-field" style="justify-content: flex-end;">
+          <span class="subtle-caption">Detached Slurm and tmux sessions continue running if the browser or Web UI closes.</span>
+        </div>
+      </div>
+
+      <!-- Interactive HPC Session Bar -->
+      <div class="hpc-session-bar">
+        <div class="inline-row">
+          <span id="prof-session-pill" class="hig-pill pill-neutral">Not Connected</span>
+          <span id="prof-session-detail" class="subtle-caption">Check or establish a multiplexed SSH session.</span>
+        </div>
+        <div class="inline-row">
+          <button id="btn-prof-connect" class="btn btn-primary btn-sm" type="button">Connect SSH Session</button>
+          <button id="btn-prof-disconnect" class="btn btn-secondary btn-sm" type="button">Disconnect</button>
+        </div>
+      </div>
+
+      <!-- Interactive 2FA / Duo Multiplexed Terminal Login Box -->
+      <div id="prof-2fa-box" class="hpc-login-box hidden">
+        <div class="inline-row" style="justify-content: space-between; margin-bottom: 6px;">
+          <span class="subtle-caption" style="color: var(--text-primary); font-weight: 500;">
+            Authenticate once in your terminal; this Web UI reuses the multiplexed SSH socket for 12 hours.
+          </span>
+          <button id="btn-copy-login-cmd" class="btn btn-secondary btn-sm" type="button">Copy Login Command</button>
+        </div>
+        <code id="prof-login-cmd" class="cmd-copy-line"></code>
+      </div>
+
+      <div class="hig-section-label">Remote Paths &amp; Environment Selection</div>
+      <div class="form-grid-2">
         <div class="form-field">
           <label for="prof-remote-data">Remote Data Folder</label>
           <input id="prof-remote-data" type="text" placeholder="/scratch/user/behavior_data" />
@@ -366,114 +523,126 @@ function mountComputeProfilesSheet() {
           <label for="prof-remote-repo">Remote Pipeline Folder</label>
           <input id="prof-remote-repo" type="text" placeholder="/home/user/behavior_pipeline" />
         </div>
+      </div>
+
+      <div class="form-grid-2">
         <div class="form-field">
           <label for="prof-env-act">Environment Activation</label>
-          <input id="prof-env-act" type="text" placeholder="conda activate bp_lightning-pose-eks" />
+          <input id="prof-env-act" type="text" placeholder="conda activate behavior-pipeline" />
+        </div>
+        <div class="form-field">
+          <label for="prof-remote-env-picker">Remote Conda Environments</label>
+          <div class="input-action-row">
+            <select id="prof-remote-env-picker">
+              <option value="">Click Scan HPC Envs to list...</option>
+            </select>
+            <button id="btn-prof-scan-envs" class="btn btn-secondary btn-sm" type="button">Scan HPC Envs</button>
+          </div>
         </div>
       </div>
     </div>
 
     <div id="prof-scheduler-section" class="hidden">
+      <div class="hig-section-label">Cluster Resources</div>
       <div class="form-grid-3">
         <div class="form-field">
-          <label for="prof-scheduler">Batch Scheduler</label>
+          <label for="prof-scheduler">Scheduler</label>
           <select id="prof-scheduler">
             <option value="slurm">Slurm</option>
-            <option value="sge">Sun Grid Engine</option>
-            <option value="pbs">PBS / Torque</option>
-            <option value="custom">Custom Template</option>
+            <option value="sge">SGE</option>
+            <option value="pbs">PBS</option>
+            <option value="custom">Custom</option>
           </select>
         </div>
         <div class="form-field">
-          <label for="prof-partition">Partition / Queue</label>
+          <label for="prof-partition">Partition</label>
           <input id="prof-partition" type="text" placeholder="gpu" />
         </div>
         <div class="form-field">
-          <label for="prof-account">Account / Allocation</label>
+          <label for="prof-account">Account</label>
           <input id="prof-account" type="text" placeholder="neuro_lab" />
         </div>
       </div>
 
       <div class="form-grid-3">
         <div class="form-field">
-          <label for="prof-gpus">GPUs &amp; Model</label>
+          <label for="prof-gpus">GPUs &amp; GPU Type</label>
           <div class="input-action-row">
-            <input id="prof-gpus" type="number" class="input-xs" min="0" value="1" />
-            <input id="prof-gpu-type" type="text" placeholder="a100 (optional)" />
+            <input id="prof-gpus" type="number" class="input-xs" min="0" value="1" aria-label="GPUs" />
+            <input id="prof-gpu-type" type="text" placeholder="a100 (optional)" aria-label="GPU Type" />
           </div>
         </div>
         <div class="form-field">
-          <label for="prof-cpus">CPUs &amp; Memory (GiB)</label>
+          <label for="prof-cpus">CPUs &amp; Memory (GB)</label>
           <div class="input-action-row">
-            <input id="prof-cpus" type="number" class="input-xs" min="1" value="8" />
-            <input id="prof-mem" type="number" class="input-xs" min="4" value="32" />
+            <input id="prof-cpus" type="number" class="input-xs" min="1" value="8" aria-label="CPUs" />
+            <input id="prof-mem" type="number" class="input-xs" min="4" value="32" aria-label="Memory GB" />
           </div>
         </div>
         <div class="form-field">
-          <label for="prof-walltime">Time Limit</label>
+          <label for="prof-walltime">Walltime</label>
           <input id="prof-walltime" type="text" value="24:00:00" />
         </div>
       </div>
+    </div>
 
-      <details class="hig-disclosure">
-        <summary>Cluster Modules &amp; Extra Directives</summary>
-        <div class="disclosure-body">
-          <div class="form-grid-2">
-            <div class="form-field">
-              <label for="prof-modules">Environment Modules (one per line)</label>
-              <textarea id="prof-modules" rows="2" placeholder="cuda/12.1"></textarea>
-            </div>
-            <div class="form-field">
-              <label for="prof-directives">Extra Scheduler Directives</label>
-              <textarea id="prof-directives" rows="2" placeholder="#SBATCH --mail-type=END"></textarea>
-            </div>
+    <details class="hig-disclosure" id="prof-script-disclosure">
+      <summary>Preview Generated Batch Script &amp; Module Loads</summary>
+      <div class="disclosure-body">
+        <div class="form-grid-2" style="margin-bottom: 12px;">
+          <div class="form-field">
+            <label for="prof-modules">Environment Modules (one per line)</label>
+            <textarea id="prof-modules" rows="2" placeholder="cuda/12.1"></textarea>
+          </div>
+          <div class="form-field">
+            <label for="prof-directives">Extra Scheduler Directives</label>
+            <textarea id="prof-directives" rows="2" placeholder="#SBATCH --mail-type=END"></textarea>
           </div>
         </div>
-      </details>
-    </div>
+        <div class="inline-row" style="margin-bottom: 10px; justify-content: space-between;">
+          <div class="inline-row">
+            <label class="checkbox-row"><input type="checkbox" class="preview-step-cb" value="train" checked /> Train</label>
+            <label class="checkbox-row"><input type="checkbox" class="preview-step-cb" value="predict" checked /> Predict</label>
+            <label class="checkbox-row"><input type="checkbox" class="preview-step-cb" value="eks" checked /> Smooth (EKS)</label>
+            <label class="checkbox-row"><input type="checkbox" class="preview-step-cb" value="eks2anipose" checked /> Format 2D</label>
+            <label class="checkbox-row"><input type="checkbox" class="preview-step-cb" value="triangulate" /> Triangulate</label>
+          </div>
+          <button id="btn-prof-preview-script" class="btn btn-secondary btn-sm" type="button">Update Script Preview</button>
+        </div>
+        <pre id="hpc-script-preview" class="code-block">Select a server profile to preview its generated scheduler script.</pre>
+      </div>
+    </details>
 
     <div class="inline-row" style="margin-top: 16px; justify-content: space-between;">
       <div class="inline-row">
         <button id="btn-prof-save" class="btn btn-primary btn-sm" type="button">Save Profile</button>
         <button id="btn-prof-test" class="btn btn-secondary btn-sm" type="button">Test SSH &amp; Cluster</button>
-        <button id="btn-prof-preview-script" class="btn btn-secondary btn-sm" type="button">Update Script Preview</button>
       </div>
       <button id="btn-prof-delete" class="btn btn-danger-subtle btn-sm" type="button">Delete</button>
     </div>
 
     <div id="prof-test-output" class="field-hint" style="margin-top: 8px;"></div>
-
-    <details class="hig-disclosure" open>
-      <summary>Generated Scheduler Script Preview</summary>
-      <div class="disclosure-body">
-        <div class="inline-row" style="margin-bottom: 10px;">
-          <label class="checkbox-row"><input type="checkbox" class="preview-step-cb" value="train" checked /> Train</label>
-          <label class="checkbox-row"><input type="checkbox" class="preview-step-cb" value="predict" checked /> Predict</label>
-          <label class="checkbox-row"><input type="checkbox" class="preview-step-cb" value="eks" checked /> Smooth (EKS)</label>
-          <label class="checkbox-row"><input type="checkbox" class="preview-step-cb" value="eks2anipose" checked /> Format 2D</label>
-          <label class="checkbox-row"><input type="checkbox" class="preview-step-cb" value="triangulate" /> Triangulate</label>
-        </div>
-        <pre id="hpc-script-preview" class="code-block">Select a server profile to preview its generated scheduler script.</pre>
-      </div>
-    </details>
   `;
 }
 
-// -- Step Refreshers ----------------------------------------------------------
+// -- Step & Modal Refreshers --------------------------------------------------
 
 export async function refreshTrainStep() {
   if (!state.activeConfigPath) return;
   try {
     const q = `?config_path=${encodeURIComponent(state.activeConfigPath)}`;
-    const [snap, profResp, metrics] = await Promise.all([
+    const [snap, profResp, metrics, sessResp] = await Promise.all([
       apiGet(`/api/config${q}`),
       apiGet(`/api/compute/profiles${q}`),
       apiGet(`/api/telemetry/metrics${q}`),
+      apiGet(`/api/compute/sessions${q}`).catch(() => ({ sessions: [] })),
       refreshPipelineStatus(),
     ]);
     state.configSnapshot = snap;
     hpcProfiles = profResp.profiles || [];
+    remoteSessions = sessResp.sessions || [];
     renderAllProfileDropdowns();
+    renderRemoteSessionsCards();
 
     const cfg = snap.config || {};
     const lp = cfg.lightning_pose || {};
@@ -490,6 +659,10 @@ export async function refreshTrainStep() {
     if (curves.length > 0) {
       drawLossChart(curves);
     }
+
+    if (trainRunOn === "remote") {
+      await refreshStripConnectionBadge("train-profile-select", "train-conn-pill");
+    }
   } catch (err) {
     showToast(`Could not load training settings: ${err.message}`, true);
   }
@@ -499,15 +672,18 @@ export async function refreshTrackStep() {
   if (!state.activeConfigPath) return;
   try {
     const q = `?config_path=${encodeURIComponent(state.activeConfigPath)}`;
-    const [snap, profResp, runsResp, status] = await Promise.all([
+    const [snap, profResp, runsResp, sessResp, status] = await Promise.all([
       apiGet(`/api/config${q}`),
       apiGet(`/api/compute/profiles${q}`),
       apiGet("/api/hpc/backlog"),
+      apiGet(`/api/compute/sessions${q}`).catch(() => ({ sessions: [] })),
       refreshPipelineStatus(),
     ]);
     state.configSnapshot = snap;
     hpcProfiles = profResp.profiles || [];
+    remoteSessions = sessResp.sessions || [];
     renderAllProfileDropdowns();
+    renderRemoteSessionsCards();
 
     const lp = (snap.config && snap.config.lightning_pose) || {};
     document.getElementById("cfg-lp-smooth").value = lp.smooth_param ?? 10.0;
@@ -526,6 +702,12 @@ export async function refreshTrackStep() {
       `${configuredCount} verified trial(s) selected for tracking`;
 
     renderBacklogRuns(runsResp.runs || []);
+
+    if (trackMode === "remote_session") {
+      await refreshStripConnectionBadge("track-session-profile-select", "track-session-conn-pill");
+    } else if (trackMode === "hpc") {
+      await refreshStripConnectionBadge("backlog-profile-select", "backlog-conn-pill");
+    }
   } catch (err) {
     showToast(`Could not load tracking status: ${err.message}`, true);
   }
@@ -539,12 +721,46 @@ export async function refreshComputeProfilesModal() {
     renderAllProfileDropdowns();
     populateProfileForm(selectedProfileId);
     await refreshScriptPreview();
+    await checkModalProfileSessionStatus();
   } catch (err) {
     showToast(`Could not load server profiles: ${err.message}`, true);
   }
 }
 
 // -- Internal Helpers ---------------------------------------------------------
+
+async function copyTextToClipboard(text, label = "Command") {
+  if (!text) return;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      showToast(`${label} copied to clipboard.`);
+      return;
+    }
+  } catch (_e) {
+    // Fallback below
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand("copy");
+  document.body.removeChild(ta);
+  showToast(`${label} copied to clipboard.`);
+}
+
+function sessionStatusPillClass(status) {
+  const s = String(status || "PENDING").toUpperCase();
+  if (s === "COMPLETED" || s === "DONE" || s === "OK") return "pill-done";
+  if (s === "RUNNING" || s === "COMPLETING") return "pill-running";
+  if (s === "PENDING" || s === "CONFIGURING" || s === "QUEUED") return "pill-pending";
+  if (s === "FAILED" || s === "CANCELLED" || s === "TIMEOUT" || s === "OUT_OF_MEMORY" || s === "ERROR") {
+    return "pill-failed";
+  }
+  return statusPillClass(status);
+}
 
 function setSubstagePill(elId, isDone) {
   const el = document.getElementById(elId);
@@ -560,7 +776,11 @@ function setTrainRunOn(mode) {
   });
   document.getElementById("train-remote-row").classList.toggle("hidden", trainRunOn !== "remote");
   document.getElementById("btn-run-train").textContent =
-    trainRunOn === "remote" ? "Submit Training Job" : "Train Pose Model";
+    trainRunOn === "remote" ? "Submit Detached Training" : "Train Pose Model";
+  renderRemoteSessionsCards();
+  if (trainRunOn === "remote") {
+    refreshStripConnectionBadge("train-profile-select", "train-conn-pill");
+  }
 }
 
 function setTrainViewMode(mode) {
@@ -571,22 +791,36 @@ function setTrainViewMode(mode) {
 }
 
 function setTrackMode(mode) {
-  trackMode = mode === "hpc" ? "hpc" : "local";
+  trackMode = ["local", "remote_session", "hpc"].includes(mode) ? mode : "local";
   document.querySelectorAll("[data-track-mode]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.trackMode === trackMode);
   });
   document.getElementById("track-local-pane").classList.toggle("hidden", trackMode !== "local");
+  document.getElementById("track-remote-session-pane").classList.toggle("hidden", trackMode !== "remote_session");
   document.getElementById("track-hpc-pane").classList.toggle("hidden", trackMode !== "hpc");
+  renderRemoteSessionsCards();
+  if (trackMode === "remote_session") {
+    refreshStripConnectionBadge("track-session-profile-select", "track-session-conn-pill");
+  } else if (trackMode === "hpc") {
+    refreshStripConnectionBadge("backlog-profile-select", "backlog-conn-pill");
+  }
 }
 
 function renderAllProfileDropdowns() {
   const modalSel = document.getElementById("hpc-profile-select");
   const trainSel = document.getElementById("train-profile-select");
+  const trackSessionSel = document.getElementById("track-session-profile-select");
   const backlogSel = document.getElementById("backlog-profile-select");
 
-  if (modalSel) modalSel.innerHTML = "";
-  if (trainSel) trainSel.innerHTML = "";
-  if (backlogSel) backlogSel.innerHTML = "";
+  const prevValues = {
+    train: trainSel ? trainSel.value : "",
+    trackSession: trackSessionSel ? trackSessionSel.value : "",
+    backlog: backlogSel ? backlogSel.value : "",
+  };
+
+  for (const el of [modalSel, trainSel, trackSessionSel, backlogSel]) {
+    if (el) el.innerHTML = "";
+  }
 
   const remoteProfiles = hpcProfiles.filter((p) => p.kind !== "local");
   const listForRemote = remoteProfiles.length > 0 ? remoteProfiles : hpcProfiles;
@@ -601,13 +835,26 @@ function renderAllProfileDropdowns() {
   }
 
   for (const p of listForRemote) {
-    for (const sel of [trainSel, backlogSel]) {
+    for (const sel of [trainSel, trackSessionSel, backlogSel]) {
       if (!sel) continue;
       const opt = document.createElement("option");
       opt.value = p.id;
-      opt.textContent = p.kind === "local" ? `${p.name} (Configure a remote server)` : `${p.name} (${p.kind.toUpperCase()})`;
+      opt.textContent =
+        p.kind === "local"
+          ? `${p.name} (Configure a remote server)`
+          : `${p.name} (${p.host || p.kind.toUpperCase()})`;
       sel.appendChild(opt);
     }
+  }
+
+  if (trainSel && prevValues.train && listForRemote.some((p) => p.id === prevValues.train)) {
+    trainSel.value = prevValues.train;
+  }
+  if (trackSessionSel && prevValues.trackSession && listForRemote.some((p) => p.id === prevValues.trackSession)) {
+    trackSessionSel.value = prevValues.trackSession;
+  }
+  if (backlogSel && prevValues.backlog && listForRemote.some((p) => p.id === prevValues.backlog)) {
+    backlogSel.value = prevValues.backlog;
   }
 
   if (!hpcProfiles.some((p) => p.id === selectedProfileId)) {
@@ -619,12 +866,127 @@ function renderAllProfileDropdowns() {
   }
 }
 
+async function refreshStripConnectionBadge(selectId, pillId) {
+  const sel = document.getElementById(selectId);
+  const pill = document.getElementById(pillId);
+  if (!sel || !pill) return;
+  const profileId = sel.value;
+  if (!profileId || profileId === "local") {
+    pill.className = "hig-pill pill-neutral";
+    pill.innerHTML = `<span class="health-dot dot-warn" aria-hidden="true"></span><span>Configure Server</span>`;
+    return;
+  }
+  try {
+    const q = state.activeConfigPath ? `?config_path=${encodeURIComponent(state.activeConfigPath)}` : "";
+    const status = await apiGet(`/api/compute/profiles/${encodeURIComponent(profileId)}/session-status${q}`);
+    sessionStatusByProfile[profileId] = status;
+    const isConn = Boolean(status.connected || status.multiplex_active);
+    pill.className = `hig-pill ${isConn ? "pill-done" : "pill-pending"}`;
+    pill.innerHTML = `<span class="health-dot ${isConn ? "dot-ok" : "dot-warn"}" aria-hidden="true"></span><span>${
+      status.multiplex_active ? "Connected" : isConn ? "Reachable" : "Login Needed"
+    }</span>`;
+  } catch (_err) {
+    pill.className = "hig-pill pill-neutral";
+    pill.innerHTML = `<span class="health-dot dot-warn" aria-hidden="true"></span><span>Login Needed</span>`;
+  }
+}
+
+async function quickConnectFromStrip(selectId, pillId) {
+  const sel = document.getElementById(selectId);
+  const profileId = sel ? sel.value : "";
+  if (!profileId || profileId === "local") {
+    openComputeProfilesModal();
+    return;
+  }
+  try {
+    const res = await apiPost(`/api/compute/profiles/${encodeURIComponent(profileId)}/connect`, {
+      config_path: state.activeConfigPath,
+    });
+    if (res.connected || res.multiplex_active) {
+      showToast(`Connected SSH session to '${profileId}'.`);
+      await refreshStripConnectionBadge(selectId, pillId);
+      await refreshRemoteSessions({ refreshRemote: true, profileId });
+    } else {
+      selectedProfileId = profileId;
+      await openComputeProfilesModal();
+      renderModalSessionState(res);
+      showToast("Interactive 2FA / password login required. Copy the terminal login command shown.", true);
+    }
+  } catch (err) {
+    showToast(`SSH connection failed: ${err.message}`, true);
+  }
+}
+
+function renderModalSessionState(info) {
+  const pill = document.getElementById("prof-session-pill");
+  const detail = document.getElementById("prof-session-detail");
+  const box = document.getElementById("prof-2fa-box");
+  const cmdEl = document.getElementById("prof-login-cmd");
+  if (!pill || !detail || !box || !cmdEl) return;
+
+  if (!info) {
+    pill.className = "hig-pill pill-neutral";
+    pill.textContent = "Not Connected";
+    detail.textContent = "Save profile or click Connect SSH Session to establish multiplexed access.";
+    box.classList.add("hidden");
+    return;
+  }
+
+  const isMultiplex = Boolean(info.multiplex_active);
+  const isConnected = Boolean(info.connected || isMultiplex);
+
+  if (isMultiplex) {
+    pill.className = "hig-pill pill-done";
+    pill.textContent = "Connected (Multiplexed)";
+  } else if (isConnected) {
+    pill.className = "hig-pill pill-done";
+    pill.textContent = "Connected";
+  } else {
+    pill.className = "hig-pill pill-pending";
+    pill.textContent = "Not Connected";
+  }
+
+  const caps = [];
+  if (info.tmux_available) caps.push("tmux ready");
+  if (info.scheduler_available) caps.push("Slurm ready");
+  detail.textContent =
+    [info.message || "", caps.join(" · ")].filter(Boolean).join(" — ") ||
+    (isConnected ? "SSH control socket ready." : "Authentication required.");
+
+  const loginCmd = info.interactive_login_cmd || "";
+  if (loginCmd && (info.auth_required || !isMultiplex)) {
+    box.classList.remove("hidden");
+    cmdEl.textContent = loginCmd;
+  } else {
+    box.classList.add("hidden");
+    cmdEl.textContent = loginCmd;
+  }
+}
+
+async function checkModalProfileSessionStatus() {
+  const kind = document.getElementById("prof-kind").value;
+  const profId = document.getElementById("prof-id").value.trim();
+  if (kind === "local" || !profId || !hpcProfiles.some((p) => p.id === profId)) {
+    renderModalSessionState(null);
+    return;
+  }
+  try {
+    const q = state.activeConfigPath ? `?config_path=${encodeURIComponent(state.activeConfigPath)}` : "";
+    const info = await apiGet(`/api/compute/profiles/${encodeURIComponent(profId)}/session-status${q}`);
+    sessionStatusByProfile[profId] = info;
+    renderModalSessionState(info);
+  } catch (_err) {
+    renderModalSessionState(null);
+  }
+}
+
 function populateProfileForm(profileId) {
   const p = hpcProfiles.find((item) => item.id === profileId) || {
     id: "slurm-cluster",
     name: "HPC Slurm Cluster",
     kind: "hpc",
     port: 22,
+    session_mode: "auto",
     scheduler: "slurm",
     gpus: 1,
     cpus_per_task: 8,
@@ -643,6 +1005,7 @@ function populateProfileForm(profileId) {
   document.getElementById("prof-user").value = p.user || "";
   document.getElementById("prof-port").value = p.port ?? 22;
   document.getElementById("prof-key").value = p.ssh_key_path || "";
+  document.getElementById("prof-session-mode").value = p.session_mode || "auto";
   document.getElementById("prof-remote-data").value = p.remote_data_root || "";
   document.getElementById("prof-remote-repo").value = p.remote_pipeline_root || "";
   document.getElementById("prof-env-act").value = p.env_activate || "";
@@ -658,6 +1021,11 @@ function populateProfileForm(profileId) {
   document.getElementById("prof-directives").value = (p.extra_directives || []).join("\n");
   document.getElementById("btn-prof-delete").disabled = p.id === "local";
 
+  const envPicker = document.getElementById("prof-remote-env-picker");
+  if (envPicker) {
+    envPicker.innerHTML = `<option value="">Click Scan HPC Envs to list...</option>`;
+  }
+
   toggleProfileKindSections();
 }
 
@@ -665,6 +1033,7 @@ function toggleProfileKindSections() {
   const kind = document.getElementById("prof-kind").value;
   document.getElementById("prof-ssh-section").classList.toggle("hidden", kind === "local");
   document.getElementById("prof-scheduler-section").classList.toggle("hidden", kind !== "hpc");
+  document.getElementById("prof-script-disclosure").classList.toggle("hidden", kind === "local");
 }
 
 function readProfileForm() {
@@ -676,6 +1045,7 @@ function readProfileForm() {
     user: document.getElementById("prof-user").value.trim(),
     port: Number(document.getElementById("prof-port").value) || 22,
     ssh_key_path: document.getElementById("prof-key").value.trim(),
+    session_mode: document.getElementById("prof-session-mode").value || "auto",
     remote_data_root: document.getElementById("prof-remote-data").value.trim(),
     remote_pipeline_root: document.getElementById("prof-remote-repo").value.trim(),
     env_activate: document.getElementById("prof-env-act").value.trim(),
@@ -715,6 +1085,174 @@ async function refreshScriptPreview() {
     document.getElementById("hpc-script-preview").textContent = res.script;
   } catch (err) {
     document.getElementById("hpc-script-preview").textContent = `Preview error: ${err.message}`;
+  }
+}
+
+// -- Disconnect-Safe Remote HPC Sessions (List, Refresh, Logs, Pull, Cancel) --
+
+async function refreshRemoteSessions({ refreshRemote = false, profileId = "" } = {}) {
+  try {
+    const params = new URLSearchParams();
+    if (state.activeConfigPath) params.set("config_path", state.activeConfigPath);
+    if (profileId && profileId !== "local") params.set("profile_id", profileId);
+    if (refreshRemote) params.set("refresh", "true");
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    const res = await apiGet(`/api/compute/sessions${qs}`);
+    remoteSessions = res.sessions || [];
+    renderRemoteSessionsCards();
+  } catch (err) {
+    showToast(`Could not refresh remote HPC sessions: ${err.message}`, true);
+  }
+}
+
+function renderRemoteSessionsCards() {
+  const trainCard = document.getElementById("train-sessions-card");
+  const trackCard = document.getElementById("track-sessions-card");
+  const trainList = document.getElementById("train-sessions-list");
+  const trackList = document.getElementById("track-sessions-list");
+
+  const hasSessions = remoteSessions.length > 0;
+  if (trainCard) {
+    trainCard.classList.toggle("hidden", !hasSessions && trainRunOn !== "remote");
+  }
+  if (trackCard) {
+    trackCard.classList.toggle("hidden", !hasSessions && trackMode === "local");
+  }
+
+  for (const container of [trainList, trackList]) {
+    if (!container) continue;
+    container.innerHTML = "";
+    if (!hasSessions) {
+      container.innerHTML = `<p class="subtle-caption" style="margin: 0;">No active or recorded remote sessions yet. Click Refresh / Reconnect HPC to discover running Slurm or tmux jobs on your cluster.</p>`;
+      continue;
+    }
+
+    for (const sess of remoteSessions) {
+      const row = document.createElement("div");
+      row.className = "session-row-card";
+      const modeRaw = String(sess.mode || "slurm").toLowerCase();
+      const modeLabel = modeRaw === "tmux" ? "tmux" : modeRaw === "nohup" ? "nohup" : "Slurm";
+      const statusLabel = String(sess.status || "RUNNING").toUpperCase();
+      const stepsSummary = Array.isArray(sess.steps) && sess.steps.length > 0 ? sess.steps.join(" -> ") : "remote job";
+      const jobTitle = sess.job_name || sess.tmux_session || sess.remote_job_id || sess.session_id;
+      const idSub = sess.remote_job_id && sess.remote_job_id !== jobTitle ? ` · ID ${sess.remote_job_id}` : "";
+      const isActive = ["RUNNING", "PENDING", "CONFIGURING", "COMPLETING", "QUEUED"].includes(statusLabel);
+
+      row.innerHTML = `
+        <div class="session-row-meta">
+          <div class="session-row-title">
+            <span>${escapeHtml(jobTitle)}</span>
+            <span class="hig-pill pill-neutral">${escapeHtml(modeLabel)}</span>
+            <span class="hig-pill ${sessionStatusPillClass(statusLabel)}">${escapeHtml(statusLabel)}</span>
+          </div>
+          <div class="mono-caption">
+            ${escapeHtml(sess.profile_name || sess.profile_id)}${escapeHtml(idSub)} · ${escapeHtml(stepsSummary)}${
+        sess.model_tag ? " · Tag " + escapeHtml(sess.model_tag) : ""
+      }
+          </div>
+        </div>
+        <div class="session-row-actions">
+          <button type="button" class="btn btn-secondary btn-sm btn-sess-logs">Logs</button>
+          <button type="button" class="btn btn-primary btn-sm btn-sess-pull">Pull Results</button>
+          ${isActive ? `<button type="button" class="btn btn-danger-subtle btn-sm btn-sess-stop">Stop</button>` : ""}
+        </div>
+      `;
+
+      row.querySelector(".btn-sess-logs").addEventListener("click", () => openRemoteSessionLogsModal(sess));
+      row.querySelector(".btn-sess-pull").addEventListener("click", () => pullRemoteSessionResults(sess));
+      const stopBtn = row.querySelector(".btn-sess-stop");
+      if (stopBtn) {
+        stopBtn.addEventListener("click", () => cancelRemoteSession(sess));
+      }
+
+      container.appendChild(row);
+    }
+  }
+}
+
+async function openRemoteSessionLogsModal(sess) {
+  activeLogModalSessionId = sess.session_id;
+  document.getElementById("modal-remote-logs").classList.remove("hidden");
+  const modeLabel = String(sess.mode || "slurm").toLowerCase() === "tmux" ? "tmux" : "Slurm";
+  document.getElementById("remote-logs-title").textContent =
+    `${sess.job_name || sess.remote_job_id || sess.session_id}`;
+  document.getElementById("remote-logs-mode-pill").textContent = modeLabel;
+  const stPill = document.getElementById("remote-logs-status-pill");
+  stPill.className = `hig-pill ${sessionStatusPillClass(sess.status)}`;
+  stPill.textContent = String(sess.status || "RUNNING").toUpperCase();
+  document.getElementById("remote-logs-output").textContent = "Fetching live output from remote host...";
+  await fetchActiveRemoteSessionLogs();
+}
+
+async function fetchActiveRemoteSessionLogs() {
+  if (!activeLogModalSessionId) return;
+  try {
+    const q = state.activeConfigPath ? `&config_path=${encodeURIComponent(state.activeConfigPath)}` : "";
+    const [pollRes, logRes] = await Promise.all([
+      apiPost(`/api/compute/sessions/${encodeURIComponent(activeLogModalSessionId)}/poll`, {
+        config_path: state.activeConfigPath,
+      }).catch(() => null),
+      apiGet(`/api/compute/sessions/${encodeURIComponent(activeLogModalSessionId)}/logs?tail_lines=160${q}`),
+    ]);
+
+    const updatedSession = (pollRes && pollRes.session) || logRes.session;
+    if (updatedSession) {
+      const stPill = document.getElementById("remote-logs-status-pill");
+      stPill.className = `hig-pill ${sessionStatusPillClass(updatedSession.status)}`;
+      stPill.textContent = String(updatedSession.status || "RUNNING").toUpperCase();
+      const idx = remoteSessions.findIndex((s) => s.session_id === updatedSession.session_id);
+      if (idx >= 0) remoteSessions[idx] = updatedSession;
+      renderRemoteSessionsCards();
+    }
+
+    const attachCmd = logRes.tmux_attach_cmd || (updatedSession && updatedSession.tmux_attach_cmd) || "";
+    const attachBar = document.getElementById("remote-logs-attach-bar");
+    const attachCode = document.getElementById("remote-logs-attach-cmd");
+    if (attachCmd) {
+      attachBar.classList.remove("hidden");
+      attachCode.textContent = attachCmd;
+    } else {
+      attachBar.classList.add("hidden");
+      attachCode.textContent = "";
+    }
+
+    document.getElementById("remote-logs-path").textContent = logRes.remote_log_path
+      ? `Remote log file: ${logRes.remote_log_path}`
+      : "";
+    document.getElementById("remote-logs-output").textContent =
+      logRes.lines || logRes.error || "No log output written yet (job may still be pending in queue).";
+  } catch (err) {
+    document.getElementById("remote-logs-output").textContent = `Could not read remote logs: ${err.message}`;
+  }
+}
+
+async function pullRemoteSessionResults(sess) {
+  try {
+    showToast(`Pulling predictions, checkpoints, and 3D coordinates from '${sess.profile_id}'...`);
+    const res = await apiPost(`/api/compute/sessions/${encodeURIComponent(sess.session_id)}/pull`, {
+      config_path: state.activeConfigPath,
+    });
+    if (res && res.ok === false) {
+      throw new Error(res.error || res.stderr || "Remote rsync pull failed.");
+    }
+    showToast("Synchronized remote results into local workspace.");
+    await refreshPipelineStatus();
+    if (state.activeView === "step-train") await refreshTrainStep();
+    else if (state.activeView === "step-track") await refreshTrackStep();
+  } catch (err) {
+    showToast(`Pull results failed: ${err.message}`, true);
+  }
+}
+
+async function cancelRemoteSession(sess) {
+  try {
+    const res = await apiPost(`/api/compute/sessions/${encodeURIComponent(sess.session_id)}/cancel`, {
+      config_path: state.activeConfigPath,
+    });
+    showToast(res.message || `Cancelled remote session '${sess.remote_job_id || sess.session_id}'.`);
+    await refreshRemoteSessions({ refreshRemote: false });
+  } catch (err) {
+    showToast(`Could not stop remote session: ${err.message}`, true);
   }
 }
 
@@ -765,7 +1303,7 @@ function getBacklogBudgetParams() {
 }
 
 function bindHpcEvents() {
-  // Step 4: Train segmented controls & triggers
+  // Step 4: Train segmented controls & server strip
   document.querySelectorAll("[data-train-runon]").forEach((btn) => {
     btn.addEventListener("click", () => setTrainRunOn(btn.dataset.trainRunon));
   });
@@ -774,8 +1312,18 @@ function bindHpcEvents() {
     btn.addEventListener("click", () => setTrainViewMode(btn.dataset.trainViewmode));
   });
 
+  document.getElementById("train-profile-select").addEventListener("change", () => {
+    refreshStripConnectionBadge("train-profile-select", "train-conn-pill");
+  });
+  document.getElementById("btn-train-connect").addEventListener("click", () => {
+    quickConnectFromStrip("train-profile-select", "train-conn-pill");
+  });
   document.getElementById("btn-train-manage-servers").addEventListener("click", openComputeProfilesModal);
-  document.getElementById("btn-track-manage-servers").addEventListener("click", openComputeProfilesModal);
+
+  document.getElementById("btn-train-refresh-sessions").addEventListener("click", () => {
+    const profId = document.getElementById("train-profile-select").value || "";
+    refreshRemoteSessions({ refreshRemote: true, profileId: trainRunOn === "remote" ? profId : "" });
+  });
 
   document.getElementById("btn-train-rebuild-lp").addEventListener("click", async () => {
     if (!state.activeConfigPath) return;
@@ -817,13 +1365,34 @@ function bindHpcEvents() {
       });
 
       const slots = Array.from(document.querySelectorAll(".train-slot-cb:checked")).map((cb) => Number(cb.value));
-      const profileId = trainRunOn === "remote"
-        ? (document.getElementById("train-profile-select").value || "local")
-        : "local";
+      const force = document.getElementById("train-force").checked;
 
-      if (trainRunOn === "remote" && profileId === "local") {
-        showToast("Add or select a remote server profile first.", true);
-        openComputeProfilesModal();
+      if (trainRunOn === "remote") {
+        const profileId = document.getElementById("train-profile-select").value || "local";
+        if (profileId === "local") {
+          showToast("Add or select a remote server profile first.", true);
+          openComputeProfilesModal();
+          return;
+        }
+        const extraArgs = [isMv ? "--multiview" : "--singleview", "--n", String(nModels), "--max-epochs", String(maxEpochs)];
+        if (force || slots.length > 0) {
+          extraArgs.push("--force");
+          if (slots.length > 0) extraArgs.push(slots.join(","));
+        }
+        const sessionMode = document.getElementById("train-session-mode").value || null;
+        const syncBefore = document.getElementById("train-sync-before").checked;
+
+        const res = await apiPost("/api/compute/sessions/launch", {
+          profile_id: profileId,
+          steps: ["train"],
+          config_path: state.activeConfigPath,
+          session_mode: sessionMode,
+          sync_before_submit: syncBefore,
+          extra_cli_args: extraArgs,
+          job_name: "bp_train",
+        });
+        showToast(`Submitted detached training session (${res.session.remote_job_id || res.session.session_id}).`);
+        await refreshRemoteSessions({ refreshRemote: false });
         return;
       }
 
@@ -831,23 +1400,86 @@ function bindHpcEvents() {
         config_path: state.activeConfigPath,
         target_type: "step",
         target_name: "train",
-        profile_id: profileId,
+        profile_id: "local",
         multiview: isMv,
         train_n: nModels,
         max_epochs: maxEpochs,
-        force: document.getElementById("train-force").checked,
+        force,
         slots: slots.length > 0 ? slots : null,
       });
-      showToast(trainRunOn === "remote" ? "Submitted remote training job." : "Started pose model training.");
+      showToast("Started pose model training.");
       await focusJobInTerminal(res.job);
     } catch (err) {
       showToast(`Training launch failed: ${err.message}`, true);
     }
   });
 
-  // Step 5: Track segmented controls & sequence / sub-steps
+  // Step 5: Track 3-way segmented controls, local runner, detached session & backlog loop
   document.querySelectorAll("[data-track-mode]").forEach((btn) => {
     btn.addEventListener("click", () => setTrackMode(btn.dataset.trackMode));
+  });
+
+  document.getElementById("track-session-profile-select").addEventListener("change", () => {
+    refreshStripConnectionBadge("track-session-profile-select", "track-session-conn-pill");
+  });
+  document.getElementById("btn-track-session-connect").addEventListener("click", () => {
+    quickConnectFromStrip("track-session-profile-select", "track-session-conn-pill");
+  });
+  document.getElementById("btn-track-session-manage-servers").addEventListener("click", openComputeProfilesModal);
+
+  document.getElementById("backlog-profile-select").addEventListener("change", () => {
+    refreshStripConnectionBadge("backlog-profile-select", "backlog-conn-pill");
+  });
+  document.getElementById("btn-backlog-connect").addEventListener("click", () => {
+    quickConnectFromStrip("backlog-profile-select", "backlog-conn-pill");
+  });
+  document.getElementById("btn-track-manage-servers").addEventListener("click", openComputeProfilesModal);
+
+  document.getElementById("btn-track-refresh-sessions").addEventListener("click", () => {
+    const profId =
+      trackMode === "remote_session"
+        ? document.getElementById("track-session-profile-select").value
+        : trackMode === "hpc"
+        ? document.getElementById("backlog-profile-select").value
+        : "";
+    refreshRemoteSessions({ refreshRemote: true, profileId: profId || "" });
+  });
+
+  document.getElementById("btn-submit-detached-track").addEventListener("click", async () => {
+    if (!state.activeConfigPath) {
+      showToast("Open a workspace first.", true);
+      return;
+    }
+    const profileId = document.getElementById("track-session-profile-select").value || "local";
+    if (profileId === "local") {
+      showToast("Add or select a remote server profile first.", true);
+      openComputeProfilesModal();
+      return;
+    }
+    const chosenSteps = Array.from(document.querySelectorAll(".track-remote-step-cb:checked")).map((cb) => cb.value);
+    if (chosenSteps.length === 0) {
+      showToast("Select at least one tracking step to submit.", true);
+      return;
+    }
+    const extraArgs = [];
+    if (document.getElementById("track-remote-force").checked) {
+      extraArgs.push("--force");
+    }
+    try {
+      const res = await apiPost("/api/compute/sessions/launch", {
+        profile_id: profileId,
+        steps: chosenSteps,
+        config_path: state.activeConfigPath,
+        session_mode: document.getElementById("track-session-mode").value || null,
+        sync_before_submit: document.getElementById("track-session-sync").checked,
+        extra_cli_args: extraArgs,
+        job_name: "bp_track",
+      });
+      showToast(`Submitted detached tracking session (${res.session.remote_job_id || res.session.session_id}).`);
+      await refreshRemoteSessions({ refreshRemote: false });
+    } catch (err) {
+      showToast(`Detached tracking launch failed: ${err.message}`, true);
+    }
   });
 
   document.getElementById("btn-run-track-sequence").addEventListener("click", async () => {
@@ -986,11 +1618,12 @@ function bindHpcEvents() {
     }
   });
 
-  // Compute Profiles Modal controls
-  document.getElementById("hpc-profile-select").addEventListener("change", (ev) => {
+  // Compute Profiles Modal controls (Connection, 2FA SSH Login & Remote Env Picker)
+  document.getElementById("hpc-profile-select").addEventListener("change", async (ev) => {
     selectedProfileId = ev.target.value;
     populateProfileForm(selectedProfileId);
-    refreshScriptPreview();
+    await refreshScriptPreview();
+    await checkModalProfileSessionStatus();
   });
 
   document.getElementById("btn-hpc-new-profile").addEventListener("click", () => {
@@ -1001,12 +1634,117 @@ function bindHpcEvents() {
     document.getElementById("prof-name").value = "HPC Slurm Cluster";
     document.getElementById("prof-kind").value = "hpc";
     toggleProfileKindSections();
+    renderModalSessionState(null);
     refreshScriptPreview();
   });
 
   document.getElementById("prof-kind").addEventListener("change", () => {
     toggleProfileKindSections();
     refreshScriptPreview();
+  });
+
+  document.getElementById("btn-prof-connect").addEventListener("click", async () => {
+    const prof = readProfileForm();
+    if (prof.kind === "local" || !prof.host) {
+      showToast("Enter an SSH host before connecting.", true);
+      return;
+    }
+    const pid = prof.id || "remote-server";
+    try {
+      const saveRes = await apiPost("/api/compute/profiles", {
+        config_path: state.activeConfigPath,
+        profile: prof,
+      });
+      selectedProfileId = saveRes.saved_id || pid;
+      hpcProfiles = saveRes.profiles || [];
+      renderAllProfileDropdowns();
+
+      const connRes = await apiPost(`/api/compute/profiles/${encodeURIComponent(selectedProfileId)}/connect`, {
+        config_path: state.activeConfigPath,
+        profile: prof,
+      });
+      sessionStatusByProfile[selectedProfileId] = connRes;
+      renderModalSessionState(connRes);
+      if (connRes.connected || connRes.multiplex_active) {
+        showToast(`Connected multiplexed SSH session to ${prof.host}.`);
+      } else if (connRes.auth_required) {
+        showToast("Interactive 2FA / password required — copy the login command below.", true);
+      }
+    } catch (err) {
+      showToast(`Could not connect SSH session: ${err.message}`, true);
+    }
+  });
+
+  document.getElementById("btn-prof-disconnect").addEventListener("click", async () => {
+    const prof = readProfileForm();
+    if (!prof.id || prof.kind === "local") return;
+    try {
+      const res = await apiPost(`/api/compute/profiles/${encodeURIComponent(prof.id)}/disconnect`, {
+        config_path: state.activeConfigPath,
+        profile: prof,
+      });
+      showToast(res.message || "Closed multiplexed SSH socket.");
+      await checkModalProfileSessionStatus();
+    } catch (err) {
+      showToast(`Disconnect error: ${err.message}`, true);
+    }
+  });
+
+  document.getElementById("btn-copy-login-cmd").addEventListener("click", () => {
+    const cmd = document.getElementById("prof-login-cmd").textContent.trim();
+    copyTextToClipboard(cmd, "SSH login command");
+  });
+
+  document.getElementById("btn-prof-scan-envs").addEventListener("click", async () => {
+    const prof = readProfileForm();
+    if (prof.kind === "local" || !prof.host) {
+      showToast("Configure an SSH or HPC host first.", true);
+      return;
+    }
+    const scanBtn = document.getElementById("btn-prof-scan-envs");
+    scanBtn.disabled = true;
+    scanBtn.textContent = "Scanning...";
+    try {
+      const saveRes = await apiPost("/api/compute/profiles", {
+        config_path: state.activeConfigPath,
+        profile: prof,
+      });
+      const pid = saveRes.saved_id || prof.id;
+      selectedProfileId = pid;
+      hpcProfiles = saveRes.profiles || [];
+      renderAllProfileDropdowns();
+
+      const q = state.activeConfigPath ? `?config_path=${encodeURIComponent(state.activeConfigPath)}` : "";
+      const envRes = await apiGet(`/api/compute/profiles/${encodeURIComponent(pid)}/environments${q}`);
+      if (!envRes.ok) {
+        throw new Error(envRes.error || "Connect SSH session first to scan remote Conda environments.");
+      }
+      const envs = envRes.discovered_envs || [];
+      const picker = document.getElementById("prof-remote-env-picker");
+      picker.innerHTML = `<option value="">Select discovered remote Conda env (${envs.length})...</option>`;
+      for (const e of envs) {
+        const name = e.name || (e.prefix ? e.prefix.split("/").pop() : "");
+        if (!name) continue;
+        const opt = document.createElement("option");
+        opt.value = name;
+        opt.textContent = `${name}${e.prefix ? " (" + e.prefix + ")" : ""}`;
+        picker.appendChild(opt);
+      }
+      showToast(`Discovered ${envs.length} remote Conda environment(s).`);
+    } catch (err) {
+      showToast(`Remote scan failed: ${err.message}`, true);
+    } finally {
+      scanBtn.disabled = false;
+      scanBtn.textContent = "Scan HPC Envs";
+    }
+  });
+
+  document.getElementById("prof-remote-env-picker").addEventListener("change", (ev) => {
+    const envName = ev.target.value;
+    if (envName) {
+      document.getElementById("prof-env-act").value = `conda activate ${envName}`;
+      refreshScriptPreview();
+    }
   });
 
   document.querySelectorAll(".preview-step-cb").forEach((cb) => {
@@ -1055,5 +1793,12 @@ function bindHpcEvents() {
     } catch (err) {
       out.textContent = `Connection test error: ${err.message}`;
     }
+  });
+
+  // Remote Log Viewer Modal controls
+  document.getElementById("btn-refresh-remote-logs").addEventListener("click", fetchActiveRemoteSessionLogs);
+  document.getElementById("btn-copy-tmux-attach").addEventListener("click", () => {
+    const cmd = document.getElementById("remote-logs-attach-cmd").textContent.trim();
+    copyTextToClipboard(cmd, "tmux attach command");
   });
 }
