@@ -49,7 +49,7 @@ MIRROR_FLIP_HORIZONTAL: bool = True
 def load_crop_config(
     cfg: dict,
 ) -> Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int], bool]:
-    """Read crop geometry from the ``preprocess`` section of *cfg*.
+    """Read legacy two-view crop geometry from ``preprocess`` or ``virtual_cameras`` in *cfg*.
 
     Returns
     -------
@@ -60,24 +60,41 @@ def load_crop_config(
     Raises
     ------
     KeyError
-        If ``preprocess.direct_crop`` or ``preprocess.mirror_crop`` are
-        absent from *cfg*.  Add them to ``config.yml``.
+        If neither ``preprocess`` nor ``virtual_cameras`` provides crop bounds
+        for ``SideCam`` and ``MirrorSideCam``.
     """
-    pre = cfg.get("preprocess", {})
-    if "direct_crop" not in pre or "mirror_crop" not in pre:
-        raise KeyError(
-            "config.yml is missing 'preprocess.direct_crop' and/or "
-            "'preprocess.mirror_crop'.  Add them before using crop_mirror().\n"
-            "Example:\n"
-            "  preprocess:\n"
-            "    direct_crop: [0, 0, 720, 1080]\n"
-            "    mirror_crop: [720, 0, 1440, 1080]\n"
-            "    mirror_flip: true"
-        )
-    d = tuple(int(v) for v in pre["direct_crop"])[:4]
-    m = tuple(int(v) for v in pre["mirror_crop"])[:4]
-    flip = bool(pre.get("mirror_flip", True))
-    return (d[0], d[1], d[2], d[3]), (m[0], m[1], m[2], m[3]), flip
+    pre = cfg.get("preprocess", {}) if isinstance(cfg, dict) else {}
+    if isinstance(pre, dict) and "direct_crop" in pre and "mirror_crop" in pre:
+        d = tuple(int(v) for v in pre["direct_crop"])[:4]
+        m = tuple(int(v) for v in pre["mirror_crop"])[:4]
+        flip = bool(pre.get("mirror_flip", True))
+        return (d[0], d[1], d[2], d[3]), (m[0], m[1], m[2], m[3]), flip
+
+    from behavior_pipeline.core.virtual_cameras import get_virtual_cameras
+
+    specs = get_virtual_cameras(cfg)
+    side_spec = specs.get("SideCam")
+    mirror_spec = specs.get("MirrorSideCam")
+    if side_spec and side_spec.crop is not None and mirror_spec and mirror_spec.crop is not None:
+        return side_spec.crop, mirror_spec.crop, mirror_spec.flip_horizontal
+
+    raise KeyError(
+        "config.yml is missing 'preprocess.direct_crop' and/or "
+        "'preprocess.mirror_crop' (or equivalent 'virtual_cameras' entries). "
+        "Add them before using crop_mirror().\n"
+        "Example:\n"
+        "  preprocess:\n"
+        "    direct_crop: [0, 0, 720, 1080]\n"
+        "    mirror_crop: [720, 0, 1440, 1080]\n"
+        "    mirror_flip: true"
+    )
+
+
+def get_camera_crop_specs(cfg: dict):
+    """Return mapping of configured virtual and direct-cropped camera specifications."""
+    from behavior_pipeline.core.virtual_cameras import get_virtual_cameras
+
+    return get_virtual_cameras(cfg)
 
 # ---------------------------------------------------------------------------
 

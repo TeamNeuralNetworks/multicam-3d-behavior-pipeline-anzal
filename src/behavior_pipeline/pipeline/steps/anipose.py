@@ -242,22 +242,35 @@ def _calibration_preflight(cfg: dict, calib_root: Path, analysis_root: Path) -> 
     expected directory tree built from the project's camera list — so the user
     knows exactly what to create and where.
     """
+    from behavior_pipeline.core.virtual_cameras import (
+        get_virtual_cameras,
+        is_derived_virtual_camera,
+    )
+
     cameras: list = cfg.get("cameras", [])
-    # MirrorSideCam is auto-split from SideCam; never required as a source video.
-    required_cams = [c for c in cameras if c != "MirrorSideCam"]
+    virtual_specs = get_virtual_cameras(cfg)
+    derived_source_cams = {
+        spec.source_camera
+        for spec in virtual_specs.values()
+        if spec.source_camera != spec.name
+    }
+    required_cams = [c for c in cameras if not is_derived_virtual_camera(c, cfg)]
+    for src_cam in sorted(derived_source_cams):
+        if src_cam not in required_cams:
+            required_cams.append(src_cam)
 
     # ── Build the expected-structure string from actual camera names ──────────
     default_calib = analysis_root / "calibration"
     vid_lines = "\n".join(
-        f"    {'└' if i == len(required_cams) - 1 else '├'}── {c}.mp4"
-        + (" ← combined side+mirror OK, pipeline auto-splits it" if c == "SideCam" else "")
+        f"    {'+--' if i == len(required_cams) - 1 else '|--'} {c}.mp4"
+        + ("  (combined view OK; pipeline auto-splits virtual views)" if c in derived_source_cams else "")
         for i, c in enumerate(required_cams)
     )
     expected = (
         f"\n  Expected structure:\n\n"
         f"    {calib_root}/\n"
-        f"    ├── config.toml          ← anipose project config (checkerboard params)\n"
-        f"    └── calibration/         ← one MP4 per camera showing the checkerboard\n"
+        f"    |-- config.toml          (anipose project config: checkerboard params)\n"
+        f"    +-- calibration/         (one MP4 per physical camera showing the board)\n"
         f"{vid_lines}\n\n"
         f"  Quickest setup:\n"
         f"    mkdir -p {default_calib}/calibration\n"
@@ -331,7 +344,7 @@ def _calibration_preflight(cfg: dict, calib_root: Path, analysis_root: Path) -> 
         else:
             readable.append(
                 f"    {cam}: {info['codec']} {info['pix_fmt']} "
-                f"{info['width']}×{info['height']} @ {info['fps']} fps  ✓"
+                f"{info['width']}x{info['height']} @ {info['fps']} fps  [OK]"
             )
 
     if missing:
@@ -366,6 +379,7 @@ def run_ingest_calibration(
     analysis_root: Path,
     cameras: list,
     force: bool = False,
+    cfg: Optional[dict] = None,
 ) -> Path:
     """Convert calibration source videos to H.264 MP4 and scaffold the anipose project.
 
@@ -377,12 +391,38 @@ def run_ingest_calibration(
 
     Returns the calibration_root path ({analysis_root}/calibration).
     """
+    from behavior_pipeline.core.virtual_cameras import (
+        get_virtual_cameras,
+        is_derived_virtual_camera,
+    )
+
     calib_root = analysis_root / "calibration"
     calib_vid_dir = calib_root / "calibration"
     calib_vid_dir.mkdir(parents=True, exist_ok=True)
 
-    # MirrorSideCam is auto-split from SideCam during the calibrate step
-    required_cams = [c for c in cameras if c != "MirrorSideCam"]
+    effective_cfg: dict = dict(cfg) if isinstance(cfg, dict) else {}
+    if not effective_cfg:
+        cfg_file = analysis_root / "config.yml"
+        if cfg_file.exists():
+            try:
+                import yaml
+
+                with cfg_file.open("r", encoding="utf-8") as fh:
+                    effective_cfg = yaml.safe_load(fh) or {}
+            except Exception:
+                effective_cfg = {}
+    effective_cfg.setdefault("cameras", list(cameras))
+
+    virtual_specs = get_virtual_cameras(effective_cfg)
+    derived_source_cams = {
+        spec.source_camera
+        for spec in virtual_specs.values()
+        if spec.source_camera != spec.name
+    }
+    required_cams = [c for c in cameras if not is_derived_virtual_camera(c, effective_cfg)]
+    for src_cam in sorted(derived_source_cams):
+        if src_cam not in required_cams:
+            required_cams.append(src_cam)
     video_exts = {".mp4", ".avi", ".mkv", ".mov", ".mts", ".m2ts", ".ts"}
 
     # Scan source for camera-named files (case-insensitive stem match)
@@ -437,7 +477,7 @@ def run_ingest_calibration(
         info = _probe_video_format(dst)
         if info:
             logger.info(
-                "[calib-ingest]   ✓ %s: %s %s %s×%s @ %s fps",
+                "[calib-ingest]   [OK] %s: %s %s %sx%s @ %s fps",
                 cam, info.get("codec"), info.get("pix_fmt"), info.get("width"), info.get("height"), info.get("fps"),
             )
 
@@ -498,36 +538,15 @@ def run_calibrate(cfg, calib_root, analysis_root=None, force=False):
     _analysis_root = analysis_root if analysis_root is not None else calib_root.parent
     _calibration_preflight(cfg, calib_root, _analysis_root)
 
-    # Auto-crop calibration videos if needed.
-    # Search only at the top level and one level deep (e.g. calibration_root/calibration/SideCam.mp4).
-    # rglob is intentionally avoided so we don't accidentally touch trial-directory SideCam.mp4 files
-    # if the user misconfigures calibration_root to point at analysis_root.
-    from behavior_pipeline.pipeline import preprocess
-    _sidecam_candidates = list(calib_root.glob("SideCam.mp4")) + list(calib_root.glob("*/SideCam.mp4"))
-    for sidecam_vid in _sidecam_candidates:
-        mirror_vid = sidecam_vid.with_name("MirrorSideCam.mp4")
-        if not mirror_vid.exists():
-            logger.info("Auto-splitting %s for calibration", sidecam_vid)
-            try:
-                d, m, f = preprocess.load_crop_config(cfg)
-                preprocess.crop_mirror(
-                    input_path=sidecam_vid,
-                    output_direct=sidecam_vid.with_name("SideCam_cropped.mp4"),
-                    output_mirror=mirror_vid,
-                    direct_coords=d,
-                    mirror_coords=m,
-                    flip_mirror=f
-                )
-                # Preserve the original combined video instead of overwriting it.
-                # Rename SideCam.mp4 → SideCam_combined.mp4 (idempotent on re-run),
-                # then rename the cropped output to SideCam.mp4.
-                combined_backup = sidecam_vid.with_name("SideCam_combined.mp4")
-                if not combined_backup.exists():
-                    sidecam_vid.rename(combined_backup)
-                    logger.info("Preserved original combined video as %s", combined_backup.name)
-                sidecam_vid.with_name("SideCam_cropped.mp4").rename(sidecam_vid)
-            except Exception as e:
-                logger.warning("Failed to auto-split calibration video: %s", e)
+    # Auto-crop virtual and split-mirror calibration videos across all configured
+    # source cameras (searching only top-level and one subdirectory deep to avoid
+    # touching trial directories).
+    from behavior_pipeline.core.virtual_cameras import split_virtual_calibration_videos
+
+    try:
+        split_virtual_calibration_videos(calib_root, cfg)
+    except Exception as e:
+        logger.warning("Failed to auto-split calibration video(s): %s", e)
 
     anipose_bin = shutil.which("anipose") or shutil.which("anipose.exe")
     if not anipose_bin:

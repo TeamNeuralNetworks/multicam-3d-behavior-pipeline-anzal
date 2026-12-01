@@ -1,120 +1,77 @@
 #!/usr/bin/env python3
 """
-preflight.py  –  Pre-flight TSV Synchronisation Checker
-========================================================
+preflight.py  --  Pre-flight Multi-Camera Synchronisation Checker
+=================================================================
 
 PURPOSE
 -------
-Mathematically verify that all camera views in a Trial folder are
-temporally synchronised before any pose-estimation work begins.
+Mathematically verify that all active physical camera views in a Trial folder
+are temporally synchronised before downstream pose estimation begins.
 
-SYNCHRONISATION MODEL
+SYNCHRONISATION MODES
 ---------------------
-Each camera produces a headerless TSV file named::
+Configured via ``SyncSpec.from_cfg(cfg)`` (``sync`` section of ``config.yml``):
+  - ``bonsai_tsv``    : Headerless 3-column ``{CameraName}-relative times.txt``.
+  - ``generic_table`` : Headered or headerless CSV/TSV sidecar tables converted
+                        to seconds from ``s``, ``ms``, ``us``, or ``ns``.
+  - ``video_only``    : Frame-count equivalence across physical camera MP4s
+                        when external hardware timestamp sidecars are absent.
 
-    {CameraName}-relative times.txt
-
-with three columns (no header row):
-
-    frame_index   relative_time   system_time
-
-where ``system_time`` is an absolute wall-clock timestamp in seconds
-(float).  This module asserts that:
-
-1. All active cameras recorded the **same number of frames** (same max
-   ``frame_index``).
-2. The **temporal drift** between the reference camera and every other
-   camera never exceeds ``SYNC_TOLERANCE_S`` (default 2 ms) at any frame.
-
-CONFIG SCHEMA (config.yml)
---------------------------
-::
-
-    cameras:
-      - FaceCam
-      - FrontCam
-      - SideCam
-    reference_camera: SideCam
-
-PUBLIC API
-----------
-    verify_trial_sync(trial_dir, config_path)
-        Validate synchronisation for one Trial directory.
-        Raises ``SyncError`` on failure; logs success on pass.
+Derived virtual views (``is_derived_virtual_camera(cam, cfg) == True``) are
+automatically excluded from physical file checks because their pixels derive
+from an already-validated physical source camera stream.
 """
 
 from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Union
 
 import pandas as pd
 import yaml
 
+from behavior_pipeline.core.virtual_cameras import is_derived_virtual_camera
+from behavior_pipeline.pipeline.ingest_adapters import (
+    SyncSpec,
+    find_sync_sidecar,
+    load_camera_sync_table,
+    parse_sync_table,
+)
+from behavior_pipeline.utils.path_utils import robust_resolve
+
 logger = logging.getLogger(__name__)
 
-# Maximum allowed temporal drift between the reference camera and any other
-# camera, expressed in seconds.  2 ms = 0.002 s.
+# Default maximum allowed temporal drift between the reference camera and any
+# other camera, expressed in seconds (2 ms = 0.002 s).
 SYNC_TOLERANCE_S: float = 0.002
 
-# Column names assigned when parsing the headerless TSV files
 _TSV_COLUMNS: List[str] = ["frame_index", "relative_time", "system_time"]
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  CUSTOM EXCEPTION
-# ══════════════════════════════════════════════════════════════════════════════
-
 class SyncError(RuntimeError):
-    """
-    Raised when camera synchronisation validation fails.
+    """Raised when camera synchronisation validation fails."""
 
-    Attributes
-    ----------
-    message : str
-        Human-readable description of the synchronisation failure,
-        including the offending camera name, frame index, and measured
-        drift value.
-    """
 
 class IngestError(RuntimeError):
     """Raised when one or more camera MP4s are missing, unreadable, or truncated."""
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  INTERNAL HELPERS
-# ══════════════════════════════════════════════════════════════════════════════
+def _load_config_dict(config_path: Union[Path, str, dict]) -> dict:
+    if isinstance(config_path, dict):
+        return config_path
+    p = Path(config_path)
+    resolved = p.resolve() if p.exists() else robust_resolve(str(config_path))
+    if not resolved.exists():
+        raise FileNotFoundError(f"Config file not found: {resolved}")
+    with resolved.open("r", encoding="utf-8") as fh:
+        return yaml.safe_load(fh) or {}
 
-def _load_config(config_path: Path) -> tuple[List[str], str]:
-    """
-    Parse *config_path* (YAML) and return ``(camera_names, reference_camera)``.
 
-    Expected schema::
-
-        cameras:
-          - FaceCam
-          - FrontCam
-          - SideCam
-        reference_camera: SideCam
-
-    Raises
-    ------
-    FileNotFoundError
-        If *config_path* does not exist.
-    KeyError
-        If required keys are absent from the YAML.
-    """
-    config_path = Path(config_path).resolve()
-    if not config_path.exists():
-        raise FileNotFoundError(f"Config file not found: {config_path}")
-
-    with config_path.open("r", encoding="utf-8") as fh:
-        cfg = yaml.safe_load(fh)
-
+def _validate_camera_cfg(cfg: dict) -> tuple[List[str], str, bool]:
     cameras: List[str] = cfg.get("cameras", [])
     ref_cam: str = cfg.get("reference_camera", "")
-    strict_sync: bool = cfg.get("strict_sync", False)
+    strict_sync: bool = bool(cfg.get("strict_sync", False))
 
     if not cameras or not ref_cam:
         raise KeyError("cameras and reference_camera must be specified in config.")
@@ -127,17 +84,14 @@ def _load_config(config_path: Path) -> tuple[List[str], str]:
     return cameras, ref_cam, strict_sync
 
 
+def _load_config(config_path: Path) -> tuple[List[str], str, bool]:
+    """Parse *config_path* (YAML) and return ``(camera_names, reference_camera, strict_sync)``."""
+    cfg = _load_config_dict(config_path)
+    return _validate_camera_cfg(cfg)
+
+
 def _find_tsv(trial_dir: Path, camera_name: str) -> Path:
-    """
-    Locate the TSV timestamp file for *camera_name* inside *trial_dir*.
-
-    Expects a file named ``{camera_name}-relative times.txt``.
-
-    Raises
-    ------
-    FileNotFoundError
-        If the expected TSV is absent.
-    """
+    """Locate the default Bonsai TSV timestamp file for *camera_name* inside *trial_dir*."""
     expected = trial_dir / f"{camera_name}-relative times.txt"
     if not expected.exists():
         raise FileNotFoundError(
@@ -147,106 +101,28 @@ def _find_tsv(trial_dir: Path, camera_name: str) -> Path:
 
 
 def _parse_tsv(tsv_path: Path) -> pd.DataFrame:
-    """
-    Parse a headerless 3-column TSV timestamp file into a DataFrame.
+    """Parse a headerless 3-column Bonsai TSV timestamp file into a DataFrame."""
+    return parse_sync_table(tsv_path, SyncSpec(mode="bonsai_tsv"))
 
-    Columns assigned: ``frame_index``, ``relative_time``, ``system_time``.
 
-    ``system_time`` may be either a plain float (seconds) or a date-time
-    string in the format ``DD-MM-YYYY;HH:MM:SS.ffff`` produced by
-    Bonsai / Spinnaker.  In the latter case the values are converted to
-    seconds since the epoch so that numeric drift comparisons still work.
-
-    Raises
-    ------
-    ValueError
-        If the file cannot be parsed or has unexpected structure.
-    """
+def _mark_failed(trial_dir: Path) -> None:
     try:
-        df = pd.read_csv(
-            tsv_path,
-            sep=r"\s+",
-            header=None,
-            names=_TSV_COLUMNS,
-            dtype={
-                "frame_index":   int,
-                "relative_time": float,
-                "system_time":   str,   # read as string; convert below
-            },
-            engine="python",
-        )
-    except Exception as exc:
-        raise ValueError(
-            f"Failed to parse timestamp file '{tsv_path.name}': {exc}"
-        ) from exc
+        (trial_dir / ".preflight_failed").touch()
+    except OSError:
+        pass
 
-    if df.empty:
-        raise ValueError(f"Timestamp file is empty: {tsv_path}")
 
-    # Convert system_time to float seconds.
-    # If the column is already numeric-looking, cast directly; otherwise parse
-    # as DD-MM-YYYY;HH:MM:SS.ffff → POSIX timestamp.
+def _mark_ok(trial_dir: Path) -> None:
     try:
-        df["system_time"] = df["system_time"].astype(float)
-    except (ValueError, TypeError):
-        try:
-            dt_series = pd.to_datetime(
-                df["system_time"], format="%d-%m-%Y;%H:%M:%S.%f"
-            )
-            df["system_time"] = dt_series.astype("int64") / 1e9  # nanoseconds → seconds
-        except Exception as exc2:
-            raise ValueError(
-                f"Cannot interpret system_time column in '{tsv_path.name}': {exc2}"
-            ) from exc2
-
-    return df
+        (trial_dir / ".preflight_ok").touch()
+    except OSError:
+        pass
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  PUBLIC API
-# ══════════════════════════════════════════════════════════════════════════════
+def verify_trial_sync(trial_dir: Path, config_path: Union[Path, str, dict]) -> None:
+    """Validate camera synchronisation and MP4 integrity for a single Trial directory."""
+    trial_dir = Path(trial_dir).resolve()
 
-def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
-    """
-    Validate camera synchronisation for a single Trial directory.
-
-    Steps
-    -----
-    1. Load ``config_path`` (YAML) to get camera names and reference camera.
-    2. Locate ``{CameraName}-relative times.txt`` inside ``trial_dir`` for
-       each active camera.
-    3. Parse each TSV (headerless; columns: frame_index, relative_time,
-       system_time) with pandas.
-    4. **Frame-count assertion**: all cameras must have the same maximum
-       ``frame_index``.
-    5. **Temporal drift assertion**: at every frame, the absolute difference
-       between each camera's ``system_time`` and the reference camera's
-       ``system_time`` must not exceed ``SYNC_TOLERANCE_S`` (2 ms).
-
-    Parameters
-    ----------
-    trial_dir:
-        Absolute path to the Trial-level directory containing the TSV files.
-    config_path:
-        Absolute path to the pipeline ``config.yml``.
-
-    Raises
-    ------
-    FileNotFoundError
-        If ``config_path`` or any expected TSV file is missing.
-    SyncError
-        If frame counts differ across cameras, or if temporal drift exceeds
-        the 2-millisecond tolerance at any frame.
-
-    Notes
-    -----
-    On success, logs a single INFO-level message confirming synchronisation.
-    All intermediate checks are logged at DEBUG level for traceability.
-    """
-    trial_dir   = Path(trial_dir).resolve()
-    config_path = Path(config_path).resolve()
-
-    # Clear stale sentinels from any previous run so the result is always fresh
     for _sentinel in (".preflight_ok", ".preflight_failed"):
         try:
             (trial_dir / _sentinel).unlink(missing_ok=True)
@@ -255,42 +131,122 @@ def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
 
     logger.info("[PREFLIGHT] Verifying sync for trial: %s", trial_dir.name)
 
-    # ── Step 1: load config ───────────────────────────────────────────────────
-    cameras, ref_cam, strict_sync = _load_config(config_path)
-    logger.debug("  Cameras: %s  |  Reference: %s  |  Strict: %s", cameras, ref_cam, strict_sync)
+    cfg = _load_config_dict(config_path)
+    cameras, ref_cam, strict_sync = _validate_camera_cfg(cfg)
+    sync_spec = SyncSpec.from_cfg(cfg)
 
-    # ── Step 1b: MP4 integrity check ─────────────────────────────────────────
-    # Only check cameras that have a source TSV file — cameras without a TSV
-    # (e.g. MirrorSideCam, which is cropped from SideCam by the calibrate step)
-    # are derived and won't have a source MP4 at preflight time.  All downstream
-    # steps already have their own SideCam fallback for MirrorSideCam.
+    has_explicit_sync = "sync" in cfg or (
+        isinstance(cfg.get("conversion"), dict) and "sync" in cfg["conversion"]
+    )
+    tolerance_s = sync_spec.tolerance_s if has_explicit_sync else SYNC_TOLERANCE_S
+
+    active_cameras = [
+        cam for cam in cameras if not is_derived_virtual_camera(cam, cfg)
+    ]
+    skipped_derived = [cam for cam in cameras if cam not in active_cameras]
+    if skipped_derived:
+        logger.debug(
+            "  Skipping derived virtual camera(s) during physical sync check: %s",
+            skipped_derived,
+        )
+
+    logger.debug(
+        "  Active cameras: %s  |  Reference: %s  |  Mode: %s  |  Strict: %s",
+        active_cameras,
+        ref_cam,
+        sync_spec.mode,
+        strict_sync,
+    )
+
+    if not active_cameras:
+        _mark_failed(trial_dir)
+        raise SyncError(
+            f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': no physical source cameras "
+            f"remain after filtering derived virtual views from {cameras}."
+        )
+
+    # -- Mode: video_only (frame-count verification without sidecars) ----------
+    if sync_spec.mode == "video_only":
+        from behavior_pipeline.pipeline.batch_convert import probe_frames_fast as _count_frames
+
+        mp4_counts: Dict[str, int] = {}
+        mp4_issues: List[str] = []
+        for cam in active_cameras:
+            mp4 = trial_dir / f"{cam}.mp4"
+            if not mp4.exists():
+                mp4_issues.append(f"  {cam}: MP4 missing -- re-run ingest")
+                mp4_counts[cam] = -1
+            else:
+                n_frames = _count_frames(mp4)
+                mp4_counts[cam] = n_frames
+                if n_frames <= 0:
+                    mp4_issues.append(
+                        f"  {cam}: MP4 unreadable (ffprobe returned {n_frames}) -- likely corrupt, re-run ingest"
+                    )
+
+        if mp4_issues:
+            _mark_failed(trial_dir)
+            raise IngestError(
+                f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': ingest incomplete or corrupt:\n"
+                + "\n".join(mp4_issues)
+            )
+
+        effective_ref = ref_cam if ref_cam in mp4_counts else active_cameras[0]
+        ref_frames = mp4_counts[effective_ref]
+        mismatch_lines = [
+            f"  {cam}: frames={cnt} (ref {effective_ref}={ref_frames}, delta={cnt - ref_frames})"
+            for cam, cnt in mp4_counts.items()
+            if cam != effective_ref and cnt != ref_frames
+        ]
+        if mismatch_lines:
+            err_msg = (
+                f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': video_only frame count mismatch "
+                f"across physical cameras:\n" + "\n".join(mismatch_lines)
+            )
+            _mark_failed(trial_dir)
+            raise SyncError(err_msg)
+
+        logger.info(
+            "[PREFLIGHT OK ] Trial '%s': all %d physical camera MP4(s) verified in video_only mode "
+            "(reference: %s, frame_count: %d).",
+            trial_dir.name,
+            len(mp4_counts),
+            effective_ref,
+            ref_frames,
+        )
+        _mark_ok(trial_dir)
+        return
+
+    # -- Modes: bonsai_tsv & generic_table -------------------------------------
     try:
         from behavior_pipeline.pipeline.batch_convert import probe_frames_fast as _count_frames
+
         _mp4_frame_counts: dict = {}
         _mp4_issues: list = []
-        for _cam in cameras:
-            _tsv = trial_dir / f"{_cam}-relative times.txt"
-            if not _tsv.exists():
-                logger.debug("  [MP4 CHECK] Skipping %s — no source TSV (derived camera).", _cam)
+        for _cam in active_cameras:
+            _sidecar = find_sync_sidecar(trial_dir, _cam, sync_spec)
+            if _sidecar is None:
+                logger.debug(
+                    "  [MP4 CHECK] Skipping %s -- no sync sidecar found.", _cam
+                )
                 continue
             _mp4 = trial_dir / f"{_cam}.mp4"
             if not _mp4.exists():
-                _mp4_issues.append(f"  {_cam}: MP4 missing — re-run ingest")
+                _mp4_issues.append(f"  {_cam}: MP4 missing -- re-run ingest")
                 _mp4_frame_counts[_cam] = -1
             else:
                 _n = _count_frames(_mp4)
                 _mp4_frame_counts[_cam] = _n
                 if _n < 0:
-                    _mp4_issues.append(f"  {_cam}: MP4 unreadable (ffprobe failed) — likely corrupt, re-run ingest")
+                    _mp4_issues.append(
+                        f"  {_cam}: MP4 unreadable (ffprobe failed) -- likely corrupt, re-run ingest"
+                    )
         if _mp4_issues:
             _msg = (
                 f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': ingest incomplete or corrupt:\n"
                 + "\n".join(_mp4_issues)
             )
-            try:
-                (trial_dir / ".preflight_failed").touch()
-            except OSError:
-                pass
+            _mark_failed(trial_dir)
             raise IngestError(_msg)
     except IngestError:
         raise
@@ -298,47 +254,46 @@ def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
         logger.warning("  [MP4 CHECK] Could not validate MP4s: %s", _e)
         _mp4_frame_counts = {}
 
-    # ── Step 2 & 3: locate and parse TSV files ────────────────────────────────
     data: Dict[str, pd.DataFrame] = {}
     missing: List[str] = []
 
-    for cam in cameras:
+    for cam in active_cameras:
         try:
-            tsv_path = _find_tsv(trial_dir, cam)
-            df = _parse_tsv(tsv_path)
+            df = load_camera_sync_table(trial_dir, cam, sync_spec)
             data[cam] = df
             logger.debug("  Loaded %s: %d frames", cam, len(df))
         except FileNotFoundError as exc:
             logger.warning("  %s", exc)
             missing.append(cam)
+        except ValueError:
+            _mark_failed(trial_dir)
+            raise
 
-    if len(data) < 2:
-        try:
-            (trial_dir / ".preflight_failed").touch()
-        except OSError:
-            pass
+    min_required = 1 if len(active_cameras) == 1 else 2
+    if len(data) < min_required:
+        _mark_failed(trial_dir)
         raise SyncError(
-            f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': fewer than 2 camera TSV files "
-            f"found (missing: {missing}).  Cannot validate synchronisation."
+            f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': fewer than {min_required} camera "
+            f"timestamp sidecar files found (missing: {missing}). Cannot validate synchronisation."
         )
     if missing:
         logger.warning(
-            "  TSV files missing for camera(s): %s — sync check will proceed "
-            "with %d available cameras.", missing, len(data),
+            "  Timestamp files missing for camera(s): %s -- sync check will proceed "
+            "with %d available camera(s).",
+            missing,
+            len(data),
         )
 
-    # Ensure the reference camera has a TSV — fall back to first available
     if ref_cam not in data:
         original_ref_cam = ref_cam
         ref_cam = next(iter(data))
         logger.warning(
-            "  Reference camera '%s' has no TSV; falling back to '%s'.",
-            original_ref_cam, ref_cam,
+            "  Reference camera '%s' has no timestamp sidecar; falling back to '%s'.",
+            original_ref_cam,
+            ref_cam,
         )
 
     ref_df = data[ref_cam]
-
-    # ── Step 4: frame-count assertion ─────────────────────────────────────────
     ref_max_frame = int(ref_df["frame_index"].max())
     logger.debug("  Reference (%s) max frame_index: %d", ref_cam, ref_max_frame)
 
@@ -350,36 +305,32 @@ def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
         if cam_max_frame != ref_max_frame:
             frame_count_errors.append(
                 f"  {cam}: max_frame={cam_max_frame}  "
-                f"(ref={ref_max_frame}, Δ={cam_max_frame - ref_max_frame})"
+                f"(ref={ref_max_frame}, delta={cam_max_frame - ref_max_frame})"
             )
         else:
             logger.debug("  %s: max frame_index matches reference (%d).", cam, cam_max_frame)
 
     if frame_count_errors:
         logger.info(
-            "[PREFLIGHT] Hardware frame count mismatch in TSVs (likely tail frames). "
-            "This is expected and is automatically handled by the ingest auto-crop:\n" + "\n".join(frame_count_errors)
+            "[PREFLIGHT] Hardware frame count mismatch in timestamp tables (likely tail frames). "
+            "This is handled by ingest auto-crop:\n" + "\n".join(frame_count_errors)
         )
 
-    # ── Step 4b: MP4 vs TSV frame-count cross-check ───────────────────────────
-    # NOTE: ingest auto-crop intentionally trims cameras to the shortest peer's
-    # frame count, so MP4 frames < TSV max is expected and correct behaviour.
-    # We only log a warning here; the readability check in Step 1b already
-    # catches truly corrupt files via count_frames() returning -1.
     if _mp4_frame_counts:
         for _cam, _mp4_n in _mp4_frame_counts.items():
             if _mp4_n < 0:
-                continue  # already flagged in Step 1b
+                continue
             _tsv_max = int(data[_cam]["frame_index"].max()) if _cam in data else ref_max_frame
             if _mp4_n < _tsv_max:
                 logger.info(
-                    "  [MP4/TSV] %s: MP4=%d frames, TSV max=%d — delta of %d frame(s) "
+                    "  [MP4/SYNC] %s: MP4=%d frames, sidecar max=%d -- delta of %d frame(s) "
                     "(expected if auto-crop was applied for sync)",
-                    _cam, _mp4_n, _tsv_max, _tsv_max - _mp4_n,
+                    _cam,
+                    _mp4_n,
+                    _tsv_max,
+                    _tsv_max - _mp4_n,
                 )
 
-    # ── Step 5: temporal drift assertion ─────────────────────────────────────
-    # Align DataFrames on frame_index before computing per-frame drift
     ref_times = ref_df.set_index("frame_index")["system_time"]
     drift_errors: List[str] = []
     drift_records: List[dict] = []
@@ -390,47 +341,43 @@ def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
 
         cam_times = df.set_index("frame_index")["system_time"]
 
-        # Inner-join on frame_index to compare only shared frames
         aligned = pd.DataFrame({
-            "ref":    ref_times,
+            "ref": ref_times,
             "target": cam_times,
         }).dropna()
 
         if aligned.empty:
-            try:
-                (trial_dir / ".preflight_failed").touch()
-            except OSError:
-                pass
+            _mark_failed(trial_dir)
             raise SyncError(
                 f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': no overlapping "
                 f"frame indices between '{ref_cam}' and '{cam}'."
             )
 
         drift = (aligned["target"] - aligned["ref"]).abs()
-        max_drift      = float(drift.max())
+        max_drift = float(drift.max())
         max_drift_frame = int(drift.idxmax())
-        mean_drift     = float(drift.mean())
+        mean_drift = float(drift.mean())
 
         for frame_idx, drift_val in drift.items():
             drift_records.append({
                 "camera": cam,
                 "frame_index": frame_idx,
-                "drift_ms": float(drift_val * 1000)
+                "drift_ms": float(drift_val * 1000),
             })
 
         logger.debug(
-            "  %s → max_drift=%.4f ms (frame %d)  mean_drift=%.4f ms",
+            "  %s -> max_drift=%.4f ms (frame %d)  mean_drift=%.4f ms",
             cam,
             max_drift * 1000,
             max_drift_frame,
             mean_drift * 1000,
         )
 
-        if max_drift > SYNC_TOLERANCE_S:
+        if max_drift > tolerance_s:
             drift_errors.append(
                 f"  {cam}: max_drift={max_drift * 1000:.3f} ms "
                 f"at frame {max_drift_frame}  "
-                f"(tolerance={SYNC_TOLERANCE_S * 1000:.1f} ms)"
+                f"(tolerance={tolerance_s * 1000:.1f} ms)"
             )
 
     if drift_records:
@@ -444,40 +391,35 @@ def verify_trial_sync(trial_dir: Path, config_path: Path) -> None:
 
     if drift_errors:
         repaired = (trial_dir / ".smart_sync_applied").exists()
-        
+
         if repaired:
             err_msg = (
                 f"[PREFLIGHT REPAIRED] Trial '{trial_dir.name}': hardware drift detected, "
-                f"but video was perfectly realigned by smart-sync!\n" + "\n".join(drift_errors)
+                "but video was realigned by smart-sync:\n" + "\n".join(drift_errors)
             )
             logger.info(err_msg)
             drift_errors.clear()
         else:
             err_msg = (
                 f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': temporal drift exceeds "
-                f"{SYNC_TOLERANCE_S * 1000:.1f} ms tolerance vs. reference "
+                f"{tolerance_s * 1000:.1f} ms tolerance vs. reference "
                 f"camera '{ref_cam}':\n" + "\n".join(drift_errors)
             )
             if strict_sync:
-                try:
-                    (trial_dir / ".preflight_failed").touch()
-                except OSError:
-                    pass
+                _mark_failed(trial_dir)
                 raise SyncError(err_msg)
-            else:
-                logger.warning("[PREFLIGHT OVERRIDE] 'strict_sync: false' detected. Proceeding despite drift:\n%s", err_msg)
+            logger.warning(
+                "[PREFLIGHT OVERRIDE] 'strict_sync: false' detected. Proceeding despite drift:\n%s",
+                err_msg,
+            )
 
-    # ── All checks passed ─────────────────────────────────────────────────────
     logger.info(
-        "[PREFLIGHT OK ] Trial '%s': all %d cameras synchronised  "
+        "[PREFLIGHT OK ] Trial '%s': all %d camera(s) synchronised  "
         "(reference: %s, frame_count: %d, tolerance: %.1f ms).",
         trial_dir.name,
         len(data),
         ref_cam,
         ref_max_frame,
-        SYNC_TOLERANCE_S * 1000,
+        tolerance_s * 1000,
     )
-    try:
-        (trial_dir / ".preflight_ok").touch()
-    except OSError:
-        pass
+    _mark_ok(trial_dir)

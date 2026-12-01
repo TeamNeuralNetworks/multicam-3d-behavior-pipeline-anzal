@@ -41,6 +41,7 @@ UPPER_CASE (module-level constants).
 
 # ── Standard Library ──────────────────────────────────────────────────────────
 import csv
+import inspect
 import json
 import logging
 import os
@@ -54,10 +55,19 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import List, Optional, Dict, Sequence, Union
+from typing import Dict, List, Optional, Sequence, Union
 
-import pandas as pd
 import numpy as np
+import pandas as pd
+
+from behavior_pipeline.pipeline.ingest_adapters import (
+    DEFAULT_VIDEO_EXTENSIONS,
+    SyncSpec,
+    discover_flexible_trials,
+    find_sync_sidecar,
+    match_camera_from_stem,
+    parse_sync_table,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -384,30 +394,55 @@ def size_mb(path: Path) -> float:
         return -1.0
 
 
-def mirror_aux_files(trial_src: Path, trial_dst: Path) -> None:
+def mirror_aux_files(
+    trial_src: Path,
+    trial_dst: Path,
+    sync_spec: Optional[SyncSpec] = None,
+) -> None:
     """
-    Copy all .txt and .mat files from *trial_src* into *trial_dst*.
-    Files that already exist in the destination are silently skipped.
+    Copy auxiliary metadata and synchronization sidecar files from *trial_src*
+    into *trial_dst*. Files that already exist in the destination are skipped.
 
     Uses shutil.copyfile (content only) rather than shutil.copy2 because
-    metadata preservation fails on WSL→Windows NTFS mounts with
+    metadata preservation fails on WSL->Windows NTFS mounts with
     OSError: [Errno 22] Invalid argument.
 
-    If any ``*-relative times.txt`` file (hardware sync TSV) fails to copy,
-    a ``.preflight_failed`` sentinel is written to *trial_dst* so that the
-    preflight step can detect the gap instead of silently continuing on
-    incomplete data.
+    If any hardware synchronization sidecar file fails to copy, a
+    ``.preflight_failed`` sentinel is written to *trial_dst* so that the
+    preflight step detects the missing input instead of silently continuing.
     """
-    for pattern in ("*.txt", "*.mat"):
+    patterns: list[str] = ["*.txt", "*.mat"]
+    if sync_spec is not None and sync_spec.mode == "generic_table":
+        patterns.extend(["*.tsv", "*.csv"])
+        if sync_spec.pattern and not any(
+            tok in sync_spec.pattern for tok in ("{camera}", "{cam}", "{camera_name}")
+        ):
+            if sync_spec.pattern not in patterns:
+                patterns.append(sync_spec.pattern)
+
+    ignored_names = {LEDGER_FILENAME, "sync_drift_report.csv"}
+    seen_files: set[Path] = set()
+
+    def _is_critical_sync_file(file_path: Path) -> bool:
+        if file_path.name.endswith("-relative times.txt"):
+            return True
+        if sync_spec is not None and sync_spec.mode == "generic_table":
+            return file_path.suffix.lower() in (".csv", ".tsv", ".txt")
+        return False
+
+    for pattern in patterns:
         for aux_file in trial_src.glob(pattern):
+            if not aux_file.is_file() or aux_file in seen_files or aux_file.name in ignored_names:
+                continue
+            seen_files.add(aux_file)
             dst_path = trial_dst / aux_file.name
             if not dst_path.exists():
                 try:
                     shutil.copyfile(aux_file, dst_path)
-                    logger.info("    [AUX]  Copied %s → %s", aux_file.name, trial_dst)
+                    logger.info("    [AUX]  Copied %s -> %s", aux_file.name, trial_dst)
                 except OSError as exc:
                     logger.error("    [AUX]  Failed to copy %s: %s", aux_file.name, exc)
-                    if aux_file.name.endswith("-relative times.txt"):
+                    if _is_critical_sync_file(aux_file):
                         sentinel = trial_dst / ".preflight_failed"
                         try:
                             sentinel.write_text(
@@ -416,27 +451,28 @@ def mirror_aux_files(trial_src: Path, trial_dst: Path) -> None:
                         except OSError:
                             pass
                         logger.error(
-                            "    [AUX]  Hardware sync TSV missing in destination — "
-                            "wrote .preflight_failed to %s", trial_dst
+                            "    [AUX]  Hardware sync sidecar missing in destination -- "
+                            "wrote .preflight_failed to %s",
+                            trial_dst,
                         )
 
 
-def derive_camera_name(stem: str) -> str:
+def derive_camera_name(
+    stem: str,
+    camera_names: Optional[Sequence[str]] = None,
+) -> str:
     """
     Extract a normalised camera identifier from a filename stem.
 
-    Examples::
-        "cam-0_2024-01-15"         → "cam-0"
-        "SideCam_trial01"          → "SideCam"
-        "MirrorSideCam_2024-01-15" → "MirrorSideCam"
-        "FaceCam"                  → "FaceCam"
-        "session_20240115"         → "session_20240115"  (no cam token → whole stem)
-
-    The first branch matches lab-named cameras (SideCam, FaceCam, FrontCam,
-    MirrorSideCam, etc.); the second branch matches generic numeric names
-    (cam-0, cam_1, cam2).  Case is preserved because TSV filenames use the
-    original capitalisation (e.g. ``SideCam-relative times.txt``).
+    When *camera_names* is supplied, matches against those configured camera
+    identifiers first using token boundaries before falling back to legacy
+    heuristic matching.
     """
+    if camera_names:
+        matched = match_camera_from_stem(stem, camera_names)
+        if matched is not None:
+            return matched
+
     match = re.search(
         r"((?:Mirror)?(?:Side|Face|Front|Top|Bottom|Left|Right)Cam\d*|cam[-_]?\d+)",
         stem,
@@ -444,8 +480,6 @@ def derive_camera_name(stem: str) -> str:
     )
     if match:
         token = match.group(1)
-        # Preserve original case for named cameras (SideCam, FaceCam, …);
-        # lowercase generic cam-N tokens for consistency with legacy behaviour.
         if re.match(r"^cam[-_]?\d+$", token, re.IGNORECASE):
             return token.lower()
         return token
@@ -666,17 +700,17 @@ def process_one_avi(
                     f"Valid encode preserved at: {tmp_path}"
                 ) from copy_exc
         mp4_ok = True
-        logger.info("  [CV✓]  %s  done", dst_mp4.name)
+        logger.info("  [CV OK]  %s  done", dst_mp4.name)
     except subprocess.CalledProcessError as exc:
         error_msg = f"FFmpeg error:\n{exc.stderr[-2000:]}"
-        logger.error("  [CV✗]  %s: %s", label, error_msg)
+        logger.error("  [CV FAIL]  %s: %s", label, error_msg)
     except subprocess.TimeoutExpired:
         error_msg = "FFmpeg timed out"
-        logger.error("  [CV✗]  %s: %s", label, error_msg)
+        logger.error("  [CV FAIL]  %s: %s", label, error_msg)
     except Exception as exc:
         import traceback
         error_msg = f"Unexpected error: {exc}\n{traceback.format_exc()}"
-        logger.error("  [CV✗]  %s: %s", label, error_msg)
+        logger.error("  [CV FAIL]  %s: %s", label, error_msg)
     finally:
         if _tmp_to_clean is not None:
             try:
@@ -734,162 +768,219 @@ def _parse_tsv(tsv_path: Path) -> pd.DataFrame:
         df["system_time"] = pd.to_datetime(df["system_time"], format="%d-%m-%Y;%H:%M:%S.%f").astype("int64") / 1e9
     return df
 
-def calculate_frame_mapping(trial_src: Path, baseline_file: Path) -> Dict[Path, List[int]]:
+def _normalize_video_extensions(video_extensions: Sequence[str]) -> tuple[str, ...]:
+    out: list[str] = []
+    for ext in video_extensions:
+        norm = str(ext).strip().lower()
+        if not norm:
+            continue
+        if not norm.startswith("."):
+            norm = f".{norm}"
+        if norm not in out:
+            out.append(norm)
+    return tuple(out) or (".avi",)
+
+
+def _list_trial_videos(
+    trial_src: Path,
+    video_extensions: Sequence[str] = (".avi",),
+    camera_names: Optional[Sequence[str]] = None,
+) -> list[Path]:
+    exts = _normalize_video_extensions(video_extensions)
+    videos: list[Path] = []
+    for entry in sorted(trial_src.iterdir()):
+        if not entry.is_file() or entry.name.startswith(".") or entry.name.startswith("bp_conv_"):
+            continue
+        if entry.suffix.lower() not in exts:
+            continue
+        if camera_names and match_camera_from_stem(entry.stem, camera_names) is None:
+            continue
+        videos.append(entry)
+    return videos
+
+
+def calculate_frame_mapping(
+    trial_src: Path,
+    baseline_file: Path,
+    sync_spec: Optional[SyncSpec] = None,
+    video_extensions: Sequence[str] = (".avi",),
+    camera_names: Optional[Sequence[str]] = None,
+) -> Dict[Path, List[int]]:
     """
-    Parses hardware TSV files to produce a frame mapping for each camera, aligning them
-    to the master time axis (defined by the baseline camera).
-    Returns a dict mapping the .avi path to a list of source frame indices to extract.
+    Parse synchronization sidecar files to produce a nearest-neighbor frame
+    mapping for each camera aligned to the master time axis of *baseline_file*.
+    Returns a dictionary mapping each video path to source frame indices.
     """
-    baseline_cam = derive_camera_name(baseline_file.stem)
-    baseline_tsv = trial_src / f"{baseline_cam}-relative times.txt"
-    if not baseline_tsv.exists():
+    spec = sync_spec if sync_spec is not None else SyncSpec()
+    if spec.mode == "video_only":
+        logger.info(
+            "[SMART SYNC] Sync mode is 'video_only' for trial %s; "
+            "skipping timestamp resampling in favour of frame-count alignment.",
+            trial_src.name,
+        )
+        return {}
+
+    baseline_cam = derive_camera_name(baseline_file.stem, camera_names=camera_names)
+    baseline_sidecar = find_sync_sidecar(trial_src, baseline_cam, spec)
+    if baseline_sidecar is None:
         logger.warning(
-            "[SMART SYNC] Baseline TSV missing: %s — cannot build frame mapping for trial %s",
-            baseline_tsv.name, trial_src.name,
+            "[SMART SYNC] Baseline sync sidecar missing for '%s' in trial %s -- "
+            "cannot build frame mapping.",
+            baseline_cam,
+            trial_src.name,
         )
         return {}
 
     try:
-        base_df = _parse_tsv(baseline_tsv)
+        base_df = parse_sync_table(baseline_sidecar, spec)
     except Exception as exc:
-        logger.warning("Failed to parse baseline TSV %s: %s", baseline_tsv.name, exc)
+        logger.warning("Failed to parse baseline sync table %s: %s", baseline_sidecar.name, exc)
         return {}
 
     master_times = base_df["system_time"].values
     mappings: Dict[Path, List[int]] = {}
 
-    for avi in trial_src.glob("*.avi"):
-        if avi == baseline_file:
-            mappings[avi] = list(range(len(master_times)))
+    video_files = _list_trial_videos(
+        trial_src, video_extensions=video_extensions, camera_names=camera_names
+    )
+    for vid in video_files:
+        if vid == baseline_file:
+            mappings[vid] = list(range(len(master_times)))
             continue
-            
-        cam = derive_camera_name(avi.stem)
-        tsv_path = trial_src / f"{cam}-relative times.txt"
-        if not tsv_path.exists():
+
+        cam = derive_camera_name(vid.stem, camera_names=camera_names)
+        sidecar_path = find_sync_sidecar(trial_src, cam, spec)
+        if sidecar_path is None:
             logger.warning(
-                "[SMART SYNC] TSV missing for camera '%s' in trial %s — "
+                "[SMART SYNC] Sync sidecar missing for camera '%s' in trial %s -- "
                 "this camera will use standard tail-crop instead of smart sync.",
-                cam, trial_src.name,
+                cam,
+                trial_src.name,
             )
             continue
-            
+
         try:
-            target_df = _parse_tsv(tsv_path)
+            target_df = parse_sync_table(sidecar_path, spec)
         except Exception as exc:
-            logger.warning("Failed to parse TSV %s: %s", tsv_path.name, exc)
+            logger.warning("Failed to parse sync table %s: %s", sidecar_path.name, exc)
             return {}
-            
+
         target_times = target_df["system_time"].values
-        
+
         indices = np.searchsorted(target_times, master_times)
         indices = np.clip(indices, 0, len(target_times) - 1)
-        
+
         left_indices = np.clip(indices - 1, 0, len(target_times) - 1)
-        
+
         diff_right = np.abs(target_times[indices] - master_times)
         diff_left = np.abs(target_times[left_indices] - master_times)
-        
-        closest = np.where(diff_left < diff_right, left_indices, indices)
-        mappings[avi] = closest.tolist()
-        
+
+        closest = np.where(diff_left <= diff_right + 1e-12, left_indices, indices)
+        mappings[vid] = closest.tolist()
+
     return mappings
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  TRIAL-LEVEL ORCHESTRATOR
-# ══════════════════════════════════════════════════════════════════════════════
 
 def discover_trial_tasks(
     trial_src: Path,
     trial_converted: Path,
     smart_sync: bool = False,
     ref_cam: Optional[str] = None,
+    video_extensions: Sequence[str] = (".avi",),
+    sync_spec: Optional[SyncSpec] = None,
+    camera_names: Optional[Sequence[str]] = None,
 ) -> list[dict]:
     """
     Inspect one Trial folder and return a list of conversion task descriptors.
 
     Each descriptor contains all parameters needed by ``process_one_avi()``.
     The inter-camera baseline frame count is computed by probing all source
-    .avi files sequentially before any parallel tasks are submitted.
+    video files sequentially before any parallel tasks are submitted.
 
     Where cameras have unequal frame counts the MINIMUM frame count across all
     cameras is calculated and passed as ``end_frame`` so every H.264 output is
-    trimmed to the same length (time-synchronised).  The source AVIs are never
+    trimmed to the same length (time-synchronised). Source videos are never
     modified; only the output MP4s are cropped.
 
-    Outputs go to ``trial_converted`` along with copies of auxiliary
-    ``.txt`` / ``.mat`` files.
-
-    Returns an empty list if no .avi files are found in *trial_src*.
+    Returns an empty list if no matching video files are found in *trial_src*.
     """
-    avi_files = sorted(trial_src.glob("*.avi"))
+    avi_files = _list_trial_videos(
+        trial_src, video_extensions=video_extensions, camera_names=camera_names
+    )
     if not avi_files:
         return []
 
-    logger.info("\n[TRIAL] %s  (%d .avi file(s))", trial_src, len(avi_files))
+    logger.info("\n[TRIAL] %s  (%d video file(s))", trial_src, len(avi_files))
 
-    # Identify the baseline camera: prefer ref_cam from config, then fall back to
-    # the first file alphabetically (the old cam[-_]?0 regex only matched generic
-    # camera names and never found SideCam/FrontCam/MirrorSideCam).
     if ref_cam:
         baseline_file = next(
-            (f for f in avi_files if ref_cam.lower() in f.stem.lower()),
+            (
+                f
+                for f in avi_files
+                if derive_camera_name(f.stem, camera_names=camera_names).lower() == ref_cam.lower()
+                or ref_cam.lower() in f.stem.lower()
+            ),
             avi_files[0],
         )
     else:
         baseline_file = avi_files[0]
     logger.info("  Baseline camera: %s", baseline_file.name)
 
-    # Sequential pre-flight probe for inter-camera mismatch detection
     cam_frame_counts: dict[Path, int] = {}
     for avi in avi_files:
         n = count_frames(avi)
         cam_frame_counts[avi] = n
-        logger.info("  Pre-flight frames: %s → %d", avi.name, n)
+        logger.info("  Pre-flight frames: %s -> %d", avi.name, n)
 
     baseline_frames = cam_frame_counts[baseline_file]
 
-    # ── Compute minimum valid frame count (auto-sync crop target) ─────────────
     valid_counts = [n for n in cam_frame_counts.values() if n >= 0]
-    min_frames   = min(valid_counts) if valid_counts else -1
+    min_frames = min(valid_counts) if valid_counts else -1
 
-    # Log a detailed mismatch summary if any camera differs
     has_mismatch = any(n != min_frames for n in cam_frame_counts.values() if n >= 0)
     if has_mismatch:
         logger.warning(
-            "\n  ╔══ FRAME MISMATCH IN TRIAL: %s ══╗",
+            "\n  [FRAME MISMATCH IN TRIAL: %s]",
             trial_src.name,
         )
         for avi, n_frames in cam_frame_counts.items():
-            cam = derive_camera_name(avi.stem)
+            cam = derive_camera_name(avi.stem, camera_names=camera_names)
             if n_frames < 0:
-                logger.warning("  ║  %-18s  ffprobe failed — skipping crop", cam)
+                logger.warning("    %-18s  ffprobe failed -- skipping crop", cam)
             elif n_frames == min_frames:
-                logger.warning("  ║  %-18s  %6d frames  [SHORTEST — reference]", cam, n_frames)
+                logger.warning("    %-18s  %6d frames  [SHORTEST -- reference]", cam, n_frames)
             else:
                 lost = n_frames - min_frames
                 logger.warning(
-                    "  ║  %-18s  %6d frames  → will CROP %d tail frames to sync",
-                    cam, n_frames, lost,
+                    "    %-18s  %6d frames  -> will CROP %d tail frames to sync",
+                    cam,
+                    n_frames,
+                    lost,
                 )
-        logger.warning("  ╚══ Sync target: %d frames ════════════════════════╝", min_frames)
+        logger.warning("  [Sync target: %d frames]", min_frames)
     else:
         for avi, n_frames in cam_frame_counts.items():
             if avi == baseline_file:
                 logger.info("    %s: %d frames  [BASELINE]", avi.name, n_frames)
             else:
-                logger.info("    %s: %d frames  (Δ%+d)", avi.name, n_frames, n_frames - baseline_frames)
+                logger.info("    %s: %d frames  (delta %+d)", avi.name, n_frames, n_frames - baseline_frames)
 
-    # Mirror auxiliary files into the converted destination
     trial_converted.mkdir(parents=True, exist_ok=True)
-    mirror_aux_files(trial_src, trial_converted)
+    mirror_aux_files(trial_src, trial_converted, sync_spec=sync_spec)
 
     frame_mappings = {}
     master_fps = None
-    if smart_sync:
-        logger.info("  [SMART SYNC] Attempting to calculate hardware TSV frame mappings...")
-        frame_mappings = calculate_frame_mapping(trial_src, baseline_file)
+    if smart_sync and (sync_spec is None or sync_spec.mode != "video_only"):
+        logger.info("  [SMART SYNC] Attempting to calculate hardware timestamp frame mappings...")
+        frame_mappings = calculate_frame_mapping(
+            trial_src,
+            baseline_file,
+            sync_spec=sync_spec,
+            video_extensions=video_extensions,
+            camera_names=camera_names,
+        )
         if frame_mappings:
-            logger.info("  [SMART SYNC] Success: Mapping found. Will duplicate dropped frames via OpenCV pipe.")
+            logger.info("  [SMART SYNC] Mapping computed; resampling dropped frames via OpenCV pipe.")
             (trial_converted / ".smart_sync_applied").touch(exist_ok=True)
             import cv2
             cap = cv2.VideoCapture(str(baseline_file))
@@ -899,27 +990,25 @@ def discover_trial_tasks(
             if master_fps:
                 logger.info("  [SMART SYNC] Forcing container FPS to baseline master FPS: %.2f", master_fps)
         else:
-            logger.warning("  [SMART SYNC] Failed to map TSVs (missing files or bad format). Falling back to standard tail-crop.")
+            logger.warning("  [SMART SYNC] Could not map sync sidecars; falling back to tail-crop.")
 
-    # Build task list — each .avi gets a dedicated MP4, with end_frame when needed
     tasks: list[dict] = []
     for avi in avi_files:
-        dst_mp4    = trial_converted / (avi.stem + ".mp4")
-        n_frames   = cam_frame_counts[avi]
-        needs_crop = (n_frames >= 0 and min_frames >= 0 and n_frames > min_frames)
+        dst_mp4 = trial_converted / (avi.stem + ".mp4")
+        n_frames = cam_frame_counts[avi]
+        needs_crop = n_frames >= 0 and min_frames >= 0 and n_frames > min_frames
         lost_frames = (n_frames - min_frames) if needs_crop else 0
         tasks.append({
-            "src_avi":         avi,
-            "dst_mp4":         dst_mp4,
+            "src_avi": avi,
+            "dst_mp4": dst_mp4,
             "baseline_frames": baseline_frames,
-            "end_frame":       min_frames if needs_crop else None,
-            "avi_frames":      n_frames,        # pre-probed; drives smart skip check
-            "frame_mapping":   frame_mappings.get(avi),
-            "target_fps":      master_fps,
-            # Crop-tracking fields returned to the caller for the diagnostic plot
-            "trial_name":      trial_src.name,
-            "camera_name":     derive_camera_name(avi.stem),
-            "lost_frames":     lost_frames,
+            "end_frame": min_frames if needs_crop else None,
+            "avi_frames": n_frames,
+            "frame_mapping": frame_mappings.get(avi),
+            "target_fps": master_fps,
+            "trial_name": trial_src.name,
+            "camera_name": derive_camera_name(avi.stem, camera_names=camera_names),
+            "lost_frames": lost_frames,
         })
 
     return tasks
@@ -984,68 +1073,61 @@ def run_batch_ingestion(
     force: bool = False,
     smart_sync: bool = False,
     ref_cam: Optional[str] = None,
+    video_extensions: Optional[Sequence[str]] = None,
+    flexible_layout: bool = False,
+    require_date_hierarchy: Optional[bool] = None,
+    sync_spec: Optional[Union[SyncSpec, dict, str]] = None,
+    camera_names: Optional[Sequence[str]] = None,
+    cfg: Optional[dict] = None,
 ) -> tuple:
     """
-    Walk *source_root* and convert every .avi found under the expected
-    ``YYYY-MM-DD / Experiment_Name / Trial_Name`` hierarchy to H.264 MP4.
+    Walk *source_root* and convert source recordings to H.264 MP4.
 
-    Parameters
-    ----------
-    source_root:
-        Root directory, or sequence of root directories, containing raw .avi recordings.
-        Must follow: ``source_root / YYYY-MM-DD / Experiment_Name / Trial_Name / *.avi``
-        When multiple roots are supplied, each root is mirrored below
-        ``analysis_root / <dropzone_folder_name>`` so files from different
-        folders can be gathered into one training/prediction run without
-        overwriting each other.
-    analysis_root:
-        Root directory for converted H.264 MP4 files.
-        The source hierarchy is mirrored exactly under this root.
-        A crash-safe CSV ledger is written here as ``conversion_ledger.csv``.
-    max_workers:
-        Maximum number of .avi files to convert concurrently.
-    crf:
-        H.264 CRF.  15 = high quality, significantly smaller than MJPEG AVI.
-        Range: 0 (lossless) – 51 (worst quality).  Default: 15.
-    preset:
-        H.264 encoder preset controlling speed vs compression trade-off.
-        "slow" gives better file-size reduction than "medium" at the cost of
-        longer encode time.  Default: "slow".
-    gop:
-        H.264 GOP.  1 = all-keyframe (every frame independently seekable).  Default: 1.
-
-    Returns
-    -------
-    tuple[list[dict], dict]
-        A 2-tuple: ``(crop_data, stats)``.
-
-        ``crop_data`` — one record per camera-trial where frames were
-        auto-cropped for synchronisation.  Each record:
-        ``{trial_name, camera_name, lost_frames}``.  Empty list when no
-        cropping was needed.
-
-        ``stats`` — conversion summary:
-        ``{total, completed, failed, wall_elapsed, per_cam_files}`` where
-        ``per_cam_files`` is ``{camera_name: file_count}``.
-
-    Raises
-    ------
-    SystemExit
-        If ``source_root`` does not exist, or if ffmpeg / ffprobe are missing.
-
-    Notes
-    -----
-    **Naming convention enforcement**: date-level directory names that do not
-    match ``^\\d{4}-\\d{2}-\\d{2}$`` produce a ``WARNING`` log entry and are
-    skipped entirely.  This prevents silent processing of misorganised data.
+    Supports both legacy ``YYYY-MM-DD / Experiment / Trial / *.avi`` directory
+    hierarchies and flexible arbitrary-depth multi-extension ingestion
+    (``.avi``, ``.mp4``, ``.mkv``, ``.mov``) with configurable ``SyncSpec``
+    synchronization modes (``bonsai_tsv``, ``generic_table``, ``video_only``).
     """
     source_roots  = _resolve_source_roots(source_root)
     analysis_root = Path(analysis_root).resolve()
     multi_source  = len(source_roots) > 1
 
+    conv_cfg = (cfg.get("conversion") or {}) if isinstance(cfg, dict) else {}
+    resolved_sync_spec: Optional[SyncSpec] = None
+    if isinstance(sync_spec, SyncSpec):
+        resolved_sync_spec = sync_spec
+    elif sync_spec is not None:
+        resolved_sync_spec = SyncSpec.from_cfg({"sync": sync_spec})
+    elif isinstance(cfg, dict) and ("sync" in cfg or "sync" in conv_cfg):
+        resolved_sync_spec = SyncSpec.from_cfg(cfg)
+
+    use_flexible = bool(
+        flexible_layout
+        or conv_cfg.get("flexible_layout", False)
+        or video_extensions is not None
+        or "video_extensions" in conv_cfg
+        or require_date_hierarchy is not None
+        or "require_date_hierarchy" in conv_cfg
+    )
+
+    if video_extensions is not None:
+        resolved_exts = _normalize_video_extensions(video_extensions)
+    elif conv_cfg.get("video_extensions"):
+        resolved_exts = _normalize_video_extensions(conv_cfg["video_extensions"])
+    elif flexible_layout or conv_cfg.get("flexible_layout", False):
+        resolved_exts = DEFAULT_VIDEO_EXTENSIONS
+    else:
+        resolved_exts = (".avi",)
+
+    resolved_cameras: Optional[List[str]] = None
+    if camera_names is not None:
+        resolved_cameras = list(camera_names)
+    elif isinstance(cfg, dict) and cfg.get("cameras"):
+        resolved_cameras = list(cfg["cameras"])
+
     logger.info("=" * 72)
     logger.info("  Parallel Video Conversion Pipeline")
-    logger.info("  AVI (MJPEG)  ->  MP4 (H.264 CRF %d / preset %s)", crf, preset)
+    logger.info("  Source (%s)  ->  MP4 (H.264 CRF %d / preset %s)", ", ".join(resolved_exts), crf, preset)
     logger.info("=" * 72)
     if multi_source:
         logger.info("  source_roots  : %d", len(source_roots))
@@ -1076,91 +1158,122 @@ def run_batch_ingestion(
     ledger = LedgerWriter(ledger_path)
     ledger.start()
 
-    # Accumulates crop records across all trials for the diagnostic plot
     all_crop_data: List[dict] = []
-    # Per-camera file count (how many AVIs submitted per camera)
     per_cam_files: Dict[str, int] = {}
 
-    # ─────────────────────────────────────────────────────────────────────────
-    # Streaming design: the ThreadPoolExecutor is opened BEFORE the directory
-    # walk so that conversion workers start as soon as the first trial is
-    # discovered.  The main thread submits tasks and scans concurrently;
-    # results are collected after the walk is complete.
-    # This is critical for large datasets (hundreds of trials) where a
-    # "scan-all-first" approach would delay the first conversion by minutes.
-    # ─────────────────────────────────────────────────────────────────────────
     future_to_label: dict = {}
     completed = 0
     failed    = 0
     wall_t0   = time.perf_counter()
 
+    discover_sig = inspect.signature(discover_trial_tasks)
+    accepts_extended = (
+        "video_extensions" in discover_sig.parameters
+        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in discover_sig.parameters.values())
+    )
+    has_nondefault_discover = (
+        resolved_exts != (".avi",)
+        or resolved_sync_spec is not None
+        or resolved_cameras is not None
+    )
+
+    def _invoke_discover(t_dir: Path, t_conv: Path) -> list[dict]:
+        if accepts_extended and has_nondefault_discover:
+            return discover_trial_tasks(
+                t_dir,
+                t_conv,
+                smart_sync=smart_sync,
+                ref_cam=ref_cam,
+                video_extensions=resolved_exts,
+                sync_spec=resolved_sync_spec,
+                camera_names=resolved_cameras,
+            )
+        return discover_trial_tasks(
+            t_dir,
+            t_conv,
+            smart_sync=smart_sync,
+            ref_cam=ref_cam,
+        )
+
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-
-        # ── Phase 1: Walk + submit ────────────────────────────────────────────
-        # Dynamically discover any directory containing .avi files.
-        used_names: Dict[str, int] = {}
-        for root in source_roots:
-            namespace = _source_namespace(root, used_names)
-            trial_dirs = set()
-            for avi_file in root.rglob("*.avi"):
-                parts = avi_file.relative_to(root).parts
-                # Enforce YYYY-MM-DD / Experiment / Trial / file.avi layout.
-                # Warn and skip any tree whose top-level folder is not a date.
-                if len(parts) >= 4 and not _DATE_DIR_RE.match(parts[0]):
-                    logger.warning(
-                        "[INGEST] Skipping %s — top-level folder '%s' does not match "
-                        "the required YYYY-MM-DD convention.",
-                        avi_file, parts[0],
-                    )
-                    continue
-                trial_dirs.add(avi_file.parent)
-
-            for trial_dir in sorted(trial_dirs):
-                rel_path = trial_dir.relative_to(root)
-                trial_converted = (
-                    analysis_root / namespace / rel_path
-                    if multi_source
-                    else analysis_root / rel_path
+        trial_pairs: List[tuple[Path, Path]] = []
+        if use_flexible:
+            req_date = (
+                bool(require_date_hierarchy)
+                if require_date_hierarchy is not None
+                else bool(conv_cfg.get("require_date_hierarchy", False))
+            )
+            discovered = discover_flexible_trials(
+                source_roots=source_roots,
+                video_extensions=resolved_exts,
+                require_date_hierarchy=req_date,
+                camera_names=resolved_cameras,
+            )
+            for item in discovered:
+                trial_pairs.append(
+                    (item["trial_dir"], analysis_root / item["target_rel_path"])
                 )
-                try:
-                    tasks = discover_trial_tasks(
-                        trial_dir, trial_converted, smart_sync=smart_sync, ref_cam=ref_cam
-                    )
-                except Exception as exc:
-                    logger.error(
-                        "Failed to scan trial %s: %s", trial_dir, exc
-                    )
-                    continue
+        else:
+            used_names: Dict[str, int] = {}
+            for root in source_roots:
+                namespace = _source_namespace(root, used_names)
+                trial_dirs = set()
+                for avi_file in root.rglob("*.avi"):
+                    parts = avi_file.relative_to(root).parts
+                    if len(parts) >= 4 and not _DATE_DIR_RE.match(parts[0]):
+                        logger.warning(
+                            "[INGEST] Skipping %s -- top-level folder '%s' does not match "
+                            "the required YYYY-MM-DD convention.",
+                            avi_file, parts[0],
+                        )
+                        continue
+                    trial_dirs.add(avi_file.parent)
 
-                # Collect crop records for the diagnostic plot
-                for task in tasks:
-                    if task.get("lost_frames", 0) > 0:
-                        all_crop_data.append({
-                            "trial_name":  task["trial_name"],
-                            "camera_name": task["camera_name"],
-                            "lost_frames": task["lost_frames"],
-                        })
-
-                # Submit immediately — workers start while scan continues
-                for task in tasks:
-                    cam = task.get("camera_name", "unknown")
-                    per_cam_files[cam] = per_cam_files.get(cam, 0) + 1
-                    future = pool.submit(
-                        process_one_avi,
-                        task["src_avi"],
-                        task["dst_mp4"],
-                        task["baseline_frames"],
-                        ledger,
-                        crf=crf,
-                        gop=gop,
-                        preset=preset,
-                        end_frame=task.get("end_frame"),
-                        force=force,
-                        frame_mapping=task.get("frame_mapping"),
-                        target_fps=task.get("target_fps"),
-                        avi_frame_count=task.get("avi_frames", -1),
+                for trial_dir in sorted(trial_dirs):
+                    rel_path = trial_dir.relative_to(root)
+                    trial_converted = (
+                        analysis_root / namespace / rel_path
+                        if multi_source
+                        else analysis_root / rel_path
                     )
-                    future_to_label[future] = task["src_avi"].name
+                    trial_pairs.append((trial_dir, trial_converted))
+
+        for trial_dir, trial_converted in trial_pairs:
+            try:
+                tasks = _invoke_discover(trial_dir, trial_converted)
+            except Exception as exc:
+                logger.error(
+                    "Failed to scan trial %s: %s", trial_dir, exc
+                )
+                continue
+
+            for task in tasks:
+                if task.get("lost_frames", 0) > 0:
+                    all_crop_data.append({
+                        "trial_name":  task["trial_name"],
+                        "camera_name": task["camera_name"],
+                        "lost_frames": task["lost_frames"],
+                    })
+
+            for task in tasks:
+                cam = task.get("camera_name", "unknown")
+                per_cam_files[cam] = per_cam_files.get(cam, 0) + 1
+                future = pool.submit(
+                    process_one_avi,
+                    task["src_avi"],
+                    task["dst_mp4"],
+                    task["baseline_frames"],
+                    ledger,
+                    crf=crf,
+                    gop=gop,
+                    preset=preset,
+                    end_frame=task.get("end_frame"),
+                    force=force,
+                    frame_mapping=task.get("frame_mapping"),
+                    target_fps=task.get("target_fps"),
+                    avi_frame_count=task.get("avi_frames", -1),
+                )
+                future_to_label[future] = task["src_avi"].name
 
         total = len(future_to_label)
         logger.info("All trials scanned. Total conversion tasks: %d", total)

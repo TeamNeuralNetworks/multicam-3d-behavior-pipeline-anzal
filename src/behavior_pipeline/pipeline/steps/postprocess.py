@@ -70,12 +70,16 @@ def _build_render_jobs(
     model_token: str,
     model_type_token: str,
     force: bool,
+    cfg: dict | None = None,
 ) -> tuple:
     """Return (jobs, skipped_no_video, skipped_no_eks, skipped_existing, trials_with_existing).
 
-    All filesystem path checks and MirrorSideCam fallback resolution happen
-    here in the parent so worker processes receive fully resolved string paths.
+    All filesystem path checks and virtual camera video fallback resolution
+    happen here in the parent so worker processes receive resolved string paths.
     """
+    from behavior_pipeline.core.virtual_cameras import resolve_camera_video
+
+    effective_cfg = cfg if cfg is not None else {"cameras": list(cameras)}
     jobs: list = []
     skipped_no_video = 0
     skipped_no_eks = 0
@@ -88,23 +92,23 @@ def _build_render_jobs(
         pred_dir = trial_pred_dir(trial_dir, pred_dir_name)
 
         for cam in cameras:
-            # ── Video source — resolve MirrorSideCam fallback here ──────────
-            video_src = trial_dir / f"{cam}.mp4"
-            if not video_src.exists():
-                if cam == "MirrorSideCam" and (trial_dir / "SideCam.mp4").exists():
-                    logger.info(
-                        "[label-videos] MirrorSideCam.mp4 not found in '%s' "
-                        "— falling back to SideCam.mp4",
-                        trial_dir.name,
-                    )
-                    video_src = trial_dir / "SideCam.mp4"
-                else:
-                    logger.warning(
-                        "[label-videos] No video for camera '%s' in '%s' — skipping.",
-                        cam, trial_dir.name,
-                    )
-                    skipped_no_video += 1
-                    continue
+            # ── Video source — resolve virtual camera fallback here ──────────
+            video_src = resolve_camera_video(trial_dir, cam, effective_cfg)
+            if video_src is None:
+                logger.warning(
+                    "[label-videos] No video for camera '%s' in '%s' -- skipping.",
+                    cam,
+                    trial_dir.name,
+                )
+                skipped_no_video += 1
+                continue
+            if video_src.stem != cam:
+                logger.info(
+                    "[label-videos] %s.mp4 not found in '%s' -- falling back to %s",
+                    cam,
+                    trial_dir.name,
+                    video_src.name,
+                )
 
             # ── Raw CSV (best-effort fallback to trial root) ─────────────────
             raw_csv = pred_dir / f"{cam}.csv"
@@ -208,6 +212,7 @@ def run_label_videos(cfg, analysis_root, cameras, force: bool = False, n_workers
             model_token,
             model_type_token,
             force,
+            cfg=cfg,
         )
     )
 
