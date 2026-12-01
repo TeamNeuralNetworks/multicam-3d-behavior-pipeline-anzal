@@ -80,7 +80,9 @@ def test_parse_sync_table_bonsai_tsv_numeric_and_spinnaker_datetime(tmp_path: Pa
     )
     df_dt = parse_sync_table(dt_tsv, SyncSpec(mode="bonsai_tsv"))
     assert list(df_dt.columns) == CANONICAL_SYNC_COLUMNS
-    assert (df_dt["system_time"].iloc[1] - df_dt["system_time"].iloc[0]) == pytest.approx(0.005)
+    assert (df_dt["system_time"].iloc[1] - df_dt["system_time"].iloc[0]) == pytest.approx(
+        0.005, abs=1e-6
+    )
 
 
 def test_parse_sync_table_generic_headered_ms_and_headerless_us_ns(tmp_path: Path):

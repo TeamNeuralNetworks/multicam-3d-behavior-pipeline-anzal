@@ -875,7 +875,7 @@ def calculate_frame_mapping(
         diff_right = np.abs(target_times[indices] - master_times)
         diff_left = np.abs(target_times[left_indices] - master_times)
 
-        closest = np.where(diff_left < diff_right, left_indices, indices)
+        closest = np.where(diff_left <= diff_right + 1e-12, left_indices, indices)
         mappings[vid] = closest.tolist()
 
     return mappings
