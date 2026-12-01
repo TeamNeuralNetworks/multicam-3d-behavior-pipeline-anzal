@@ -1,0 +1,887 @@
+"""
+Integration and contract tests for `behavior_pipeline.web` and `behavior-pipeline ui`.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pandas as pd
+import pytest
+import yaml
+from fastapi.testclient import TestClient
+
+from behavior_pipeline.pipeline import format_utils, lp_builder
+from behavior_pipeline.web.app import create_app
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+# Match Unicode pictographic / symbol emoji ranges while allowing standard ASCII and box-drawing chars
+EMOJI_PATTERN = re.compile(
+    "["
+    "\U0001F300-\U0001F5FF"
+    "\U0001F600-\U0001F64F"
+    "\U0001F680-\U0001F6FF"
+    "\U0001F700-\U0001F77F"
+    "\U0001F780-\U0001F7FF"
+    "\U0001F800-\U0001F8FF"
+    "\U0001F900-\U0001F9FF"
+    "\U0001FA00-\U0001FAFF"
+    "\U00002702-\U000027B0"
+    "\U00002600-\U000026FF"
+    "]"
+)
+
+
+def _write_synthetic_mp4(path: Path, width: int = 320, height: int = 160, frames: int = 16) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(str(path), fourcc, 30.0, (width, height))
+    assert writer.isOpened(), f"OpenCV VideoWriter failed to open {path}"
+    try:
+        for idx in range(frames):
+            img = np.zeros((height, width, 3), dtype=np.uint8)
+            # Distinct intensity pattern across left/right halves and across time for KMeans diversity
+            img[:, : width // 2] = [40 + (idx * 10) % 180, 80, 120]
+            img[:, width // 2 :] = [180, 90, (idx * 14) % 200]
+            cx = int((idx + 1) * width / (frames + 2))
+            cy = int(height // 2 + ((idx % 5) - 2) * 10)
+            cv2.circle(img, (cx, cy), 12, (255, 255, 255), -1)
+            writer.write(img)
+    finally:
+        writer.release()
+
+
+@pytest.fixture()
+def web_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    db_file = tmp_path / "state" / "web_test.db"
+    profiles_file = tmp_path / "state" / "compute_profiles.json"
+    registry_file = tmp_path / "state" / "envs.json"
+    monkeypatch.setenv("BEHAVIOR_WEB_DB", str(db_file))
+    monkeypatch.setenv("BEHAVIOR_COMPUTE_PROFILES", str(profiles_file))
+    monkeypatch.setenv("BEHAVIOR_ENV_REGISTRY", str(registry_file))
+
+    workspace = tmp_path / "workspace"
+    trial_1 = workspace / "2026-04-01" / "exp_A" / "trial_01"
+    trial_2 = workspace / "2026-04-01" / "exp_B" / "trial_02"
+    for tdir in (trial_1, trial_2):
+        _write_synthetic_mp4(tdir / "SideCam.mp4", width=320, height=160, frames=14)
+        _write_synthetic_mp4(tdir / "FaceCam.mp4", width=160, height=160, frames=14)
+        (tdir / "SideCam-relative times.txt").write_text("0\t0.0\t0.0\n1\t0.033\t0.033\n", encoding="utf-8")
+        (tdir / "FaceCam-relative times.txt").write_text("0\t0.0\t0.0\n1\t0.033\t0.033\n", encoding="utf-8")
+
+    cfg_path = workspace / "config.yml"
+    cfg_data = {
+        "paths": {
+            "analysis_root": str(workspace),
+            "raw_root": str(workspace),
+            "projects_root": str(workspace / "projects"),
+            "calibration_root": str(workspace / "calibration"),
+            "active_model_tag": "default",
+        },
+        "cameras": ["SideCam", "MirrorSideCam", "FaceCam"],
+        "reference_camera": "SideCam",
+        "bodyparts": ["head_bar", "left_paw", "right_paw"],
+        "skeleton": [["head_bar", "left_paw"], ["head_bar", "right_paw"]],
+        "annotation": {"num_frames": 8, "scorer": "lab_user"},
+        "lightning_pose": {
+            "backbone": "resnet50_animal_ap10k",
+            "max_epochs": 50,
+            "image_height": 128,
+            "image_width": 128,
+            "multiview": True,
+        },
+        "preprocess": {
+            "direct_crop": [0, 0, 160, 160],
+            "mirror_crop": [160, 0, 320, 160],
+            "mirror_flip": True,
+        },
+    }
+    cfg_path.write_text(yaml.dump(cfg_data, sort_keys=False), encoding="utf-8")
+
+    app = create_app(default_config=cfg_path, db_path=db_file)
+    with TestClient(app) as client:
+        yield {
+            "client": client,
+            "workspace": workspace,
+            "cfg_path": cfg_path,
+            "trial_1": trial_1,
+            "trial_2": trial_2,
+            "registry_file": registry_file,
+            "tmp_path": tmp_path,
+        }
+
+
+def test_cli_ui_help_and_pyproject_metadata():
+    pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    for dep in ("fastapi", "uvicorn", "python-multipart", "httpx"):
+        assert dep in pyproject_text
+    assert "web/static" in pyproject_text
+
+    env = os.environ.copy()
+    src_dir = str(REPO_ROOT / "src")
+    env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{env.get('PYTHONPATH', '')}"
+    proc = subprocess.run(
+        [sys.executable, "-m", "behavior_pipeline.cli", "ui", "--help"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stderr
+    for flag in ("--host", "--port", "--config", "--open-browser"):
+        assert flag in proc.stdout
+
+    jobs_source = (REPO_ROOT / "src" / "behavior_pipeline" / "web" / "jobs.py").read_text(encoding="utf-8")
+    # Confirm jobs.py never invokes os.execve (comments mentioning os.execve are permitted)
+    code_lines = [line for line in jobs_source.splitlines() if not line.lstrip().startswith("#")]
+    assert not any("os.execve(" in line for line in code_lines)
+
+
+def test_static_assets_and_zero_build_constraints(web_env):
+    client: TestClient = web_env["client"]
+
+    index_resp = client.get("/")
+    assert index_resp.status_code == 200
+    html = index_resp.text
+    for view_id in (
+        "view-overview",
+        "view-rig",
+        "view-annotator",
+        "view-hpc",
+        "view-reports",
+        "view-envs",
+    ):
+        assert view_id in html
+    assert "avialsync" in html or "reports_envs.js" in html
+    assert "<video" not in html.lower()
+
+    for asset in (
+        "styles.css",
+        "app.js",
+        "rig_wizard.js",
+        "crop_drawer.js",
+        "annotator.js",
+        "hpc_coordinator.js",
+        "reports_envs.js",
+    ):
+        r = client.get(f"/static/{asset}")
+        assert r.status_code == 200, f"Missing static asset {asset}"
+        assert len(r.text) > 100
+
+    # Zero Node/npm/bundler or container artifacts
+    assert not (REPO_ROOT / "package.json").exists()
+    assert not (REPO_ROOT / "Dockerfile").exists()
+    assert not (REPO_ROOT / "src" / "behavior_pipeline" / "web" / "package.json").exists()
+
+
+def test_zero_emojis_across_web_and_tests():
+    web_root = REPO_ROOT / "src" / "behavior_pipeline" / "web"
+    files_to_scan = list(web_root.rglob("*")) + [Path(__file__).resolve()]
+    offenders = []
+    for path in files_to_scan:
+        if not path.is_file() or path.suffix.lower() not in {".py", ".html", ".css", ".js"}:
+            continue
+        content = path.read_text(encoding="utf-8")
+        match = EMOJI_PATTERN.search(content)
+        if match:
+            offenders.append(f"{path}: {match.group(0)!r}")
+    assert not offenders, f"Prohibited emoji characters detected: {offenders}"
+
+
+def test_project_open_config_crud_and_calibration_toml(web_env):
+    client: TestClient = web_env["client"]
+    tmp_path: Path = web_env["tmp_path"]
+
+    browse_resp = client.get("/api/fs/browse", params={"path": str(web_env["workspace"])})
+    assert browse_resp.status_code == 200
+    assert browse_resp.json()["has_config_yml"] is True
+
+    # Create a brand-new project workspace via /api/projects/open
+    new_ws = tmp_path / "fresh_project"
+    open_resp = client.post(
+        "/api/projects/open",
+        json={"config_path": str(new_ws / "config.yml"), "create_if_missing": True, "name": "FreshLab"},
+    )
+    assert open_resp.status_code == 200
+    assert (new_ws / "config.yml").exists()
+
+    # Switch back to main fixture workspace
+    reopen = client.post(
+        "/api/projects/open",
+        json={"config_path": str(web_env["cfg_path"]), "create_if_missing": False},
+    )
+    assert reopen.status_code == 200
+
+    # Update sync adapter and score_threshold
+    put_resp = client.put(
+        "/api/config",
+        json={
+            "config_path": str(web_env["cfg_path"]),
+            "config": {
+                "sync": {"mode": "generic_table", "delimiter": ",", "time_unit": "ms", "tolerance_ms": 2.0},
+                "anipose": {"triangulation": {"score_threshold": 0.45}},
+            },
+        },
+    )
+    assert put_resp.status_code == 200
+    assert put_resp.json()["sync"]["mode"] == "generic_table"
+
+    # Reject invalid reference_camera
+    bad_resp = client.put(
+        "/api/config",
+        json={
+            "config_path": str(web_env["cfg_path"]),
+            "config": {"cameras": ["SideCam"], "reference_camera": "NonExistentCam"},
+        },
+    )
+    assert bad_resp.status_code == 400
+
+    # Generate ChArUco calibration/config.toml
+    calib_resp = client.post(
+        "/api/calibration/config",
+        json={
+            "config_path": str(web_env["cfg_path"]),
+            "board_type": "charuco",
+            "board_size": [5, 7],
+            "board_square_side_length": 25.0,
+            "board_marker_length": 18.0,
+            "fisheye": True,
+        },
+    )
+    assert calib_resp.status_code == 200
+    toml_text = calib_resp.json()["content"]
+    assert 'board_type = "charuco"' in toml_text
+    assert "board_marker_length = 18.0" in toml_text
+    assert "fisheye = true" in toml_text
+
+
+def test_virtual_camera_crop_preview_and_save(web_env):
+    client: TestClient = web_env["client"]
+
+    trials_resp = client.get("/api/trials")
+    assert trials_resp.status_code == 200
+    assert trials_resp.json()["configured_count"] == 2
+
+    info_resp = client.get("/api/video/info", params={"camera": "SideCam"})
+    assert info_resp.status_code == 200
+    assert info_resp.json()["width"] == 320
+    assert info_resp.json()["height"] == 160
+
+    frame_resp = client.get(
+        "/api/video/frame",
+        params={"camera": "SideCam", "frame_index": 2, "crop": "160,0,320,160", "flip_h": "true"},
+    )
+    assert frame_resp.status_code == 200
+    assert frame_resp.headers["content-type"] == "image/jpeg"
+    arr = np.frombuffer(frame_resp.content, dtype=np.uint8)
+    decoded = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    assert decoded is not None
+    assert decoded.shape == (160, 160, 3)
+
+    save_vc = client.post(
+        "/api/virtual-cameras/save",
+        json={
+            "config_path": str(web_env["cfg_path"]),
+            "virtual_cameras": {
+                "SideCam": {"source_camera": "SideCam", "crop": [0, 0, 150, 160], "flip_horizontal": False},
+                "MirrorSideCam": {"source_camera": "SideCam", "crop": [150, 0, 320, 160], "flip_horizontal": True},
+                "TopMirrorCam": {"source_camera": "SideCam", "crop": [40, 20, 280, 140], "flip_vertical": True},
+            },
+        },
+    )
+    assert save_vc.status_code == 200
+    vc_out = save_vc.json()["virtual_cameras"]
+    assert vc_out["MirrorSideCam"]["crop"] == [150, 0, 320, 160]
+    assert vc_out["TopMirrorCam"]["flip_vertical"] is True
+    assert "TopMirrorCam" in save_vc.json()["config"]["cameras"]
+
+
+def test_multicam_frame_extraction_and_dlc_lp_roundtrip(web_env):
+    client: TestClient = web_env["client"]
+    workspace: Path = web_env["workspace"]
+
+    ext_resp = client.post(
+        "/api/annotator/extract",
+        json={
+            "config_path": str(web_env["cfg_path"]),
+            "frame_selection": "mixed",
+            "num_frames": 8,
+            "force": True,
+        },
+    )
+    assert ext_resp.status_code == 200, ext_resp.text
+    sessions = ext_resp.json()["sessions"]
+    assert len(sessions) >= 1
+    first_session = sessions[0]
+    session_id = first_session["session_id"]
+    frames = first_session["frames"]
+    assert len(frames) >= 4
+
+    # Verify PNG frame serving
+    img_resp = client.get(
+        "/api/annotator/image",
+        params={"session_id": session_id, "frame_name": frames[0], "camera": "SideCam"},
+    )
+    assert img_resp.status_code == 200
+    assert img_resp.content.startswith(b"\x89PNG")
+
+    # Label 4 frames across all cameras (with occluded None keypoint on frame 3)
+    for f_idx, fname in enumerate(frames[:4]):
+        occluded_paw = None if f_idx == 3 else 75.5 + f_idx
+        save_resp = client.post(
+            "/api/annotator/frame",
+            json={
+                "config_path": str(web_env["cfg_path"]),
+                "session_id": session_id,
+                "frame_name": fname,
+                "annotations_by_camera": {
+                    "SideCam": {
+                        "head_bar": {"x": 50.25 + f_idx, "y": 40.5},
+                        "left_paw": {"x": occluded_paw, "y": occluded_paw},
+                        "right_paw": {"x": 92.0, "y": 88.0},
+                    },
+                    "MirrorSideCam": {
+                        "head_bar": {"x": 210.0 + f_idx, "y": 41.0},
+                        "left_paw": {"x": 225.0, "y": 78.0},
+                        "right_paw": {"x": 240.0, "y": 85.0},
+                    },
+                    "FaceCam": {
+                        "head_bar": {"x": 64.0, "y": 32.0 + f_idx},
+                        "left_paw": {"x": 48.0, "y": 96.0},
+                        "right_paw": {"x": 84.0, "y": 96.0},
+                    },
+                },
+            },
+        )
+        assert save_resp.status_code == 200
+
+    # Round-trip GET verification including occluded None point
+    get_f3 = client.get(
+        "/api/annotator/frame",
+        params={"session_id": session_id, "frame_name": frames[3]},
+    )
+    assert get_f3.status_code == 200
+    side_kps = get_f3.json()["cameras"]["SideCam"]["keypoints"]
+    assert side_kps["head_bar"]["x"] == pytest.approx(53.25)
+    assert side_kps["left_paw"]["x"] is None
+    assert side_kps["left_paw"]["y"] is None
+
+    # End-to-end compatibility with format_utils._read_dlc_csv and lp_builder.build_lp_from_dlc
+    projects_root = workspace / "projects"
+    side_dlc_cfg = next(projects_root.glob("SideCam*/config.yaml"))
+    side_csv = next(side_dlc_cfg.parent.rglob("CollectedData_*.csv"))
+    parsed_df = format_utils._read_dlc_csv(side_csv)
+    assert parsed_df.columns.nlevels == 3
+    assert len(parsed_df) == 4
+
+    lp_out_dir = workspace / "lp_build_test" / "LP_SideCam"
+    lp_cfg_path = lp_builder.build_lp_from_dlc(
+        dlc_config=side_dlc_cfg,
+        output_lp_dir=lp_out_dir,
+        video_dir=[web_env["trial_1"]],
+        force=True,
+    )
+    assert lp_cfg_path.exists()
+    assert (lp_out_dir / "CollectedData_SideCam.csv").exists()
+
+
+def test_background_job_runner_logs_and_websocket(web_env):
+    client: TestClient = web_env["client"]
+
+    with client.websocket_connect("/ws/events") as ws:
+        hello = ws.receive_json()
+        assert hello["type"] == "hello"
+
+        run_resp = client.post(
+            "/api/pipeline/run",
+            json={
+                "config_path": str(web_env["cfg_path"]),
+                "target_type": "status",
+            },
+        )
+        assert run_resp.status_code == 200
+        job_id = run_resp.json()["job"]["id"]
+
+        seen_ws_types = set()
+        for _ in range(10):
+            ev = ws.receive_json()
+            seen_ws_types.add(ev["type"])
+            if ev.get("type") == "job_update" and ev.get("job", {}).get("status") == "completed":
+                break
+
+    # Poll REST endpoint to guarantee completion and inspect SQLite logs
+    deadline = time.monotonic() + 15.0
+    final_job = None
+    while time.monotonic() < deadline:
+        j_resp = client.get(f"/api/jobs/{job_id}")
+        assert j_resp.status_code == 200
+        final_job = j_resp.json()["job"]
+        if final_job["status"] in ("completed", "failed", "cancelled"):
+            break
+        time.sleep(0.1)
+
+    assert final_job is not None
+    assert final_job["status"] == "completed"
+    logs_resp = client.get(f"/api/jobs/{job_id}/logs")
+    assert logs_resp.status_code == 200
+    assert any("Pipeline step status" in item["line"] or "phase" in item["line"].lower() for item in logs_resp.json()["logs"])
+    assert "job_update" in seen_ws_types or "job_log" in seen_ws_types
+
+
+def test_compute_profiles_slurm_preview_and_backlog_selection(web_env):
+    client: TestClient = web_env["client"]
+
+    slurm_profile = {
+        "id": "uni-slurm",
+        "name": "University A100 Cluster",
+        "kind": "hpc",
+        "host": "hpc.example.edu",
+        "user": "scientist",
+        "remote_data_root": "/scratch/scientist/data",
+        "remote_pipeline_root": "/home/scientist/behavior_pipeline",
+        "env_activate": "conda activate bp_lightning-pose-eks",
+        "scheduler": "slurm",
+        "partition": "gpu-a100",
+        "account": "neuro_grant",
+        "gpus": 2,
+        "gpu_type": "a100",
+        "cpus_per_task": 12,
+        "mem_gb": 64,
+        "walltime": "12:00:00",
+        "module_loads": ["cuda/12.1"],
+    }
+    save_resp = client.post(
+        "/api/compute/profiles",
+        json={"config_path": str(web_env["cfg_path"]), "profile": slurm_profile},
+    )
+    assert save_resp.status_code == 200
+    ids = [p["id"] for p in save_resp.json()["profiles"]]
+    assert "local" in ids and "uni-slurm" in ids
+
+    prev_resp = client.post(
+        "/api/compute/preview-script",
+        json={
+            "profile": slurm_profile,
+            "steps": ["train", "predict", "eks"],
+            "remote_config_path": "/scratch/scientist/data/config.yml",
+            "job_name": "bp_batch_01",
+        },
+    )
+    assert prev_resp.status_code == 200
+    script = prev_resp.json()["script"]
+    assert "#SBATCH --job-name=bp_batch_01" in script
+    assert "#SBATCH --gres=gpu:a100:2" in script
+    assert "set -euo pipefail" in script
+    assert "behavior-pipeline step train" in script
+
+    # Quota-aware untracked trial preview
+    bl_group = client.post(
+        "/api/hpc/backlog/preview",
+        json={"config_path": str(web_env["cfg_path"]), "per_group": 1},
+    )
+    assert bl_group.status_code == 200
+    assert bl_group.json()["total_untracked"] == 2
+    assert len(bl_group.json()["selected"]) == 2
+
+    # Mutual exclusion check
+    bl_bad = client.post(
+        "/api/hpc/backlog/preview",
+        json={"config_path": str(web_env["cfg_path"]), "budget_gb": 10.0, "per_group": 1},
+    )
+    assert bl_bad.status_code == 400
+
+    # Dry-run backlog coordinator run
+    bl_start = client.post(
+        "/api/hpc/backlog/start",
+        json={
+            "config_path": str(web_env["cfg_path"]),
+            "profile_id": "uni-slurm",
+            "budget_gb": 5.0,
+            "dry_run": True,
+        },
+    )
+    assert bl_start.status_code == 200
+
+    del_resp = client.delete(
+        "/api/compute/profiles/uni-slurm",
+        params={"config_path": str(web_env["cfg_path"])},
+    )
+    assert del_resp.status_code == 200
+    assert all(p["id"] != "uni-slurm" for p in del_resp.json()["profiles"])
+
+
+def test_diagnostics_metrics_avialsync_export_and_env_dali(web_env):
+    client: TestClient = web_env["client"]
+    workspace: Path = web_env["workspace"]
+    trial_1: Path = web_env["trial_1"]
+    tmp_path: Path = web_env["tmp_path"]
+
+    # Synthetic training metrics.csv
+    metrics_dir = workspace / "projects" / "outputs" / "model_0"
+    metrics_dir.mkdir(parents=True, exist_ok=True)
+    (metrics_dir / "metrics.csv").write_text(
+        "epoch,train_supervised_loss,val_supervised_loss\n0,12.5,14.2\n1,8.1,9.4\n2,4.3,5.0\n",
+        encoding="utf-8",
+    )
+
+    # Synthetic static plot PNG and SSIM report
+    eval_dir = workspace / "outputs" / "evaluation"
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    plot_png = eval_dir / "camera_raincloud.png"
+    dummy_img = np.full((64, 64, 3), 220, dtype=np.uint8)
+    cv2.imwrite(str(plot_png), dummy_img)
+
+    (workspace / "outputs" / "ssim_report.csv").write_text(
+        "Source_AVI,Converted_MP4,Trial,Camera,SSIM,Status\na.avi,a.mp4,trial_01,SideCam,0.9961,OK\n",
+        encoding="utf-8",
+    )
+
+    # Synthetic triangulated pose-3d CSV for trial_01
+    pose3d_dir = trial_1 / "pose-3d" / "default_mv"
+    pose3d_dir.mkdir(parents=True, exist_ok=True)
+    (pose3d_dir / "trial_01.csv").write_text(
+        "head_bar_x,head_bar_y,head_bar_z\n1.2,3.4,5.6\n1.3,3.5,5.7\n",
+        encoding="utf-8",
+    )
+
+    m_resp = client.get("/api/telemetry/metrics")
+    assert m_resp.status_code == 200
+    assert len(m_resp.json()["curves"]) == 1
+    assert len(m_resp.json()["curves"][0]["points"]) == 3
+
+    rep_resp = client.get("/api/reports/summary")
+    assert rep_resp.status_code == 200
+    rep = rep_resp.json()
+    assert any(p["name"] == "camera_raincloud.png" for p in rep["plots"])
+    assert rep["ssim_report"]["rows"][0]["SSIM"] == "0.9961"
+
+    img_ok = client.get("/api/reports/image", params={"path": str(plot_png)})
+    assert img_ok.status_code == 200
+
+    outside_png = tmp_path / "secret.png"
+    cv2.imwrite(str(outside_png), dummy_img)
+    img_forbidden = client.get("/api/reports/image", params={"path": str(outside_png)})
+    assert img_forbidden.status_code == 403
+
+    # Export tracking CSVs for avialsync
+    exp_resp = client.post("/api/reports/export-avialsync", json={"config_path": str(web_env["cfg_path"])})
+    assert exp_resp.status_code == 200
+    exp_data = exp_resp.json()
+    assert exp_data["exported_count"] == 1
+    export_dir = Path(exp_data["tracking_export_dir"])
+    assert export_dir == (workspace / "tracking_export").resolve()
+    assert Path(exp_data["manifest_path"]).exists()
+    manifest = json.loads(Path(exp_data["manifest_path"]).read_text(encoding="utf-8"))
+    assert manifest["application"] == "avialsync"
+    assert Path(manifest["trials"][0]["exported_csv"]).exists()
+
+    # Environment mapping & WSL2 DALI patch state machine on isolated fake env
+    fake_env_root = tmp_path / "fake_lp_env"
+    fake_py = fake_env_root / "bin" / "python"
+    fake_py.parent.mkdir(parents=True, exist_ok=True)
+    fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    dali_py = fake_env_root / "lib" / "python3.10" / "site-packages" / "lightning_pose" / "data" / "dali.py"
+    dali_py.parent.mkdir(parents=True, exist_ok=True)
+    # Import canonical ORIGINAL_BLOCK from scripts/patch_dali_wsl2.py
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("patch_dali_wsl2", REPO_ROOT / "scripts" / "patch_dali_wsl2.py")
+    assert spec and spec.loader
+    patch_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(patch_mod)  # type: ignore[union-attr]
+    dali_py.write_text("# header\n" + patch_mod.ORIGINAL_BLOCK + "\n", encoding="utf-8")
+
+    map_resp = client.post(
+        "/api/environments/map",
+        json={"role_key": "lightning-pose", "python_path": str(fake_py), "env_name": "bp_lightning-pose-eks"},
+    )
+    assert map_resp.status_code == 200
+
+    env_info = client.get("/api/environments")
+    assert env_info.status_code == 200
+    assert env_info.json()["wsl2_dali"]["patched"] is False
+
+    apply_resp = client.post("/api/environments/dali", json={"enable": True})
+    assert apply_resp.status_code == 200
+    assert apply_resp.json()["patched"] is True
+
+    revert_resp = client.post("/api/environments/dali", json={"enable": False})
+    assert revert_resp.status_code == 200
+    assert revert_resp.json()["patched"] is False
+
+
+def test_peer_module_schemas_and_error_propagation(web_env, monkeypatch: pytest.MonkeyPatch):
+    """Verify exact post-merge contracts with sibling compute, ingest_adapters, and virtual_cameras schemas."""
+    import types
+
+    client: TestClient = web_env["client"]
+    workspace: Path = web_env["workspace"]
+    trial_1: Path = web_env["trial_1"]
+
+    # 1. Mock virtual_cameras.extract_preview_frame_jpeg with strict bounds assertions
+    fake_vc = types.ModuleType("behavior_pipeline.core.virtual_cameras")
+    captured_vc_calls = []
+
+    def _strict_extract_jpeg(video_path, frame_index=0, crop=None, flip_horizontal=False, flip_vertical=False):
+        captured_vc_calls.append((frame_index, crop))
+        if frame_index >= 14:
+            raise RuntimeError("frame_index out of bounds")
+        if crop is not None and (crop[2] > 320 or crop[3] > 160):
+            raise ValueError("crop exceeds video dimensions")
+        return b"\xff\xd8\xff\xd9"
+
+    fake_vc.get_virtual_cameras = lambda cfg: {}
+    fake_vc.resolve_camera_video = lambda tdir, cam, cfg: Path(tdir) / f"{cam}.mp4"
+    fake_vc.extract_preview_frame_jpeg = _strict_extract_jpeg
+    monkeypatch.setitem(sys.modules, "behavior_pipeline.core.virtual_cameras", fake_vc)
+    import behavior_pipeline.core as _core_pkg
+
+    monkeypatch.setattr(_core_pkg, "virtual_cameras", fake_vc, raising=False)
+
+    # Request out-of-bounds frame_index=999 and crop=100,0,999,999 -> must clamp before calling peer
+    clamped_resp = client.get(
+        "/api/video/frame",
+        params={"camera": "SideCam", "frame_index": 999, "crop": "100,0,999,999"},
+    )
+    assert clamped_resp.status_code == 200
+    assert captured_vc_calls[-1] == (13, (100, 0, 320, 160))
+
+    # 2. Mock ingest_adapters.discover_flexible_trials returning `video_files` + Path `relative_path`
+    fake_ia = types.ModuleType("behavior_pipeline.pipeline.ingest_adapters")
+    fake_ia.discover_flexible_trials = lambda **kw: [
+        {
+            "trial_dir": trial_1,
+            "relative_path": Path("2026-04-01/exp_A/trial_01"),
+            "video_files": [trial_1 / "SideCam.mp4", trial_1 / "FaceCam.mp4"],
+        }
+    ]
+    monkeypatch.setitem(sys.modules, "behavior_pipeline.pipeline.ingest_adapters", fake_ia)
+    import behavior_pipeline.pipeline as _pipe_pkg
+
+    monkeypatch.setattr(_pipe_pkg, "ingest_adapters", fake_ia, raising=False)
+
+    src_trials = client.get("/api/trials", params={"source_root": str(workspace)})
+    assert src_trials.status_code == 200
+    t0 = src_trials.json()["trials"][0]
+    assert t0["relative_path"] == "2026-04-01/exp_A/trial_01"
+    assert len(t0["videos"]) == 2
+
+    # 3. Mock `behavior_pipeline.compute` + submodules with exact peer schemas
+    fake_compute = types.ModuleType("behavior_pipeline.compute")
+    fake_profiles = types.ModuleType("behavior_pipeline.compute.profiles")
+    fake_ssh_sync = types.ModuleType("behavior_pipeline.compute.ssh_sync")
+    fake_backlog = types.ModuleType("behavior_pipeline.compute.backlog_runner")
+    fake_env_mgr = types.ModuleType("behavior_pipeline.compute.env_manager")
+
+    captured_store_paths = []
+    captured_cfg_args = []
+    captured_backlog_kwargs = {}
+
+    def _peer_load_profiles(config_path=None, user_store_path=None):
+        captured_store_paths.append(user_store_path)
+        return [
+            {"id": "local", "name": "Local", "kind": "local"},
+            {"id": "peer-hpc", "name": "Peer Slurm", "kind": "hpc", "host": "hpc.test", "remote_data_root": "/scratch"},
+        ]
+
+    def _peer_save_profiles(profiles, config_path=None, user_store_path=None):
+        captured_store_paths.append(user_store_path)
+
+    def _peer_test_profile(profile):
+        return {
+            "ok": True,
+            "ssh_reachable": True,
+            "free_gb": 512.4,
+            "gpus": ["NVIDIA A100"],
+            "scheduler_available": True,
+            "pipeline_available": True,
+            "errors": [],
+        }
+
+    def _peer_select_untracked(local_data_root, model_tag, budget_gb=None, per_group=None, cfg=None):
+        captured_cfg_args.append(cfg)
+        return {"selected": [trial_1], "total_untracked": 1, "selected_bytes": 4096, "remaining": 0}
+
+    def _peer_cleanup(profile, model_tag, confirm_delete=False, on_log=None):
+        prof_kind = profile.get("kind") if isinstance(profile, dict) else getattr(profile, "kind", "")
+        if prof_kind == "local":
+            raise ValueError("cleanup requires a remote profile")
+        return {
+            "ok": True,
+            "dry_run": not confirm_delete,
+            "files": ["/scratch/trial_01/SideCam.mp4"],
+            "would_free_bytes": 1048576,
+            "freed_bytes": 1048576 if confirm_delete else 0,
+        }
+
+    class _PeerBacklogCoordinator:
+        def __init__(
+            self,
+            profile,
+            local_data_root,
+            model_tag,
+            budget_gb=None,
+            per_group=None,
+            dry_run=False,
+            cleanup_remote_videos=False,
+            cfg=None,
+            stop_event=None,
+            on_log=None,
+            on_progress=None,
+        ):
+            captured_backlog_kwargs["cleanup_remote_videos"] = cleanup_remote_videos
+            captured_backlog_kwargs["has_cfg"] = isinstance(cfg, dict)
+
+        def run(self):
+            return {
+                "ok": False,
+                "stopped": False,
+                "batches_completed": 0,
+                "trials_completed": 0,
+                "error": "Simulated Slurm sbatch failure",
+            }
+
+    fake_backlog.submit_remote_job = lambda **kw: {"ok": False, "stderr": "sbatch: allocation expired"}
+    fake_env_mgr.inspect_environments = lambda registry_path=None: {
+        "conda_envs": [{"name": "bp_anipose", "path": "/opt/conda/envs/bp_anipose"}],
+        "mappings": {
+            "lightning-pose": {
+                "display_name": "Lightning Pose",
+                "required": True,
+                "name": "bp_lp",
+                "path": "/opt/conda/envs/bp_lp/bin/python",
+                "valid": True,
+            }
+        },
+        "ffmpeg": {"available": True, "path": "/usr/bin/ffmpeg"},
+        "ffprobe": {"available": True, "path": "/usr/bin/ffprobe"},
+        "gpus": [{"index": 0, "name": "RTX 4090", "memory_total_mb": 24564, "memory_free_mb": 20000}],
+        "is_wsl2": True,
+    }
+    fake_env_mgr.get_wsl2_dali_status = lambda registry_path=None: {
+        "state": "correct",
+        "patched": True,
+        "dali_py_path": "/opt/conda/envs/bp_lp/lib/python3.10/site-packages/lightning_pose/data/dali.py",
+    }
+    fake_env_mgr.set_wsl2_dali_patch = lambda enable, registry_path=None: {
+        "ok": False,
+        "error": "Lightning Pose environment is not mapped",
+    }
+    fake_env_mgr.provision_environment = lambda role_key, on_log=None, registry_path=None: {
+        "ok": False,
+        "error": "conda create failed",
+    }
+
+    fake_compute.load_compute_profiles = _peer_load_profiles
+    fake_compute.save_compute_profiles = _peer_save_profiles
+    fake_compute.test_compute_profile = _peer_test_profile
+    fake_compute.select_untracked_trials = _peer_select_untracked
+    fake_compute.BacklogCoordinator = _PeerBacklogCoordinator
+    fake_compute.profiles = fake_profiles
+    fake_compute.ssh_sync = fake_ssh_sync
+    fake_compute.backlog_runner = fake_backlog
+    fake_compute.env_manager = fake_env_mgr
+    fake_ssh_sync.cleanup_remote_tracked_videos = _peer_cleanup
+
+    import behavior_pipeline as _bp_pkg
+
+    monkeypatch.setitem(sys.modules, "behavior_pipeline.compute", fake_compute)
+    monkeypatch.setattr(_bp_pkg, "compute", fake_compute, raising=False)
+    monkeypatch.setitem(sys.modules, "behavior_pipeline.compute.profiles", fake_profiles)
+    monkeypatch.setitem(sys.modules, "behavior_pipeline.compute.ssh_sync", fake_ssh_sync)
+    monkeypatch.setitem(sys.modules, "behavior_pipeline.compute.backlog_runner", fake_backlog)
+    monkeypatch.setitem(sys.modules, "behavior_pipeline.compute.env_manager", fake_env_mgr)
+
+    # Verify user_store_path isolation
+    profs = client.get("/api/compute/profiles")
+    assert profs.status_code == 200
+    assert captured_store_paths[-1] == Path(os.environ["BEHAVIOR_COMPUTE_PROFILES"])
+
+    # Verify test_compute_profile message synthesis
+    tp = client.post("/api/compute/test-profile", json={"profile": {"id": "peer-hpc", "kind": "hpc"}})
+    assert tp.status_code == 200
+    assert "SSH=OK" in tp.json()["message"]
+    assert "512.4 GiB" in tp.json()["message"]
+
+    # Verify select_untracked_trials forwards cfg
+    bl_prev = client.post("/api/hpc/backlog/preview", json={"config_path": str(web_env["cfg_path"])})
+    assert bl_prev.status_code == 200
+    assert isinstance(captured_cfg_args[-1], dict)
+
+    # Verify cleanup ValueError handling on local + would_free_bytes on remote
+    cl_local = client.post("/api/hpc/cleanup", json={"profile_id": "local", "confirm_delete": False})
+    assert cl_local.status_code == 200
+    assert cl_local.json()["ok"] is False
+    assert "remote profile" in cl_local.json()["message"]
+
+    cl_remote = client.post("/api/hpc/cleanup", json={"profile_id": "peer-hpc", "confirm_delete": False})
+    assert cl_remote.status_code == 200
+    assert cl_remote.json()["would_free_bytes"] == 1048576
+
+    # Verify BacklogCoordinator kwargs & ok=False failure status in both backlog_runs and jobs
+    bl_run = client.post(
+        "/api/hpc/backlog/start",
+        json={"config_path": str(web_env["cfg_path"]), "profile_id": "peer-hpc", "auto_cleanup": True},
+    )
+    assert bl_run.status_code == 200
+    run_id = bl_run.json()["run"]["id"]
+    job_id = bl_run.json()["job"]["id"]
+    for _ in range(30):
+        j_state = client.get(f"/api/jobs/{job_id}").json()["job"]
+        if j_state["status"] in ("failed", "completed", "cancelled"):
+            break
+        time.sleep(0.05)
+    assert captured_backlog_kwargs == {"cleanup_remote_videos": True, "has_cfg": True}
+    assert client.get(f"/api/jobs/{job_id}").json()["job"]["status"] == "failed"
+    runs_list = client.get("/api/hpc/backlog").json()["runs"]
+    matching_run = next(r for r in runs_list if r["id"] == run_id)
+    assert matching_run["status"] == "failed"
+
+    # Verify submit_remote_job ok=False marks callable job failed
+    rem_job = client.post(
+        "/api/pipeline/run",
+        json={"config_path": str(web_env["cfg_path"]), "target_type": "step", "target_name": "train", "profile_id": "peer-hpc"},
+    )
+    assert rem_job.status_code == 200
+    rem_job_id = rem_job.json()["job"]["id"]
+    for _ in range(30):
+        rj = client.get(f"/api/jobs/{rem_job_id}").json()["job"]
+        if rj["status"] in ("failed", "completed"):
+            break
+        time.sleep(0.05)
+    assert client.get(f"/api/jobs/{rem_job_id}").json()["job"]["status"] == "failed"
+
+    # Verify env_manager.inspect_environments + dali_py_path normalization + set_wsl2_dali_patch ok=False -> 400
+    envs = client.get("/api/environments")
+    assert envs.status_code == 200
+    edata = envs.json()
+    assert edata["ffmpeg_available"] is True
+    assert edata["roles"]["lightning-pose"]["exists"] is True
+    assert edata["roles"]["lightning-pose"]["python_path"] == "/opt/conda/envs/bp_lp/bin/python"
+    assert edata["gpus"][0]["memory_total_mib"] == 24564
+    assert edata["gpus"][0]["memory_used_mib"] == 4564
+    assert edata["wsl2_dali"]["dali_path"].endswith("dali.py")
+    assert edata["wsl2_dali"]["patched"] is True
+
+    dali_err = client.post("/api/environments/dali", json={"enable": True})
+    assert dali_err.status_code == 400
+    assert "not mapped" in dali_err.json()["detail"]
+
+    prov = client.post("/api/environments/provision", json={"role_key": "anipose"})
+    assert prov.status_code == 200
+    prov_jid = prov.json()["job"]["id"]
+    for _ in range(30):
+        pj = client.get(f"/api/jobs/{prov_jid}").json()["job"]
+        if pj["status"] in ("failed", "completed"):
+            break
+        time.sleep(0.05)
+    assert client.get(f"/api/jobs/{prov_jid}").json()["job"]["status"] == "failed"
