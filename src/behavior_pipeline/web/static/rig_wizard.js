@@ -4,8 +4,12 @@ import {
   apiPut,
   escapeHtml,
   focusJobInTerminal,
+  getStepStatus,
   openFolderBrowser,
+  refreshPipelineStatus,
   reloadWorkspace,
+  renderStepFooter,
+  setWideStudio,
   showToast,
   state,
 } from "./app.js";
@@ -14,278 +18,389 @@ import { mountCropDrawer, syncCropDrawerFromConfig } from "./crop_drawer.js";
 let localCameras = [];
 let localBodyparts = [];
 let localSkeleton = [];
+let ingestMode = "ingest"; // "ingest" | "adopt"
+let calibBoardType = "checkerboard"; // "checkerboard" | "charuco"
 
 export function initRigWizard() {
-  const mount = document.getElementById("rig-wizard-mount");
-  mount.innerHTML = `
-    <div class="view-header">
-      <div>
-        <h1>Rig Geometry, Synchronization &amp; Virtual Camera Configuration</h1>
-        <p class="view-desc">Configure workspace directories, physical and virtual cameras, canonical bodypart taxonomy, hardware timestamp synchronization, and Anipose calibration targets.</p>
-      </div>
-      <div class="header-actions">
-        <button id="btn-save-full-config" class="btn btn-primary" type="button">Save Configuration (config.yml)</button>
-      </div>
-    </div>
-
-    <div class="two-col-grid">
-      <!-- Workspace Paths -->
-      <div class="card">
-        <div class="card-title-row">
-          <h3>Workspace Directory Routing</h3>
-        </div>
-        <div class="form-row">
-          <label>Raw Recording Dropzone (<code>paths.raw_root</code>)</label>
-          <div class="input-with-btn">
-            <input id="cfg-raw-root" type="text" placeholder="/path/to/raw_avi_recordings" />
-            <button class="btn btn-secondary btn-sm" data-browse-target="cfg-raw-root" type="button">Browse</button>
-          </div>
-        </div>
-        <div class="form-row">
-          <label>Converted Analysis Root (<code>paths.analysis_root</code>)</label>
-          <div class="input-with-btn">
-            <input id="cfg-analysis-root" type="text" placeholder="/path/to/analysis_root" />
-            <button class="btn btn-secondary btn-sm" data-browse-target="cfg-analysis-root" type="button">Browse</button>
-          </div>
-        </div>
-        <div class="form-row">
-          <label>Training Projects Root (<code>paths.projects_root</code>)</label>
-          <div class="input-with-btn">
-            <input id="cfg-projects-root" type="text" placeholder="/path/to/projects" />
-            <button class="btn btn-secondary btn-sm" data-browse-target="cfg-projects-root" type="button">Browse</button>
-          </div>
-        </div>
-        <div class="form-row">
-          <label>Anipose Calibration Root (<code>paths.calibration_root</code>)</label>
-          <div class="input-with-btn">
-            <input id="cfg-calib-root" type="text" placeholder="/path/to/analysis_root/calibration" />
-            <button class="btn btn-secondary btn-sm" data-browse-target="cfg-calib-root" type="button">Browse</button>
-          </div>
-        </div>
-      </div>
-
-      <!-- Cameras, Bodyparts & Skeleton -->
-      <div class="card">
-        <div class="card-title-row">
-          <h3>Camera Array &amp; Bodypart Taxonomy</h3>
-          <span class="badge-subtle">Case-Sensitive PCA Schema</span>
-        </div>
-
-        <div class="form-row">
-          <label>Configured Cameras</label>
-          <div id="rig-cameras-chips" class="chip-list"></div>
-          <div class="input-with-btn">
-            <input id="rig-new-camera" type="text" placeholder="e.g. TopCam" />
-            <button id="btn-rig-add-camera" class="btn btn-secondary btn-sm" type="button">Add Camera</button>
-          </div>
-        </div>
-
-        <div class="form-grid">
-          <div class="form-row">
-            <label>Reference Camera</label>
-            <select id="cfg-ref-camera"></select>
-          </div>
-          <div class="form-row">
-            <label>Annotator / Scorer Identifier</label>
-            <input id="cfg-scorer" type="text" placeholder="researcher" />
-          </div>
-        </div>
-
-        <div class="form-row">
-          <label>Canonical Bodyparts (Identical Across All Views)</label>
-          <div id="rig-bodyparts-chips" class="chip-list"></div>
-          <div class="input-with-btn">
-            <input id="rig-new-bodypart" type="text" placeholder="e.g. snout" />
-            <button id="btn-rig-add-bodypart" class="btn btn-secondary btn-sm" type="button">Add Bodypart</button>
-          </div>
-        </div>
-
-        <div class="form-row">
-          <label>Skeleton Edge Pairs</label>
-          <div id="rig-skeleton-chips" class="chip-list"></div>
-          <div class="input-with-btn">
-            <select id="rig-skel-a"></select>
-            <select id="rig-skel-b"></select>
-            <button id="btn-rig-add-skel" class="btn btn-secondary btn-sm" type="button">Link Pair</button>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <div class="two-col-grid">
-      <!-- Sync Adapter & Batch Ingestion -->
-      <div class="card">
-        <div class="card-title-row">
-          <h3>Synchronization Adapter &amp; Video Ingestion</h3>
-        </div>
-        <div class="form-grid">
-          <div class="form-row">
-            <label>Timestamp Sync Mode (<code>sync.mode</code>)</label>
-            <select id="cfg-sync-mode">
-              <option value="bonsai_tsv">Bonsai Hardware TSV (*-relative times.txt)</option>
-              <option value="generic_table">Generic CSV / TSV Timestamp Table</option>
-              <option value="video_only">Video-Only (Frame Count Verification)</option>
-            </select>
-          </div>
-          <div class="form-row">
-            <label>Drift Tolerance (ms)</label>
-            <input id="cfg-sync-tolerance" type="number" step="0.1" min="0.1" value="2.0" />
-          </div>
-        </div>
-
-        <div id="generic-sync-fields" class="form-grid hidden">
-          <div class="form-row">
-            <label>Filename Glob Pattern</label>
-            <input id="cfg-sync-pattern" type="text" placeholder="{cam}_timestamps.csv" />
-          </div>
-          <div class="form-row">
-            <label>Delimiter</label>
-            <input id="cfg-sync-delimiter" type="text" placeholder="," />
-          </div>
-          <div class="form-row">
-            <label>Timestamp Column (Index or Header)</label>
-            <input id="cfg-sync-tscol" type="text" value="2" />
-          </div>
-          <div class="form-row">
-            <label>Time Unit</label>
-            <select id="cfg-sync-unit">
-              <option value="s">Seconds (s)</option>
-              <option value="ms">Milliseconds (ms)</option>
-              <option value="us">Microseconds (us)</option>
-              <option value="ns">Nanoseconds (ns)</option>
-            </select>
-          </div>
-        </div>
-
-        <hr style="border: 0; border-top: 1px solid var(--border-color); margin: 12px 0;" />
-
-        <div class="form-grid">
-          <div class="form-row">
-            <label>H.264 Archive CRF</label>
-            <input id="ingest-crf" type="number" min="0" max="51" value="15" />
-          </div>
-          <div class="form-row">
-            <label>Keyframe Interval (GOP)</label>
-            <input id="ingest-gop" type="number" min="1" value="1" />
-          </div>
-          <div class="form-row">
-            <label>FFmpeg Workers</label>
-            <input id="ingest-workers" type="number" min="1" max="16" value="3" />
-          </div>
-        </div>
-
-        <div class="inline-controls" style="margin-top: 8px;">
-          <label class="checkbox-inline">
-            <input type="checkbox" id="ingest-smart-sync" checked />
-            <span>Hardware Smart-Sync Frame Duplication</span>
-          </label>
-          <label class="checkbox-inline">
-            <input type="checkbox" id="ingest-force" />
-            <span>Force Re-encode</span>
-          </label>
-        </div>
-
-        <div class="inline-controls" style="margin-top: 10px;">
-          <button id="btn-preview-raw-trials" class="btn btn-secondary btn-sm" type="button">Preview Dropzone Trials</button>
-          <button id="btn-launch-ingest" class="btn btn-primary btn-sm" type="button">Run Batch Ingestion</button>
-        </div>
-        <div id="raw-preview-summary" class="muted-note" style="margin-top: 8px;"></div>
-      </div>
-
-      <!-- Calibration & Lightning Pose Hyperparameters -->
-      <div class="card">
-        <div class="card-title-row">
-          <h3>Anipose Calibration Target &amp; Model Settings</h3>
-        </div>
-        <div class="form-grid">
-          <div class="form-row">
-            <label>Calibration Board Type</label>
-            <select id="calib-board-type">
-              <option value="checkerboard">Checkerboard (Inner Corners)</option>
-              <option value="charuco">ChArUcoFiducial Board</option>
-            </select>
-          </div>
-          <div class="form-row">
-            <label>Board Grid [Rows, Cols]</label>
-            <div class="input-with-btn">
-              <input id="calib-rows" type="number" min="2" value="6" />
-              <input id="calib-cols" type="number" min="2" value="9" />
-            </div>
-          </div>
-          <div class="form-row">
-            <label>Square Side Length (mm)</label>
-            <input id="calib-square-mm" type="number" step="0.1" min="0.5" value="20.0" />
-          </div>
-        </div>
-
-        <div id="charuco-extra-fields" class="form-grid hidden">
-          <div class="form-row">
-            <label>Marker Length (mm)</label>
-            <input id="calib-marker-mm" type="number" step="0.1" value="15.0" />
-          </div>
-          <div class="form-row">
-            <label>ArUco Bits / Dict Size</label>
-            <div class="input-with-btn">
-              <input id="calib-marker-bits" type="number" min="4" max="7" value="4" />
-              <input id="calib-dict-num" type="number" min="50" max="1000" value="50" />
-            </div>
-          </div>
-        </div>
-
-        <div class="inline-controls" style="margin: 6px 0 10px;">
-          <label class="checkbox-inline">
-            <input type="checkbox" id="calib-fisheye" />
-            <span>Fisheye Lens Model</span>
-          </label>
-          <button id="btn-write-calib-toml" class="btn btn-secondary btn-sm" type="button">Generate calibration/config.toml</button>
-        </div>
-
-        <div class="form-row">
-          <label>Ingest Raw Calibration Videos (<code>--calibration-source</code>)</label>
-          <div class="input-with-btn">
-            <input id="calib-source-dir" type="text" placeholder="/path/to/raw_calibration_videos" />
-            <button class="btn btn-secondary btn-sm" data-browse-target="calib-source-dir" type="button">Browse</button>
-            <button id="btn-ingest-calib-videos" class="btn btn-primary btn-sm" type="button">Ingest Calibration</button>
-          </div>
-        </div>
-
-        <hr style="border: 0; border-top: 1px solid var(--border-color); margin: 12px 0;" />
-
-        <div class="form-grid">
-          <div class="form-row">
-            <label>LP Backbone</label>
-            <input id="cfg-lp-backbone" type="text" value="resnet50_animal_ap10k" />
-          </div>
-          <div class="form-row">
-            <label>Max Epochs</label>
-            <input id="cfg-lp-epochs" type="number" min="1" value="300" />
-          </div>
-          <div class="form-row">
-            <label>Resize [H x W]</label>
-            <div class="input-with-btn">
-              <input id="cfg-lp-h" type="number" min="64" step="32" value="256" />
-              <input id="cfg-lp-w" type="number" min="64" step="32" value="256" />
-            </div>
-          </div>
-          <div class="form-row">
-            <label>EKS Smooth / Ensemble</label>
-            <div class="input-with-btn">
-              <input id="cfg-lp-smooth" type="number" step="0.5" value="10.0" />
-              <input id="cfg-ensemble-size" type="number" min="1" max="5" value="5" />
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <div id="crop-drawer-container"></div>
-  `;
-
-  mountCropDrawer(document.getElementById("crop-drawer-container"));
+  mountStep1Rig();
+  mountStep2Ingest();
+  mountStep6Calibrate();
   bindRigWizardEvents();
 }
 
-export async function refreshRigWizard() {
+function mountStep1Rig() {
+  const mount = document.getElementById("step-setup-mount");
+  mount.innerHTML = `
+    <div class="step-header">
+      <div>
+        <div class="step-eyebrow">Step 1 of 8</div>
+        <h1 id="heading-step-setup">Configure Camera Rig &amp; Keypoints</h1>
+        <p class="step-subtitle">Define your working folder, synchronized camera views, and the anatomical landmarks tracked across every view.</p>
+      </div>
+    </div>
+
+    <div class="hig-card">
+      <div class="form-field">
+        <label for="cfg-analysis-root">Working Folder</label>
+        <div class="input-action-row">
+          <input id="cfg-analysis-root" type="text" placeholder="/path/to/experiment_workspace" />
+          <button class="btn btn-secondary" data-browse-target="cfg-analysis-root" type="button">Browse</button>
+        </div>
+      </div>
+
+      <div class="form-grid-2" style="align-items: start;">
+        <div class="form-field">
+          <label for="rig-new-camera">Cameras</label>
+          <div id="rig-cameras-chips" class="chip-list"></div>
+          <div class="input-action-row">
+            <input id="rig-new-camera" type="text" placeholder="Add camera name (e.g. SideCam)" />
+            <button id="btn-rig-add-camera" class="btn btn-secondary btn-sm" type="button">Add</button>
+          </div>
+        </div>
+
+        <div class="form-field">
+          <label for="cfg-ref-camera">Reference Camera</label>
+          <select id="cfg-ref-camera"></select>
+          <p class="field-hint">Primary camera used as the temporal synchronization anchor.</p>
+        </div>
+      </div>
+
+      <div class="form-field">
+        <label for="rig-new-bodypart">Keypoints</label>
+        <div id="rig-bodyparts-chips" class="chip-list"></div>
+        <div class="input-action-row">
+          <input id="rig-new-bodypart" type="text" placeholder="Add landmark (e.g. head_bar, left_paw)" />
+          <button id="btn-rig-add-bodypart" class="btn btn-secondary btn-sm" type="button">Add</button>
+        </div>
+      </div>
+
+      <div class="switch-row" style="margin-top: 18px;">
+        <div>
+          <div class="switch-row-title">Split a camera into virtual or mirror views</div>
+          <div class="switch-row-desc">Enable when one physical sensor records both a direct view and a reflected mirror view.</div>
+        </div>
+        <label class="hig-switch" aria-label="Split a camera into virtual or mirror views">
+          <input type="checkbox" id="toggle-virtual-cameras" />
+          <span class="hig-switch-slider"></span>
+        </label>
+      </div>
+
+      <details class="hig-disclosure">
+        <summary>Skeleton Connections</summary>
+        <div class="disclosure-body">
+          <div id="rig-skeleton-chips" class="chip-list"></div>
+          <div class="input-action-row">
+            <select id="rig-skel-a"></select>
+            <select id="rig-skel-b"></select>
+            <button id="btn-rig-add-skel" class="btn btn-secondary btn-sm" type="button">Connect Landmarks</button>
+          </div>
+        </div>
+      </details>
+
+      <details class="hig-disclosure">
+        <summary>Custom Folder Overrides</summary>
+        <div class="disclosure-body">
+          <div class="form-grid-2">
+            <div class="form-field">
+              <label for="cfg-raw-root">Raw Video Source Folder</label>
+              <div class="input-action-row">
+                <input id="cfg-raw-root" type="text" placeholder="Optional default source folder" />
+                <button class="btn btn-secondary btn-sm" data-browse-target="cfg-raw-root" type="button">Browse</button>
+              </div>
+            </div>
+            <div class="form-field">
+              <label for="cfg-projects-root">Training Projects Folder</label>
+              <div class="input-action-row">
+                <input id="cfg-projects-root" type="text" placeholder="Defaults to projects/" />
+                <button class="btn btn-secondary btn-sm" data-browse-target="cfg-projects-root" type="button">Browse</button>
+              </div>
+            </div>
+            <div class="form-field">
+              <label for="cfg-calib-root">Calibration Folder</label>
+              <div class="input-action-row">
+                <input id="cfg-calib-root" type="text" placeholder="Defaults to calibration/" />
+                <button class="btn btn-secondary btn-sm" data-browse-target="cfg-calib-root" type="button">Browse</button>
+              </div>
+            </div>
+            <div class="form-field">
+              <label for="cfg-scorer">Annotator Name</label>
+              <input id="cfg-scorer" type="text" placeholder="researcher" />
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <div class="cta-row">
+        <span class="subtle-caption" id="rig-save-caption">Saves camera and landmark definitions to your workspace configuration.</span>
+        <button id="btn-save-full-config" class="btn btn-primary" type="button">Save Rig Configuration</button>
+      </div>
+    </div>
+
+    <div id="crop-drawer-wrapper" class="hidden">
+      <div id="crop-drawer-container"></div>
+    </div>
+
+    ${renderStepFooter(null, "", "step-ingest", "Ingest")}
+  `;
+
+  mountCropDrawer(document.getElementById("crop-drawer-container"));
+}
+
+function mountStep2Ingest() {
+  const mount = document.getElementById("step-ingest-mount");
+  mount.innerHTML = `
+    <div class="step-header">
+      <div>
+        <div class="step-eyebrow">Step 2 of 8</div>
+        <h1 id="heading-step-ingest">Import &amp; Verify Videos</h1>
+        <p class="step-subtitle">Import raw session recordings or adopt existing MP4 trials and verify inter-camera synchronization.</p>
+      </div>
+    </div>
+
+    <div class="hig-card">
+      <div class="form-field">
+        <span class="field-title">Import Source</span>
+        <div>
+          <div class="segmented-control" role="tablist" aria-label="Video import mode">
+            <button type="button" class="seg-btn active" data-ingest-mode="ingest">Import Raw Videos</button>
+            <button type="button" class="seg-btn" data-ingest-mode="adopt">Adopt Existing MP4s</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="ingest-raw-folder-field" class="form-field">
+        <label for="ingest-source-dir">Raw Recordings Folder</label>
+        <div class="input-action-row">
+          <input id="ingest-source-dir" type="text" placeholder="/path/to/raw_recordings" />
+          <button class="btn btn-secondary" data-browse-target="ingest-source-dir" type="button">Browse</button>
+          <button id="btn-preview-raw-trials" class="btn btn-secondary" type="button">Scan</button>
+        </div>
+        <div id="raw-preview-summary" class="field-hint"></div>
+      </div>
+
+      <div id="ingest-adopt-folder-field" class="form-field hidden">
+        <label for="adopt-source-dir">Existing MP4 Trials Folder</label>
+        <div class="input-action-row">
+          <input id="adopt-source-dir" type="text" placeholder="/path/to/preconverted_trials" />
+          <button class="btn btn-secondary" data-browse-target="adopt-source-dir" type="button">Browse</button>
+        </div>
+      </div>
+
+      <div class="form-field">
+        <label for="cfg-sync-mode">Synchronization Method</label>
+        <select id="cfg-sync-mode">
+          <option value="bonsai_tsv">Bonsai Timestamp File</option>
+          <option value="generic_table">Custom CSV / TSV</option>
+          <option value="video_only">Video Frame Count Only</option>
+        </select>
+      </div>
+
+      <div id="generic-sync-fields" class="form-grid-4 hidden" style="margin-top: 12px;">
+        <div class="form-field">
+          <label for="cfg-sync-pattern">Filename Pattern</label>
+          <input id="cfg-sync-pattern" type="text" placeholder="{camera}_timestamps.csv" />
+        </div>
+        <div class="form-field">
+          <label for="cfg-sync-delimiter">Column Separator</label>
+          <input id="cfg-sync-delimiter" type="text" placeholder="," />
+        </div>
+        <div class="form-field">
+          <label for="cfg-sync-tscol">Timestamp Column</label>
+          <input id="cfg-sync-tscol" type="text" value="2" />
+        </div>
+        <div class="form-field">
+          <label for="cfg-sync-unit">Time Unit</label>
+          <select id="cfg-sync-unit">
+            <option value="s">Seconds</option>
+            <option value="ms">Milliseconds</option>
+            <option value="us">Microseconds</option>
+            <option value="ns">Nanoseconds</option>
+          </select>
+        </div>
+      </div>
+
+      <details class="hig-disclosure">
+        <summary>Encoding &amp; Sync Options</summary>
+        <div class="disclosure-body">
+          <div class="form-grid-4">
+            <div class="form-field">
+              <label for="ingest-crf">Video Quality (CRF)</label>
+              <input id="ingest-crf" type="number" min="0" max="51" value="15" />
+            </div>
+            <div class="form-field">
+              <label for="ingest-gop">Keyframe Interval</label>
+              <input id="ingest-gop" type="number" min="1" value="1" />
+            </div>
+            <div class="form-field">
+              <label for="ingest-workers">Parallel Workers</label>
+              <input id="ingest-workers" type="number" min="1" max="16" value="3" />
+            </div>
+            <div class="form-field">
+              <label for="cfg-sync-tolerance">Drift Tolerance (ms)</label>
+              <input id="cfg-sync-tolerance" type="number" step="0.1" min="0.1" value="2.0" />
+            </div>
+          </div>
+
+          <div class="inline-row" style="margin-top: 12px; justify-content: space-between;">
+            <div class="inline-row">
+              <label class="checkbox-row">
+                <input type="checkbox" id="ingest-smart-sync" checked />
+                <span>Repair dropped frames from hardware timestamps</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="ingest-force" />
+                <span>Re-import existing videos</span>
+              </label>
+            </div>
+            <button id="btn-ingest-ssim" class="btn btn-secondary btn-sm" type="button">Run SSIM Quality Audit</button>
+          </div>
+        </div>
+      </details>
+
+      <div class="cta-row">
+        <span id="ingest-empty-status" class="subtle-caption">No imported trials in this workspace yet.</span>
+        <div class="inline-row">
+          <button id="btn-verify-sync" class="btn btn-secondary hidden" type="button">Verify Sync</button>
+          <button id="btn-launch-ingest" class="btn btn-primary" type="button">Import &amp; Verify Videos</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Trial Scope & Sync Status Table (Only shown when trials exist) -->
+    <div id="ingest-trials-card" class="hig-card hidden">
+      <div class="card-header-row">
+        <div>
+          <h3>Imported Trials</h3>
+          <p class="field-hint">Uncheck trials to exclude them from downstream processing. Failed synchronization checks are excluded automatically.</p>
+        </div>
+        <div class="inline-row">
+          <button id="btn-select-all-trials" class="btn btn-secondary btn-sm" type="button">Select All</button>
+          <button id="btn-save-trial-selection" class="btn btn-secondary btn-sm" type="button">Save Selection</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table" id="trials-matrix-table">
+          <thead>
+            <tr>
+              <th>Include</th>
+              <th>Trial</th>
+              <th>Folder</th>
+              <th>Videos</th>
+              <th>Sync Status</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+
+    ${renderStepFooter("step-setup", "Rig", "step-label", "Label")}
+  `;
+}
+
+function mountStep6Calibrate() {
+  const mount = document.getElementById("step-calibrate-mount");
+  mount.innerHTML = `
+    <div class="step-header">
+      <div>
+        <div class="step-eyebrow">Step 6 of 8</div>
+        <h1 id="heading-step-calibrate">Calibrate Camera Array</h1>
+        <p class="step-subtitle">Specify your calibration target geometry and solve multi-camera intrinsic and extrinsic matrices.</p>
+      </div>
+    </div>
+
+    <div class="hig-card">
+      <div class="card-header-row">
+        <h3>Calibration Target</h3>
+        <span id="calib-status-pill" class="hig-pill pill-neutral">Not Yet Calibrated</span>
+      </div>
+
+      <div class="form-field">
+        <span class="field-title">Board Type</span>
+        <div>
+          <div class="segmented-control" role="tablist" aria-label="Calibration board type">
+            <button type="button" class="seg-btn active" data-calib-board="checkerboard">Checkerboard</button>
+            <button type="button" class="seg-btn" data-calib-board="charuco">ChArUco</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="form-grid-2">
+        <div class="form-field">
+          <label for="calib-rows">Grid Dimensions (Rows x Columns)</label>
+          <div class="input-action-row">
+            <input id="calib-rows" type="number" min="2" value="6" aria-label="Board rows" />
+            <span class="subtle-caption">x</span>
+            <input id="calib-cols" type="number" min="2" value="9" aria-label="Board columns" />
+          </div>
+        </div>
+
+        <div class="form-field">
+          <label for="calib-square-mm">Square Size (mm)</label>
+          <input id="calib-square-mm" type="number" step="0.1" min="0.5" value="20.0" />
+        </div>
+      </div>
+
+      <div id="charuco-extra-fields" class="form-grid-2 hidden" style="margin-top: 12px;">
+        <div class="form-field">
+          <label for="calib-marker-mm">Marker Size (mm)</label>
+          <input id="calib-marker-mm" type="number" step="0.1" value="15.0" />
+        </div>
+        <div class="form-field">
+          <label for="calib-marker-bits">ArUco Bits &amp; Dictionary Size</label>
+          <div class="input-action-row">
+            <input id="calib-marker-bits" type="number" min="4" max="7" value="4" />
+            <input id="calib-dict-num" type="number" min="50" max="1000" value="50" />
+          </div>
+        </div>
+      </div>
+
+      <details class="hig-disclosure">
+        <summary>Import Raw Calibration Videos...</summary>
+        <div class="disclosure-body">
+          <div class="form-field">
+            <label for="calib-source-dir">Calibration Recordings Folder</label>
+            <div class="input-action-row">
+              <input id="calib-source-dir" type="text" placeholder="/path/to/calibration_recordings" />
+              <button class="btn btn-secondary btn-sm" data-browse-target="calib-source-dir" type="button">Browse</button>
+              <button id="btn-ingest-calib-videos" class="btn btn-secondary btn-sm" type="button">Import Videos</button>
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <details class="hig-disclosure">
+        <summary>Lens &amp; Board File Options</summary>
+        <div class="disclosure-body">
+          <div class="inline-row" style="justify-content: space-between;">
+            <div class="inline-row">
+              <label class="checkbox-row">
+                <input type="checkbox" id="calib-fisheye" />
+                <span>Fisheye lens distortion model</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="calib-force" />
+                <span>Re-calibrate from scratch</span>
+              </label>
+            </div>
+            <button id="btn-write-calib-toml" class="btn btn-secondary btn-sm" type="button">Save Board Config Only</button>
+          </div>
+        </div>
+      </details>
+
+      <div class="cta-row">
+        <span id="calib-path-caption" class="subtle-caption">Solves camera intrinsics and extrinsics across all views.</span>
+        <button id="btn-run-calibrate" class="btn btn-primary" type="button">Calibrate Cameras</button>
+      </div>
+    </div>
+
+    ${renderStepFooter("step-track", "Track", "step-triangulate", "Triangulate")}
+  `;
+}
+
+// -- Step Refreshers ----------------------------------------------------------
+
+export async function refreshSetupStep() {
   if (!state.activeConfigPath) return;
   try {
     const snap = await apiGet(`/api/config?config_path=${encodeURIComponent(state.activeConfigPath)}`);
@@ -308,6 +423,41 @@ export async function refreshRigWizard() {
     renderTaxonomyLists(cfg.reference_camera);
     document.getElementById("cfg-scorer").value = (cfg.annotation && cfg.annotation.scorer) || "researcher";
 
+    const hasExplicitVirtual = Boolean(cfg.virtual_cameras && Object.keys(cfg.virtual_cameras).length > 0);
+    const toggleEl = document.getElementById("toggle-virtual-cameras");
+    if (toggleEl.dataset.userToggled !== "true") {
+      toggleEl.checked = hasExplicitVirtual;
+    }
+    applyVirtualCameraToggleState();
+
+    const trialsResp = await apiGet(`/api/trials?config_path=${encodeURIComponent(state.activeConfigPath)}`);
+    await syncCropDrawerFromConfig(snap, trialsResp.trials || []);
+  } catch (err) {
+    showToast(`Could not load rig settings: ${err.message}`, true);
+  }
+}
+
+export async function refreshIngestStep() {
+  if (!state.activeConfigPath) return;
+  try {
+    const [snap, status] = await Promise.all([
+      apiGet(`/api/config?config_path=${encodeURIComponent(state.activeConfigPath)}`),
+      refreshPipelineStatus(),
+    ]);
+    state.configSnapshot = snap;
+    const cfg = snap.config || {};
+    const paths = cfg.paths || {};
+    const resolved = snap.resolved_paths || {};
+
+    const rawInput = document.getElementById("ingest-source-dir");
+    if (!rawInput.value) {
+      rawInput.value = paths.raw_root || resolved.raw_root || "";
+    }
+    const adoptInput = document.getElementById("adopt-source-dir");
+    if (!adoptInput.value) {
+      adoptInput.value = paths.analysis_root || resolved.analysis_root || "";
+    }
+
     const sync = snap.sync || {};
     document.getElementById("cfg-sync-mode").value = sync.mode || "bonsai_tsv";
     document.getElementById("cfg-sync-tolerance").value = sync.tolerance_ms ?? 2.0;
@@ -317,18 +467,114 @@ export async function refreshRigWizard() {
     document.getElementById("cfg-sync-unit").value = sync.time_unit || "s";
     toggleGenericSyncFields();
 
-    const lp = cfg.lightning_pose || {};
-    document.getElementById("cfg-lp-backbone").value = lp.backbone || "resnet50_animal_ap10k";
-    document.getElementById("cfg-lp-epochs").value = lp.max_epochs ?? 300;
-    document.getElementById("cfg-lp-h").value = lp.image_height ?? 256;
-    document.getElementById("cfg-lp-w").value = lp.image_width ?? 256;
-    document.getElementById("cfg-lp-smooth").value = lp.smooth_param ?? 10.0;
-    document.getElementById("cfg-ensemble-size").value = cfg.ensemble_size ?? 5;
-
-    const trialsResp = await apiGet(`/api/trials?config_path=${encodeURIComponent(state.activeConfigPath)}`);
-    await syncCropDrawerFromConfig(snap, trialsResp.trials || []);
+    const trials = (status && status.trials) || [];
+    renderIngestTrialsTable(trials);
   } catch (err) {
-    showToast(`Failed to populate rig configuration: ${err.message}`, true);
+    showToast(`Could not refresh import step: ${err.message}`, true);
+  }
+}
+
+export async function refreshCalibrateStep() {
+  if (!state.activeConfigPath) return;
+  try {
+    const [calibInfo] = await Promise.all([
+      apiGet(`/api/calibration/config?config_path=${encodeURIComponent(state.activeConfigPath)}`),
+      refreshPipelineStatus(),
+    ]);
+    const isCalib = Boolean(calibInfo.calibrated) || getStepStatus("calibrate") === "done";
+    const pill = document.getElementById("calib-status-pill");
+    pill.className = `hig-pill ${isCalib ? "pill-done" : "pill-neutral"}`;
+    pill.textContent = isCalib ? "Calibrated" : "Not Yet Calibrated";
+
+    if (calibInfo.content) {
+      const mType = calibInfo.content.match(/board_type\s*=\s*"([^"]+)"/);
+      if (mType && (mType[1] === "checkerboard" || mType[1] === "charuco")) {
+        setCalibBoardType(mType[1]);
+      }
+      const mSize = calibInfo.content.match(/board_size\s*=\s*\[\s*(\d+)\s*,\s*(\d+)\s*\]/);
+      if (mSize) {
+        document.getElementById("calib-rows").value = mSize[1];
+        document.getElementById("calib-cols").value = mSize[2];
+      }
+      const mSq = calibInfo.content.match(/board_square_side_length\s*=\s*([0-9.]+)/);
+      if (mSq) document.getElementById("calib-square-mm").value = mSq[1];
+      document.getElementById("calib-fisheye").checked = /fisheye\s*=\s*true/.test(calibInfo.content);
+    }
+
+    document.getElementById("calib-path-caption").textContent = calibInfo.calibration_root
+      ? `Calibration folder: ${calibInfo.calibration_root}`
+      : "Solves camera intrinsics and extrinsics across all views.";
+  } catch (err) {
+    showToast(`Could not load calibration status: ${err.message}`, true);
+  }
+}
+
+// -- Internal Renderers & Event Bindings --------------------------------------
+
+function applyVirtualCameraToggleState() {
+  const enabled = document.getElementById("toggle-virtual-cameras").checked;
+  document.getElementById("crop-drawer-wrapper").classList.toggle("hidden", !enabled);
+  setWideStudio("crop", enabled);
+}
+
+function setIngestMode(mode) {
+  ingestMode = mode === "adopt" ? "adopt" : "ingest";
+  document.querySelectorAll("[data-ingest-mode]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.ingestMode === ingestMode);
+  });
+  document.getElementById("ingest-raw-folder-field").classList.toggle("hidden", ingestMode !== "ingest");
+  document.getElementById("ingest-adopt-folder-field").classList.toggle("hidden", ingestMode !== "adopt");
+}
+
+function setCalibBoardType(btype) {
+  calibBoardType = btype === "charuco" ? "charuco" : "checkerboard";
+  document.querySelectorAll("[data-calib-board]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.calibBoard === calibBoardType);
+  });
+  document.getElementById("charuco-extra-fields").classList.toggle("hidden", calibBoardType !== "charuco");
+}
+
+function renderIngestTrialsTable(trials) {
+  const card = document.getElementById("ingest-trials-card");
+  const verifyBtn = document.getElementById("btn-verify-sync");
+  const statusLine = document.getElementById("ingest-empty-status");
+  const tbody = document.querySelector("#trials-matrix-table tbody");
+
+  if (!trials || trials.length === 0) {
+    card.classList.add("hidden");
+    verifyBtn.classList.add("hidden");
+    statusLine.textContent = "No imported trials in this workspace yet.";
+    tbody.innerHTML = "";
+    return;
+  }
+
+  card.classList.remove("hidden");
+  verifyBtn.classList.remove("hidden");
+  const readyCount = trials.filter((t) => t.matrix && t.matrix.preflight === "ready").length;
+  statusLine.textContent = `${trials.length} trial(s) discovered · ${readyCount} verified`;
+
+  tbody.innerHTML = "";
+  for (const t of trials) {
+    const m = t.matrix || {};
+    let syncPill = `<span class="hig-pill pill-neutral">Needs Verification</span>`;
+    if (m.preflight === "ready") {
+      syncPill = `<span class="hig-pill pill-done">Verified</span>`;
+    } else if (m.preflight === "failed") {
+      syncPill = `<span class="hig-pill pill-failed" title="${escapeHtml(t.preflight_error || "")}">Sync Failed</span>`;
+    }
+
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td>
+        <input type="checkbox" class="trial-scope-cb" data-rel="${escapeHtml(t.relative_path)}"
+          ${t.selected ? "checked" : ""} ${t.preflight_failed ? "disabled" : ""} />
+      </td>
+      <td><strong>${escapeHtml(t.name)}</strong></td>
+      <td class="mono-caption">${escapeHtml(t.relative_path)}</td>
+      <td>${(t.mp4_files || []).length} MP4</td>
+      <td>${syncPill}</td>
+    `;
+    tbody.appendChild(tr);
   }
 }
 
@@ -338,7 +584,7 @@ function renderTaxonomyLists(preferredRefCam = null) {
   localCameras.forEach((cam, idx) => {
     const chip = document.createElement("span");
     chip.className = "chip";
-    chip.innerHTML = `${escapeHtml(cam)} <button type="button" title="Remove">&times;</button>`;
+    chip.innerHTML = `${escapeHtml(cam)} <button type="button" title="Remove camera" aria-label="Remove ${escapeHtml(cam)}">&times;</button>`;
     chip.querySelector("button").addEventListener("click", () => {
       localCameras.splice(idx, 1);
       renderTaxonomyLists();
@@ -362,7 +608,7 @@ function renderTaxonomyLists(preferredRefCam = null) {
   localBodyparts.forEach((bp, idx) => {
     const chip = document.createElement("span");
     chip.className = "chip";
-    chip.innerHTML = `${escapeHtml(bp)} <button type="button" title="Remove">&times;</button>`;
+    chip.innerHTML = `${escapeHtml(bp)} <button type="button" title="Remove keypoint" aria-label="Remove ${escapeHtml(bp)}">&times;</button>`;
     chip.querySelector("button").addEventListener("click", () => {
       const removed = localBodyparts[idx];
       localBodyparts.splice(idx, 1);
@@ -388,7 +634,7 @@ function renderTaxonomyLists(preferredRefCam = null) {
   localSkeleton.forEach((pair, idx) => {
     const chip = document.createElement("span");
     chip.className = "chip";
-    chip.innerHTML = `${escapeHtml(pair[0])} -- ${escapeHtml(pair[1])} <button type="button">&times;</button>`;
+    chip.innerHTML = `${escapeHtml(pair[0])} — ${escapeHtml(pair[1])} <button type="button" title="Remove connection">&times;</button>`;
     chip.querySelector("button").addEventListener("click", () => {
       localSkeleton.splice(idx, 1);
       renderTaxonomyLists();
@@ -402,8 +648,54 @@ function toggleGenericSyncFields() {
   document.getElementById("generic-sync-fields").classList.toggle("hidden", mode !== "generic_table");
 }
 
+async function saveSyncSettingsToConfig() {
+  if (!state.activeConfigPath) return;
+  const existing = (state.configSnapshot && state.configSnapshot.config) || {};
+  const tsColRaw = document.getElementById("cfg-sync-tscol").value.trim();
+  const tsCol = /^\d+$/.test(tsColRaw) ? Number(tsColRaw) : tsColRaw;
+  const paths = Object.assign({}, existing.paths || {});
+  const rawDir = document.getElementById("ingest-source-dir").value.trim();
+  if (rawDir && ingestMode === "ingest") {
+    paths.raw_root = rawDir;
+  }
+  await apiPut("/api/config", {
+    config_path: state.activeConfigPath,
+    config: {
+      paths,
+      sync: Object.assign({}, existing.sync || {}, {
+        mode: document.getElementById("cfg-sync-mode").value,
+        tolerance_ms: Number(document.getElementById("cfg-sync-tolerance").value) || 2.0,
+        pattern: document.getElementById("cfg-sync-pattern").value.trim() || null,
+        delimiter: document.getElementById("cfg-sync-delimiter").value || null,
+        timestamp_col: tsCol,
+        time_unit: document.getElementById("cfg-sync-unit").value,
+      }),
+    },
+  });
+}
+
+async function saveCalibrationBoardConfig() {
+  const cfg = (state.configSnapshot && state.configSnapshot.config) || {};
+  return apiPost("/api/calibration/config", {
+    config_path: state.activeConfigPath,
+    calibration_root: document.getElementById("cfg-calib-root").value.trim() || null,
+    board_type: calibBoardType,
+    board_size: [
+      Number(document.getElementById("calib-rows").value) || 6,
+      Number(document.getElementById("calib-cols").value) || 9,
+    ],
+    board_square_side_length: Number(document.getElementById("calib-square-mm").value) || 20.0,
+    board_marker_length: Number(document.getElementById("calib-marker-mm").value) || 15.0,
+    board_marker_bits: Number(document.getElementById("calib-marker-bits").value) || 4,
+    board_dict_number: Number(document.getElementById("calib-dict-num").value) || 50,
+    fisheye: document.getElementById("calib-fisheye").checked,
+    cameras: localCameras.length > 0 ? localCameras : cfg.cameras || null,
+  });
+}
+
 function bindRigWizardEvents() {
-  document.querySelectorAll("[data-browse-target]").forEach((btn) => {
+  // Shared Browse triggers across Steps 1, 2, 6
+  document.querySelectorAll("#step-setup [data-browse-target], #step-ingest [data-browse-target], #step-calibrate [data-browse-target]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const input = document.getElementById(btn.dataset.browseTarget);
       openFolderBrowser(input.value, (chosen) => {
@@ -412,7 +704,8 @@ function bindRigWizardEvents() {
     });
   });
 
-  document.getElementById("btn-rig-add-camera").addEventListener("click", () => {
+  // Step 1: Cameras, Keypoints, Skeleton & Virtual Mirror Toggle
+  const addCamera = () => {
     const inp = document.getElementById("rig-new-camera");
     const v = inp.value.trim();
     if (v && !localCameras.includes(v)) {
@@ -420,15 +713,29 @@ function bindRigWizardEvents() {
       inp.value = "";
       renderTaxonomyLists();
     }
+  };
+  document.getElementById("btn-rig-add-camera").addEventListener("click", addCamera);
+  document.getElementById("rig-new-camera").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      addCamera();
+    }
   });
 
-  document.getElementById("btn-rig-add-bodypart").addEventListener("click", () => {
+  const addBodypart = () => {
     const inp = document.getElementById("rig-new-bodypart");
     const v = inp.value.trim();
     if (v && !localBodyparts.includes(v)) {
       localBodyparts.push(v);
       inp.value = "";
       renderTaxonomyLists();
+    }
+  };
+  document.getElementById("btn-rig-add-bodypart").addEventListener("click", addBodypart);
+  document.getElementById("rig-new-bodypart").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      addBodypart();
     }
   });
 
@@ -444,30 +751,39 @@ function bindRigWizardEvents() {
     }
   });
 
-  document.getElementById("cfg-sync-mode").addEventListener("change", toggleGenericSyncFields);
-
-  document.getElementById("calib-board-type").addEventListener("change", (ev) => {
-    document.getElementById("charuco-extra-fields").classList.toggle("hidden", ev.target.value !== "charuco");
+  document.getElementById("toggle-virtual-cameras").addEventListener("change", (ev) => {
+    ev.target.dataset.userToggled = "true";
+    applyVirtualCameraToggleState();
   });
 
   document.getElementById("btn-save-full-config").addEventListener("click", async () => {
+    const analysisRoot = document.getElementById("cfg-analysis-root").value.trim();
+    if (!state.activeConfigPath && analysisRoot) {
+      try {
+        await apiPost("/api/projects/open", {
+          config_path: analysisRoot,
+          create_if_missing: true,
+        });
+        await reloadWorkspace();
+      } catch (err) {
+        showToast(err.message, true);
+        return;
+      }
+    }
     if (!state.activeConfigPath) {
-      showToast("Open or initialize a workspace config.yml first.", true);
+      showToast("Choose a Working Folder first.", true);
       return;
     }
+
     const existing = (state.configSnapshot && state.configSnapshot.config) || {};
     const paths = Object.assign({}, existing.paths || {});
     const rawRoot = document.getElementById("cfg-raw-root").value.trim();
-    const analysisRoot = document.getElementById("cfg-analysis-root").value.trim();
     const projRoot = document.getElementById("cfg-projects-root").value.trim();
     const calibRoot = document.getElementById("cfg-calib-root").value.trim();
     if (rawRoot) paths.raw_root = rawRoot;
     if (analysisRoot) paths.analysis_root = analysisRoot;
     if (projRoot) paths.projects_root = projRoot;
     if (calibRoot) paths.calibration_root = calibRoot;
-
-    const tsColRaw = document.getElementById("cfg-sync-tscol").value.trim();
-    const tsCol = /^\d+$/.test(tsColRaw) ? Number(tsColRaw) : tsColRaw;
 
     const updated = {
       paths,
@@ -478,37 +794,28 @@ function bindRigWizardEvents() {
       annotation: Object.assign({}, existing.annotation || {}, {
         scorer: document.getElementById("cfg-scorer").value.trim() || "researcher",
       }),
-      sync: Object.assign({}, existing.sync || {}, {
-        mode: document.getElementById("cfg-sync-mode").value,
-        tolerance_ms: Number(document.getElementById("cfg-sync-tolerance").value) || 2.0,
-        pattern: document.getElementById("cfg-sync-pattern").value.trim() || null,
-        delimiter: document.getElementById("cfg-sync-delimiter").value || null,
-        timestamp_col: tsCol,
-        time_unit: document.getElementById("cfg-sync-unit").value,
-      }),
-      lightning_pose: Object.assign({}, existing.lightning_pose || {}, {
-        backbone: document.getElementById("cfg-lp-backbone").value.trim() || "resnet50_animal_ap10k",
-        max_epochs: Number(document.getElementById("cfg-lp-epochs").value) || 300,
-        image_height: Number(document.getElementById("cfg-lp-h").value) || 256,
-        image_width: Number(document.getElementById("cfg-lp-w").value) || 256,
-        smooth_param: Number(document.getElementById("cfg-lp-smooth").value) || 10.0,
-      }),
-      ensemble_size: Number(document.getElementById("cfg-ensemble-size").value) || 5,
     };
 
     try {
       await apiPut("/api/config", { config_path: state.activeConfigPath, config: updated });
-      showToast("Saved configuration updates to config.yml.");
+      showToast("Rig configuration saved.");
       await reloadWorkspace();
     } catch (err) {
-      showToast(`Configuration validation error: ${err.message}`, true);
+      showToast(`Could not save rig configuration: ${err.message}`, true);
     }
   });
 
+  // Step 2: Ingest / Adopt & Sync
+  document.querySelectorAll("[data-ingest-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => setIngestMode(btn.dataset.ingestMode));
+  });
+
+  document.getElementById("cfg-sync-mode").addEventListener("change", toggleGenericSyncFields);
+
   document.getElementById("btn-preview-raw-trials").addEventListener("click", async () => {
-    const rawRoot = document.getElementById("cfg-raw-root").value.trim();
+    const rawRoot = document.getElementById("ingest-source-dir").value.trim();
     if (!rawRoot || !state.activeConfigPath) {
-      showToast("Set Raw Recording Dropzone and save/open workspace first.", true);
+      showToast("Choose a Raw Recordings Folder first.", true);
       return;
     }
     try {
@@ -516,62 +823,150 @@ function bindRigWizardEvents() {
         `/api/trials?config_path=${encodeURIComponent(state.activeConfigPath)}&source_root=${encodeURIComponent(rawRoot)}`
       );
       document.getElementById("raw-preview-summary").textContent =
-        `Discovered ${data.total_trials} candidate recording folder(s) under ${data.root}.`;
+        `Found ${data.total_trials} candidate trial folder(s) in ${data.root}.`;
     } catch (err) {
       showToast(err.message, true);
     }
   });
 
   document.getElementById("btn-launch-ingest").addEventListener("click", async () => {
-    const rawRoot = document.getElementById("cfg-raw-root").value.trim();
-    const outRoot = document.getElementById("cfg-analysis-root").value.trim();
-    if (!rawRoot) {
-      showToast("Specify Raw Recording Dropzone path before launching ingestion.", true);
+    if (!state.activeConfigPath) {
+      showToast("Configure and save Step 1 (Rig) first.", true);
       return;
     }
     try {
-      const res = await apiPost("/api/ingest", {
-        config_path: state.activeConfigPath,
-        dropzones: [rawRoot],
-        output_dir: outRoot || null,
-        workers: Number(document.getElementById("ingest-workers").value) || 3,
-        crf: Number(document.getElementById("ingest-crf").value) || 15,
-        gop: Number(document.getElementById("ingest-gop").value) || 1,
-        smart_sync: document.getElementById("ingest-smart-sync").checked,
-        force: document.getElementById("ingest-force").checked,
-      });
-      showToast(`Started batch ingestion job ${res.job.id.slice(0, 8)}.`);
-      await focusJobInTerminal(res.job);
+      await saveSyncSettingsToConfig();
+
+      if (ingestMode === "adopt") {
+        const adoptDir = document.getElementById("adopt-source-dir").value.trim();
+        const res = await apiPost("/api/pipeline/run-sequence", {
+          config_path: state.activeConfigPath,
+          steps: ["adopt", "preflight"],
+          analysis_root: adoptDir || null,
+          force: document.getElementById("ingest-force").checked,
+        });
+        showToast("Adopting and verifying existing MP4 trials...");
+        await focusJobInTerminal(res.job);
+      } else {
+        const rawRoot = document.getElementById("ingest-source-dir").value.trim();
+        if (!rawRoot) {
+          showToast("Choose the Raw Recordings Folder to import.", true);
+          return;
+        }
+        const outRoot = document.getElementById("cfg-analysis-root").value.trim();
+        const res = await apiPost("/api/ingest", {
+          config_path: state.activeConfigPath,
+          dropzones: [rawRoot],
+          output_dir: outRoot || null,
+          workers: Number(document.getElementById("ingest-workers").value) || 3,
+          crf: Number(document.getElementById("ingest-crf").value) || 15,
+          gop: Number(document.getElementById("ingest-gop").value) || 1,
+          smart_sync: document.getElementById("ingest-smart-sync").checked,
+          force: document.getElementById("ingest-force").checked,
+        });
+        showToast("Started video import and synchronization check.");
+        await focusJobInTerminal(res.job);
+      }
     } catch (err) {
-      showToast(`Ingestion launch failed: ${err.message}`, true);
+      showToast(`Import failed: ${err.message}`, true);
     }
   });
 
+  document.getElementById("btn-verify-sync").addEventListener("click", async () => {
+    if (!state.activeConfigPath) return;
+    try {
+      await saveSyncSettingsToConfig();
+      const res = await apiPost("/api/pipeline/run", {
+        config_path: state.activeConfigPath,
+        target_type: "step",
+        target_name: "preflight",
+        force: true,
+      });
+      showToast("Verifying synchronization across trials...");
+      await focusJobInTerminal(res.job);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  document.getElementById("btn-ingest-ssim").addEventListener("click", async () => {
+    if (!state.activeConfigPath) return;
+    try {
+      const rawDir = document.getElementById("ingest-source-dir").value.trim() || null;
+      const res = await apiPost("/api/pipeline/run", {
+        config_path: state.activeConfigPath,
+        target_type: "ssim-audit",
+        raw_root: rawDir,
+      });
+      showToast("Running SSIM video quality audit...");
+      await focusJobInTerminal(res.job);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  document.getElementById("btn-select-all-trials").addEventListener("click", () => {
+    document.querySelectorAll(".trial-scope-cb:not(:disabled)").forEach((cb) => {
+      cb.checked = true;
+    });
+  });
+
+  document.getElementById("btn-save-trial-selection").addEventListener("click", async () => {
+    if (!state.activeConfigPath) return;
+    const allCbs = Array.from(document.querySelectorAll(".trial-scope-cb:not(:disabled)"));
+    const checked = allCbs.filter((cb) => cb.checked).map((cb) => cb.dataset.rel);
+    const selected = checked.length === allCbs.length ? [] : checked;
+    try {
+      await apiPost("/api/config/active-run", {
+        config_path: state.activeConfigPath,
+        selected_trials: selected,
+      });
+      showToast(
+        selected.length === 0
+          ? "All verified trials included."
+          : `Saved selection (${selected.length} trial(s) active).`
+      );
+      await refreshIngestStep();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  // Step 6: Calibrate
+  document.querySelectorAll("[data-calib-board]").forEach((btn) => {
+    btn.addEventListener("click", () => setCalibBoardType(btn.dataset.calibBoard));
+  });
+
   document.getElementById("btn-write-calib-toml").addEventListener("click", async () => {
+    if (!state.activeConfigPath) return;
+    try {
+      const res = await saveCalibrationBoardConfig();
+      document.getElementById("cfg-calib-root").value = res.calibration_root;
+      showToast("Saved calibration board configuration.");
+      await refreshCalibrateStep();
+    } catch (err) {
+      showToast(`Could not save board configuration: ${err.message}`, true);
+    }
+  });
+
+  document.getElementById("btn-run-calibrate").addEventListener("click", async () => {
     if (!state.activeConfigPath) {
-      showToast("Open or initialize a workspace config.yml first.", true);
+      showToast("Open a workspace first.", true);
       return;
     }
     try {
-      const res = await apiPost("/api/calibration/config", {
+      const saved = await saveCalibrationBoardConfig();
+      document.getElementById("cfg-calib-root").value = saved.calibration_root;
+      const res = await apiPost("/api/pipeline/run", {
         config_path: state.activeConfigPath,
-        calibration_root: document.getElementById("cfg-calib-root").value.trim() || null,
-        board_type: document.getElementById("calib-board-type").value,
-        board_size: [
-          Number(document.getElementById("calib-rows").value) || 6,
-          Number(document.getElementById("calib-cols").value) || 9,
-        ],
-        board_square_side_length: Number(document.getElementById("calib-square-mm").value) || 20.0,
-        board_marker_length: Number(document.getElementById("calib-marker-mm").value) || 15.0,
-        board_marker_bits: Number(document.getElementById("calib-marker-bits").value) || 4,
-        board_dict_number: Number(document.getElementById("calib-dict-num").value) || 50,
-        fisheye: document.getElementById("calib-fisheye").checked,
-        cameras: localCameras,
+        target_type: "step",
+        target_name: "calibrate",
+        force: document.getElementById("calib-force").checked,
       });
-      document.getElementById("cfg-calib-root").value = res.calibration_root;
-      showToast(`Generated ${res.config_toml_path}`);
+      showToast("Started camera calibration.");
+      await focusJobInTerminal(res.job);
     } catch (err) {
-      showToast(`Calibration TOML error: ${err.message}`, true);
+      showToast(`Calibration failed to start: ${err.message}`, true);
     }
   });
 
@@ -579,7 +974,7 @@ function bindRigWizardEvents() {
     const calibSrc = document.getElementById("calib-source-dir").value.trim();
     const outRoot = document.getElementById("cfg-analysis-root").value.trim();
     if (!calibSrc) {
-      showToast("Select the source folder containing raw calibration videos.", true);
+      showToast("Choose the Calibration Recordings Folder first.", true);
       return;
     }
     try {
@@ -587,9 +982,9 @@ function bindRigWizardEvents() {
         config_path: state.activeConfigPath,
         calibration_source: calibSrc,
         output_dir: outRoot || null,
-        force: document.getElementById("ingest-force").checked,
+        force: document.getElementById("calib-force").checked,
       });
-      showToast(`Started calibration video ingestion job ${res.job.id.slice(0, 8)}.`);
+      showToast("Importing calibration videos...");
       await focusJobInTerminal(res.job);
     } catch (err) {
       showToast(err.message, true);

@@ -29,7 +29,7 @@ Each invocation creates a timestamped `run_YYYYMMDD_HHMMSS/` directory, register
 
 ## 2. Initial Frame Sampling and Multi-View Synchronization (`behavior-pipeline ui` or DLC CLI)
 
-Multi-camera frame extraction and keypoint labeling can be performed either natively in the browser (`behavior-pipeline ui` View 3, without installing `bp_deeplabcut`) or via the legacy DeepLabCut/Napari CLI steps:
+Multi-camera frame extraction and keypoint labeling can be performed either natively in the browser (`behavior-pipeline ui` Step 3: `Label`, without installing `bp_deeplabcut`) or via the legacy DeepLabCut/Napari CLI steps:
 
 ### Option A: Native Browser Extraction and Multi-Camera Labeling (`native_extractor` + `annotation_store`)
 
@@ -37,7 +37,7 @@ Multi-camera frame extraction and keypoint labeling can be performed either nati
 behavior-pipeline ui --config /data/experiment/config.yml --open-browser
 ```
 
-1. In **View 3 (Multi-Cam Annotator)**, select `uniform`, `kmean`, or `mixed` sampling (or pass `annotation.backend: native` in `config.yml` when running `step dlc-setup` / `step build-secondary`).
+1. In **Step 3 (`Label`)**, extract synchronized frames (choosing `mixed`, `kmean`, or `uniform` under Sampling Options, or pass `annotation.backend: native` in `config.yml` when running `step dlc-setup` / `step build-secondary`).
 2. `native_extractor.py` samples reference frames via OpenCV and `scikit-learn` (`64x64` grayscale appearance `KMeans`), replicates identical frame indices across all secondary and virtual cameras in parallel (`resolve_camera_video_path()`), and writes DLC-schema `projects/<Cam>_DLC-.../` directories without importing `deeplabcut`.
 3. Annotate all camera views simultaneously on synchronized HTML5 canvases; `annotation_store.py` saves coordinates atomically under `threading.RLock` + `fasteners.InterProcessLock` to 3-level MultiIndex `CollectedData_<scorer>.csv` files (`("labeled-data", "<trial>_<Cam>", "imgNNNNN.png")`) directly compatible with `step build-lp`.
 

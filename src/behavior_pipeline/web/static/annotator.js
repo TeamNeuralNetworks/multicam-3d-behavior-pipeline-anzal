@@ -3,21 +3,24 @@ import {
   apiPost,
   escapeHtml,
   focusJobInTerminal,
+  refreshPipelineStatus,
+  renderStepFooter,
+  setWideStudio,
   showToast,
   state,
 } from "./app.js";
 
 const BODYPART_PALETTE = [
-  "#38bdf8",
-  "#f59e0b",
-  "#34d399",
-  "#f472b6",
-  "#a78bfa",
-  "#fb7185",
-  "#2dd4bf",
-  "#facc15",
-  "#60a5fa",
-  "#c084fc",
+  "#0071e3",
+  "#ff9f0a",
+  "#34c759",
+  "#ff2d55",
+  "#af52de",
+  "#5ac8fa",
+  "#ff6b35",
+  "#30b0c7",
+  "#5856d6",
+  "#32ade6",
 ];
 
 const annState = {
@@ -35,143 +38,208 @@ const annState = {
   contrast: 100,
   showSkeleton: true,
   autoAdvance: false,
-  camerasData: {}, // cam -> { imageObj, width, height, keypoints, zoom, panX, panY, panning, panOrigin }
+  camerasData: {},
 };
 
 export function initAnnotator() {
-  const mount = document.getElementById("annotator-mount");
+  const mount = document.getElementById("step-label-mount");
   mount.innerHTML = `
-    <div class="view-header">
+    <div class="step-header">
       <div>
-        <h1>Synchronized Multi-Camera Keypoint Annotator</h1>
-        <p class="view-desc">Extract synchronized frames across all camera views without X11/Napari, label corresponding anatomical landmarks simultaneously, and export exact 3-level MultiIndex <code>CollectedData_*.csv</code> tables.</p>
-      </div>
-      <div class="header-actions">
-        <span id="ann-dirty-badge" class="status-pill pill-neutral">SAVED</span>
-        <button id="btn-ann-save" class="btn btn-primary" type="button">Save Frame (Ctrl+S)</button>
+        <div class="step-eyebrow">Step 3 of 8</div>
+        <h1 id="heading-step-label">Label Synchronized Frames</h1>
+        <p class="step-subtitle">Extract matched frames across all cameras, mark anatomical landmarks, and prepare the training dataset.</p>
       </div>
     </div>
 
-    <!-- Frame Extraction & Active Learning Bar -->
-    <div class="card">
-      <div class="inline-controls">
-        <label class="field-inline">
-          <span>Sampling</span>
-          <select id="ann-extract-mode">
-            <option value="mixed">Mixed (Uniform + K-Means)</option>
-            <option value="kmean">K-Means Diversity</option>
-            <option value="uniform">Uniform Temporal</option>
-          </select>
-        </label>
-        <label class="field-inline">
-          <span>Target Frames</span>
-          <input id="ann-num-frames" type="number" class="input-xs" min="2" value="40" />
-        </label>
-        <label class="field-inline">
-          <span>Append (+N)</span>
-          <input id="ann-add-frames" type="number" class="input-xs" min="0" value="0" />
-        </label>
-        <label class="checkbox-inline">
-          <input type="checkbox" id="ann-extract-force" />
-          <span>Force</span>
-        </label>
-        <button id="btn-ann-extract" class="btn btn-primary btn-sm" type="button">Extract Synchronized Frames</button>
-
-        <span style="border-left: 1px solid var(--border-color); height: 22px;"></span>
-
-        <label class="field-inline">
-          <span>Outlier Conf &lt;</span>
-          <input id="ann-outlier-thresh" type="number" class="input-xs" step="0.05" min="0.05" max="0.99" value="0.60" />
-        </label>
-        <label class="field-inline">
-          <span>Jump px &gt;</span>
-          <input id="ann-outlier-jump" type="number" class="input-xs" min="5" value="50" />
-        </label>
-        <button id="btn-ann-outliers" class="btn btn-secondary btn-sm" type="button">Extract Outliers</button>
-        <button id="btn-ann-build-lp" class="btn btn-secondary btn-sm" type="button">Rebuild LP (--force)</button>
-      </div>
-    </div>
-
-    <!-- Session / Frame Navigation & Image Enhancement Toolbar -->
-    <div class="card">
-      <div class="inline-controls" style="justify-content: space-between;">
-        <div class="inline-controls">
-          <label class="field-inline">
-            <span>Filter</span>
-            <select id="ann-session-filter">
-              <option value="all">All Sessions</option>
-              <option value="outliers">Outliers Only (outliers_*)</option>
-            </select>
-          </label>
-          <label class="field-inline">
-            <span>Session</span>
-            <select id="ann-session-select" style="min-width: 200px;"></select>
-          </label>
-          <button id="btn-ann-prev" class="btn btn-secondary btn-sm" type="button">[ Prev</button>
-          <select id="ann-frame-select" style="min-width: 145px;"></select>
-          <button id="btn-ann-next" class="btn btn-secondary btn-sm" type="button">Next ]</button>
-          <span id="ann-frame-counter" class="badge-subtle">0 / 0</span>
-        </div>
-
-        <div class="inline-controls">
-          <label class="field-inline">
-            <span>Brightness</span>
-            <input id="ann-brightness" type="range" min="50" max="300" value="100" style="width: 90px;" />
-          </label>
-          <label class="field-inline">
-            <span>Contrast</span>
-            <input id="ann-contrast" type="range" min="50" max="300" value="100" style="width: 90px;" />
-          </label>
-          <label class="checkbox-inline">
-            <input type="checkbox" id="ann-show-skeleton" checked />
-            <span>Skeleton</span>
-          </label>
-          <label class="checkbox-inline">
-            <input type="checkbox" id="ann-auto-advance" />
-            <span>Auto-Advance</span>
-          </label>
-          <button id="btn-ann-reset-view" class="btn btn-secondary btn-sm" type="button">Reset Zoom</button>
-        </div>
-      </div>
-    </div>
-
-    <!-- Main Annotator Workspace -->
-    <div class="annotator-layout">
-      <div class="card">
-        <div class="card-title-row">
-          <h3>Bodyparts (1-9)</h3>
-          <button id="btn-ann-occlude" class="btn btn-secondary btn-sm" type="button" title="Set active keypoint to NaN in active camera">Occlude (Del)</button>
-        </div>
-        <div id="ann-bp-palette" class="bp-palette"></div>
-        <div class="muted-note" style="margin-top: 12px; line-height: 1.5;">
-          <strong>Controls:</strong><br />
-          <code>Left-Click</code>: Place active keypoint<br />
-          <code>Right-Click</code> / <code>Del</code>: Clear to NaN<br />
-          <code>Wheel</code>: Cursor-centered zoom<br />
-          <code>Shift+Drag</code> / <code>Middle</code>: Pan<br />
-          <code>1..9</code>: Select bodypart<br />
-          <code>[</code> / <code>]</code>: Prev / Next frame (auto-saves)<br />
-          <code>Ctrl+S</code>: Save multi-cam CSVs
+    <!-- Progressive Empty State (Shown when sessions.length === 0) -->
+    <div id="ann-empty-state" class="hig-card">
+      <div class="card-header-row">
+        <div>
+          <h2>Extract Synchronized Frames</h2>
+          <p class="field-hint">Samples matched video frames across every camera view so you can label landmarks directly in the browser.</p>
         </div>
       </div>
 
-      <div id="ann-multicam-grid" class="multicam-grid"></div>
+      <div class="form-field" style="max-width: 240px;">
+        <label for="ann-empty-num-frames">Number of Frames</label>
+        <input id="ann-empty-num-frames" type="number" min="2" value="40" />
+      </div>
+
+      <details class="hig-disclosure">
+        <summary>Sampling Options</summary>
+        <div class="disclosure-body">
+          <div class="form-grid-2">
+            <div class="form-field">
+              <label for="ann-empty-mode">Sampling Strategy</label>
+              <select id="ann-empty-mode">
+                <option value="mixed">Mixed K-Means + Uniform</option>
+                <option value="kmean">K-Means Diversity</option>
+                <option value="uniform">Uniform Temporal</option>
+              </select>
+            </div>
+            <div class="form-field" style="justify-content: flex-end;">
+              <label class="checkbox-row">
+                <input type="checkbox" id="ann-empty-force" />
+                <span>Re-extract existing frames</span>
+              </label>
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <div class="cta-row">
+        <span class="subtle-caption">Frames are extracted natively without requiring an external desktop GUI.</span>
+        <button id="btn-ann-empty-extract" class="btn btn-primary" type="button">Extract Frames</button>
+      </div>
     </div>
+
+    <!-- Active Multi-Camera Labeling Studio (Shown when sessions.length > 0) -->
+    <div id="ann-studio-state" class="hidden">
+      <div class="hig-card studio-toolbar">
+        <div class="inline-row">
+          <label for="ann-session-select" class="field-title">Session</label>
+          <select id="ann-session-select" style="min-width: 210px;"></select>
+
+          <button id="btn-ann-prev" class="btn btn-secondary btn-sm" type="button" title="Previous frame ([)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"></polyline></svg>
+          </button>
+          <select id="ann-frame-select" style="min-width: 120px;" aria-label="Active frame"></select>
+          <span id="ann-frame-counter" class="hig-pill pill-neutral">0 / 0</span>
+          <button id="btn-ann-next" class="btn btn-secondary btn-sm" type="button" title="Next frame (])">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
+          </button>
+        </div>
+
+        <div class="inline-row">
+          <span id="ann-dirty-badge" class="hig-pill pill-done">Saved</span>
+          <button id="btn-ann-save" class="btn btn-secondary btn-sm" type="button">Save</button>
+          <button id="btn-ann-build-lp" class="btn btn-primary btn-sm" type="button">Prepare Training Dataset</button>
+        </div>
+      </div>
+
+      <div class="annotator-layout">
+        <div class="hig-card compact-card">
+          <div class="card-header-row" style="margin-bottom: 12px;">
+            <h3>Keypoints</h3>
+            <button id="btn-ann-occlude" class="btn btn-secondary btn-sm" type="button" title="Mark active keypoint occluded in active view">Occlude</button>
+          </div>
+
+          <div id="ann-bp-palette" class="bp-palette"></div>
+
+          <details class="hig-disclosure">
+            <summary>Image Adjustments</summary>
+            <div class="disclosure-body">
+              <div class="form-field">
+                <label for="ann-brightness">Brightness</label>
+                <input id="ann-brightness" type="range" min="50" max="300" value="100" />
+              </div>
+              <div class="form-field">
+                <label for="ann-contrast">Contrast</label>
+                <input id="ann-contrast" type="range" min="50" max="300" value="100" />
+              </div>
+              <div class="form-field">
+                <label for="ann-session-filter">Session Filter</label>
+                <select id="ann-session-filter">
+                  <option value="all">All Sessions</option>
+                  <option value="outliers">Outlier Sessions Only</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label class="checkbox-row">
+                  <input type="checkbox" id="ann-show-skeleton" checked />
+                  <span>Show skeleton lines</span>
+                </label>
+                <label class="checkbox-row">
+                  <input type="checkbox" id="ann-auto-advance" />
+                  <span>Auto-advance keypoint</span>
+                </label>
+              </div>
+              <button id="btn-ann-reset-view" class="btn btn-secondary btn-sm" type="button" style="width: 100%;">Reset Zoom &amp; Pan</button>
+            </div>
+          </details>
+
+          <details class="hig-disclosure">
+            <summary>Extract More / Outlier Frames</summary>
+            <div class="disclosure-body">
+              <div class="form-field">
+                <label for="ann-add-frames">Add Frames per Trial</label>
+                <div class="input-action-row">
+                  <input id="ann-add-frames" type="number" min="1" value="10" />
+                  <button id="btn-ann-extract" class="btn btn-secondary btn-sm" type="button">Add</button>
+                </div>
+              </div>
+              <div class="form-field">
+                <label for="ann-extract-mode">Sampling</label>
+                <select id="ann-extract-mode">
+                  <option value="mixed">Mixed K-Means + Uniform</option>
+                  <option value="kmean">K-Means Diversity</option>
+                  <option value="uniform">Uniform Temporal</option>
+                </select>
+              </div>
+              <hr class="card-section-divider" />
+              <div class="form-grid-2">
+                <div class="form-field">
+                  <label for="ann-outlier-thresh">Confidence &lt;</label>
+                  <input id="ann-outlier-thresh" type="number" step="0.05" min="0.05" max="0.99" value="0.60" />
+                </div>
+                <div class="form-field">
+                  <label for="ann-outlier-jump">Jump (px) &gt;</label>
+                  <input id="ann-outlier-jump" type="number" min="5" value="50" />
+                </div>
+              </div>
+              <button id="btn-ann-outliers" class="btn btn-secondary btn-sm" type="button" style="width: 100%; margin-top: 8px;">Extract Outlier Frames</button>
+            </div>
+          </details>
+
+          <details class="hig-disclosure">
+            <summary>Keyboard Shortcuts</summary>
+            <div class="disclosure-body" style="font-size: 12px; color: var(--text-secondary); line-height: 1.6;">
+              <div><strong>Click</strong>: Place selected keypoint</div>
+              <div><strong>Right-click / Delete</strong>: Mark occluded</div>
+              <div><strong>Scroll wheel</strong>: Zoom canvas</div>
+              <div><strong>Shift + Drag</strong>: Pan canvas</div>
+              <div><strong>1 – 9</strong>: Select keypoint</div>
+              <div><strong>[ / ]</strong>: Previous / next frame</div>
+              <div><strong>Ctrl + S</strong>: Save annotations</div>
+            </div>
+          </details>
+        </div>
+
+        <div id="ann-multicam-grid" class="multicam-grid"></div>
+      </div>
+    </div>
+
+    ${renderStepFooter("step-ingest", "Ingest", "step-train", "Train")}
   `;
 
   bindAnnotatorEvents();
 }
 
 export async function refreshAnnotator() {
-  if (!state.activeConfigPath) return;
+  if (!state.activeConfigPath) {
+    setStudioMode(false);
+    return;
+  }
   try {
     const data = await apiGet(`/api/annotator/sessions?config_path=${encodeURIComponent(state.activeConfigPath)}`);
     annState.sessions = data.sessions || [];
     annState.bodyparts = data.bodyparts || [];
-    applySessionFilter();
+    setStudioMode(annState.sessions.length > 0);
+    if (annState.sessions.length > 0) {
+      applySessionFilter();
+    }
+    await refreshPipelineStatus();
   } catch (err) {
-    showToast(`Failed to load annotation sessions: ${err.message}`, true);
+    showToast(`Could not load annotation sessions: ${err.message}`, true);
   }
+}
+
+function setStudioMode(hasSessions) {
+  const isStudio = Boolean(hasSessions);
+  document.getElementById("ann-empty-state").classList.toggle("hidden", isStudio);
+  document.getElementById("ann-studio-state").classList.toggle("hidden", !isStudio);
+  setWideStudio("label", isStudio);
 }
 
 function applySessionFilter() {
@@ -183,12 +251,12 @@ function applySessionFilter() {
   if (annState.filteredSessions.length === 0) {
     const opt = document.createElement("option");
     opt.value = "";
-    opt.textContent = "(No extracted frame sessions -- run Extract Frames)";
+    opt.textContent = "No matching sessions";
     sel.appendChild(opt);
     annState.activeSessionId = "";
     annState.frames = [];
     document.getElementById("ann-multicam-grid").innerHTML = `
-      <div class="card"><p class="muted-note">No extracted frames found under projects_root. Click "Extract Synchronized Frames" above to populate multi-camera PNG folders.</p></div>
+      <div class="hig-card compact-card"><p class="subtle-caption">No sessions match the selected filter.</p></div>
     `;
     renderBodypartPalette();
     return;
@@ -197,10 +265,10 @@ function applySessionFilter() {
   for (const s of annState.filteredSessions) {
     const opt = document.createElement("option");
     opt.value = s.session_id;
-    const prefix = s.is_outlier ? "[OUTLIER] " : "";
+    const prefix = s.is_outlier ? "Outliers · " : "";
     const camSummary = Object.entries(s.labeled_frames_by_camera || {})
-      .map(([c, n]) => `${c}:${n}/${s.total_frames}`)
-      .join(" ");
+      .map(([c, n]) => `${c} ${n}/${s.total_frames}`)
+      .join(" · ");
     opt.textContent = `${prefix}${s.session_id} (${camSummary || `${s.total_frames} frames`})`;
     sel.appendChild(opt);
   }
@@ -236,8 +304,8 @@ function setDirty(flag) {
   annState.dirty = Boolean(flag);
   const badge = document.getElementById("ann-dirty-badge");
   if (!badge) return;
-  badge.className = `status-pill ${annState.dirty ? "pill-running" : "pill-done"}`;
-  badge.textContent = annState.dirty ? "UNSAVED" : "SAVED";
+  badge.className = `hig-pill ${annState.dirty ? "pill-pending" : "pill-done"}`;
+  badge.textContent = annState.dirty ? "Unsaved" : "Saved";
 }
 
 async function loadSynchronizedFrame() {
@@ -271,7 +339,7 @@ async function loadSynchronizedFrame() {
     renderBodypartPalette();
     setDirty(false);
   } catch (err) {
-    showToast(`Failed to load frame ${frameName}: ${err.message}`, true);
+    showToast(`Could not load frame ${frameName}: ${err.message}`, true);
   }
 }
 
@@ -303,7 +371,7 @@ function buildMulticamCanvases(camNames, camsObj, prevViews) {
     card.innerHTML = `
       <div class="cam-canvas-header">
         <span>${escapeHtml(cam)}</span>
-        <span id="cam-coords-${escapeHtml(cam)}" class="mono-path">${info.width}x${info.height} px</span>
+        <span id="cam-coords-${escapeHtml(cam)}" class="mono-caption">${info.width} x ${info.height}</span>
       </div>
       <div class="cam-canvas-wrap">
         <canvas data-cam="${escapeHtml(cam)}"></canvas>
@@ -352,13 +420,13 @@ function drawCameraCanvas(viewEntry) {
   const { cw, ch, effScale, offsetX, offsetY } = getBaseFitTransform(canvas, viewEntry);
 
   ctx.clearRect(0, 0, cw, ch);
-  ctx.fillStyle = "#0b1120";
+  ctx.fillStyle = "#1c1c1e";
   ctx.fillRect(0, 0, cw, ch);
 
   if (!viewEntry.imageObj) {
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = "12px monospace";
-    ctx.fillText(viewEntry.exists ? "Loading frame..." : "Frame PNG absent for this camera", 16, ch / 2);
+    ctx.fillStyle = "#8e8e93";
+    ctx.font = "12.5px -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.fillText(viewEntry.exists ? "Loading frame..." : "Frame unavailable for this camera", 16, ch / 2);
     return;
   }
 
@@ -373,10 +441,9 @@ function drawCameraCanvas(viewEntry) {
   );
   ctx.restore();
 
-  // Draw skeleton edges
   if (annState.showSkeleton && Array.isArray(annState.skeleton)) {
     ctx.save();
-    ctx.strokeStyle = "rgba(248, 250, 252, 0.65)";
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.72)";
     ctx.lineWidth = 1.6;
     for (const [bpA, bpB] of annState.skeleton) {
       const ptA = viewEntry.keypoints[bpA];
@@ -391,7 +458,6 @@ function drawCameraCanvas(viewEntry) {
     ctx.restore();
   }
 
-  // Draw keypoints
   const activeBp = annState.bodyparts[annState.activeBpIndex];
   annState.bodyparts.forEach((bp, idx) => {
     const pt = viewEntry.keypoints[bp];
@@ -403,15 +469,15 @@ function drawCameraCanvas(viewEntry) {
 
     ctx.save();
     ctx.fillStyle = color;
-    ctx.strokeStyle = "#0f172a";
-    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = isSel ? 2.0 : 1.4;
     ctx.beginPath();
     ctx.arc(sx, sy, isSel ? 6.5 : 4.5, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
 
     if (isSel) {
-      ctx.strokeStyle = "#ffffff";
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.85)";
       ctx.lineWidth = 1.1;
       ctx.beginPath();
       ctx.moveTo(sx - 10, sy);
@@ -422,7 +488,7 @@ function drawCameraCanvas(viewEntry) {
     }
 
     ctx.fillStyle = "#ffffff";
-    ctx.font = "10.5px monospace";
+    ctx.font = "500 11px -apple-system, BlinkMacSystemFont, sans-serif";
     ctx.fillText(bp, sx + 8, sy - 6);
     ctx.restore();
   });
@@ -444,7 +510,7 @@ function attachCanvasInteractions(canvas, viewEntry) {
     const { effScale, offsetX, offsetY } = getBaseFitTransform(canvas, viewEntry);
     const ix = (cx - offsetX) / effScale;
     const iy = (cy - offsetY) / effScale;
-    return { ix, iy, cx, cy };
+    return { ix, iy };
   };
 
   canvas.addEventListener("mousedown", (ev) => {
@@ -459,7 +525,6 @@ function attachCanvasInteractions(canvas, viewEntry) {
     if (!activeBp) return;
 
     if (ev.button === 2) {
-      // Right-click occludes active bodypart -> null (NaN in CSV)
       viewEntry.keypoints[activeBp] = { x: null, y: null };
       setDirty(true);
       drawCameraCanvas(viewEntry);
@@ -488,7 +553,7 @@ function attachCanvasInteractions(canvas, viewEntry) {
     const { ix, iy } = screenToImage(ev);
     const labelEl = document.getElementById(`cam-coords-${viewEntry.camera}`);
     if (labelEl && ix >= 0 && iy >= 0 && ix <= viewEntry.width && iy <= viewEntry.height) {
-      labelEl.textContent = `(${ix.toFixed(1)}, ${iy.toFixed(1)}) | ${viewEntry.zoom.toFixed(1)}x`;
+      labelEl.textContent = `${ix.toFixed(1)}, ${iy.toFixed(1)} · ${viewEntry.zoom.toFixed(1)}x`;
     }
     if (viewEntry.panning && viewEntry.panOrigin) {
       viewEntry.panX = ev.clientX - viewEntry.panOrigin.x;
@@ -529,10 +594,10 @@ function renderBodypartPalette() {
     }
     const row = document.createElement("div");
     row.className = `bp-item ${idx === annState.activeBpIndex ? "active" : ""}`;
-    const keyHint = idx < 9 ? `[${idx + 1}] ` : "";
+    const keyHint = idx < 9 ? `${idx + 1}. ` : "";
     row.innerHTML = `
       <span><span class="bp-swatch" style="background:${color}"></span>${escapeHtml(keyHint + bp)}</span>
-      <span class="badge-subtle">${labeledCams}/${camNames.length}</span>
+      <span class="subtle-caption">${labeledCams}/${camNames.length}</span>
     `;
     row.addEventListener("click", () => {
       annState.activeBpIndex = idx;
@@ -558,9 +623,9 @@ export async function saveCurrentFrameAnnotations(silent = false) {
       annotations_by_camera: annotationsByCam,
     });
     setDirty(false);
-    if (!silent) showToast(`Saved multi-camera annotations for ${frameName}.`);
+    if (!silent) showToast(`Saved annotations for ${frameName}.`);
   } catch (err) {
-    showToast(`Annotation save failed: ${err.message}`, true);
+    showToast(`Could not save annotations: ${err.message}`, true);
   }
 }
 
@@ -591,6 +656,34 @@ function occludeActiveKeypoint(allCameras = false) {
 }
 
 function bindAnnotatorEvents() {
+  // Progressive Empty State extraction trigger
+  document.getElementById("btn-ann-empty-extract").addEventListener("click", async () => {
+    if (!state.activeConfigPath) {
+      showToast("Open a workspace first.", true);
+      return;
+    }
+    try {
+      showToast("Extracting synchronized frames across cameras...");
+      const res = await apiPost("/api/annotator/extract", {
+        config_path: state.activeConfigPath,
+        frame_selection: document.getElementById("ann-empty-mode").value,
+        num_frames: Number(document.getElementById("ann-empty-num-frames").value) || 40,
+        add_frames: 0,
+        force: document.getElementById("ann-empty-force").checked,
+      });
+      annState.sessions = res.sessions || [];
+      setStudioMode(annState.sessions.length > 0);
+      if (annState.sessions.length > 0) {
+        applySessionFilter();
+      }
+      await refreshPipelineStatus();
+      showToast("Frames ready for labeling.");
+    } catch (err) {
+      showToast(`Frame extraction failed: ${err.message}`, true);
+    }
+  });
+
+  // Studio controls
   document.getElementById("btn-ann-save").addEventListener("click", () => saveCurrentFrameAnnotations(false));
   document.getElementById("ann-session-filter").addEventListener("change", applySessionFilter);
 
@@ -638,24 +731,21 @@ function bindAnnotatorEvents() {
   });
 
   document.getElementById("btn-ann-extract").addEventListener("click", async () => {
-    if (!state.activeConfigPath) {
-      showToast("Open a workspace config.yml first.", true);
-      return;
-    }
+    if (!state.activeConfigPath) return;
     try {
-      showToast("Extracting synchronized camera frames...");
+      showToast("Sampling additional synchronized frames...");
       const res = await apiPost("/api/annotator/extract", {
         config_path: state.activeConfigPath,
         frame_selection: document.getElementById("ann-extract-mode").value,
-        num_frames: Number(document.getElementById("ann-num-frames").value) || 40,
-        add_frames: Number(document.getElementById("ann-add-frames").value) || 0,
-        force: document.getElementById("ann-extract-force").checked,
+        add_frames: Number(document.getElementById("ann-add-frames").value) || 10,
+        force: false,
       });
       annState.sessions = res.sessions || [];
       applySessionFilter();
-      showToast("Synchronized multi-camera frame extraction complete.");
+      await refreshPipelineStatus();
+      showToast("Added synchronized frames.");
     } catch (err) {
-      showToast(`Frame extraction failed: ${err.message}`, true);
+      showToast(`Could not add frames: ${err.message}`, true);
     }
   });
 
@@ -668,7 +758,7 @@ function bindAnnotatorEvents() {
         jump_threshold: Number(document.getElementById("ann-outlier-jump").value) || 50.0,
         max_frames: 50,
       });
-      showToast(`Started outlier extraction job ${res.job.id.slice(0, 8)}.`);
+      showToast("Extracting outlier frames for refinement...");
       await focusJobInTerminal(res.job);
     } catch (err) {
       showToast(err.message, true);
@@ -683,16 +773,15 @@ function bindAnnotatorEvents() {
         config_path: state.activeConfigPath,
         force: true,
       });
-      showToast(`Started build-lp --force job ${res.job.id.slice(0, 8)}.`);
+      showToast("Preparing training dataset from labeled frames...");
       await focusJobInTerminal(res.job);
     } catch (err) {
       showToast(err.message, true);
     }
   });
 
-  // Global keyboard shortcuts when Annotator view is active
   window.addEventListener("keydown", (ev) => {
-    if (state.activeView !== "view-annotator") return;
+    if (state.activeView !== "step-label" || annState.sessions.length === 0) return;
     const tag = (ev.target && ev.target.tagName) || "";
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
       ev.preventDefault();
@@ -721,6 +810,8 @@ function bindAnnotatorEvents() {
   });
 
   window.addEventListener("resize", () => {
-    if (state.activeView === "view-annotator") redrawAllCanvases();
+    if (state.activeView === "step-label" && annState.sessions.length > 0) {
+      redrawAllCanvases();
+    }
   });
 }

@@ -108,8 +108,8 @@ The `behavior_pipeline.analytics` package produces quantitative error distributi
 
 ---
 
-## 4. Browser Diagnostics and `avialsync` Export (`behavior-pipeline ui` View 5)
+## 4. Browser Diagnostics and `avialsync` Export (`behavior-pipeline ui` Steps 4 & 8)
 
-All static PNG diagnostics (`outputs/3D_trajectory/static_plots/`, `outputs/3d_triangulation/`, `outputs/evaluation/`, `outputs/hardware_analysis/`, and `outputs/summary/`), per-epoch `metrics.csv` training/validation loss curves, `conversion_ledger.csv` tables, and `ssim_report.csv` audits can be inspected directly in **View 5 (Diagnostics & Export)** of `behavior-pipeline ui`.
+Per-epoch `metrics.csv` training and validation convergence curves render inline in **Step 4 (`Train`)** once training metrics exist, while static PNG diagnostics (`outputs/3D_trajectory/static_plots/`, `outputs/3d_triangulation/`, `outputs/evaluation/`, `outputs/hardware_analysis/`, and `outputs/summary/`), `conversion_ledger.csv` tables, and `ssim_report.csv` audits are surfaced in **Step 8 (`Export`)** of `behavior-pipeline ui`.
 
-Interactive 2D/3D synchronized trajectory-video playback is delegated to [`TeamNeuralNetworks/avialsync`](https://github.com/TeamNeuralNetworks/avialsync). Triggering **Export for `avialsync`** (`POST /api/reports/export-avialsync`) copies verified `pose-3d` CSVs and writes `avialsync_manifest.json` into `<analysis_root>/tracking_export/` for direct loading in `avialsync`.
+Interactive 2D/3D synchronized trajectory-video playback is delegated to [`TeamNeuralNetworks/avialsync`](https://github.com/TeamNeuralNetworks/avialsync). Triggering **Export 3D Trajectories** (`POST /api/reports/export-avialsync`) copies verified `pose-3d` CSVs and writes `avialsync_manifest.json` into `<analysis_root>/tracking_export/` for direct loading in `avialsync`.

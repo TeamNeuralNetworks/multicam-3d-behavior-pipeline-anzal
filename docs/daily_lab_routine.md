@@ -2,7 +2,7 @@
 
 This guide outlines the standard operational procedure for processing newly acquired experimental recordings from raw video capture (`.avi`, `.mp4`, `.mkv`, `.mov`) through calibrated 3D kinematic coordinates, covering both the browser control plane (`behavior-pipeline ui`) and command-line execution across local workstations and HPC clusters.
 
-> **Browser Control Plane:** Every workflow below (ingestion, `sync.mode` configuration, virtual-camera mirror cropping, synchronized multi-camera labeling, quota-aware Slurm HPC batching, static report inspection, and `avialsync` export) can be executed interactively by launching `behavior-pipeline ui --config /data/experiment_root/config.yml --open-browser`. Interactive 2D/3D video-trajectory playback is delegated to [`TeamNeuralNetworks/avialsync`](https://github.com/TeamNeuralNetworks/avialsync) via the exported `<analysis_root>/tracking_export/` directory.
+> **Browser Control Plane:** Every workflow below (rig setup, virtual-camera mirror cropping, video ingestion, `sync.mode` verification, synchronized multi-camera labeling, local or Slurm HPC training and quota-aware batch tracking, camera calibration, 3D triangulation, static report inspection, and `avialsync` export) is organized chronologically across the 8-step top navigation bar (`1. Rig` through `8. Export`) plus the `System` environment sheet in `behavior-pipeline ui --config /data/experiment_root/config.yml --open-browser`. Interactive 2D/3D video-trajectory playback is delegated to [`TeamNeuralNetworks/avialsync`](https://github.com/TeamNeuralNetworks/avialsync) via the exported `<analysis_root>/tracking_export/` directory.
 
 ---
 

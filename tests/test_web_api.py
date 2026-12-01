@@ -151,16 +151,29 @@ def test_static_assets_and_zero_build_constraints(web_env):
     index_resp = client.get("/")
     assert index_resp.status_code == 200
     html = index_resp.text
-    for view_id in (
-        "view-overview",
-        "view-rig",
-        "view-annotator",
-        "view-hpc",
-        "view-reports",
-        "view-envs",
+    for step_id in (
+        "step-setup",
+        "step-ingest",
+        "step-label",
+        "step-train",
+        "step-track",
+        "step-calibrate",
+        "step-triangulate",
+        "step-export",
     ):
-        assert view_id in html
-    assert "avialsync" in html or "reports_envs.js" in html
+        assert step_id in html
+    for ui_id in (
+        "pipeline-stepper",
+        "stepper-progress-label",
+        "stepper-progress-fill",
+        "console-drawer",
+        "inline-job-banner",
+        "modal-system-envs",
+        "modal-compute-profiles",
+    ):
+        assert ui_id in html
+    assert "nav-rail" not in html
+    assert "terminal-dock" not in html
     assert "<video" not in html.lower()
 
     for asset in (
@@ -175,11 +188,67 @@ def test_static_assets_and_zero_build_constraints(web_env):
         r = client.get(f"/static/{asset}")
         assert r.status_code == 200, f"Missing static asset {asset}"
         assert len(r.text) > 100
+        assert "<video" not in r.text.lower()
 
     # Zero Node/npm/bundler or container artifacts
     assert not (REPO_ROOT / "package.json").exists()
     assert not (REPO_ROOT / "Dockerfile").exists()
     assert not (REPO_ROOT / "src" / "behavior_pipeline" / "web" / "package.json").exists()
+
+
+def test_pipeline_run_sequence_and_step_status_summary(web_env):
+    client: TestClient = web_env["client"]
+    trial_1: Path = web_env["trial_1"]
+
+    # Verify .preflight_ok sentinel recognition even without a TSV sidecar
+    for tsv in trial_1.glob("*-relative times.txt"):
+        tsv.unlink()
+    (trial_1 / ".preflight_ok").write_text("ok\n", encoding="utf-8")
+
+    status_resp = client.get("/api/pipeline/status")
+    assert status_resp.status_code == 200
+    sdata = status_resp.json()
+    assert sdata["cameras_count"] == 3
+    assert sdata["bodyparts_count"] == 3
+    assert sdata["annotation_sessions_count"] == 0
+    assert sdata["calibrated"] is False
+    assert sdata["exported_csvs_count"] == 0
+    t1_row = next(t for t in sdata["trials"] if t["name"] == "trial_01")
+    assert t1_row["matrix"]["preflight"] == "ready"
+
+    # Reject empty sequence
+    empty_seq = client.post(
+        "/api/pipeline/run-sequence",
+        json={"config_path": str(web_env["cfg_path"]), "steps": []},
+    )
+    assert empty_seq.status_code == 400
+
+    # Run a fast two-step sequence (preflight -> repath-dlc) in isolated child processes
+    seq_resp = client.post(
+        "/api/pipeline/run-sequence",
+        json={
+            "config_path": str(web_env["cfg_path"]),
+            "steps": ["repath-dlc"],
+        },
+    )
+    assert seq_resp.status_code == 200
+    job_id = seq_resp.json()["job"]["id"]
+    assert seq_resp.json()["job"]["kind"] == "sequence:repath-dlc"
+
+    deadline = time.monotonic() + 20.0
+    final_job = None
+    while time.monotonic() < deadline:
+        j_resp = client.get(f"/api/jobs/{job_id}")
+        assert j_resp.status_code == 200
+        final_job = j_resp.json()["job"]
+        if final_job["status"] in ("completed", "failed", "cancelled"):
+            break
+        time.sleep(0.1)
+
+    assert final_job is not None
+    assert final_job["status"] == "completed"
+    logs = client.get(f"/api/jobs/{job_id}/logs").json()["logs"]
+    assert any("[sequence 1/1]" in entry["line"] for entry in logs)
 
 
 def test_zero_emojis_across_web_and_tests():

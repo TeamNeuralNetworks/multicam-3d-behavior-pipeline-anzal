@@ -156,12 +156,26 @@ class PipelineRunRequest(BaseModel):
     training_mode: str = "parallel"
     score_threshold: Optional[float] = None
     static_only: bool = False
+    analysis_root: Optional[str] = None
     raw_root: Optional[str] = None
     baseline: str = "test_raw"
     camera_comparison: bool = True
     model_comparison: bool = False
     slot_comparison: bool = False
     export_errors_csv: bool = True
+
+
+class PipelineSequenceRequest(BaseModel):
+    config_path: Optional[str] = None
+    steps: List[str] = Field(default_factory=list)
+    profile_id: str = "local"
+    force: bool = False
+    slots: Optional[List[int]] = None
+    multiview: Optional[bool] = None
+    model_tag: Optional[str] = None
+    score_threshold: Optional[float] = None
+    static_only: bool = True
+    analysis_root: Optional[str] = None
 
 
 class SaveProfileRequest(BaseModel):
@@ -743,7 +757,8 @@ def create_app(
                 pose3d_ready_count += 1
 
             sync_mode = adapters.get_sync_spec_dict(cfg).get("mode", "bonsai_tsv")
-            has_sync_tsv = bool(list(tdir.glob("*-relative times.txt"))) or sync_mode == "video_only"
+            has_ok_sentinel = (tdir / ".preflight_ok").exists()
+            has_sync_tsv = bool(list(tdir.glob("*-relative times.txt"))) or sync_mode == "video_only" or has_ok_sentinel
 
             trial_rows.append(
                 {
@@ -1214,11 +1229,31 @@ def create_app(
             phases_status[phase_name] = cards
 
         trials_info = get_trials(config_path=str(cfg_path), source_root=None)
+        calib_root = paths_map["calibration_root"]
+        if calib_root == cfg_path.parent and not (calib_root / "config.toml").exists():
+            calib_root = analysis_root / "calibration"
+        is_calibrated = (calib_root / "calibration.toml").exists() or (analysis_root / "calibration" / "calibration.toml").exists()
+
+        sessions_count = 0
+        if paths_map["projects_root"].exists():
+            try:
+                sessions_count = len(adapters.list_annotation_sessions(paths_map["projects_root"], cfg))
+            except Exception:
+                sessions_count = 0
+
+        export_dir = analysis_root / "tracking_export"
+        exported_csvs_count = len(list(export_dir.glob("*.csv"))) if export_dir.exists() else 0
+
         return {
             "config_path": str(cfg_path),
             "analysis_root": str(analysis_root),
             "model_tag": tag,
             "multiview": bool((cfg.get("lightning_pose") or {}).get("multiview", False)),
+            "cameras_count": len(cfg.get("cameras") or []),
+            "bodyparts_count": len(cfg.get("bodyparts") or []),
+            "annotation_sessions_count": sessions_count,
+            "calibrated": is_calibrated,
+            "exported_csvs_count": exported_csvs_count,
             "phases": phases_status,
             "configured_trials": trials_info["configured_count"],
             "pose3d_ready_trials": trials_info["pose3d_ready_count"],
@@ -1239,6 +1274,8 @@ def create_app(
             if not req.target_name:
                 raise HTTPException(status_code=400, detail="target_name is required for step/phase execution.")
             cli_args = [req.target_type, req.target_name, "--config", str(cfg_path)]
+            if req.analysis_root:
+                cli_args.extend(["--analysis-root", str(Path(req.analysis_root).expanduser().resolve())])
             if req.multiview is True:
                 cli_args.append("--multiview")
             elif req.multiview is False:
@@ -1365,6 +1402,106 @@ def create_app(
             target_fn=_submit_remote,
             profile_id=profile["id"],
             config_path=cfg_path,
+        )
+        return {"job": job}
+
+    @app.post("/api/pipeline/run-sequence")
+    def run_pipeline_sequence(req: PipelineSequenceRequest) -> Dict[str, Any]:
+        cfg_path = _resolve_active_config(req.config_path)
+        cleaned_steps = [str(s).strip() for s in (req.steps or []) if str(s).strip()]
+        if not cleaned_steps:
+            raise HTTPException(status_code=400, detail="steps must contain at least one step name.")
+
+        cli_commands: List[List[str]] = []
+        for step_name in cleaned_steps:
+            cmd = ["step", step_name, "--config", str(cfg_path)]
+            if req.analysis_root:
+                cmd.extend(["--analysis-root", str(Path(req.analysis_root).expanduser().resolve())])
+            if req.multiview is True:
+                cmd.append("--multiview")
+            elif req.multiview is False:
+                cmd.append("--singleview")
+            if req.model_tag:
+                cmd.extend(["--model-tag", req.model_tag])
+            if req.score_threshold is not None and step_name == "triangulate":
+                cmd.extend(["--score-threshold", str(req.score_threshold)])
+            if req.static_only and step_name == "visualize-3d":
+                cmd.append("--static-only")
+            if req.force or req.slots:
+                cmd.append("--force")
+                if req.slots and step_name in REPEATABLE_STEPS:
+                    cmd.append(",".join(str(int(s)) for s in req.slots))
+            cli_commands.append(cmd)
+
+        profiles = {p["id"]: p for p in adapters.load_compute_profiles(cfg_path)}
+        profile = profiles.get(req.profile_id) or profiles.get("local") or {"id": "local", "kind": "local"}
+        seq_label = "+".join(cleaned_steps)
+
+        if profile.get("kind", "local") == "local":
+            job = jobs.start_cli_sequence_job(
+                kind=f"sequence:{seq_label}",
+                cli_commands=cli_commands,
+                config_path=cfg_path,
+                profile_id=profile["id"],
+                cwd=cfg_path.parent,
+                summary={"steps": cleaned_steps},
+            )
+            return {"job": job}
+
+        remote_cfg = f"{profile.get('remote_data_root', '.').rstrip('/')}/config.yml"
+
+        def _submit_remote_seq(on_log, _cancel_ev):
+            on_log(f"Submitting sequence {cleaned_steps} to profile '{profile.get('name', profile['id'])}' ({profile.get('kind')})...")
+            try:
+                from behavior_pipeline.compute import backlog_runner as _br  # type: ignore
+
+                res = _br.submit_remote_job(
+                    profile=adapters._coerce_peer_profile(profile),
+                    steps=cleaned_steps,
+                    remote_config_path=remote_cfg,
+                    on_log=on_log,
+                )
+                if isinstance(res, dict) and res.get("ok") is False:
+                    raise RuntimeError(str(res.get("error") or res.get("stderr") or "Remote sequence submission failed."))
+                return {"remote_job_id": res.get("job_id") or res.get("remote_job_id"), "submission": res}
+            except ImportError:
+                script_text = adapters.render_scheduler_script(
+                    profile_dict=profile,
+                    steps=cleaned_steps,
+                    remote_config_path=remote_cfg,
+                    job_name=f"bp_{cleaned_steps[0]}",
+                )
+                on_log("Generated batch submission script:")
+                on_log(script_text)
+                if not profile.get("host"):
+                    raise RuntimeError("Remote profile has no SSH host configured.")
+                target = f"{profile['user']}@{profile['host']}" if profile.get("user") else profile["host"]
+                ssh_cmd = ["ssh", "-o", "BatchMode=yes", "-p", str(profile.get("port", 22))]
+                if profile.get("ssh_key_path"):
+                    ssh_cmd.extend(["-i", profile["ssh_key_path"]])
+                submit_bin = "sbatch" if profile.get("scheduler", "slurm") == "slurm" else "qsub"
+                if profile.get("kind") == "ssh":
+                    submit_bin = "bash"
+                proc = subprocess.run(
+                    [*ssh_cmd, target, submit_bin],
+                    input=script_text,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                on_log(proc.stdout.strip())
+                if proc.returncode != 0:
+                    raise RuntimeError(proc.stderr.strip() or f"Remote {submit_bin} exited with {proc.returncode}")
+                m = re.search(r"(\d+)", proc.stdout)
+                return {"remote_job_id": m.group(1) if m else "remote"}
+
+        job = jobs.start_callable_job(
+            kind=f"remote:sequence:{seq_label}",
+            description=f"[{profile['id']}] sequence: {' -> '.join(cleaned_steps)}",
+            target_fn=_submit_remote_seq,
+            profile_id=profile["id"],
+            config_path=cfg_path,
+            summary={"steps": cleaned_steps},
         )
         return {"job": job}
 

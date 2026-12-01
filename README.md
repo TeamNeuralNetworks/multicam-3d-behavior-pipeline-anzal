@@ -21,7 +21,7 @@ The pipeline is structured into three sequential phases (`local`, `hpc`, and `3d
 | 2 | `step preflight` | `local` | Local or HPC (CPU) | `behavior-pipeline` | Trial `.mp4` headers + sync sidecars (`bonsai_tsv`, `generic_table`, or `video_only`) | `.preflight_ok` or `.preflight_failed` per trial | Tracked in `pipeline_state.json` |
 | 3 | `step dlc-setup` | `local` | Local or Headless CPU | `behavior-pipeline` *(native)* or `bp_deeplabcut` | Reference camera `.mp4` files, `bodyparts` in `config.yml` | `projects/<RefCam>_DLC-.../` + extracted `.png` frames (`uniform`, `kmean`, `mixed`) | Tracked in `pipeline_state.json` |
 | 3b | `step repath-dlc` *(migration)* | `local` | Local or HPC (CPU) | `behavior-pipeline` | Existing `projects/*_DLC*/config.yaml` after machine copy | Rewritten `project_path` and `video_sets` in DLC YAML files | Repeatable (`REPEATABLE_STEPS`); standalone only |
-| 4 | `step dlc-label` *(or Web UI View 3)* | `local` | Browser (`ui`) or Local Display (Napari) | `behavior-pipeline` *(Web UI)* or `bp_deeplabcut` *(CLI)* | Extracted reference/multi-camera frames | Atomic 3-level MultiIndex `CollectedData_<scorer>.csv` | Interactive; CLI step pauses `phase local` |
+| 4 | `step dlc-label` *(or Web UI Step 3: `Label`)* | `local` | Browser (`ui`) or Local Display (Napari) | `behavior-pipeline` *(Web UI)* or `bp_deeplabcut` *(CLI)* | Extracted reference/multi-camera frames | Atomic 3-level MultiIndex `CollectedData_<scorer>.csv` | Interactive; CLI step pauses `phase local` |
 | 5 | `step build-secondary` | `local` | Local or Headless CPU | `behavior-pipeline` *(native)* or `bp_deeplabcut` | Labeled reference frame indices + secondary/virtual `.mp4` files | `projects/<Cam>_DLC-.../` with timestamp-matched `.png` frames | Tracked in `pipeline_state.json` |
 | 6 | `step label-<camera>` *(CLI only)* | `local` | **Local Display Only** | `bp_deeplabcut` | Secondary camera DLC frames | `CollectedData_<scorer>.csv` per secondary camera | Interactive GUI; unnecessary when labeling in Web UI |
 | 7 | `step build-lp` | `local` | Local or HPC (CPU) | `behavior-pipeline` | All `CollectedData_*.csv` + trial `.mp4` symlinks | `projects/LP_<Cam>_<tag>/` (and `projects/multiview/LP_Multiview_<tag>/`) | Tag-scoped (`build-lp:<tag>`) |
@@ -49,27 +49,30 @@ conda activate behavior-pipeline
 behavior-pipeline ui --host 127.0.0.1 --port 8765 --config /path/to/experiment_data/config.yml --open-browser
 ```
 
-The browser interface requires zero Node.js or Docker dependencies and exposes six integrated workflows:
+The browser interface requires zero Node.js or Docker dependencies and organizes the entire pipeline into an **8-step chronological top navigation bar** with real-time completion checkmarks, a continuous progress indicator (`X of 8 Complete`), an on-demand slide-up **Console** drawer (`POST /api/pipeline/run` and `POST /api/pipeline/run-sequence`), and dedicated **System** and **Compute Server Profiles** sheets:
 
-1. **Overview & Pipeline Runner**: Executes individual steps or complete phases (`local`, `hpc`, `3d`) in isolated `subprocess.Popen` child processes, streams real-time stdout/stderr over `/ws/events`, displays per-trial stage completion (`.preflight_ok`, `predictions`, `eks`, `pose-2d`, `pose-3d`) while automatically excluding `.preflight_failed` trials, and persists trial subset selections (`paths.selected_trials`).
-2. **Rig, Sync, Calibration & Interactive Virtual Camera Crop Drawer**: Configures `cameras`, canonical `bodyparts`, `skeleton` edges, synchronization adapters (`sync.mode`: `bonsai_tsv`, `generic_table`, or `video_only`), and Anipose checkerboard/ChArUco `config.toml` parameters, paired with an interactive HTML5 `<canvas>` Virtual Camera & Mirror Crop Drawer (`crop_drawer.js`) that previews cropped/reflected frames (`extract_preview_frame_jpeg`) and saves declarative `virtual_cameras` bounds to `config.yml`.
-3. **Synchronized Multi-Camera Keypoint Annotator**: Performs DeepLabCut-free multi-camera frame sampling (`uniform`, `kmean`, `mixed`, `add_frames`) via OpenCV and `scikit-learn` (`native_extractor.py`), renders all camera views side by side on HTML5 canvases (`annotator.js`), persists clicks atomically to 3-level MultiIndex `CollectedData_<scorer>.csv` files (`annotation_store.py`) directly consumable by `step build-lp`, and triggers active-learning outlier extraction (`extract-outliers`).
-4. **Compute & Slurm HPC Backlog Coordinator**: Manages persistent compute target profiles (`local`, `ssh`, and `hpc` supporting `slurm` via `sbatch`/`squeue`/`sacct`/`scancel`, `sge`, `pbs`, or `custom` schedulers), previews generated batch scripts, verifies multiplexed SSH `ControlMaster` connectivity, runs the quota-aware `BacklogCoordinator` loop (`--budget-gb` or `--per-group`), and executes two-step dry-run-by-default remote raw video cleanup (`confirm_delete=False` preview prior to `confirm_delete=True`).
-5. **Static Reports & `avialsync` Export**: Displays static diagnostic figures (3D orthographic trajectory projections, evaluation raincloud distributions, hardware crop statistics), `metrics.csv` training/validation loss curves, and `conversion_ledger.csv` / `ssim_report.csv` tables, and exports ensemble-level `pose-3d` CSVs plus `avialsync_manifest.json` into `<analysis_root>/tracking_export/`. Interactive 2D/3D synchronized trajectory-video playback is intentionally delegated to [`TeamNeuralNetworks/avialsync`](https://github.com/TeamNeuralNetworks/avialsync) consuming `<analysis_root>/tracking_export/` rather than duplicated inside the web platform.
-6. **Conda Environment & WSL2 DALI Manager**: Inspects, maps, and provisions Conda environments in `~/.behavior_pipeline_envs.json`, reports live `nvidia-smi` GPU telemetry, and toggles the WSL2 NVIDIA DALI CPU-reader patch (`bp_lightning-pose-eks`) from the browser.
+1. **`1. Rig` (`step-setup`)**: Configures the workspace directory, camera array, reference camera, canonical `bodyparts`, optional `skeleton` connections, and custom path overrides, paired with a toggleable HTML5 `<canvas>` Virtual Camera & Mirror Crop Drawer (`crop_drawer.js`) that previews cropped/reflected frames (`extract_preview_frame_jpeg`) and saves declarative `virtual_cameras` bounds to `config.yml`.
+2. **`2. Ingest` (`step-ingest`)**: Imports raw session recordings (`ingest`) or adopts pre-converted MP4 trials (`adopt`), configures timestamp synchronization (`sync.mode`: `bonsai_tsv`, `generic_table`, or `video_only`), executes inter-camera `preflight` verification while automatically excluding `.preflight_failed` trials, and persists trial scope subsets (`paths.selected_trials`).
+3. **`3. Label` (`step-label`)**: Performs DeepLabCut-free multi-camera frame sampling (`uniform`, `kmean`, `mixed`, `add_frames`) via OpenCV and `scikit-learn` (`native_extractor.py`), transitions into a full-width synchronized multi-camera HTML5 `<canvas>` labeling studio (`annotator.js`), persists clicks atomically to 3-level MultiIndex `CollectedData_<scorer>.csv` files (`annotation_store.py`), triggers active-learning outlier extraction (`extract-outliers`), and builds Lightning Pose datasets (`build-lp`).
+4. **`4. Train` (`step-train`)**: Launches multi-view or single-view Lightning Pose ensemble training locally or submits jobs to remote SSH/HPC cluster profiles, and renders live `metrics.csv` training and validation convergence curves once training metrics exist.
+5. **`5. Track` (`step-track`)**: Displays per-substage completion (`Predict`, `Smooth (EKS)`, `Format 2D`), chains local execution via `POST /api/pipeline/run-sequence`, or orchestrates the quota-aware `BacklogCoordinator` HPC batch loop (`--budget-gb` or `--per-group`) alongside two-step dry-run-by-default remote raw video cleanup (`confirm_delete=False` audit prior to `confirm_delete=True`).
+6. **`6. Calibrate` (`step-calibrate`)**: Generates Anipose checkerboard or ChArUco `calibration/config.toml` files, imports raw calibration recordings (`ingest --calibration-source`), and solves multi-camera intrinsics and extrinsics (`step calibrate` -> `calibration.toml`).
+7. **`7. Triangulate` (`step-triangulate`)**: Summarizes verified trial readiness (`pose3d_ready_trials / configured_trials`), executes 3D reconstruction (`step triangulate`), and optionally chains static orthographic 3D plot generation (`step visualize-3d --static-only`).
+8. **`8. Export` (`step-export`)**: Exports ensemble-level `pose-3d` CSVs plus `avialsync_manifest.json` into `<analysis_root>/tracking_export/` (`POST /api/reports/export-avialsync`), displays static 3D and evaluation diagnostic figures, and surfaces `conversion_ledger.csv` and `ssim_report.csv` ledgers. Interactive 2D/3D synchronized trajectory-video playback is intentionally delegated to [`TeamNeuralNetworks/avialsync`](https://github.com/TeamNeuralNetworks/avialsync) consuming `<analysis_root>/tracking_export/`.
+- **System & Compute Server Sheets (`System` / `Manage Servers...`)**: Inspects, maps, and provisions isolated Conda environments in `~/.behavior_pipeline_envs.json`, reports `nvidia-smi` GPU telemetry, toggles the WSL2 NVIDIA DALI CPU-reader patch (`bp_lightning-pose-eks`), and manages persistent `local`, `ssh`, and `hpc` (`slurm`, `sge`, `pbs`, `custom`) server profiles with live scheduler script previews.
 
 ### Workflow A: Initial Model Development (End-to-End from Raw Footage)
 
-Use this sequence when establishing tracking for a new experimental rig or animal cohort that requires manual annotation and model training. Frame extraction and multi-view labeling can be completed either in the browser (`behavior-pipeline ui`, View 3, without requiring `bp_deeplabcut`) or via the CLI steps below:
+Use this sequence when establishing tracking for a new experimental rig or animal cohort that requires manual annotation and model training. Frame extraction and multi-view labeling can be completed either in the browser (`behavior-pipeline ui`, Step 3: `Label`, without requiring `bp_deeplabcut`) or via the CLI steps below:
 
 ```bash
 # --- 1. Local Workstation: Ingest, Validate, and Annotate ---
 behavior-pipeline ingest --dropzone /path/to/raw_avis --output /path/to/experiment_data
 behavior-pipeline ingest --calibration-source /path/to/raw_calib_videos --output /path/to/experiment_data
-# Edit /path/to/experiment_data/calibration/config.toml (or configure via 'behavior-pipeline ui' View 2)
+# Edit /path/to/experiment_data/calibration/config.toml (or configure via 'behavior-pipeline ui' Step 6: Calibrate)
 
 cd /path/to/experiment_data
-# Option 1 (Browser): Launch 'behavior-pipeline ui', extract synchronized frames, label all views, and click Build LP.
+# Option 1 (Browser): Launch 'behavior-pipeline ui', extract synchronized frames in Step 3 (Label), annotate all views, and click Prepare Training Dataset.
 # Option 2 (CLI): Run frame extraction (uses native OpenCV/K-Means automatically if bp_deeplabcut is absent) and label:
 behavior-pipeline step dlc-setup --frame-selection mixed
 behavior-pipeline step dlc-label                  # Interactive Napari GUI (requires bp_deeplabcut + local display)
@@ -80,7 +83,7 @@ behavior-pipeline step label-mirrorside
 behavior-pipeline step build-lp --singleview      # Or --multiview if all views are labeled
 
 # --- 2. GPU Host or HPC Cluster: Train, Predict, Smooth, and Format ---
-# (If using a remote HPC cluster, coordinate via 'behavior-pipeline ui' View 4 or ./scripts/sync_to_hpc.sh)
+# (If using a remote HPC cluster, coordinate via 'behavior-pipeline ui' Steps 4 & 5 or ./scripts/sync_to_hpc.sh)
 behavior-pipeline step train --n 3
 behavior-pipeline step predict
 behavior-pipeline step eks
@@ -117,7 +120,7 @@ behavior-pipeline step visualize-3d --static-only
 
 ### Workflow C: High-Throughput HPC Backlog Processing Under Disk Quotas
 
-When processing hundreds of gigabytes of recordings on an HPC cluster with limited scratch quota, either launch the automated `BacklogCoordinator` in `behavior-pipeline ui` (View 4: Compute & HPC) or execute the shell utilities in [`scripts/`](scripts/) (after configuring host/path variables at the top of each script):
+When processing hundreds of gigabytes of recordings on an HPC cluster with limited scratch quota, either launch the automated `BacklogCoordinator` in `behavior-pipeline ui` (Step 5: `Track`, Automated HPC Batch Loop) or execute the shell utilities in [`scripts/`](scripts/) (after configuring host/path variables at the top of each script):
 
 ```bash
 # 1. Local WSL: Push an untracked chunk (either up to a GB budget or N trials per experiment group)
@@ -155,7 +158,7 @@ sudo apt update && sudo apt install ffmpeg libgl1-mesa-glx libglib2.0-0 -y
 
 ### Orchestrator Conda Environment
 
-DeepLabCut, Lightning Pose, and Anipose carry conflicting Python, PyTorch, and CUDA dependencies. Install `behavior-pipeline` (which includes FastAPI and Uvicorn for `behavior-pipeline ui`) into a lightweight orchestrator environment (Python 3.10 recommended), then map or provision the isolated sub-environments via `setup-envs` or the Web Platform (View 6):
+DeepLabCut, Lightning Pose, and Anipose carry conflicting Python, PyTorch, and CUDA dependencies. Install `behavior-pipeline` (which includes FastAPI and Uvicorn for `behavior-pipeline ui`) into a lightweight orchestrator environment (Python 3.10 recommended), then map or provision the isolated sub-environments via `setup-envs` or the Web Platform (`System` sheet):
 
 ```bash
 conda create -n behavior-pipeline python=3.10 -y
@@ -173,7 +176,7 @@ behavior-pipeline setup-envs
 
 ### WSL2 NVIDIA DALI Configuration (Local GPU Training/Prediction on Windows)
 
-WSL2 does not expose hardware NVDEC video decoding to NVIDIA DALI, causing Lightning Pose context/video readers to fail by default. If running `train` or `predict` on a local WSL2 GPU rather than native Linux/HPC, toggle the WSL2 DALI CPU-decode patch in `behavior-pipeline ui` (View 6) or apply it via CLI inside `bp_lightning-pose-eks`:
+WSL2 does not expose hardware NVDEC video decoding to NVIDIA DALI, causing Lightning Pose context/video readers to fail by default. If running `train` or `predict` on a local WSL2 GPU rather than native Linux/HPC, toggle the WSL2 DALI CPU-decode patch in `behavior-pipeline ui` (`System` sheet) or apply it via CLI inside `bp_lightning-pose-eks`:
 
 ```bash
 conda activate bp_lightning-pose-eks
@@ -240,7 +243,7 @@ behavior-pipeline step preflight --force
 ```
 
 #### Step 1.6: Declarative Virtual Cameras (`virtual_cameras` and Legacy `preprocess`)
-- **Configuration Schema (`core/virtual_cameras.py`):** Multi-mirror and split-sensor optical rigs declare arbitrary N-view camera geometry under `virtual_cameras` in `config.yml` (or interactively in `behavior-pipeline ui` View 2):
+- **Configuration Schema (`core/virtual_cameras.py`):** Multi-mirror and split-sensor optical rigs declare arbitrary N-view camera geometry under `virtual_cameras` in `config.yml` (or interactively in `behavior-pipeline ui` Step 1: `Rig`):
   ```yaml
   virtual_cameras:
     SideCam:
@@ -259,8 +262,8 @@ behavior-pipeline step preflight --force
 #### Step 1.7: Multi-Camera Frame Extraction and Keypoint Annotation (`native_extractor`, `annotation_store`, or DLC CLI)
 - **Environment:** `behavior-pipeline` *(native extraction & Web UI annotator)* or `bp_deeplabcut` *(legacy Napari CLI)*
 - **Underlying Mechanics:**
-  - **Native Frame Extraction (`native_extractor.py`)**: Executes automatically when invoked from `behavior-pipeline ui` (`POST /api/annotator/extract-frames`), when `annotation.backend: native` is set in `config.yml`, or during `step dlc-setup` / `step build-secondary` whenever `bp_deeplabcut` is not installed. Samples synchronized frame indices across configured cameras (with automatic `virtual_cameras` source-video fallback) using OpenCV and `scikit-learn` (`uniform`, `kmean` on `64x64` grayscale embeddings, or `mixed` 50/50 sampling, plus incremental `--add-frames N`).
-  - **Atomic Multi-Camera Annotation Store (`annotation_store.py`)**: Persists browser annotations from View 3 under a reentrant thread lock (`threading.RLock`) and cross-process file lock (`fasteners.InterProcessLock`) via atomic temporary-file replacement, writing exact DeepLabCut-compatible 3-level MultiIndex `(scorer, bodyparts, coords)` tables with 3-tuple row indices `("labeled-data", "<trial>_<Cam>", "imgNNNNN.png")` to `projects/<Cam>_DLC-.../labeled-data/<trial>_<Cam>/CollectedData_<scorer>.csv`.
+  - **Native Frame Extraction (`native_extractor.py`)**: Executes automatically when invoked from `behavior-pipeline ui` (`POST /api/annotator/extract`), when `annotation.backend: native` is set in `config.yml`, or during `step dlc-setup` / `step build-secondary` whenever `bp_deeplabcut` is not installed. Samples synchronized frame indices across configured cameras (with automatic `virtual_cameras` source-video fallback) using OpenCV and `scikit-learn` (`uniform`, `kmean` on `64x64` grayscale embeddings, or `mixed` 50/50 sampling, plus incremental `--add-frames N`).
+  - **Atomic Multi-Camera Annotation Store (`annotation_store.py`)**: Persists browser annotations from Step 3 (`Label`) under a reentrant thread lock (`threading.RLock`) and cross-process file lock (`fasteners.InterProcessLock`) via atomic temporary-file replacement, writing exact DeepLabCut-compatible 3-level MultiIndex `(scorer, bodyparts, coords)` tables with 3-tuple row indices `("labeled-data", "<trial>_<Cam>", "imgNNNNN.png")` to `projects/<Cam>_DLC-.../labeled-data/<trial>_<Cam>/CollectedData_<scorer>.csv`.
   - **Legacy DeepLabCut CLI (`dlc-setup`, `dlc-label`, `build-secondary`, `label-<cam>`, `repath-dlc`)**: Fully preserved when `bp_deeplabcut` is registered. `dlc-label` and `label-<camera>` launch Napari (`deeplabcut.label_frames`) one trial folder at a time in an isolated config sandbox; `repath-dlc` rewrites `project_path` and `video_sets` in DLC `config.yaml` files after cross-machine transfers without requiring DeepLabCut.
 
 ```bash
@@ -274,7 +277,7 @@ behavior-pipeline step label-mirrorside
 
 #### Step 1.8: Active Learning Outlier Extraction (`step extract-outliers`, Optional)
 - **When to Run:** After an initial `predict` pass reveals tracking jitter or low confidence on novel animals or lighting conditions.
-- **Underlying Mechanics:** Scans prediction CSVs across configured trials and flags frames exhibiting (1) keypoint likelihood below `--threshold` (default `0.6`) or (2) single-frame Euclidean displacements exceeding `--jump-threshold` pixels (default `50.0`) at high confidence, then applies `KMeans` coordinate-space clustering to deposit up to `--max-frames` (default `50`) diverse postures into `projects/<Cam>_DLC-.../labeled-data/outliers_<timestamp>/` for relabeling in `behavior-pipeline ui` (View 3) or `dlc-label --force`.
+- **Underlying Mechanics:** Scans prediction CSVs across configured trials and flags frames exhibiting (1) keypoint likelihood below `--threshold` (default `0.6`) or (2) single-frame Euclidean displacements exceeding `--jump-threshold` pixels (default `50.0`) at high confidence, then applies `KMeans` coordinate-space clustering to deposit up to `--max-frames` (default `50`) diverse postures into `projects/<Cam>_DLC-.../labeled-data/outliers_<timestamp>/` for relabeling in `behavior-pipeline ui` (Step 3: `Label`) or `dlc-label --force`.
 
 ```bash
 behavior-pipeline step extract-outliers --threshold 0.6 --jump-threshold 50.0 --max-frames 50
@@ -436,13 +439,13 @@ Refer to [`docs/06_file_layout.md`](docs/06_file_layout.md) for the exhaustive f
 ## 7. Methodological Considerations and Relabeling Protocol
 
 ### Avoiding Postural Sampling Bias in Training Data
-Uniform temporal sampling (`--frame-selection uniform`) over-represents quiescent postures when subjects spend most of a recording inactive, causing large errors during rapid ballistic movements. Prefer `--frame-selection mixed` or `--frame-selection kmean` during frame extraction (`behavior-pipeline ui` View 3 or `step dlc-setup`), followed by `step extract-outliers` after a pilot prediction pass to enrich high-velocity postures.
+Uniform temporal sampling (`--frame-selection uniform`) over-represents quiescent postures when subjects spend most of a recording inactive, causing large errors during rapid ballistic movements. Prefer `--frame-selection mixed` or `--frame-selection kmean` during frame extraction (`behavior-pipeline ui` Step 3: `Label` or `step dlc-setup`), followed by `step extract-outliers` after a pilot prediction pass to enrich high-velocity postures.
 
 ### Minimum Global Label Requirement (`build-lp`)
 During `build-lp`, any bodypart with fewer than **3 complete `(x, y)` annotations** globally across all cameras is excluded in memory from generated LP datasets (reported as `Bodyparts dropped` in the step summary) without modifying `config.yml`.
 
 ### Propagating Corrected Labels Downstream
-`build-lp --force` updates datasets under `projects/` only; it does not overwrite previously trained checkpoints under `outputs/`, existing CSVs in `predictions/`, or videos in `labeled_videos/`. After editing labels in the Web Platform annotator (View 3) or DeepLabCut, regenerate downstream artifacts explicitly:
+`build-lp --force` updates datasets under `projects/` only; it does not overwrite previously trained checkpoints under `outputs/`, existing CSVs in `predictions/`, or videos in `labeled_videos/`. After editing labels in the Web Platform annotator (Step 3: `Label`) or DeepLabCut, regenerate downstream artifacts explicitly:
 
 ```bash
 behavior-pipeline step build-lp --singleview --force
