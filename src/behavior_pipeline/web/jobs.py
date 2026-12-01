@@ -177,6 +177,150 @@ class JobManager:
         reader.start()
         return job
 
+    def start_cli_sequence_job(
+        self,
+        kind: str,
+        cli_commands: List[List[str]],
+        *,
+        config_path: Optional[Path] = None,
+        profile_id: str = "local",
+        cwd: Optional[Path] = None,
+        env_overrides: Optional[Dict[str, str]] = None,
+        summary: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Execute multiple CLI commands sequentially in isolated child subprocesses."""
+        if not cli_commands:
+            raise ValueError("cli_commands must contain at least one command.")
+
+        job_id = uuid.uuid4().hex[:12]
+        cmd_display = " && ".join(
+            " ".join([sys.executable, "-m", "behavior_pipeline.cli", *[str(a) for a in args]])
+            for args in cli_commands
+        )
+        cfg_str = str(Path(config_path).resolve()) if config_path else None
+        job = self.db.create_job(
+            job_id=job_id,
+            kind=kind,
+            command=cmd_display,
+            profile_id=profile_id,
+            config_path=cfg_str,
+            status="running",
+            summary=summary or {"commands": cli_commands},
+        )
+        self.hub.publish({"type": "job_update", "job": job})
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = self._src_pythonpath()
+        env["PYTHONUNBUFFERED"] = "1"
+        env.setdefault("MPLBACKEND", "Agg")
+        env.pop("PYTEST_CURRENT_TEST", None)
+        if env_overrides:
+            env.update(env_overrides)
+
+        work_dir = str(cwd.resolve()) if cwd else str(Path.cwd().resolve())
+
+        def _sequence_worker() -> None:
+            seq = 0
+            last_exit = 0
+            was_cancelled = False
+            total = len(cli_commands)
+
+            def _emit(line: str, stream: str = "stdout") -> None:
+                nonlocal seq
+                seq += 1
+                entry = self.db.append_job_log(job_id, seq, line, stream=stream)
+                self.hub.publish({"type": "job_log", **entry})
+
+            try:
+                for idx, cli_args in enumerate(cli_commands, start=1):
+                    with self._lock:
+                        if job_id in self._cancelled_ids:
+                            was_cancelled = True
+                            break
+
+                    cmd = [sys.executable, "-m", "behavior_pipeline.cli", *[str(a) for a in cli_args]]
+                    _emit(f"[sequence {idx}/{total}] Running: behavior-pipeline {' '.join(str(a) for a in cli_args)}")
+
+                    popen_kwargs: Dict[str, Any] = {
+                        "stdout": subprocess.PIPE,
+                        "stderr": subprocess.STDOUT,
+                        "text": True,
+                        "bufsize": 1,
+                        "encoding": "utf-8",
+                        "errors": "replace",
+                        "cwd": work_dir,
+                        "env": env,
+                    }
+                    if os.name != "nt":
+                        popen_kwargs["start_new_session"] = True
+                    else:
+                        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+                    proc = subprocess.Popen(cmd, **popen_kwargs)
+                    with self._lock:
+                        self._procs[job_id] = proc
+                    self.db.update_job(job_id, pid=proc.pid)
+
+                    assert proc.stdout is not None
+                    for raw_line in proc.stdout:
+                        clean = strip_ansi(raw_line.rstrip("\r\n"))
+                        _emit(clean, stream="stdout")
+                        match = _STEP_EVENT_RE.search(clean)
+                        if match:
+                            tag_state, step_name = match.group(1), match.group(2)
+                            mapped = {
+                                "PASS": "done",
+                                "DONE": "done",
+                                "SKIP": "done",
+                                "FAIL": "failed",
+                            }.get(tag_state, "running")
+                            self.hub.publish(
+                                {
+                                    "type": "step_state",
+                                    "job_id": job_id,
+                                    "step": step_name,
+                                    "status": mapped,
+                                }
+                            )
+
+                    last_exit = proc.wait()
+                    with self._lock:
+                        self._procs.pop(job_id, None)
+                        if job_id in self._cancelled_ids:
+                            was_cancelled = True
+
+                    if was_cancelled or last_exit != 0:
+                        break
+            except Exception as exc:
+                last_exit = 1
+                _emit(f"[job-runner] Sequence execution error: {exc}", stream="stderr")
+            finally:
+                with self._lock:
+                    self._procs.pop(job_id, None)
+                    if job_id in self._cancelled_ids:
+                        was_cancelled = True
+                    self._cancelled_ids.discard(job_id)
+
+                if was_cancelled:
+                    final_status = "cancelled"
+                elif last_exit == 0:
+                    final_status = "completed"
+                else:
+                    final_status = "failed"
+
+                updated = self.db.update_job(
+                    job_id,
+                    status=final_status,
+                    exit_code=last_exit,
+                    finished_at=_utc_now_iso(),
+                )
+                if updated:
+                    self.hub.publish({"type": "job_update", "job": updated})
+
+        worker = threading.Thread(target=_sequence_worker, name=f"bp-seq-{job_id}", daemon=True)
+        worker.start()
+        return job
+
     def _stream_process_output(self, job_id: str, proc: subprocess.Popen) -> None:
         seq = 0
         try:

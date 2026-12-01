@@ -36,7 +36,7 @@ Each pipeline step and standalone command has explicit display, CPU, and GPU req
 
 Step completion is tracked per analysis root in `<analysis_root>/pipeline_state.json`. Writes to `pipeline_state.json` acquire an inter-process file lock (`fasteners.InterProcessLock`) and serialize through a sibling temporary file (`tempfile.mkstemp` + atomic `Path.replace`) so neither concurrent processes nor unexpected termination can corrupt the manifest. Steps whose outputs live inside tag-namespaced directories (`build-lp`, `eks2anipose`, `label-videos`, `triangulate`, `visualize-3d`) record completion under `<step>:<tag>` (`TAG_STEPS` in `core/config.py`), ensuring tag switches automatically trigger re-execution without requiring `--force`.
 
-Distributed execution and quota-bounded HPC batching are supported both programmatically (`behavior_pipeline.compute` + `behavior-pipeline ui` View 4) and via standalone shell scripts (`scripts/`):
+Distributed execution and quota-bounded HPC batching are supported both programmatically (`behavior_pipeline.compute` + `behavior-pipeline ui` Steps 4 and 5, `Train` and `Track`, plus the `Manage Servers...` sheet) and via standalone shell scripts (`scripts/`):
 
 #### Programmatic Compute Profiles and `BacklogCoordinator` (`behavior_pipeline.compute`)
 - **Declarative Compute Profiles (`compute/profiles.py`)**: Stored in `~/.behavior_pipeline/compute_profiles.json` (overridable via `BEHAVIOR_PIPELINE_PROFILES_PATH`) or project `config.yml` (`compute_profiles`). Each `ComputeProfile` declares `kind` (`local`, `ssh`, or `hpc`), SSH connection parameters (`host`, `port`, `user`, `ssh_key_path`, `use_control_master`, `remote_data_root`, `remote_pipeline_root`, `env_activate`), and HPC batch scheduler directives (`scheduler`: `slurm`, `sge`, `pbs`, or `custom`, along with `partition`, `account`, `qos`, `gpus`, `gpu_type`, `cpus_per_task`, `mem_gb`, `walltime`, `module_loads`, and `extra_directives`).
@@ -148,7 +148,7 @@ Because `behavior-pipeline` resolves `bp_lightning-pose-eks` and `bp_anipose` fr
 
 ## 6. Declarative N-View Virtual Cameras and Mirror Optics (`core/virtual_cameras.py`)
 
-Recording rigs that capture multiple perspectives on one or more physical sensors via mirrors (for example, direct and reflected views inside `SideCam.mp4`, or multi-mirror arenas) are configured declaratively without duplicating raw trial videos on disk. Configure `virtual_cameras` in `config.yml` (or draw bounding boxes interactively in `behavior-pipeline ui` View 2 via `crop_drawer.js`):
+Recording rigs that capture multiple perspectives on one or more physical sensors via mirrors (for example, direct and reflected views inside `SideCam.mp4`, or multi-mirror arenas) are configured declaratively without duplicating raw trial videos on disk. Configure `virtual_cameras` in `config.yml` (or draw bounding boxes interactively in `behavior-pipeline ui` Step 1: `Rig`, via `crop_drawer.js`):
 
 ```yaml
 virtual_cameras:

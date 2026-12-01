@@ -3,342 +3,331 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Behavior Pipeline -- Multi-Camera 3D Tracking Platform</title>
+  <title>Behavior Pipeline</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <div class="app-shell">
-    <!-- Top Instrumentation Header -->
-    <header class="topbar">
-      <div class="topbar-brand">
-        <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-          <circle cx="6" cy="6" r="2.5"></circle>
-          <circle cx="18" cy="6" r="2.5"></circle>
-          <circle cx="12" cy="18" r="2.5"></circle>
-          <line x1="8.2" y1="7.2" x2="10.8" y2="15.8"></line>
-          <line x1="15.8" y1="7.2" x2="13.2" y2="15.8"></line>
-          <line x1="8.5" y1="6" x2="15.5" y2="6"></line>
-        </svg>
-        <div>
-          <div class="brand-title">BEHAVIOR PIPELINE</div>
-          <div class="brand-subtitle">Multi-Camera 3D Tracking Control Plane</div>
+    <!-- Apple Translucent Sticky Header -->
+    <header class="hig-header">
+      <!-- Row 1: Compact Utility Bar (48px) -->
+      <div class="hig-utility-row">
+        <div class="utility-left">
+          <div class="brand-lockup">
+            <svg class="brand-glyph" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="6" cy="6" r="2.5"></circle>
+              <circle cx="18" cy="6" r="2.5"></circle>
+              <circle cx="12" cy="18" r="2.5"></circle>
+              <line x1="8.1" y1="7.4" x2="10.9" y2="15.7"></line>
+              <line x1="15.9" y1="7.4" x2="13.1" y2="15.7"></line>
+              <line x1="8.5" y1="6" x2="15.5" y2="6"></line>
+            </svg>
+            <span class="brand-wordmark">Behavior Pipeline</span>
+          </div>
+
+          <span class="utility-divider" aria-hidden="true"></span>
+
+          <button id="btn-open-project-modal" class="utility-pill project-pill" type="button" title="Switch or create workspace">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+            </svg>
+            <span id="header-project-name">Open Workspace</span>
+            <svg class="chevron-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9"></polyline>
+            </svg>
+          </button>
+        </div>
+
+        <div class="utility-right">
+          <!-- Active Run / Model Tag Pill + Clean Popover -->
+          <div class="popover-anchor">
+            <button id="btn-run-tag-pill" class="utility-pill" type="button" aria-expanded="false" title="Configure active model tag and tracking mode">
+              <span id="header-tag-summary">Tag: default (Multi-View)</span>
+              <svg class="chevron-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"></polyline>
+              </svg>
+            </button>
+
+            <div id="popover-run-context" class="hig-popover hidden" role="dialog" aria-label="Model tag and dataset settings">
+              <div class="popover-title">Active Model &amp; Dataset</div>
+              <div id="popover-run-root-row" class="form-field hidden">
+                <label for="active-run-select">Recording Dataset</label>
+                <select id="active-run-select"></select>
+              </div>
+              <div class="form-field">
+                <label for="header-model-tag">Model Tag</label>
+                <input id="header-model-tag" type="text" placeholder="default" />
+              </div>
+              <div class="form-field">
+                <label for="header-view-mode">Tracking Mode</label>
+                <select id="header-view-mode">
+                  <option value="multiview">Multi-View</option>
+                  <option value="singleview">Single-View</option>
+                </select>
+              </div>
+              <div class="popover-actions">
+                <button id="btn-apply-run-context" class="btn btn-primary btn-sm" type="button">Apply</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Console Drawer Trigger -->
+          <button id="btn-open-console" class="utility-btn" type="button" title="Open background job console">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="4 17 10 11 4 5"></polyline>
+              <line x1="12" y1="19" x2="20" y2="19"></line>
+            </svg>
+            <span>Console</span>
+            <span id="header-console-badge" class="live-run-pill hidden">Running</span>
+          </button>
+
+          <!-- System & Environments Sheet Trigger -->
+          <button id="btn-open-system" class="utility-btn" type="button" title="System health, GPUs, and Conda environments">
+            <span id="system-status-dot" class="health-dot dot-ok" aria-hidden="true"></span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="4" y1="21" x2="4" y2="14"></line>
+              <line x1="4" y1="10" x2="4" y2="3"></line>
+              <line x1="12" y1="21" x2="12" y2="12"></line>
+              <line x1="12" y1="8" x2="12" y2="3"></line>
+              <line x1="20" y1="21" x2="20" y2="16"></line>
+              <line x1="20" y1="12" x2="20" y2="3"></line>
+              <line x1="1" y1="14" x2="7" y2="14"></line>
+              <line x1="9" y1="8" x2="15" y2="8"></line>
+              <line x1="17" y1="16" x2="23" y2="16"></line>
+            </svg>
+            <span>System</span>
+          </button>
         </div>
       </div>
 
-      <div class="topbar-controls">
-        <div class="control-group">
-          <label for="project-select">Workspace</label>
-          <select id="project-select" title="Registered project configurations"></select>
-          <button id="btn-open-project-modal" class="btn btn-secondary btn-sm" type="button">Open / Init</button>
-        </div>
-
-        <div class="control-group">
-          <label for="active-run-select">Analysis Run</label>
-          <select id="active-run-select" title="Active analysis_root dataset"></select>
-        </div>
-
-        <div class="control-group">
-          <label for="header-model-tag">Model Tag</label>
-          <input id="header-model-tag" type="text" class="input-compact" placeholder="default" />
-          <select id="header-view-mode" class="select-compact" title="Tracking paradigm">
-            <option value="multiview">Multiview (3D PCA)</option>
-            <option value="singleview">Singleview (2D)</option>
-          </select>
-          <button id="btn-apply-run-context" class="btn btn-secondary btn-sm" type="button">Apply</button>
-        </div>
-      </div>
-
-      <div class="topbar-telemetry">
-        <span id="gpu-pill" class="status-pill pill-neutral">GPU: Probing</span>
-        <span id="ws-pill" class="status-pill pill-pending">WS: Connecting</span>
-      </div>
-    </header>
-
-    <div class="workspace-body">
-      <!-- Left Navigation Rail -->
-      <aside class="nav-rail">
-        <nav class="nav-list" aria-label="Primary workflow navigation">
-          <button class="nav-item active" data-view="view-overview" type="button">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-              <rect x="3" y="3" width="7" height="7" rx="1"></rect>
-              <rect x="14" y="3" width="7" height="7" rx="1"></rect>
-              <rect x="3" y="14" width="7" height="7" rx="1"></rect>
-              <rect x="14" y="14" width="7" height="7" rx="1"></rect>
-            </svg>
-            <span>Overview &amp; Runner</span>
+      <!-- Row 2: Chronological 8-Step Pipeline Stepper & Progress -->
+      <div class="hig-stepper-row">
+        <nav id="pipeline-stepper" class="stepper-track" aria-label="Pipeline steps">
+          <button class="step-tab active" data-view="step-setup" data-step-num="1" type="button">
+            <span class="step-badge" data-badge-for="step-setup">1</span>
+            <span class="step-tab-label"><span class="step-num-inline">1.</span> Rig</span>
           </button>
-
-          <button class="nav-item" data-view="view-rig" type="button">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-              <path d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14v-4z"></path>
-              <rect x="3" y="6" width="12" height="12" rx="2"></rect>
-            </svg>
-            <span>Rig, Sync &amp; Mirror</span>
+          <button class="step-tab" data-view="step-ingest" data-step-num="2" type="button">
+            <span class="step-badge" data-badge-for="step-ingest">2</span>
+            <span class="step-tab-label"><span class="step-num-inline">2.</span> Ingest</span>
           </button>
-
-          <button class="nav-item" data-view="view-annotator" type="button">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-              <circle cx="12" cy="12" r="3"></circle>
-              <line x1="12" y1="2" x2="12" y2="6"></line>
-              <line x1="12" y1="18" x2="12" y2="22"></line>
-              <line x1="2" y1="12" x2="6" y2="12"></line>
-              <line x1="18" y1="12" x2="22" y2="12"></line>
-            </svg>
-            <span>Multi-Cam Annotator</span>
+          <button class="step-tab" data-view="step-label" data-step-num="3" type="button">
+            <span class="step-badge" data-badge-for="step-label">3</span>
+            <span class="step-tab-label"><span class="step-num-inline">3.</span> Label</span>
           </button>
-
-          <button class="nav-item" data-view="view-hpc" type="button">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-              <rect x="2" y="4" width="20" height="6" rx="1"></rect>
-              <rect x="2" y="14" width="20" height="6" rx="1"></rect>
-              <circle cx="6" cy="7" r="1"></circle>
-              <circle cx="6" cy="17" r="1"></circle>
-            </svg>
-            <span>Compute &amp; HPC</span>
+          <button class="step-tab" data-view="step-train" data-step-num="4" type="button">
+            <span class="step-badge" data-badge-for="step-train">4</span>
+            <span class="step-tab-label"><span class="step-num-inline">4.</span> Train</span>
           </button>
-
-          <button class="nav-item" data-view="view-reports" type="button">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-              <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
-            </svg>
-            <span>Diagnostics &amp; Export</span>
+          <button class="step-tab" data-view="step-track" data-step-num="5" type="button">
+            <span class="step-badge" data-badge-for="step-track">5</span>
+            <span class="step-tab-label"><span class="step-num-inline">5.</span> Track</span>
           </button>
-
-          <button class="nav-item" data-view="view-envs" type="button">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-              <path d="M12 2L2 7l10 5 10-5-10-5z"></path>
-              <path d="M2 17l10 5 10-5"></path>
-              <path d="M2 12l10 5 10-5"></path>
-            </svg>
-            <span>Environments &amp; Health</span>
+          <button class="step-tab" data-view="step-calibrate" data-step-num="6" type="button">
+            <span class="step-badge" data-badge-for="step-calibrate">6</span>
+            <span class="step-tab-label"><span class="step-num-inline">6.</span> Calibrate</span>
+          </button>
+          <button class="step-tab" data-view="step-triangulate" data-step-num="7" type="button">
+            <span class="step-badge" data-badge-for="step-triangulate">7</span>
+            <span class="step-tab-label"><span class="step-num-inline">7.</span> Triangulate</span>
+          </button>
+          <button class="step-tab" data-view="step-export" data-step-num="8" type="button">
+            <span class="step-badge" data-badge-for="step-export">8</span>
+            <span class="step-tab-label"><span class="step-num-inline">8.</span> Export</span>
           </button>
         </nav>
 
-        <div class="nav-footer">
-          <div class="nav-meta-label">Active Configuration</div>
-          <div id="sidebar-config-path" class="mono-path">None loaded</div>
+        <div id="stepper-progress-label" class="stepper-counter" aria-live="polite">0 of 8 Complete</div>
+      </div>
+
+      <!-- Continuous Top Progress Bar (3px) -->
+      <div class="stepper-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="8" aria-valuenow="0" id="stepper-progressbar">
+        <div id="stepper-progress-fill" class="stepper-progress-fill" style="width: 0%"></div>
+      </div>
+    </header>
+
+    <!-- Main Step Viewport -->
+    <main class="main-content">
+      <div id="step-viewport-container" class="step-container">
+        <!-- Toast Notification -->
+        <div id="global-toast" class="hig-toast hidden" role="status" aria-live="polite"></div>
+
+        <!-- Sleek Inline Active Job Status Banner (Hidden when idle) -->
+        <div id="inline-job-banner" class="inline-job-banner hidden" role="status" aria-live="polite">
+          <div class="job-banner-left">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <div class="job-banner-text">
+              <div id="inline-job-title" class="job-banner-title">Running step...</div>
+              <div id="inline-job-line" class="job-banner-line">Initializing background process...</div>
+            </div>
+          </div>
+          <div class="job-banner-actions">
+            <button id="btn-banner-view-logs" class="btn btn-secondary btn-sm" type="button">View Logs</button>
+            <button id="btn-banner-stop-job" class="btn btn-danger-subtle btn-sm" type="button">Stop</button>
+          </div>
         </div>
-      </aside>
 
-      <!-- Main View Viewport -->
-      <main class="main-content">
-        <div id="global-toast" class="toast hidden" role="status" aria-live="polite"></div>
-
-        <!-- VIEW 1: Overview & Pipeline Runner -->
-        <section id="view-overview" class="view-panel active">
-          <div class="view-header">
-            <div>
-              <h1>Pipeline Execution &amp; Readiness Overview</h1>
-              <p class="view-desc">Execute individual steps or full phases in isolated child processes, inspect per-trial stage completion, and monitor live output streams.</p>
-            </div>
-            <div class="header-actions">
-              <button id="btn-refresh-overview" class="btn btn-secondary" type="button">Refresh State</button>
-            </div>
-          </div>
-
-          <div class="summary-grid">
-            <div class="card metric-card">
-              <div class="metric-label">3D Triangulation Readiness</div>
-              <div id="readiness-fraction" class="metric-value">0 / 0 Trials</div>
-              <div class="progress-track">
-                <div id="readiness-bar" class="progress-fill" style="width: 0%"></div>
-              </div>
-              <div id="readiness-subtext" class="metric-sub">Tag: default_mv</div>
-            </div>
-
-            <div class="card execution-options-card">
-              <div class="card-title-row">
-                <h3>Execution Parameters</h3>
-                <div class="inline-controls">
-                  <label class="field-inline">
-                    <span>Compute Target</span>
-                    <select id="runner-profile-select"></select>
-                  </label>
-                  <label class="checkbox-inline">
-                    <input type="checkbox" id="runner-force" />
-                    <span>Force Re-run (--force)</span>
-                  </label>
-                  <label class="checkbox-inline">
-                    <input type="checkbox" id="runner-static-only" />
-                    <span>3D Static Plots Only</span>
-                  </label>
-                </div>
-              </div>
-              <div class="options-row">
-                <div class="slot-picker">
-                  <span class="field-label">Model Slots:</span>
-                  <label><input type="checkbox" class="runner-slot" value="0" /> 0</label>
-                  <label><input type="checkbox" class="runner-slot" value="1" /> 1</label>
-                  <label><input type="checkbox" class="runner-slot" value="2" /> 2</label>
-                  <label><input type="checkbox" class="runner-slot" value="3" /> 3</label>
-                  <label><input type="checkbox" class="runner-slot" value="4" /> 4</label>
-                </div>
-                <label class="field-inline">
-                  <span>Train Slots (--n)</span>
-                  <input type="number" id="runner-train-n" class="input-xs" min="1" max="5" placeholder="auto" />
-                </label>
-                <label class="field-inline">
-                  <span>Max Epochs</span>
-                  <input type="number" id="runner-max-epochs" class="input-sm" min="1" placeholder="config" />
-                </label>
-                <label class="field-inline">
-                  <span>Score Threshold</span>
-                  <input type="number" id="runner-score-threshold" class="input-xs" min="0" max="1" step="0.05" placeholder="0.50" />
-                </label>
-              </div>
-            </div>
-          </div>
-
-          <div id="phases-container" class="phases-grid"></div>
-
-          <div class="card">
-            <div class="card-title-row">
-              <div>
-                <h3>Configured Trial Completion Matrix</h3>
-                <p class="muted-note">Trials bearing a <code>.preflight_failed</code> sentinel are automatically excluded from downstream processing.</p>
-              </div>
-              <div class="inline-controls">
-                <button id="btn-select-all-trials" class="btn btn-secondary btn-sm" type="button">Select All Valid</button>
-                <button id="btn-save-trial-selection" class="btn btn-primary btn-sm" type="button">Save Trial Scope</button>
-              </div>
-            </div>
-            <div class="table-wrap">
-              <table class="data-table" id="trials-matrix-table">
-                <thead>
-                  <tr>
-                    <th>Scope</th>
-                    <th>Trial</th>
-                    <th>Relative Path</th>
-                    <th>MP4</th>
-                    <th>Preflight</th>
-                    <th>Predictions</th>
-                    <th>EKS</th>
-                    <th>Pose-2D</th>
-                    <th>Pose-3D</th>
-                  </tr>
-                </thead>
-                <tbody></tbody>
-              </table>
-            </div>
-          </div>
+        <!-- STEP 1: Rig -->
+        <section id="step-setup" class="step-panel active" aria-labelledby="heading-step-setup">
+          <div id="step-setup-mount"></div>
         </section>
 
-        <!-- VIEW 2: Rig, Sync & Virtual Mirror Setup -->
-        <section id="view-rig" class="view-panel">
-          <div id="rig-wizard-mount"></div>
+        <!-- STEP 2: Ingest -->
+        <section id="step-ingest" class="step-panel" aria-labelledby="heading-step-ingest">
+          <div id="step-ingest-mount"></div>
         </section>
 
-        <!-- VIEW 3: Multi-Camera Keypoint Annotator -->
-        <section id="view-annotator" class="view-panel">
-          <div id="annotator-mount"></div>
+        <!-- STEP 3: Label -->
+        <section id="step-label" class="step-panel" aria-labelledby="heading-step-label">
+          <div id="step-label-mount"></div>
         </section>
 
-        <!-- VIEW 4: Compute & HPC Backlog Coordinator -->
-        <section id="view-hpc" class="view-panel">
-          <div id="hpc-coordinator-mount"></div>
+        <!-- STEP 4: Train -->
+        <section id="step-train" class="step-panel" aria-labelledby="heading-step-train">
+          <div id="step-train-mount"></div>
         </section>
 
-        <!-- VIEW 5: Diagnostics & avialsync Export -->
-        <section id="view-reports" class="view-panel">
-          <div id="reports-mount"></div>
+        <!-- STEP 5: Track -->
+        <section id="step-track" class="step-panel" aria-labelledby="heading-step-track">
+          <div id="step-track-mount"></div>
         </section>
 
-        <!-- VIEW 6: Environments & System Health -->
-        <section id="view-envs" class="view-panel">
-          <div id="envs-mount"></div>
+        <!-- STEP 6: Calibrate -->
+        <section id="step-calibrate" class="step-panel" aria-labelledby="heading-step-calibrate">
+          <div id="step-calibrate-mount"></div>
         </section>
-      </main>
-    </div>
 
-    <!-- Bottom Streaming Terminal Log Dock -->
-    <section id="terminal-dock" class="terminal-dock">
-      <div class="terminal-header">
-        <div class="terminal-title-group">
-          <span class="terminal-heading">PROCESS OUTPUT STREAM</span>
-          <select id="job-select" title="Recent subprocess and remote jobs"></select>
-          <span id="active-job-badge" class="status-pill pill-neutral">IDLE</span>
+        <!-- STEP 7: Triangulate -->
+        <section id="step-triangulate" class="step-panel" aria-labelledby="heading-step-triangulate">
+          <div id="step-triangulate-mount"></div>
+        </section>
+
+        <!-- STEP 8: Export -->
+        <section id="step-export" class="step-panel" aria-labelledby="heading-step-export">
+          <div id="step-export-mount"></div>
+        </section>
+      </div>
+    </main>
+
+    <!-- Slide-Up Console Drawer (Hidden by default; 0px wasted height when idle) -->
+    <aside id="console-drawer" class="console-drawer hidden" aria-label="Process output console">
+      <div class="console-header">
+        <div class="console-title-group">
+          <span class="console-title">Console</span>
+          <select id="job-select" title="Recent background jobs"></select>
+          <span id="active-job-badge" class="hig-pill pill-neutral">Idle</span>
         </div>
-        <div class="terminal-actions">
-          <label class="checkbox-inline terminal-check">
+        <div class="console-actions">
+          <label class="checkbox-row console-autoscroll">
             <input type="checkbox" id="log-autoscroll" checked />
             <span>Auto-scroll</span>
           </label>
-          <button id="btn-cancel-job" class="btn btn-danger btn-sm" type="button" disabled>Cancel Job</button>
-          <button id="btn-clear-log" class="btn btn-secondary btn-sm" type="button">Clear View</button>
-          <button id="btn-toggle-dock" class="btn btn-secondary btn-sm" type="button">Collapse</button>
+          <button id="btn-clear-log" class="btn-console" type="button">Clear</button>
+          <button id="btn-cancel-job" class="btn-console btn-console-danger" type="button" disabled>Stop Job</button>
+          <button id="btn-close-console" class="btn-console" type="button">Close</button>
         </div>
       </div>
-      <pre id="terminal-output" class="terminal-body">Ready. Subprocess standard output and standard error stream here in real time.</pre>
-    </section>
+      <pre id="terminal-output" class="console-body">No background output yet.</pre>
+    </aside>
   </div>
 
-  <!-- Modal: Open / Initialize Workspace Project -->
-  <div id="modal-project" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-    <div class="modal-panel">
-      <div class="modal-header">
-        <h3>Open or Initialize Project Configuration</h3>
-        <button class="btn-close" data-close-modal="modal-project" type="button">&times;</button>
+  <!-- Sheet 1: Open / Switch / Create Workspace Project -->
+  <div id="modal-project" class="hig-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-project-title">
+    <div class="hig-sheet">
+      <div class="sheet-header">
+        <h3 id="modal-project-title">Workspace Project</h3>
+        <button class="sheet-close" data-close-modal="modal-project" type="button" aria-label="Close">&times;</button>
       </div>
-      <div class="modal-body">
-        <div class="form-row">
-          <label for="modal-config-path">Path to <code>config.yml</code> or Workspace Directory</label>
-          <div class="input-with-btn">
-            <input id="modal-config-path" type="text" placeholder="/path/to/experiment/config.yml" />
+      <div class="sheet-body">
+        <div id="recent-projects-block" class="form-field hidden">
+          <label for="project-select">Recent Workspaces</label>
+          <select id="project-select"></select>
+        </div>
+
+        <div class="form-field">
+          <label for="modal-config-path">Workspace Folder or Configuration File</label>
+          <div class="input-action-row">
+            <input id="modal-config-path" type="text" placeholder="/path/to/experiment_workspace" />
             <button id="btn-browse-for-project" class="btn btn-secondary" type="button">Browse</button>
           </div>
         </div>
-        <div class="form-row">
-          <label for="modal-project-name">Display Label (Optional)</label>
-          <input id="modal-project-name" type="text" placeholder="Rodent_Reaching_Cohort_A" />
+
+        <div class="form-field">
+          <label for="modal-project-name">Project Name (Optional)</label>
+          <input id="modal-project-name" type="text" placeholder="Reaching Cohort A" />
         </div>
-        <div class="form-row">
-          <label class="checkbox-inline">
-            <input type="checkbox" id="modal-create-missing" checked />
-            <span>Bootstrap new <code>config.yml</code> from canonical template if file does not exist</span>
-          </label>
-        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="modal-create-missing" checked />
+          <span>Create a new project configuration automatically if this folder is empty</span>
+        </label>
       </div>
-      <div class="modal-footer">
+      <div class="sheet-footer">
         <button class="btn btn-secondary" data-close-modal="modal-project" type="button">Cancel</button>
-        <button id="btn-confirm-open-project" class="btn btn-primary" type="button">Load Workspace</button>
+        <button id="btn-confirm-open-project" class="btn btn-primary" type="button">Open Workspace</button>
       </div>
     </div>
   </div>
 
-  <!-- Modal: Server Filesystem Browser -->
-  <div id="modal-fs-browser" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-    <div class="modal-panel modal-lg">
-      <div class="modal-header">
-        <h3>Filesystem Directory Selector</h3>
-        <button class="btn-close" data-close-modal="modal-fs-browser" type="button">&times;</button>
-      </div>
-      <div class="modal-body">
-        <div id="fs-roots-bar" class="roots-bar"></div>
-        <div class="input-with-btn">
-          <input id="fs-current-input" type="text" />
-          <button id="btn-fs-go" class="btn btn-secondary" type="button">Navigate</button>
-          <button id="btn-fs-up" class="btn btn-secondary" type="button">Parent</button>
+  <!-- Sheet 2: System & Conda Environments -->
+  <div id="modal-system-envs" class="hig-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-system-title">
+    <div class="hig-sheet sheet-lg">
+      <div class="sheet-header">
+        <h3 id="modal-system-title">System &amp; Environments</h3>
+        <div class="inline-row">
+          <button id="btn-refresh-envs" class="btn btn-secondary btn-sm" type="button">Refresh Status</button>
+          <button class="sheet-close" data-close-modal="modal-system-envs" type="button" aria-label="Close">&times;</button>
         </div>
-        <div id="fs-meta-bar" class="muted-note"></div>
+      </div>
+      <div id="envs-sheet-mount" class="sheet-body"></div>
+    </div>
+  </div>
+
+  <!-- Sheet 3: Compute Server Profiles (SSH / Slurm / PBS / SGE) -->
+  <div id="modal-compute-profiles" class="hig-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-servers-title">
+    <div class="hig-sheet sheet-lg">
+      <div class="sheet-header">
+        <h3 id="modal-servers-title">Compute Server Profiles</h3>
+        <button class="sheet-close" data-close-modal="modal-compute-profiles" type="button" aria-label="Close">&times;</button>
+      </div>
+      <div id="compute-profiles-sheet-mount" class="sheet-body"></div>
+    </div>
+  </div>
+
+  <!-- Sheet 4: Directory & File Browser -->
+  <div id="modal-fs-browser" class="hig-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-fs-title">
+    <div class="hig-sheet sheet-lg">
+      <div class="sheet-header">
+        <h3 id="modal-fs-title">Choose Folder</h3>
+        <button class="sheet-close" data-close-modal="modal-fs-browser" type="button" aria-label="Close">&times;</button>
+      </div>
+      <div class="sheet-body">
+        <div id="fs-roots-bar" class="roots-bar"></div>
+        <div class="input-action-row">
+          <input id="fs-current-input" type="text" />
+          <button id="btn-fs-go" class="btn btn-secondary btn-sm" type="button">Open</button>
+          <button id="btn-fs-up" class="btn btn-secondary btn-sm" type="button">Up</button>
+        </div>
+        <div id="fs-meta-bar" class="subtle-caption"></div>
         <div id="fs-entries-list" class="fs-entries"></div>
       </div>
-      <div class="modal-footer">
+      <div class="sheet-footer">
         <button class="btn btn-secondary" data-close-modal="modal-fs-browser" type="button">Cancel</button>
-        <button id="btn-fs-select-current" class="btn btn-primary" type="button">Select Current Path</button>
+        <button id="btn-fs-select-current" class="btn btn-primary" type="button">Select Folder</button>
       </div>
     </div>
   </div>
 
-  <!-- Modal: Static Diagnostic Plot Lightbox -->
-  <div id="modal-lightbox" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-    <div class="modal-panel modal-xl">
-      <div class="modal-header">
-        <h3 id="lightbox-title">Diagnostic Figure</h3>
-        <button class="btn-close" data-close-modal="modal-lightbox" type="button">&times;</button>
+  <!-- Sheet 5: Diagnostic Figure Lightbox -->
+  <div id="modal-lightbox" class="hig-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="lightbox-title">
+    <div class="hig-sheet sheet-xl">
+      <div class="sheet-header">
+        <h3 id="lightbox-title">Figure Preview</h3>
+        <button class="sheet-close" data-close-modal="modal-lightbox" type="button" aria-label="Close">&times;</button>
       </div>
-      <div class="modal-body lightbox-body">
-        <img id="lightbox-img" alt="Diagnostic Plot" />
-        <div id="lightbox-path" class="mono-path"></div>
+      <div class="sheet-body lightbox-body">
+        <img id="lightbox-img" alt="Diagnostic figure" />
+        <div id="lightbox-path" class="mono-caption"></div>
       </div>
     </div>
   </div>

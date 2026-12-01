@@ -1,6 +1,14 @@
-import { apiGet, apiPost, escapeHtml, openFolderBrowser, reloadWorkspace, showToast, state } from "./app.js";
+import {
+  apiGet,
+  apiPost,
+  escapeHtml,
+  openFolderBrowser,
+  reloadWorkspace,
+  showToast,
+  state,
+} from "./app.js";
 
-const VIEW_COLORS = ["#38bdf8", "#f59e0b", "#34d399", "#f472b6", "#a78bfa", "#fb7185"];
+const VIEW_COLORS = ["#0071e3", "#ff9f0a", "#34c759", "#af52de", "#ff2d55", "#5ac8fa"];
 
 const drawerState = {
   videoPath: "",
@@ -15,103 +23,113 @@ const drawerState = {
   dragStart: null,
 };
 
+export function getVirtualCameraViewsCount() {
+  return Object.keys(drawerState.views || {}).length;
+}
+
 export function mountCropDrawer(container) {
   container.innerHTML = `
-    <div class="card">
-      <div class="card-title-row">
+    <div class="hig-card">
+      <div class="card-header-row">
         <div>
-          <h3>Interactive Virtual Camera &amp; Mirror Crop Drawer</h3>
-          <p class="muted-note">Load a sample recording frame, drag bounding rectangles for direct and reflected virtual views, verify orientation flips, and persist coordinates to <code>config.yml</code>.</p>
+          <h3>Virtual &amp; Mirror Camera Regions</h3>
+          <p class="field-hint">Load a sample frame and drag crop regions for split or mirror camera views.</p>
         </div>
-        <button id="btn-save-virtual-cams" class="btn btn-primary" type="button">Save Virtual Views to config.yml</button>
+        <button id="btn-save-virtual-cams" class="btn btn-primary btn-sm" type="button">Save Virtual Views</button>
       </div>
 
-      <div class="inline-controls" style="margin-bottom: 10px;">
-        <label class="field-inline">
-          <span>Trial</span>
-          <select id="crop-trial-select"></select>
-        </label>
-        <label class="field-inline">
-          <span>Source Camera</span>
-          <select id="crop-source-cam-select"></select>
-        </label>
-        <div class="input-with-btn">
-          <input id="crop-video-path" type="text" placeholder="Optional explicit video file path" style="width: 240px;" />
-          <button id="btn-crop-browse-video" class="btn btn-secondary btn-sm" type="button">Browse</button>
+      <div class="inline-row" style="margin-bottom: 16px;">
+        <div class="inline-row">
+          <label for="crop-trial-select" class="field-title">Sample Trial</label>
+          <select id="crop-trial-select" style="min-width: 190px;"></select>
         </div>
-        <label class="field-inline">
-          <span>Frame</span>
+        <div class="inline-row">
+          <label for="crop-source-cam-select" class="field-title">Source Camera</label>
+          <select id="crop-source-cam-select"></select>
+        </div>
+        <div class="inline-row">
+          <label for="crop-frame-index" class="field-title">Frame</label>
           <input id="crop-frame-index" type="number" class="input-xs" min="0" value="0" />
-        </label>
-        <button id="btn-crop-load-frame" class="btn btn-secondary" type="button">Load Frame</button>
+        </div>
+        <button id="btn-crop-load-frame" class="btn btn-secondary btn-sm" type="button">Load Frame</button>
       </div>
 
       <div class="crop-workspace">
         <div class="canvas-stage">
-          <canvas id="crop-canvas" width="760" height="440"></canvas>
-          <div id="crop-canvas-caption" class="mono-path" style="margin-top: 6px;">Load a camera video frame to draw crop regions interactively.</div>
+          <canvas id="crop-canvas" width="760" height="420"></canvas>
+          <div id="crop-canvas-caption" class="mono-caption" style="margin-top: 8px; color: #aeaeb2;">Select a camera and click Load Frame to draw crop bounds.</div>
         </div>
 
         <div class="crop-sidebar">
-          <div class="form-row">
-            <label>Configured Virtual / Cropped Views</label>
-            <div class="input-with-btn">
-              <select id="crop-view-select" style="flex: 1;"></select>
-              <button id="btn-crop-delete-view" class="btn btn-danger btn-sm" type="button">Remove</button>
+          <div class="form-field">
+            <label for="crop-view-select">Virtual View</label>
+            <div class="input-action-row">
+              <select id="crop-view-select"></select>
+              <button id="btn-crop-delete-view" class="btn btn-danger-subtle btn-sm" type="button">Remove</button>
             </div>
           </div>
 
-          <div class="form-row">
-            <label>Add Virtual or Direct View</label>
-            <div class="input-with-btn">
-              <input id="crop-new-view-name" type="text" placeholder="e.g. MirrorSideCam" />
-              <button id="btn-crop-add-view" class="btn btn-secondary btn-sm" type="button">Add View</button>
+          <div class="form-field">
+            <label for="crop-new-view-name">Add New View</label>
+            <div class="input-action-row">
+              <input id="crop-new-view-name" type="text" placeholder="MirrorSideCam" />
+              <button id="btn-crop-add-view" class="btn btn-secondary btn-sm" type="button">Add</button>
             </div>
           </div>
 
-          <div class="form-row">
-            <label>Physical Source Camera for Active View</label>
+          <div class="form-field">
+            <label for="crop-view-source">Physical Source Camera</label>
             <input id="crop-view-source" type="text" placeholder="SideCam" />
           </div>
 
-          <div class="form-grid" style="grid-template-columns: 1fr 1fr;">
-            <div class="form-row">
-              <label>x1 (left px)</label>
+          <div class="form-grid-2">
+            <div class="form-field">
+              <label for="crop-x1">Left (x1)</label>
               <input id="crop-x1" type="number" min="0" value="0" />
             </div>
-            <div class="form-row">
-              <label>y1 (top px)</label>
+            <div class="form-field">
+              <label for="crop-y1">Top (y1)</label>
               <input id="crop-y1" type="number" min="0" value="0" />
             </div>
-            <div class="form-row">
-              <label>x2 (right px)</label>
+            <div class="form-field">
+              <label for="crop-x2">Right (x2)</label>
               <input id="crop-x2" type="number" min="1" value="720" />
             </div>
-            <div class="form-row">
-              <label>y2 (bottom px)</label>
+            <div class="form-field">
+              <label for="crop-y2">Bottom (y2)</label>
               <input id="crop-y2" type="number" min="1" value="1080" />
             </div>
           </div>
 
-          <div class="inline-controls" style="margin: 6px 0 10px;">
-            <label class="checkbox-inline">
+          <div class="inline-row" style="margin: 12px 0;">
+            <label class="checkbox-row">
               <input type="checkbox" id="crop-flip-h" />
-              <span>Flip Horizontal</span>
+              <span>Flip Horizontally</span>
             </label>
-            <label class="checkbox-inline">
+            <label class="checkbox-row">
               <input type="checkbox" id="crop-flip-v" />
-              <span>Flip Vertical</span>
+              <span>Flip Vertically</span>
             </label>
-            <button id="btn-crop-preview-split" class="btn btn-secondary btn-sm" type="button">Preview Crop</button>
+            <button id="btn-crop-preview-split" class="btn btn-secondary btn-sm" type="button">Preview</button>
           </div>
 
-          <div class="form-row">
-            <label>Live Cropped / Flipped Output Preview</label>
+          <div class="form-field">
+            <label>Cropped View Preview</label>
             <div class="crop-preview-box">
               <img id="crop-split-preview-img" alt="Cropped view preview" class="hidden" />
-              <span id="crop-split-placeholder" class="mono-path">Click "Preview Crop" or finish dragging</span>
+              <span id="crop-split-placeholder" class="mono-caption" style="color: #aeaeb2;">Preview appears after loading a frame</span>
             </div>
           </div>
+
+          <details class="hig-disclosure">
+            <summary>Load Custom Video File</summary>
+            <div class="disclosure-body">
+              <div class="input-action-row">
+                <input id="crop-video-path" type="text" placeholder="/path/to/sample_video.mp4" />
+                <button id="btn-crop-browse-video" class="btn btn-secondary btn-sm" type="button">Browse</button>
+              </div>
+            </div>
+          </details>
         </div>
       </div>
     </div>
@@ -147,11 +165,18 @@ export async function syncCropDrawerFromConfig(snapshot, trialsList) {
   const trialSel = document.getElementById("crop-trial-select");
   if (trialSel) {
     trialSel.innerHTML = "";
-    for (const t of trialsList || []) {
+    if (!trialsList || trialsList.length === 0) {
       const opt = document.createElement("option");
-      opt.value = t.trial_dir;
-      opt.textContent = `${t.name} (${t.relative_path})`;
+      opt.value = "";
+      opt.textContent = "No imported trials yet";
       trialSel.appendChild(opt);
+    } else {
+      for (const t of trialsList) {
+        const opt = document.createElement("option");
+        opt.value = t.trial_dir;
+        opt.textContent = t.name;
+        trialSel.appendChild(opt);
+      }
     }
   }
 
@@ -168,7 +193,7 @@ function renderViewSelector() {
   if (names.length === 0) {
     const opt = document.createElement("option");
     opt.value = "";
-    opt.textContent = "(No virtual views configured)";
+    opt.textContent = "No virtual views configured";
     sel.appendChild(opt);
     return;
   }
@@ -176,7 +201,7 @@ function renderViewSelector() {
     const v = drawerState.views[name];
     const opt = document.createElement("option");
     opt.value = name;
-    opt.textContent = `${name} <- ${v.source_camera || name}`;
+    opt.textContent = `${name} (from ${v.source_camera || name})`;
     sel.appendChild(opt);
   }
   if (drawerState.activeViewName && drawerState.views[drawerState.activeViewName]) {
@@ -233,11 +258,11 @@ function redrawCropCanvas() {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
   if (!drawerState.imageObj) {
-    ctx.fillStyle = "#0f172a";
+    ctx.fillStyle = "#1c1c1e";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = "13px monospace";
-    ctx.fillText("No video frame loaded. Select a trial/camera and click 'Load Frame'.", 28, canvas.height / 2);
+    ctx.fillStyle = "#8e8e93";
+    ctx.font = "13px -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.fillText("Click 'Load Frame' above to preview a camera frame and drag crop regions.", 28, canvas.height / 2);
     return;
   }
 
@@ -258,28 +283,29 @@ function redrawCropCanvas() {
 
     ctx.save();
     ctx.strokeStyle = color;
-    ctx.lineWidth = isActive ? 2.6 : 1.4;
+    ctx.lineWidth = isActive ? 2.5 : 1.5;
     if (!isActive) ctx.setLineDash([5, 4]);
     ctx.strokeRect(sx, sy, sw, sh);
 
     ctx.fillStyle = color;
-    const flipTag = `${spec.flip_horizontal ? " [FlipH]" : ""}${spec.flip_vertical ? " [FlipV]" : ""}`;
+    const flipTag = `${spec.flip_horizontal ? " · Flip H" : ""}${spec.flip_vertical ? " · Flip V" : ""}`;
     const label = `${name} (${x1},${y1})-(${x2},${y2})${flipTag}`;
-    const textW = ctx.measureText(label).width + 10;
-    ctx.fillRect(sx, Math.max(0, sy - 18), textW, 18);
-    ctx.fillStyle = "#0f172a";
-    ctx.font = "bold 11px monospace";
-    ctx.fillText(label, sx + 5, Math.max(13, sy - 5));
+    ctx.font = "600 11px -apple-system, BlinkMacSystemFont, sans-serif";
+    const textW = ctx.measureText(label).width + 12;
+    ctx.fillRect(sx, Math.max(0, sy - 20), textW, 20);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(label, sx + 6, Math.max(14, sy - 6));
     ctx.restore();
   });
 }
 
 async function loadBaseFrame() {
-  if (!state.activeConfigPath && !document.getElementById("crop-video-path").value.trim()) {
-    showToast("Open a workspace or specify an explicit video file path.", true);
+  const explicitEl = document.getElementById("crop-video-path");
+  const explicitVideo = explicitEl ? explicitEl.value.trim() : "";
+  if (!state.activeConfigPath && !explicitVideo) {
+    showToast("Open a workspace or choose a video file first.", true);
     return;
   }
-  const explicitVideo = document.getElementById("crop-video-path").value.trim();
   const trialDir = document.getElementById("crop-trial-select").value;
   const cam = document.getElementById("crop-source-cam-select").value;
   const frameIdx = Math.max(0, Number(document.getElementById("crop-frame-index").value) || 0);
@@ -311,14 +337,14 @@ async function loadBaseFrame() {
     img.onload = () => {
       drawerState.imageObj = img;
       document.getElementById("crop-canvas-caption").textContent =
-        `Source: ${info.video_path} | Resolution: ${info.width}x${info.height} px | Frames: ${info.frame_count} @ ${info.fps} fps`;
+        `${info.width} x ${info.height} px · ${info.frame_count} frames at ${info.fps} fps`;
       redrawCropCanvas();
       refreshSplitPreview();
     };
-    img.onerror = () => showToast("Failed to decode frame JPEG from server.", true);
+    img.onerror = () => showToast("Could not decode frame preview from server.", true);
     img.src = `/api/video/frame?${params.toString()}&_t=${Date.now()}`;
   } catch (err) {
-    showToast(`Video frame load failed: ${err.message}`, true);
+    showToast(`Could not load video frame: ${err.message}`, true);
   }
 }
 
@@ -368,7 +394,7 @@ function bindCropDrawerEvents() {
     const nameInput = document.getElementById("crop-new-view-name");
     const vname = nameInput.value.trim();
     if (!vname) {
-      showToast("Enter a view identifier (e.g., MirrorSideCam).", true);
+      showToast("Enter a virtual view name such as MirrorSideCam.", true);
       return;
     }
     const srcCam = document.getElementById("crop-source-cam-select").value || vname;
@@ -412,7 +438,6 @@ function bindCropDrawerEvents() {
     refreshSplitPreview();
   });
 
-  // Interactive rectangle dragging directly on the <canvas>
   const canvas = document.getElementById("crop-canvas");
   const canvasToVideoCoords = (ev) => {
     const rect = canvas.getBoundingClientRect();
@@ -465,7 +490,7 @@ function bindCropDrawerEvents() {
 
   document.getElementById("btn-save-virtual-cams").addEventListener("click", async () => {
     if (!state.activeConfigPath) {
-      showToast("Open or initialize a workspace config.yml first.", true);
+      showToast("Open a workspace first.", true);
       return;
     }
     readInputsIntoActiveView();
@@ -475,10 +500,10 @@ function bindCropDrawerEvents() {
         virtual_cameras: drawerState.views,
         sync_cameras_list: true,
       });
-      showToast("Saved virtual camera crop and orientation specs to config.yml.");
+      showToast("Virtual camera views saved.");
       await reloadWorkspace();
     } catch (err) {
-      showToast(`Failed to save virtual cameras: ${err.message}`, true);
+      showToast(`Could not save virtual views: ${err.message}`, true);
     }
   });
 }
