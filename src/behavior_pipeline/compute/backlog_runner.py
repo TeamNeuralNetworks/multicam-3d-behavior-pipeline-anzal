@@ -13,7 +13,12 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from behavior_pipeline.compute.profiles import ComputeProfile, render_scheduler_script
+from behavior_pipeline.compute.profiles import (
+    VALID_SESSION_MODES,
+    ComputeProfile,
+    build_tmux_attach_command,
+    render_scheduler_script,
+)
 from behavior_pipeline.compute.ssh_sync import (
     cleanup_remote_tracked_videos,
     has_valid_pose3d_csv,
@@ -261,22 +266,33 @@ def submit_remote_job(
     extra_cli_args: list[str] | None = None,
     *,
     job_name: str = "bp_job",
+    session_mode: str | None = None,
     on_log: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """
-    Render, stage, and submit a remote batch or background SSH pipeline job.
+    Render, stage, and submit a remote batch, detached tmux, or background SSH pipeline job.
 
     Returns
     -------
     dict[str, Any]
-        ``{"ok": bool, "job_id": str | None, "scheduler": str, "remote_script_path": str, "script_content": str, ...}``
+        ``{"ok": bool, "job_id": str | None, "mode": str, "scheduler": str, "tmux_session": str | None, "tmux_attach_cmd": str | None, "remote_script_path": str, "remote_log_path": str, "script_content": str, ...}``
     """
     prof = _ensure_profile(profile)
     if prof.kind not in {"ssh", "hpc"}:
         raise ValueError("submit_remote_job requires a remote 'ssh' or 'hpc' ComputeProfile.")
 
+    effective_mode = str(session_mode or prof.session_mode or "auto").strip().lower()
+    if effective_mode not in VALID_SESSION_MODES:
+        raise ValueError(
+            f"Invalid session_mode '{effective_mode}'. Expected one of {VALID_SESSION_MODES}."
+        )
+
+    render_prof = prof
+    if prof.kind == "ssh" and effective_mode == "slurm":
+        render_prof = ComputeProfile.from_dict({**prof.to_dict(), "kind": "hpc", "scheduler": "slurm"})
+
     script_content = render_scheduler_script(
-        prof,
+        render_prof,
         steps=steps,
         remote_config_path=remote_config_path,
         job_name=job_name,
@@ -285,33 +301,96 @@ def submit_remote_job(
 
     jobs_dir = _remote_jobs_dir(prof)
     ts = datetime.now(tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", job_name).strip("_") or "bp_job"
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", job_name).strip("._-") or "bp_job"
     remote_script_path = posixpath.join(jobs_dir, f"{safe_name}_{ts}.sh")
     quoted_dir = shlex.quote(jobs_dir)
     quoted_script = shlex.quote(remote_script_path)
 
+    probe_tmux_during_stage = prof.kind == "ssh" and effective_mode == "auto"
     stage_cmd = f"mkdir -p {quoted_dir} && cat > {quoted_script} && chmod 700 {quoted_script}"
+    if probe_tmux_during_stage:
+        stage_cmd += " && (command -v tmux >/dev/null 2>&1 && echo __BP_TMUX_YES__ || echo __BP_TMUX_NO__)"
+
     stage_res = ssh_exec(prof, stage_cmd, stdin_text=script_content)
     if not stage_res["ok"]:
         err = stage_res["stderr"].strip() or "Failed to stage remote job script."
         _emit_log(on_log, f"Job staging failed: {err}")
+        fallback_sched = prof.scheduler if prof.kind == "hpc" else "ssh"
         return {
             "ok": False,
             "job_id": None,
-            "scheduler": prof.scheduler if prof.kind == "hpc" else "ssh",
+            "mode": effective_mode if effective_mode != "auto" else fallback_sched,
+            "scheduler": fallback_sched,
+            "tmux_session": None,
+            "tmux_attach_cmd": None,
             "remote_script_path": remote_script_path,
+            "remote_log_path": posixpath.join(jobs_dir, f"{safe_name}_{ts}.out"),
             "script_content": script_content,
             "stdout": stage_res["stdout"],
             "stderr": err,
         }
 
-    scheduler_kind = prof.scheduler if prof.kind == "hpc" else "ssh"
-    if prof.kind == "hpc":
-        if prof.scheduler == "slurm":
+    use_tmux = effective_mode == "tmux" or (
+        probe_tmux_during_stage and "__BP_TMUX_YES__" in (stage_res.get("stdout") or "")
+    )
+
+    if use_tmux:
+        base_slug = safe_name[3:] if safe_name.startswith("bp_") and len(safe_name) > 3 else safe_name
+        tmux_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", base_slug).strip("_") or "job"
+        tmux_session = f"bp_{tmux_slug}_{ts}"
+        remote_log_path = posixpath.join(jobs_dir, f"{tmux_session}.out")
+        exit_file_path = posixpath.join(jobs_dir, f"{tmux_session}.exit")
+        quoted_tmux = shlex.quote(tmux_session)
+        quoted_log = shlex.quote(remote_log_path)
+        quoted_exit = shlex.quote(exit_file_path)
+
+        submit_cmd = (
+            f"tmux new-session -d -s {quoted_tmux} "
+            f"\"bash -c 'bash {quoted_script} > {quoted_log} 2>&1; echo \\$? > {quoted_exit}'\""
+        )
+        _emit_log(on_log, f"Submitting remote job via detached tmux: {submit_cmd}")
+        sub_res = ssh_exec(prof, submit_cmd)
+        if not sub_res["ok"]:
+            err = sub_res["stderr"].strip() or sub_res["stdout"].strip() or "tmux session launch failed."
+            _emit_log(on_log, f"tmux submission error: {err}")
+            return {
+                "ok": False,
+                "job_id": None,
+                "mode": "tmux",
+                "scheduler": "tmux",
+                "tmux_session": tmux_session,
+                "tmux_attach_cmd": None,
+                "remote_script_path": remote_script_path,
+                "remote_log_path": remote_log_path,
+                "script_content": script_content,
+                "stdout": sub_res["stdout"],
+                "stderr": err,
+            }
+
+        attach_cmd = build_tmux_attach_command(prof, tmux_session)
+        _emit_log(on_log, f"Remote detached tmux session launched: {tmux_session}.")
+        return {
+            "ok": True,
+            "job_id": tmux_session,
+            "mode": "tmux",
+            "scheduler": "tmux",
+            "tmux_session": tmux_session,
+            "tmux_attach_cmd": attach_cmd,
+            "remote_script_path": remote_script_path,
+            "remote_log_path": remote_log_path,
+            "script_content": script_content,
+            "stdout": sub_res["stdout"].strip(),
+            "stderr": sub_res["stderr"].strip(),
+        }
+
+    use_batch = (prof.kind == "hpc" and effective_mode != "nohup") or effective_mode == "slurm"
+    if use_batch:
+        scheduler_kind = "slurm" if (prof.kind != "hpc" and effective_mode == "slurm") else prof.scheduler
+        if scheduler_kind == "slurm":
             submit_cmd = f"sbatch {quoted_script}"
-        elif prof.scheduler in {"sge", "pbs"}:
+        elif scheduler_kind in {"sge", "pbs"}:
             submit_cmd = f"qsub {quoted_script}"
-        elif prof.scheduler == "custom":
+        elif scheduler_kind == "custom":
             if not prof.custom_submit_cmd:
                 raise ValueError("Custom HPC profile requires 'custom_submit_cmd'.")
             if "{script}" in prof.custom_submit_cmd:
@@ -319,16 +398,53 @@ def submit_remote_job(
             else:
                 submit_cmd = f"{prof.custom_submit_cmd} {quoted_script}"
         else:
-            raise ValueError(f"Unsupported scheduler '{prof.scheduler}'.")
-    else:
-        log_file = shlex.quote(posixpath.join(jobs_dir, f"{safe_name}_{ts}.out"))
-        exit_prefix = shlex.quote(posixpath.join(jobs_dir, "ssh_pid_"))
-        submit_cmd = (
-            f"nohup bash -c 'bash {quoted_script}; rc=$?; echo $rc > {exit_prefix}$$' "
-            f"> {log_file} 2>&1 < /dev/null & echo $!"
-        )
+            raise ValueError(f"Unsupported scheduler '{scheduler_kind}'.")
 
-    _emit_log(on_log, f"Submitting remote job via {scheduler_kind}: {submit_cmd}")
+        _emit_log(on_log, f"Submitting remote job via {scheduler_kind}: {submit_cmd}")
+        sub_res = ssh_exec(prof, submit_cmd)
+        if not sub_res["ok"]:
+            err = sub_res["stderr"].strip() or sub_res["stdout"].strip() or "Job submission failed."
+            _emit_log(on_log, f"Job submission error: {err}")
+            return {
+                "ok": False,
+                "job_id": None,
+                "mode": scheduler_kind,
+                "scheduler": scheduler_kind,
+                "tmux_session": None,
+                "tmux_attach_cmd": None,
+                "remote_script_path": remote_script_path,
+                "remote_log_path": posixpath.join(jobs_dir, f"{safe_name}_{ts}.out"),
+                "script_content": script_content,
+                "stdout": sub_res["stdout"],
+                "stderr": err,
+            }
+
+        job_id = parse_submitted_job_id(scheduler_kind, sub_res["stdout"])
+        remote_log_path = f"{jobs_dir}/{safe_name}_{job_id}.out"
+        _emit_log(on_log, f"Remote job submitted with ID {job_id}.")
+        return {
+            "ok": True,
+            "job_id": job_id,
+            "mode": scheduler_kind,
+            "scheduler": scheduler_kind,
+            "tmux_session": None,
+            "tmux_attach_cmd": None,
+            "remote_script_path": remote_script_path,
+            "remote_log_path": remote_log_path,
+            "script_content": script_content,
+            "stdout": sub_res["stdout"].strip(),
+            "stderr": sub_res["stderr"].strip(),
+        }
+
+    log_file_unquoted = posixpath.join(jobs_dir, f"{safe_name}_{ts}.out")
+    log_file = shlex.quote(log_file_unquoted)
+    exit_prefix = shlex.quote(posixpath.join(jobs_dir, "ssh_pid_"))
+    submit_cmd = (
+        f"nohup bash -c 'bash {quoted_script}; rc=$?; echo $rc > {exit_prefix}$$' "
+        f"> {log_file} 2>&1 < /dev/null & echo $!"
+    )
+
+    _emit_log(on_log, f"Submitting remote job via ssh: {submit_cmd}")
     sub_res = ssh_exec(prof, submit_cmd)
     if not sub_res["ok"]:
         err = sub_res["stderr"].strip() or sub_res["stdout"].strip() or "Job submission failed."
@@ -336,20 +452,28 @@ def submit_remote_job(
         return {
             "ok": False,
             "job_id": None,
-            "scheduler": scheduler_kind,
+            "mode": "nohup",
+            "scheduler": "ssh",
+            "tmux_session": None,
+            "tmux_attach_cmd": None,
             "remote_script_path": remote_script_path,
+            "remote_log_path": log_file_unquoted,
             "script_content": script_content,
             "stdout": sub_res["stdout"],
             "stderr": err,
         }
 
-    job_id = parse_submitted_job_id(scheduler_kind, sub_res["stdout"])
+    job_id = parse_submitted_job_id("ssh", sub_res["stdout"])
     _emit_log(on_log, f"Remote job submitted with ID {job_id}.")
     return {
         "ok": True,
         "job_id": job_id,
-        "scheduler": scheduler_kind,
+        "mode": "nohup",
+        "scheduler": "ssh",
+        "tmux_session": None,
+        "tmux_attach_cmd": None,
         "remote_script_path": remote_script_path,
+        "remote_log_path": log_file_unquoted,
         "script_content": script_content,
         "stdout": sub_res["stdout"].strip(),
         "stderr": sub_res["stderr"].strip(),
@@ -359,9 +483,12 @@ def submit_remote_job(
 def poll_remote_job(
     profile: ComputeProfile | Mapping[str, Any],
     job_id: str,
+    *,
+    mode: str | None = None,
+    remote_log_path: str | None = None,
 ) -> dict[str, Any]:
     """
-    Query the execution state of a remote Slurm, SGE, PBS, custom, or SSH PID job.
+    Query the execution state of a remote Slurm, SGE, PBS, custom, detached tmux, or SSH PID job.
 
     Returns a dictionary with canonical ``state`` in
     ``{"PENDING", "RUNNING", "COMPLETED", "FAILED", "CANCELLED", "UNKNOWN"}``
@@ -373,8 +500,71 @@ def poll_remote_job(
 
     safe_id = _validate_job_id(job_id)
     quoted_id = shlex.quote(safe_id)
+    norm_mode = str(mode or "").strip().lower()
 
-    if prof.kind == "hpc" and prof.scheduler == "slurm":
+    if norm_mode == "tmux" or (not norm_mode and safe_id.startswith("bp_")):
+        jobs_dir = _remote_jobs_dir(prof)
+        if remote_log_path and str(remote_log_path).strip().endswith(".out"):
+            exit_path = str(remote_log_path).strip()[:-4] + ".exit"
+        else:
+            exit_path = posixpath.join(jobs_dir, f"{safe_id}.exit")
+        quoted_exit = shlex.quote(exit_path)
+        tmux_probe = (
+            f"if tmux has-session -t {quoted_id} 2>/dev/null; then echo RUNNING; "
+            f"elif [ -f {quoted_exit} ]; then echo EXIT:$(cat {quoted_exit}); "
+            "else echo COMPLETED_NO_EXITFILE; fi"
+        )
+        res = ssh_exec(prof, tmux_probe)
+        if not res["ok"]:
+            return {
+                "ok": False,
+                "job_id": safe_id,
+                "mode": "tmux",
+                "state": "UNKNOWN",
+                "raw_state": "",
+                "terminal": False,
+                "exit_code": None,
+                "reason": res["stderr"].strip() or "SSH tmux poll command failed.",
+            }
+        token = res["stdout"].strip().splitlines()[-1].strip() if res["stdout"].strip() else ""
+        if token == "RUNNING":
+            return {
+                "ok": True,
+                "job_id": safe_id,
+                "mode": "tmux",
+                "state": "RUNNING",
+                "raw_state": token,
+                "terminal": False,
+                "exit_code": None,
+                "reason": None,
+            }
+        if token.startswith("EXIT:"):
+            code = token.split(":", 1)[1].strip()
+            final_state = "COMPLETED" if code == "0" else "FAILED"
+            return {
+                "ok": True,
+                "job_id": safe_id,
+                "mode": "tmux",
+                "state": final_state,
+                "raw_state": token,
+                "terminal": True,
+                "exit_code": code,
+                "reason": None,
+            }
+        return {
+            "ok": True,
+            "job_id": safe_id,
+            "mode": "tmux",
+            "state": "COMPLETED",
+            "raw_state": token,
+            "terminal": True,
+            "exit_code": "0",
+            "reason": None,
+        }
+
+    if norm_mode == "slurm" or (
+        prof.kind == "hpc" and prof.scheduler == "slurm" and norm_mode != "nohup"
+    ):
         probe = (
             f'squeue -j {quoted_id} -h -o "%i|%T|%M|%R" 2>/dev/null || true; '
             "echo __BP_SACCT__; "
@@ -398,7 +588,7 @@ def poll_remote_job(
         parsed["ok"] = True
         return parsed
 
-    if prof.kind == "hpc" and prof.scheduler in {"sge", "pbs"}:
+    if prof.kind == "hpc" and prof.scheduler in {"sge", "pbs"} and norm_mode != "nohup":
         probe = (
             f"qstat -j {quoted_id} 2>/dev/null || qstat {quoted_id} 2>/dev/null || echo __BP_QSTAT_ABSENT__"
         )
@@ -439,7 +629,7 @@ def poll_remote_job(
             "reason": None,
         }
 
-    if prof.kind == "hpc" and prof.scheduler == "custom":
+    if prof.kind == "hpc" and prof.scheduler == "custom" and norm_mode != "nohup":
         if not prof.custom_status_cmd:
             raise ValueError("Custom HPC profile requires 'custom_status_cmd' for polling.")
         cmd = (
@@ -513,24 +703,206 @@ def poll_remote_job(
     }
 
 
+def fetch_remote_job_logs(
+    profile: ComputeProfile | Mapping[str, Any],
+    *,
+    job_id: str,
+    mode: str = "slurm",
+    remote_log_path: str | None = None,
+    tail_lines: int = 160,
+) -> dict[str, Any]:
+    """
+    Read the latest log lines from a remote Slurm, SGE, PBS, nohup, or detached tmux job.
+    """
+    prof = _ensure_profile(profile)
+    if prof.kind not in {"ssh", "hpc"}:
+        raise ValueError("fetch_remote_job_logs requires a remote 'ssh' or 'hpc' ComputeProfile.")
+
+    safe_id = _validate_job_id(job_id)
+    n_lines = max(1, int(tail_lines))
+    norm_mode = str(mode or ("tmux" if safe_id.startswith("bp_") else "slurm")).strip().lower()
+    jobs_dir = _remote_jobs_dir(prof)
+
+    if remote_log_path and str(remote_log_path).strip():
+        resolved_log_path = str(remote_log_path).strip()
+    elif norm_mode == "tmux":
+        resolved_log_path = posixpath.join(jobs_dir, f"{safe_id}.out")
+    else:
+        resolved_log_path = posixpath.join(jobs_dir, f"bp_job_{safe_id}.out")
+
+    attach_cmd = build_tmux_attach_command(prof, safe_id) if norm_mode == "tmux" else None
+    quoted_log = shlex.quote(resolved_log_path)
+    quoted_id = shlex.quote(safe_id)
+    quoted_dir = shlex.quote(jobs_dir)
+
+    if norm_mode == "tmux":
+        log_cmd = (
+            f"if [ -s {quoted_log} ]; then tail -n {n_lines} {quoted_log}; "
+            f"elif tmux has-session -t {quoted_id} 2>/dev/null; then "
+            f"tmux capture-pane -pt {quoted_id} -S -{n_lines} 2>/dev/null || true; "
+            f"elif [ -f {quoted_log} ]; then cat {quoted_log}; fi"
+        )
+    else:
+        err_clause = ""
+        if resolved_log_path.endswith(".out"):
+            quoted_err = shlex.quote(resolved_log_path[:-4] + ".err")
+            err_clause = (
+                f"if [ -s {quoted_err} ]; then echo '--- stderr ---'; tail -n {n_lines} {quoted_err}; fi; "
+            )
+        log_cmd = (
+            f"if [ -f {quoted_log} ]; then tail -n {n_lines} {quoted_log}; {err_clause}"
+            f"else for f in {quoted_dir}/*_{safe_id}.out {quoted_dir}/*_{safe_id}.err; do "
+            f"if [ -f \"$f\" ]; then tail -n {n_lines} \"$f\"; fi; done; fi"
+        )
+
+    res = ssh_exec(prof, log_cmd)
+    if not res["ok"]:
+        err = res["stderr"].strip() or "Failed to read remote job logs."
+        return {
+            "ok": False,
+            "lines": "",
+            "remote_log_path": resolved_log_path,
+            "tmux_attach_cmd": attach_cmd,
+            "error": err,
+        }
+
+    return {
+        "ok": True,
+        "lines": res["stdout"],
+        "remote_log_path": resolved_log_path,
+        "tmux_attach_cmd": attach_cmd,
+        "error": None,
+    }
+
+
+def _format_elapsed_from_epoch(created_raw: str) -> str | None:
+    text = str(created_raw or "").strip()
+    if not text.isdigit():
+        return text or None
+    created_sec = int(text)
+    now_sec = int(datetime.now(tz=timezone.utc).timestamp())
+    delta = max(0, now_sec - created_sec)
+    hours, rem = divmod(delta, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}:{mins:02d}:{secs:02d}"
+    return f"{mins}:{secs:02d}"
+
+
+def discover_live_remote_sessions(
+    profile: ComputeProfile | Mapping[str, Any],
+) -> dict[str, Any]:
+    """
+    Discover active ``bp_*`` detached tmux sessions and ``bp_*`` Slurm jobs on a remote host.
+    """
+    prof = _ensure_profile(profile)
+    if prof.kind not in {"ssh", "hpc"}:
+        raise ValueError("discover_live_remote_sessions requires a remote 'ssh' or 'hpc' ComputeProfile.")
+
+    if not prof.host:
+        return {"ok": False, "sessions": [], "error": "SSH host is empty."}
+
+    probe_cmd = (
+        'echo __BP_TMUX__; '
+        'tmux list-sessions -F "#{session_name}|#{session_created}" 2>/dev/null || true; '
+        'echo __BP_SQUEUE__; '
+        'squeue -u "$USER" -h -o "%i|%j|%T|%M" 2>/dev/null || true'
+    )
+    res = ssh_exec(prof, probe_cmd)
+    if not res["ok"]:
+        return {
+            "ok": False,
+            "sessions": [],
+            "error": res["stderr"].strip() or "Failed to query live remote sessions.",
+        }
+
+    stdout = res.get("stdout") or ""
+    if "__BP_SQUEUE__" in stdout:
+        before_sq, squeue_part = stdout.split("__BP_SQUEUE__", 1)
+        tmux_part = before_sq.split("__BP_TMUX__", 1)[-1] if "__BP_TMUX__" in before_sq else before_sq
+    else:
+        tmux_part = stdout
+        squeue_part = ""
+
+    sessions: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    for raw_line in tmux_part.splitlines():
+        line = raw_line.strip()
+        if not line or "|" not in line:
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) == 2 and parts[0].startswith("bp_"):
+            sess_name, created_str = parts[0], parts[1]
+            key = ("tmux", sess_name)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            sessions.append(
+                {
+                    "remote_job_id": sess_name,
+                    "name": sess_name,
+                    "mode": "tmux",
+                    "state": "RUNNING",
+                    "elapsed": _format_elapsed_from_epoch(created_str),
+                    "tmux_attach_cmd": build_tmux_attach_command(prof, sess_name),
+                }
+            )
+
+    for raw_line in squeue_part.splitlines():
+        line = raw_line.strip()
+        if not line or "|" not in line:
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) >= 3:
+            jid = parts[0]
+            jname = parts[1]
+            raw_state = parts[2]
+            elapsed = parts[3] if len(parts) > 3 and parts[3] else None
+            if not jname.startswith("bp_"):
+                continue
+            key = ("slurm", jid)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            sessions.append(
+                {
+                    "remote_job_id": jid,
+                    "name": jname,
+                    "mode": "slurm",
+                    "state": _normalize_slurm_token(raw_state),
+                    "elapsed": elapsed,
+                    "tmux_attach_cmd": None,
+                }
+            )
+
+    return {"ok": True, "sessions": sessions, "error": None}
+
+
 def cancel_remote_job(
     profile: ComputeProfile | Mapping[str, Any],
     job_id: str,
     *,
+    mode: str | None = None,
     on_log: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Cancel a queued or running remote job via ``scancel``, ``qdel``, or ``kill``."""
+    """Cancel a queued or running remote job via ``scancel``, ``qdel``, ``tmux kill-session``, or ``kill``."""
     prof = _ensure_profile(profile)
     if prof.kind not in {"ssh", "hpc"}:
         raise ValueError("cancel_remote_job requires a remote 'ssh' or 'hpc' ComputeProfile.")
 
     safe_id = _validate_job_id(job_id)
     quoted_id = shlex.quote(safe_id)
+    norm_mode = str(mode or "").strip().lower()
 
-    if prof.kind == "hpc":
-        if prof.scheduler == "slurm":
-            cancel_cmd = f"scancel {quoted_id}"
-        elif prof.scheduler in {"sge", "pbs"}:
+    if norm_mode == "tmux" or (not norm_mode and safe_id.startswith("bp_")):
+        cancel_cmd = f"tmux kill-session -t {quoted_id}"
+    elif norm_mode == "slurm" or (
+        prof.kind == "hpc" and prof.scheduler == "slurm" and norm_mode != "nohup"
+    ):
+        cancel_cmd = f"scancel {quoted_id}"
+    elif prof.kind == "hpc" and norm_mode != "nohup":
+        if prof.scheduler in {"sge", "pbs"}:
             cancel_cmd = f"qdel {quoted_id}"
         elif prof.scheduler == "custom" and prof.custom_cancel_cmd:
             cancel_cmd = (

@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 VALID_PROFILE_KINDS: tuple[str, ...] = ("local", "ssh", "hpc")
 VALID_SCHEDULERS: tuple[str, ...] = ("slurm", "sge", "pbs", "custom")
+VALID_SESSION_MODES: tuple[str, ...] = ("auto", "slurm", "tmux", "nohup")
 
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:@/-]+$")
 _SAFE_JOB_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -76,6 +77,7 @@ class ComputeProfile:
     user: str = ""
     ssh_key_path: str = ""
     use_control_master: bool = True
+    session_mode: str = "auto"
     remote_data_root: str = ""
     remote_pipeline_root: str = ""
     env_activate: str = ""
@@ -118,6 +120,12 @@ class ComputeProfile:
         self.user = str(self.user or "").strip()
         self.ssh_key_path = str(self.ssh_key_path or "").strip()
         self.use_control_master = bool(self.use_control_master)
+        self.session_mode = str(self.session_mode or "auto").strip().lower()
+        if self.session_mode not in VALID_SESSION_MODES:
+            raise ValueError(
+                f"Invalid ComputeProfile session_mode '{self.session_mode}'. "
+                f"Expected one of {VALID_SESSION_MODES}."
+            )
         self.remote_data_root = str(self.remote_data_root or "").strip()
         self.remote_pipeline_root = str(self.remote_pipeline_root or "").strip()
         self.env_activate = str(self.env_activate or "").strip()
@@ -538,3 +546,40 @@ def render_scheduler_script(
 
     lines.append("")
     return "\n".join(lines)
+
+
+def build_tmux_attach_command(
+    profile: ComputeProfile | Mapping[str, Any],
+    tmux_session: str,
+) -> str:
+    """
+    Construct an interactive SSH terminal command to attach to a remote tmux session.
+
+    Returns e.g. ``ssh -t -p 22 [-i <key>] <user@host> "tmux attach -t <tmux_session>"``.
+    """
+    prof = profile if isinstance(profile, ComputeProfile) else ComputeProfile.from_dict(profile)
+    session = str(tmux_session or "").strip()
+    if not session:
+        raise ValueError("tmux_session must be a non-empty string.")
+    quoted_session = _quote_posix(session)
+    if prof.kind == "local":
+        return f"tmux attach -t {quoted_session}"
+    if not prof.host:
+        raise ValueError(f"ComputeProfile '{prof.id}' has no SSH 'host' configured.")
+
+    target = f"{prof.user}@{prof.host}" if prof.user else prof.host
+    parts: list[str] = ["ssh", "-t", "-p", str(prof.port)]
+    if prof.ssh_key_path:
+        key_raw = (
+            prof.ssh_key_path
+            if prof.ssh_key_path.startswith("~/")
+            else os.path.expanduser(prof.ssh_key_path)
+        )
+        if key_raw.startswith("~/") and _SAFE_TOKEN_RE.match(key_raw[2:]):
+            quoted_key = key_raw
+        else:
+            quoted_key = _quote_posix(key_raw)
+        parts.extend(["-i", quoted_key])
+    parts.append(_quote_posix(target))
+    parts.append(f'"tmux attach -t {quoted_session}"')
+    return " ".join(parts)

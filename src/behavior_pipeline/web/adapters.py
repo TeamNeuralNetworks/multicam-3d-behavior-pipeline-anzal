@@ -1138,6 +1138,7 @@ class FallbackComputeProfile:
     user: str = ""
     ssh_key_path: str = ""
     use_control_master: bool = True
+    session_mode: str = "auto"
     remote_data_root: str = ""
     remote_pipeline_root: str = ""
     env_activate: str = ""
@@ -1154,6 +1155,7 @@ class FallbackComputeProfile:
     extra_directives: List[str] = field(default_factory=list)
     custom_submit_cmd: str = ""
     custom_status_cmd: str = ""
+    custom_cancel_cmd: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return dataclasses.asdict(self)
@@ -1734,12 +1736,16 @@ def _normalize_peer_env_inspection(raw: Dict[str, Any], reg: Path) -> Dict[str, 
             }
         )
 
+    is_wsl2 = bool(raw.get("is_wsl2", False))
+    host_platform = str(raw.get("host_platform") or ("wsl2" if is_wsl2 else sys.platform))
+
     return {
         "registry_path": str(raw.get("registry_path") or reg),
         "conda_available": conda_ok,
         "ffmpeg_available": ffmpeg_ok,
         "ffprobe_available": ffprobe_ok,
-        "is_wsl2": bool(raw.get("is_wsl2", False)),
+        "is_wsl2": is_wsl2,
+        "host_platform": host_platform,
         "discovered_envs": discovered,
         "roles": roles,
         "gpus": normalized_gpus,
@@ -1804,11 +1810,14 @@ def inspect_environments(registry_path: Optional[Path] = None) -> Dict[str, Any]
             "exists": bool(py_path and Path(py_path).exists()),
         }
 
+    is_wsl2_fb = bool(os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"))
     return {
         "registry_path": str(reg),
         "conda_available": bool(shutil.which("conda")),
         "ffmpeg_available": bool(shutil.which("ffmpeg")),
         "ffprobe_available": bool(shutil.which("ffprobe")),
+        "is_wsl2": is_wsl2_fb,
+        "host_platform": "wsl2" if is_wsl2_fb else sys.platform,
         "discovered_envs": discovered,
         "roles": roles,
         "gpus": query_local_gpus().get("gpus", []),
@@ -2000,3 +2009,611 @@ def set_wsl2_dali_patch(enable: bool, registry_path: Optional[Path] = None) -> D
             return get_wsl2_dali_status(registry_path=reg)
 
     raise RuntimeError("DALI patch helper script was not found.")
+
+
+# -- Remote HPC Environments, SSH ControlMaster & Detached Sessions -----------
+
+
+def inspect_remote_environments(profile_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """Inspect Conda environments, pipeline role mappings, GPUs, and tmux on a remote host."""
+    pid = str((profile_dict or {}).get("id") or "")
+    host = str((profile_dict or {}).get("host") or "")
+    try:
+        from behavior_pipeline.compute import ssh_sync as _ss  # type: ignore
+
+        prof = _coerce_peer_profile(profile_dict)
+        res = _ss.discover_remote_conda_envs(prof)
+        return {
+            "ok": bool(res.get("ok", False)),
+            "profile_id": str(res.get("profile_id") or pid),
+            "host": str(res.get("host") or host),
+            "conda_available": bool(res.get("conda_available", False)),
+            "tmux_available": bool(res.get("tmux_available", False)),
+            "discovered_envs": list(res.get("discovered_envs") or []),
+            "roles": dict(res.get("roles") or {}),
+            "gpus": list(res.get("gpus") or []),
+            "error": res.get("error"),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "profile_id": pid,
+            "host": host,
+            "conda_available": False,
+            "tmux_available": False,
+            "discovered_envs": [],
+            "roles": {},
+            "gpus": [],
+            "error": str(exc),
+        }
+
+
+def save_remote_environment_mapping(
+    profile_dict: Dict[str, Any],
+    role: str,
+    python_path: str,
+) -> Dict[str, Any]:
+    """Persist a pipeline role mapping to ``~/.behavior_pipeline_envs.json`` on the remote host."""
+    from behavior_pipeline.compute import ssh_sync as _ss  # type: ignore
+
+    prof = _coerce_peer_profile(profile_dict)
+    return _ss.save_remote_conda_role(prof, role=role, python_path=python_path)
+
+
+def check_profile_session_status(profile_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """Check multiplexed SSH session health, tmux availability, and scheduler availability."""
+    pid = str((profile_dict or {}).get("id") or "local")
+    kind = str((profile_dict or {}).get("kind") or "local")
+    try:
+        from behavior_pipeline.compute import ssh_sync as _ss  # type: ignore
+
+        prof = _coerce_peer_profile(profile_dict)
+        res = _ss.check_master_connection(prof)
+        return {
+            "ok": bool(res.get("ok", True)),
+            "profile_id": str(res.get("profile_id") or pid),
+            "kind": str(res.get("kind") or kind),
+            "connected": bool(res.get("connected", False)),
+            "multiplex_active": bool(res.get("multiplex_active", False)),
+            "socket_path": str(res.get("socket_path") or ""),
+            "interactive_login_cmd": str(res.get("interactive_login_cmd") or ""),
+            "tmux_available": bool(res.get("tmux_available", False)),
+            "scheduler_available": bool(res.get("scheduler_available", False)),
+            "message": str(res.get("message") or ""),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "profile_id": pid,
+            "kind": kind,
+            "connected": False,
+            "multiplex_active": False,
+            "socket_path": "",
+            "interactive_login_cmd": "",
+            "tmux_available": False,
+            "scheduler_available": False,
+            "message": str(exc),
+        }
+
+
+def connect_profile_session(profile_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """Attempt non-interactive SSH ControlMaster connection or return the 2FA login command."""
+    try:
+        from behavior_pipeline.compute import ssh_sync as _ss  # type: ignore
+
+        prof = _coerce_peer_profile(profile_dict)
+        if prof.kind == "local":
+            return {
+                "ok": True,
+                "connected": True,
+                "multiplex_active": False,
+                "auth_required": False,
+                "socket_path": "",
+                "interactive_login_cmd": "",
+                "message": "Local execution profile does not require an SSH session.",
+            }
+        if not prof.host:
+            return {
+                "ok": False,
+                "connected": False,
+                "multiplex_active": False,
+                "auth_required": False,
+                "socket_path": "",
+                "interactive_login_cmd": "",
+                "message": "SSH host is not configured.",
+            }
+
+        sock = _ss.control_socket_path(prof)
+        login_cmd = _ss.interactive_login_command(prof, socket_path=sock)
+
+        status = _ss.check_master_connection(prof, socket_path=sock)
+        if status.get("connected") and status.get("multiplex_active"):
+            return {
+                "ok": True,
+                "connected": True,
+                "multiplex_active": True,
+                "auth_required": False,
+                "socket_path": sock,
+                "interactive_login_cmd": login_cmd,
+                "message": "Multiplexed SSH session is already active.",
+            }
+
+        opened = _ss.open_master_connection(prof, socket_path=sock)
+        if opened.get("ok"):
+            return {
+                "ok": True,
+                "connected": True,
+                "multiplex_active": True,
+                "auth_required": False,
+                "socket_path": sock,
+                "interactive_login_cmd": login_cmd,
+                "message": "Multiplexed SSH session established (12h persistence).",
+            }
+
+        stderr_raw = str(opened.get("stderr") or "").strip()
+        stderr_lower = stderr_raw.lower()
+        net_errors = (
+            "could not resolve",
+            "name or service not known",
+            "connection refused",
+            "no route to host",
+            "network is unreachable",
+            "operation timed out",
+            "connection timed out",
+        )
+        auth_keywords = (
+            "permission denied",
+            "publickey",
+            "password",
+            "keyboard-interactive",
+            "verification",
+            "passphrase",
+            "authentication",
+            "duo",
+        )
+        is_net_err = any(token in stderr_lower for token in net_errors)
+        auth_required = any(token in stderr_lower for token in auth_keywords) or not is_net_err
+        msg = (
+            "Interactive authentication (password or 2FA) is required. "
+            "Authenticate once in your terminal; this Web UI reuses the multiplexed SSH socket for 12 hours."
+            if auth_required
+            else (stderr_raw or "Failed to connect to remote SSH host.")
+        )
+        return {
+            "ok": False,
+            "connected": False,
+            "multiplex_active": False,
+            "auth_required": auth_required,
+            "socket_path": sock,
+            "interactive_login_cmd": login_cmd,
+            "message": msg,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "connected": False,
+            "multiplex_active": False,
+            "auth_required": False,
+            "socket_path": "",
+            "interactive_login_cmd": "",
+            "message": str(exc),
+        }
+
+
+def disconnect_profile_session(profile_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """Close an active OpenSSH ControlMaster socket for a remote profile."""
+    try:
+        from behavior_pipeline.compute import ssh_sync as _ss  # type: ignore
+
+        prof = _coerce_peer_profile(profile_dict)
+        if prof.kind == "local" or not prof.host:
+            return {
+                "ok": True,
+                "socket_path": "",
+                "message": "No active SSH session.",
+            }
+        closed = _ss.close_master_connection(prof)
+        sock = str(closed.get("socket_path") or "")
+        stderr_str = str(closed.get("stderr") or "").strip()
+        already_closed = any(
+            phrase in stderr_str.lower()
+            for phrase in ("no such file", "not running", "control socket connect")
+        )
+        ok_flag = bool(closed.get("ok")) or already_closed
+        msg = (
+            "Multiplexed SSH session disconnected."
+            if closed.get("ok")
+            else ("No active multiplexed SSH session was open." if already_closed else (stderr_str or "Failed to close SSH session."))
+        )
+        return {
+            "ok": ok_flag,
+            "socket_path": sock,
+            "message": msg,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "socket_path": "",
+            "message": str(exc),
+        }
+
+
+def launch_detached_remote_session(
+    profile_dict: Dict[str, Any],
+    *,
+    steps: List[str],
+    local_analysis_root: Optional[Path] = None,
+    config_dict: Optional[Dict[str, Any]] = None,
+    extra_cli_args: Optional[List[str]] = None,
+    job_name: str = "bp_run",
+    sync_before_submit: bool = True,
+    trial_rel_paths: Optional[List[str]] = None,
+    session_mode: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Optionally synchronize workspace inputs and launch a disconnect-safe Slurm or detached tmux session.
+    """
+    pid = str((profile_dict or {}).get("id") or "")
+    cleaned_steps = [str(s).strip() for s in (steps or []) if str(s).strip()]
+    if not cleaned_steps:
+        return {
+            "ok": False,
+            "session_id": "",
+            "profile_id": pid,
+            "mode": str(session_mode or (profile_dict or {}).get("session_mode") or "auto"),
+            "remote_job_id": None,
+            "tmux_session": None,
+            "tmux_attach_cmd": None,
+            "remote_script_path": "",
+            "remote_log_path": "",
+            "status": "FAILED",
+            "error": "At least one pipeline step is required.",
+        }
+
+    try:
+        from behavior_pipeline.compute import backlog_runner as _br  # type: ignore
+        from behavior_pipeline.compute import ssh_sync as _ss  # type: ignore
+
+        prof = _coerce_peer_profile(profile_dict)
+        if prof.kind not in {"ssh", "hpc"} or not prof.host:
+            return {
+                "ok": False,
+                "session_id": "",
+                "profile_id": prof.id,
+                "mode": prof.session_mode,
+                "remote_job_id": None,
+                "tmux_session": None,
+                "tmux_attach_cmd": None,
+                "remote_script_path": "",
+                "remote_log_path": "",
+                "status": "FAILED",
+                "error": "Select an SSH or HPC compute profile with a configured host.",
+            }
+
+        remote_root = prof.remote_data_root.rstrip("/") if prof.remote_data_root else ""
+        remote_config_path = f"{remote_root}/config.yml" if remote_root else "config.yml"
+
+        if (
+            sync_before_submit
+            and local_analysis_root is not None
+            and Path(local_analysis_root).exists()
+            and remote_root
+        ):
+            local_root = Path(local_analysis_root).resolve()
+            trial_dirs: List[Path] = []
+            if trial_rel_paths:
+                for rel in trial_rel_paths:
+                    cand = (local_root / rel).resolve()
+                    if cand.is_dir():
+                        trial_dirs.append(cand)
+            elif any(
+                s in {"predict", "eks", "eks2anipose", "triangulate", "label-videos", "visualize-3d"}
+                for s in cleaned_steps
+            ):
+                trial_dirs = get_configured_trial_dirs(local_root, config_dict or {}, strict=False)
+
+            sync_res = _ss.sync_trials_to_remote(
+                prof,
+                local_root,
+                trial_dirs,
+                include_projects=True,
+                include_calibration=True,
+                dry_run=False,
+            )
+            if not sync_res.get("ok"):
+                err_msg = "; ".join(sync_res.get("errors") or []) or "Failed to synchronize data to remote host."
+                return {
+                    "ok": False,
+                    "session_id": "",
+                    "profile_id": prof.id,
+                    "mode": str(session_mode or prof.session_mode),
+                    "remote_job_id": None,
+                    "tmux_session": None,
+                    "tmux_attach_cmd": None,
+                    "remote_script_path": "",
+                    "remote_log_path": "",
+                    "status": "FAILED",
+                    "error": err_msg,
+                }
+
+        raw_job_name = str(job_name or "bp_run").strip() or "bp_run"
+        effective_job_name = raw_job_name if raw_job_name.startswith("bp_") else f"bp_{raw_job_name}"
+        effective_mode = session_mode or prof.session_mode
+
+        sub_res = _br.submit_remote_job(
+            prof,
+            steps=cleaned_steps,
+            remote_config_path=remote_config_path,
+            extra_cli_args=extra_cli_args,
+            job_name=effective_job_name,
+            session_mode=effective_mode,
+        )
+        if not sub_res.get("ok") or not sub_res.get("job_id"):
+            return {
+                "ok": False,
+                "session_id": "",
+                "profile_id": prof.id,
+                "mode": str(sub_res.get("mode") or sub_res.get("scheduler") or effective_mode),
+                "remote_job_id": None,
+                "tmux_session": sub_res.get("tmux_session"),
+                "tmux_attach_cmd": sub_res.get("tmux_attach_cmd"),
+                "remote_script_path": str(sub_res.get("remote_script_path") or ""),
+                "remote_log_path": str(sub_res.get("remote_log_path") or ""),
+                "status": "FAILED",
+                "error": str(sub_res.get("stderr") or sub_res.get("error") or "Remote job submission failed."),
+            }
+
+        remote_job_id = str(sub_res["job_id"])
+        resolved_mode = str(sub_res.get("mode") or sub_res.get("scheduler") or "slurm")
+        session_id = f"{prof.id}:{remote_job_id}"
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "profile_id": prof.id,
+            "mode": resolved_mode,
+            "remote_job_id": remote_job_id,
+            "tmux_session": sub_res.get("tmux_session"),
+            "tmux_attach_cmd": sub_res.get("tmux_attach_cmd"),
+            "remote_script_path": str(sub_res.get("remote_script_path") or ""),
+            "remote_log_path": str(sub_res.get("remote_log_path") or ""),
+            "status": "RUNNING",
+            "error": None,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "session_id": "",
+            "profile_id": pid,
+            "mode": str(session_mode or (profile_dict or {}).get("session_mode") or "auto"),
+            "remote_job_id": None,
+            "tmux_session": None,
+            "tmux_attach_cmd": None,
+            "remote_script_path": "",
+            "remote_log_path": "",
+            "status": "FAILED",
+            "error": str(exc),
+        }
+
+
+def poll_and_discover_remote_sessions(
+    profile_dict: Dict[str, Any],
+    tracked_sessions: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Poll tracked remote sessions for status updates and discover untracked ``bp_*`` tmux/Slurm sessions.
+    """
+    tracked = list(tracked_sessions or [])
+    try:
+        from behavior_pipeline.compute import backlog_runner as _br  # type: ignore
+
+        prof = _coerce_peer_profile(profile_dict)
+        if prof.kind not in {"ssh", "hpc"} or not prof.host:
+            return {
+                "ok": False,
+                "updated_sessions": tracked,
+                "discovered_untracked": [],
+                "error": "Remote SSH/HPC profile with host is required.",
+            }
+
+        updated_sessions: List[Dict[str, Any]] = []
+        tracked_job_ids: set[str] = set()
+        single_poll = len(tracked) == 1
+
+        for sess in tracked:
+            rjid = str(sess.get("remote_job_id") or "")
+            if rjid:
+                tracked_job_ids.add(rjid)
+            cur_status = str(sess.get("status") or "RUNNING").upper()
+            if not rjid or (cur_status in _br.TERMINAL_JOB_STATES and not single_poll):
+                updated_sessions.append(dict(sess))
+                continue
+
+            poll_res = _br.poll_remote_job(
+                prof,
+                rjid,
+                mode=sess.get("mode"),
+                remote_log_path=sess.get("remote_log_path"),
+            )
+            if poll_res.get("ok"):
+                polled_state = str(poll_res.get("state") or "UNKNOWN")
+                next_status = polled_state if polled_state != "UNKNOWN" else cur_status
+                next_exit = (
+                    str(poll_res["exit_code"])
+                    if poll_res.get("exit_code") is not None
+                    else sess.get("exit_code")
+                )
+                updated_sessions.append(
+                    {
+                        **sess,
+                        "status": next_status,
+                        "exit_code": next_exit,
+                    }
+                )
+            else:
+                updated_sessions.append(dict(sess))
+
+        live_res = _br.discover_live_remote_sessions(prof)
+        discovered_untracked: List[Dict[str, Any]] = []
+        if live_res.get("ok"):
+            jobs_dir = _br._remote_jobs_dir(prof)
+            for item in live_res.get("sessions") or []:
+                rjid = str(item.get("remote_job_id") or "")
+                if not rjid or rjid in tracked_job_ids:
+                    continue
+                tracked_job_ids.add(rjid)
+                mode_val = str(item.get("mode") or "slurm")
+                name_val = str(item.get("name") or rjid)
+                inferred_log = (
+                    f"{jobs_dir}/{rjid}.out"
+                    if mode_val == "tmux"
+                    else f"{jobs_dir}/{name_val}_{rjid}.out"
+                )
+                discovered_untracked.append(
+                    {
+                        "session_id": f"{prof.id}:{rjid}",
+                        "profile_id": prof.id,
+                        "remote_job_id": rjid,
+                        "name": name_val,
+                        "mode": mode_val,
+                        "tmux_session": rjid if mode_val == "tmux" else None,
+                        "tmux_attach_cmd": item.get("tmux_attach_cmd"),
+                        "remote_script_path": None,
+                        "remote_log_path": inferred_log,
+                        "steps": [],
+                        "status": str(item.get("state") or "RUNNING"),
+                        "exit_code": None,
+                        "elapsed": item.get("elapsed"),
+                        "summary": {
+                            "discovered": True,
+                            "name": name_val,
+                            "elapsed": item.get("elapsed"),
+                            "tmux_attach_cmd": item.get("tmux_attach_cmd"),
+                        },
+                    }
+                )
+
+        return {
+            "ok": True,
+            "updated_sessions": updated_sessions,
+            "discovered_untracked": discovered_untracked,
+            "error": live_res.get("error") if not live_res.get("ok") else None,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "updated_sessions": tracked,
+            "discovered_untracked": [],
+            "error": str(exc),
+        }
+
+
+def read_remote_session_logs(
+    profile_dict: Dict[str, Any],
+    session_dict: Dict[str, Any],
+    tail_lines: int = 160,
+) -> Dict[str, Any]:
+    """Read tailed log output (or tmux pane capture) for a tracked remote session."""
+    try:
+        from behavior_pipeline.compute import backlog_runner as _br  # type: ignore
+
+        prof = _coerce_peer_profile(profile_dict)
+        rjid = str(
+            (session_dict or {}).get("remote_job_id")
+            or (session_dict or {}).get("tmux_session")
+            or ""
+        )
+        mode_val = str((session_dict or {}).get("mode") or "slurm")
+        log_path = (session_dict or {}).get("remote_log_path")
+        res = _br.fetch_remote_job_logs(
+            prof,
+            job_id=rjid,
+            mode=mode_val,
+            remote_log_path=log_path,
+            tail_lines=int(tail_lines),
+        )
+        return {
+            "ok": bool(res.get("ok", False)),
+            "lines": str(res.get("lines") or ""),
+            "remote_log_path": str(res.get("remote_log_path") or log_path or ""),
+            "tmux_attach_cmd": res.get("tmux_attach_cmd"),
+            "error": res.get("error"),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "lines": "",
+            "remote_log_path": str((session_dict or {}).get("remote_log_path") or ""),
+            "tmux_attach_cmd": None,
+            "error": str(exc),
+        }
+
+
+def pull_remote_session_results(
+    profile_dict: Dict[str, Any],
+    local_analysis_root: Path,
+) -> Dict[str, Any]:
+    """Download trained models, predictions, pose-3d CSVs, and state from the remote host."""
+    log_lines: List[str] = []
+    try:
+        from behavior_pipeline.compute import ssh_sync as _ss  # type: ignore
+
+        prof = _coerce_peer_profile(profile_dict)
+        res = _ss.sync_results_from_remote(
+            prof,
+            local_data_root=Path(local_analysis_root),
+            pull_models=True,
+            dry_run=False,
+            on_log=log_lines.append,
+        )
+        errs = [str(e) for e in (res.get("errors") or []) if str(e).strip()]
+        err_text = "; ".join(errs) if errs else None
+        return {
+            "ok": bool(res.get("ok", False)),
+            "stdout": "\n".join(log_lines),
+            "stderr": err_text or "",
+            "error": None if res.get("ok") else (err_text or "Failed to pull remote results."),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "stdout": "\n".join(log_lines),
+            "stderr": str(exc),
+            "error": str(exc),
+        }
+
+
+def cancel_detached_remote_session(
+    profile_dict: Dict[str, Any],
+    session_dict: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Cancel a running Slurm or detached tmux session on the remote host."""
+    cur_status = str((session_dict or {}).get("status") or "RUNNING")
+    try:
+        from behavior_pipeline.compute import backlog_runner as _br  # type: ignore
+
+        prof = _coerce_peer_profile(profile_dict)
+        rjid = str(
+            (session_dict or {}).get("remote_job_id")
+            or (session_dict or {}).get("tmux_session")
+            or ""
+        )
+        mode_val = (session_dict or {}).get("mode")
+        res = _br.cancel_remote_job(prof, rjid, mode=mode_val)
+        if res.get("ok"):
+            return {
+                "ok": True,
+                "status": "CANCELLED",
+                "message": f"Cancelled remote session {rjid}.",
+            }
+        err_msg = str(res.get("stderr") or res.get("stdout") or "Failed to cancel remote session.")
+        return {
+            "ok": False,
+            "status": cur_status,
+            "message": err_msg,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": cur_status,
+            "message": str(exc),
+        }

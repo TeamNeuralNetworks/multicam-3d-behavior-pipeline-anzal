@@ -19,6 +19,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from behavior_pipeline.compute.env_manager import ROLE_SPECS, normalize_role_key
 from behavior_pipeline.compute.profiles import ComputeProfile
 from behavior_pipeline.utils.path_utils import (
     RESERVED_DIRECTORIES,
@@ -114,7 +115,7 @@ def build_ssh_options(
                 "-o",
                 f"ControlPath={sock}",
                 "-o",
-                "ControlPersist=10m",
+                "ControlPersist=12h",
             ]
         )
     opts.extend(
@@ -128,6 +129,135 @@ def build_ssh_options(
         ]
     )
     return opts
+
+
+def interactive_login_command(
+    profile: ComputeProfile | Mapping[str, Any],
+    *,
+    socket_path: str | None = None,
+) -> str:
+    """
+    Return the user-runnable terminal command to authenticate an OpenSSH ControlMaster
+    session supporting password and institutional 2FA/Duo prompts (12h persistence).
+    """
+    prof = _ensure_profile(profile)
+    if prof.kind == "local" or not prof.host:
+        return ""
+    target = remote_target(prof)
+    sock = socket_path or control_socket_path(prof)
+    sock_token = shlex.quote(sock) if " " in sock else sock
+    target_token = shlex.quote(target) if " " in target else target
+    parts: list[str] = [
+        "ssh",
+        "-MNf",
+        "-o",
+        "ControlPersist=12h",
+        "-S",
+        sock_token,
+        "-p",
+        str(prof.port),
+    ]
+    if prof.ssh_key_path:
+        key_raw = (
+            prof.ssh_key_path
+            if prof.ssh_key_path.startswith("~/")
+            else os.path.expanduser(prof.ssh_key_path)
+        )
+        key_token = shlex.quote(key_raw) if " " in key_raw else key_raw
+        parts.extend(["-i", key_token])
+    parts.append(target_token)
+    return " ".join(parts)
+
+
+def check_master_connection(
+    profile: ComputeProfile | Mapping[str, Any],
+    *,
+    socket_path: str | None = None,
+) -> dict[str, Any]:
+    """
+    Inspect OpenSSH ControlMaster socket health and probe remote non-interactive connectivity.
+    """
+    prof = _ensure_profile(profile)
+    if prof.kind == "local":
+        return {
+            "ok": True,
+            "profile_id": prof.id,
+            "kind": prof.kind,
+            "connected": True,
+            "multiplex_active": False,
+            "socket_path": "",
+            "interactive_login_cmd": "",
+            "tmux_available": shutil.which("tmux") is not None,
+            "scheduler_available": True,
+            "message": "Local execution profile active.",
+        }
+
+    if not prof.host:
+        return {
+            "ok": False,
+            "profile_id": prof.id,
+            "kind": prof.kind,
+            "connected": False,
+            "multiplex_active": False,
+            "socket_path": "",
+            "interactive_login_cmd": "",
+            "tmux_available": False,
+            "scheduler_available": False,
+            "message": "SSH host is not configured.",
+        }
+
+    target = remote_target(prof)
+    sock = socket_path or control_socket_path(prof)
+    login_cmd = interactive_login_command(prof, socket_path=sock)
+
+    multiplex_active = False
+    check_cmd = ["ssh", "-p", str(prof.port), "-S", sock, "-O", "check", target]
+    try:
+        proc_check = subprocess.run(
+            check_cmd,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        multiplex_active = proc_check.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        multiplex_active = False
+
+    probe_cmd = (
+        "command -v tmux >/dev/null 2>&1 && echo TMUX_YES || echo TMUX_NO; "
+        "command -v sbatch >/dev/null 2>&1 && echo SLURM_YES || echo SLURM_NO"
+    )
+    probe_res = ssh_exec(prof, probe_cmd, socket_path=sock, timeout=10)
+    connected = bool(probe_res["ok"])
+    stdout = probe_res.get("stdout") or ""
+    tmux_available = "TMUX_YES" in stdout
+    scheduler_available = "SLURM_YES" in stdout
+
+    if connected and multiplex_active:
+        msg = "Connected (multiplexed SSH session active)."
+    elif connected:
+        msg = "Connected via non-interactive SSH."
+    else:
+        err_detail = (probe_res.get("stderr") or "").strip()
+        msg = (
+            f"Not connected: {err_detail}"
+            if err_detail
+            else "Not connected. Authenticate once in your terminal if 2FA or password login is required."
+        )
+
+    return {
+        "ok": True,
+        "profile_id": prof.id,
+        "kind": prof.kind,
+        "connected": connected,
+        "multiplex_active": multiplex_active,
+        "socket_path": sock,
+        "interactive_login_cmd": login_cmd,
+        "tmux_available": tmux_available,
+        "scheduler_available": scheduler_available,
+        "message": msg,
+    }
 
 
 def open_master_connection(
@@ -1202,3 +1332,400 @@ def cleanup_remote_tracked_videos(
     )
     _emit_log(on_log, summary)
     return payload
+
+
+_REMOTE_DISCOVER_ENVS_PYTHON = """
+import json, os, shutil, subprocess
+from pathlib import Path
+
+home = Path.home()
+std_roots = [
+    home / "miniconda3",
+    home / "miniforge3",
+    home / "mambaforge",
+    home / "anaconda3",
+    Path("/opt/conda"),
+]
+
+conda_bin = None
+env_exe = os.environ.get("CONDA_EXE", "").strip()
+if env_exe and Path(env_exe).expanduser().is_file():
+    conda_bin = str(Path(env_exe).expanduser())
+if not conda_bin:
+    conda_bin = shutil.which("conda") or shutil.which("mamba")
+if not conda_bin:
+    for r in std_roots:
+        for cand in (r / "bin" / "conda", r / "condabin" / "conda", r / "bin" / "mamba"):
+            if cand.is_file():
+                conda_bin = str(cand)
+                break
+        if conda_bin:
+            break
+
+discovered = []
+seen_prefixes = set()
+
+def add_prefix(p, force_base=False):
+    key = str(p)
+    if key in seen_prefixes:
+        return
+    seen_prefixes.add(key)
+    py_bin = p / "bin" / "python"
+    name = "base" if force_base else p.name
+    discovered.append({
+        "name": name,
+        "prefix": str(p),
+        "python_path": str(py_bin),
+        "exists": py_bin.is_file(),
+    })
+
+cli_ok = False
+if conda_bin:
+    try:
+        proc = subprocess.run(
+            [conda_bin, "env", "list", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=25,
+            check=False,
+        )
+        if proc.returncode == 0:
+            data = json.loads(proc.stdout or "{}")
+            envs_list = data.get("envs", [])
+            if isinstance(envs_list, list):
+                cli_ok = True
+                for idx, raw_p in enumerate(envs_list):
+                    p_obj = Path(str(raw_p))
+                    add_prefix(p_obj, force_base=(idx == 0 and "envs" not in p_obj.parts))
+    except Exception:
+        cli_ok = False
+
+roots_to_scan = list(std_roots)
+if conda_bin:
+    cb_path = Path(conda_bin)
+    if cb_path.parent.name in ("bin", "condabin"):
+        roots_to_scan.insert(0, cb_path.parent.parent)
+
+for root in roots_to_scan:
+    envs_dir = root / "envs"
+    if not envs_dir.is_dir():
+        continue
+    if (root / "bin" / "python").is_file() or (root / "conda-meta").is_dir():
+        add_prefix(root, force_base=True)
+    try:
+        children = sorted(envs_dir.iterdir(), key=lambda x: x.name)
+    except OSError:
+        continue
+    for child in children:
+        if child.is_dir() and not child.name.startswith("."):
+            add_prefix(child, force_base=False)
+
+reg_path = home / ".behavior_pipeline_envs.json"
+reg_data = {}
+if reg_path.is_file():
+    try:
+        loaded = json.loads(reg_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            reg_data = loaded
+    except Exception:
+        reg_data = {}
+
+gpus = []
+if shutil.which("nvidia-smi"):
+    try:
+        gproc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,name,utilization.gpu,memory.used,memory.free,memory.total,temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if gproc.returncode == 0:
+            for line in gproc.stdout.splitlines():
+                parts = [c.strip() for c in line.split(",")]
+                if len(parts) < 2 or not parts[0]:
+                    continue
+                gpus.append({
+                    "index": parts[0],
+                    "name": parts[1],
+                    "utilization_pct": int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0,
+                    "memory_used_mib": int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0,
+                    "memory_free_mib": int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0,
+                    "memory_total_mib": int(parts[5]) if len(parts) > 5 and parts[5].isdigit() else 0,
+                    "temperature_c": int(parts[6]) if len(parts) > 6 and parts[6].isdigit() else None,
+                })
+    except Exception:
+        pass
+
+print(json.dumps({
+    "ok": True,
+    "conda_available": bool(conda_bin or discovered or cli_ok),
+    "tmux_available": shutil.which("tmux") is not None,
+    "registry_path": str(reg_path),
+    "registry": reg_data,
+    "discovered_envs": discovered,
+    "gpus": gpus,
+}))
+""".strip()
+
+
+_REMOTE_SAVE_ROLE_PYTHON = """
+import json, os, sys, tempfile
+from pathlib import Path
+
+role_key = sys.argv[1]
+raw_py = sys.argv[2]
+fallback_name = sys.argv[3]
+
+cand = Path(raw_py).expanduser()
+if cand.is_dir():
+    cand = cand / "bin" / "python"
+
+if cand.parent.name in ("bin", "Scripts"):
+    env_name = cand.parent.parent.name
+else:
+    env_name = fallback_name or cand.parent.name
+
+reg_path = Path.home() / ".behavior_pipeline_envs.json"
+reg_path.parent.mkdir(parents=True, exist_ok=True)
+data = {}
+if reg_path.is_file():
+    try:
+        loaded = json.loads(reg_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            data = loaded
+    except Exception:
+        data = {}
+
+entry = {"name": env_name, "path": str(cand)}
+data[role_key] = entry
+
+fd, tmp_name = tempfile.mkstemp(dir=str(reg_path.parent), prefix=".envs_tmp_", suffix=".json")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\\n") as fh:
+        json.dump(data, fh, indent=4)
+    Path(tmp_name).replace(reg_path)
+except Exception:
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
+
+exists = cand.is_file()
+print(json.dumps({
+    "ok": True,
+    "role": role_key,
+    "name": env_name,
+    "path": str(cand),
+    "python_path": str(cand),
+    "valid": exists,
+    "exists": exists,
+    "mapping": entry,
+    "registry_path": str(reg_path),
+}))
+""".strip()
+
+
+def _format_remote_roles(registry_data: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    roles: dict[str, dict[str, Any]] = {}
+    for role_key, spec in ROLE_SPECS.items():
+        entry = registry_data.get(role_key) if isinstance(registry_data, Mapping) else None
+        if isinstance(entry, Mapping) and (entry.get("path") or entry.get("python_path")):
+            py_str = str(entry.get("path") or entry.get("python_path") or "")
+            name_str = str(entry.get("name") or "")
+            exists = bool(entry.get("exists", entry.get("valid", True)))
+            roles[role_key] = {
+                "role": role_key,
+                "label": spec["display_name"],
+                "display_name": spec["display_name"],
+                "required": bool(spec["required"]),
+                "mapped": True,
+                "name": name_str,
+                "path": py_str,
+                "python_path": py_str,
+                "exists": exists,
+                "valid": exists,
+            }
+        else:
+            roles[role_key] = {
+                "role": role_key,
+                "label": spec["display_name"],
+                "display_name": spec["display_name"],
+                "required": bool(spec["required"]),
+                "mapped": False,
+                "name": "",
+                "path": None,
+                "python_path": "",
+                "exists": False,
+                "valid": False,
+            }
+    return roles
+
+
+def discover_remote_conda_envs(
+    profile: ComputeProfile | Mapping[str, Any],
+) -> dict[str, Any]:
+    """
+    Discover Conda environments, pipeline role mappings, GPUs, and tmux availability
+    on a remote SSH or HPC host via ``ssh_exec``.
+    """
+    prof = _ensure_profile(profile)
+    if prof.kind not in {"ssh", "hpc"}:
+        raise ValueError("discover_remote_conda_envs requires a remote 'ssh' or 'hpc' ComputeProfile.")
+
+    empty_roles = _format_remote_roles({})
+    if not prof.host:
+        return {
+            "ok": False,
+            "profile_id": prof.id,
+            "host": "",
+            "conda_available": False,
+            "tmux_available": False,
+            "discovered_envs": [],
+            "roles": empty_roles,
+            "gpus": [],
+            "error": "SSH host is empty.",
+        }
+
+    res = ssh_exec(prof, "python3 -", stdin_text=_REMOTE_DISCOVER_ENVS_PYTHON, timeout=45)
+    if not res["ok"]:
+        err = (res.get("stderr") or "").strip() or "Failed to query remote environments over SSH."
+        return {
+            "ok": False,
+            "profile_id": prof.id,
+            "host": prof.host,
+            "conda_available": False,
+            "tmux_available": False,
+            "discovered_envs": [],
+            "roles": empty_roles,
+            "gpus": [],
+            "error": err,
+        }
+
+    lines = [ln.strip() for ln in (res.get("stdout") or "").splitlines() if ln.strip()]
+    if not lines:
+        return {
+            "ok": False,
+            "profile_id": prof.id,
+            "host": prof.host,
+            "conda_available": False,
+            "tmux_available": False,
+            "discovered_envs": [],
+            "roles": empty_roles,
+            "gpus": [],
+            "error": "Remote environment probe returned empty output.",
+        }
+
+    try:
+        raw = json.loads(lines[-1])
+    except json.JSONDecodeError as exc:
+        return {
+            "ok": False,
+            "profile_id": prof.id,
+            "host": prof.host,
+            "conda_available": False,
+            "tmux_available": False,
+            "discovered_envs": [],
+            "roles": empty_roles,
+            "gpus": [],
+            "error": f"Failed to parse remote environment JSON: {exc}",
+        }
+
+    discovered = list(raw.get("discovered_envs") or [])
+    discovered_by_path = {
+        str(item.get("python_path") or ""): bool(item.get("exists", True))
+        for item in discovered
+        if isinstance(item, Mapping)
+    }
+
+    if isinstance(raw.get("roles"), dict) and raw["roles"]:
+        roles = dict(raw["roles"])
+    else:
+        reg_dict = raw.get("registry") if isinstance(raw.get("registry"), Mapping) else {}
+        roles = _format_remote_roles(reg_dict)
+        for role_info in roles.values():
+            py_p = role_info.get("python_path") or ""
+            if py_p and py_p in discovered_by_path:
+                role_info["exists"] = discovered_by_path[py_p]
+                role_info["valid"] = discovered_by_path[py_p]
+
+    return {
+        "ok": bool(raw.get("ok", True)),
+        "profile_id": prof.id,
+        "host": prof.host,
+        "conda_available": bool(raw.get("conda_available", bool(discovered))),
+        "tmux_available": bool(raw.get("tmux_available", False)),
+        "registry_path": str(raw.get("registry_path") or "~/.behavior_pipeline_envs.json"),
+        "discovered_envs": discovered,
+        "roles": roles,
+        "gpus": list(raw.get("gpus") or []),
+        "error": raw.get("error"),
+    }
+
+
+def save_remote_conda_role(
+    profile: ComputeProfile | Mapping[str, Any],
+    role: str,
+    python_path: str,
+) -> dict[str, Any]:
+    """
+    Validate ``role`` and atomically persist its Python interpreter path to
+    ``~/.behavior_pipeline_envs.json`` on the remote SSH/HPC host.
+    """
+    prof = _ensure_profile(profile)
+    if prof.kind not in {"ssh", "hpc"}:
+        raise ValueError("save_remote_conda_role requires a remote 'ssh' or 'hpc' ComputeProfile.")
+
+    canonical_role = normalize_role_key(role)
+    cleaned_py = str(python_path or "").strip()
+    if not cleaned_py:
+        raise ValueError("python_path must be a non-empty string.")
+    if not prof.host:
+        return {
+            "ok": False,
+            "role": canonical_role,
+            "error": "SSH host is empty.",
+        }
+
+    norm_posix = cleaned_py.rstrip("/")
+    parent_name = posixpath.basename(posixpath.dirname(norm_posix))
+    if parent_name.lower() in {"bin", "scripts"}:
+        inferred_name = posixpath.basename(posixpath.dirname(posixpath.dirname(norm_posix)))
+    else:
+        inferred_name = posixpath.basename(norm_posix) or canonical_role
+
+    remote_cmd = (
+        f"python3 - {shlex.quote(canonical_role)} "
+        f"{shlex.quote(cleaned_py)} {shlex.quote(inferred_name)}"
+    )
+    res = ssh_exec(prof, remote_cmd, stdin_text=_REMOTE_SAVE_ROLE_PYTHON, timeout=30)
+    if not res["ok"]:
+        err = (res.get("stderr") or "").strip() or "Failed to write remote environment registry."
+        return {
+            "ok": False,
+            "role": canonical_role,
+            "name": inferred_name,
+            "path": cleaned_py,
+            "python_path": cleaned_py,
+            "error": err,
+        }
+
+    lines = [ln.strip() for ln in (res.get("stdout") or "").splitlines() if ln.strip()]
+    if not lines:
+        return {
+            "ok": False,
+            "role": canonical_role,
+            "name": inferred_name,
+            "path": cleaned_py,
+            "python_path": cleaned_py,
+            "error": "Remote registry write returned empty output.",
+        }
+
+    parsed = json.loads(lines[-1])
+    parsed.setdefault("error", None)
+    return parsed

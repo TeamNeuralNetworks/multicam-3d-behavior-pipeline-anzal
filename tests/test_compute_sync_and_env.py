@@ -17,14 +17,21 @@ from behavior_pipeline.compute import (
     ORIGINAL_DALI_BLOCK,
     WRONG_DALI_PATCH_BLOCK,
     ComputeProfile,
+    _find_conda_executable,
+    build_ssh_options,
+    check_master_connection,
     cleanup_remote_tracked_videos,
     close_master_connection,
     default_local_profile,
+    discover_remote_conda_envs,
     get_wsl2_dali_status,
+    inspect_environment_status,
     inspect_environments,
+    interactive_login_command,
     map_environment,
     open_master_connection,
     provision_environment,
+    save_remote_conda_role,
     scan_tracked_trial_videos,
     select_untracked_trials,
     set_wsl2_dali_patch,
@@ -355,7 +362,8 @@ def test_env_manager_inspect_map_and_provision(
 
     def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         conda_cmds.append(list(cmd))
-        if cmd[:3] == ["conda", "env", "list"]:
+        bin_stem = Path(cmd[0]).stem.lower()
+        if bin_stem in {"conda", "mamba"} and cmd[1:3] == ["env", "list"]:
             out = json.dumps({"envs": [str(fake_conda_root), str(lp_env), str(anipose_env)]})
             return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
         if cmd[0] == "nvidia-smi":
@@ -379,6 +387,8 @@ def test_env_manager_inspect_map_and_provision(
 
     info = inspect_environments(registry_path=registry_file)
     assert info["conda_available"] is True
+    assert "is_wsl2" in info
+    assert "host_platform" in info
     assert len(info["conda_envs"]) == 3
     assert info["mappings"]["lightning-pose"]["mapped"] is True
     assert info["mappings"]["lightning-pose"]["valid"] is True
@@ -389,6 +399,10 @@ def test_env_manager_inspect_map_and_provision(
     assert info["ffprobe"]["available"] is True
     assert info["gpus"][0]["name"] == "NVIDIA RTX 4090"
 
+    status_alias = inspect_environment_status(registry_path=registry_file)
+    assert status_alias["host_platform"] == info["host_platform"]
+    assert status_alias["is_wsl2"] == info["is_wsl2"]
+
     # Non-interactive provisioning for a fresh environment
     prov = provision_environment(
         "anipose",
@@ -396,11 +410,172 @@ def test_env_manager_inspect_map_and_provision(
         env_name="bp_anipose_new",
     )
     assert prov["ok"] is True
-    assert any(c[:3] == ["conda", "create", "-n"] for c in prov["commands"])
+    assert any(Path(c[0]).stem.lower() in {"conda", "mamba"} and c[1:3] == ["create", "-n"] for c in prov["commands"])
     assert any("anipose" in c for c in prov["commands"])
 
     with pytest.raises(ValueError, match="Unsupported environment role"):
         map_environment("unknown_framework", str(lp_py), registry_path=registry_file)
+
+
+def test_find_conda_executable_from_sys_executable_and_disk_scan_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = tmp_path / "isolated_home"
+    fake_home.mkdir(parents=True)
+    monkeypatch.setenv("CONDA_EXE", "")
+    monkeypatch.setenv("CONDA_PREFIX", "")
+    monkeypatch.setattr("behavior_pipeline.compute.env_manager.Path.home", lambda: fake_home)
+    monkeypatch.setattr("behavior_pipeline.compute.env_manager.shutil.which", lambda _name: None)
+
+    # Create <root>/envs/behavior_pipeline/bin/python and <root>/bin/conda outside PATH
+    conda_root = tmp_path / "opt_miniconda3"
+    conda_bin = conda_root / "bin" / "conda"
+    conda_bin.parent.mkdir(parents=True)
+    conda_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    base_py = conda_root / "bin" / "python"
+    base_py.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    ui_env_py = conda_root / "envs" / "behavior_pipeline" / "bin" / "python"
+    ui_env_py.parent.mkdir(parents=True)
+    ui_env_py.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    lp_env_py = conda_root / "envs" / "bp_lightning-pose-eks" / "bin" / "python"
+    lp_env_py.parent.mkdir(parents=True)
+    lp_env_py.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    monkeypatch.setattr("behavior_pipeline.compute.env_manager.sys.executable", str(ui_env_py))
+
+    found_exe = _find_conda_executable()
+    assert found_exe == str(conda_bin)
+
+    # Even if `conda env list --json` fails, disk scan of <conda_root>/envs/* populates envs
+    def failing_conda_list(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="conda broken")
+
+    monkeypatch.setattr("behavior_pipeline.compute.env_manager.subprocess.run", failing_conda_list)
+    reg_file = tmp_path / "envs_reg.json"
+    info = inspect_environments(registry_path=reg_file)
+    assert info["conda_available"] is True
+    names = [item["name"] for item in info["conda_envs"]]
+    assert "base" in names
+    assert "behavior_pipeline" in names
+    assert "bp_lightning-pose-eks" in names
+
+
+def test_ssh_control_persist_12h_login_and_remote_conda_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prof = _remote_profile()
+    opts = build_ssh_options(prof)
+    assert "ControlPersist=12h" in opts
+
+    login_cmd = interactive_login_command(prof, socket_path="/tmp/bp_ctl_test")
+    assert login_cmd == (
+        "ssh -MNf -o ControlPersist=12h -S /tmp/bp_ctl_test -p 22 "
+        "-i /home/scientist/.ssh/hpc_ed25519 scientist@cluster.university.edu"
+    )
+
+    monkeypatch.setattr(
+        "behavior_pipeline.compute.ssh_sync.subprocess.run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="Master running\n", stderr=""),
+    )
+    monkeypatch.setattr(
+        "behavior_pipeline.compute.ssh_sync.ssh_exec",
+        lambda *a, **kw: {
+            "ok": True,
+            "returncode": 0,
+            "stdout": "TMUX_YES\nSLURM_YES\n",
+            "stderr": "",
+        },
+    )
+    conn = check_master_connection(prof, socket_path="/tmp/bp_ctl_test")
+    assert conn["connected"] is True
+    assert conn["multiplex_active"] is True
+    assert conn["tmux_available"] is True
+    assert conn["scheduler_available"] is True
+    assert conn["interactive_login_cmd"] == login_cmd
+
+    # Mock remote Conda discovery and role mapping over ssh_exec
+    remote_calls: list[tuple[str, str | None]] = []
+
+    def fake_remote_env_ssh(profile: Any, remote_cmd: str, **kwargs: Any) -> dict[str, Any]:
+        remote_calls.append((remote_cmd, kwargs.get("stdin_text")))
+        if remote_cmd == "python3 -":
+            payload = {
+                "ok": True,
+                "conda_available": True,
+                "tmux_available": True,
+                "registry_path": "/home/scientist/.behavior_pipeline_envs.json",
+                "registry": {
+                    "lightning-pose": {
+                        "name": "bp_lightning-pose-eks",
+                        "path": "/home/scientist/miniconda3/envs/bp_lightning-pose-eks/bin/python",
+                    }
+                },
+                "discovered_envs": [
+                    {
+                        "name": "base",
+                        "prefix": "/home/scientist/miniconda3",
+                        "python_path": "/home/scientist/miniconda3/bin/python",
+                        "exists": True,
+                    },
+                    {
+                        "name": "bp_lightning-pose-eks",
+                        "prefix": "/home/scientist/miniconda3/envs/bp_lightning-pose-eks",
+                        "python_path": "/home/scientist/miniconda3/envs/bp_lightning-pose-eks/bin/python",
+                        "exists": True,
+                    },
+                    {
+                        "name": "bp_anipose",
+                        "prefix": "/home/scientist/miniconda3/envs/bp_anipose",
+                        "python_path": "/home/scientist/miniconda3/envs/bp_anipose/bin/python",
+                        "exists": True,
+                    },
+                ],
+                "gpus": [{"index": "0", "name": "NVIDIA A100", "memory_total_mib": 81920}],
+            }
+            return {"ok": True, "returncode": 0, "stdout": json.dumps(payload) + "\n", "stderr": ""}
+        if remote_cmd.startswith("python3 - anipose "):
+            saved = {
+                "ok": True,
+                "role": "anipose",
+                "name": "bp_anipose",
+                "path": "/home/scientist/miniconda3/envs/bp_anipose/bin/python",
+                "python_path": "/home/scientist/miniconda3/envs/bp_anipose/bin/python",
+                "valid": True,
+                "exists": True,
+                "mapping": {
+                    "name": "bp_anipose",
+                    "path": "/home/scientist/miniconda3/envs/bp_anipose/bin/python",
+                },
+                "registry_path": "/home/scientist/.behavior_pipeline_envs.json",
+            }
+            return {"ok": True, "returncode": 0, "stdout": json.dumps(saved) + "\n", "stderr": ""}
+        raise AssertionError(f"Unexpected remote_cmd: {remote_cmd}")
+
+    monkeypatch.setattr("behavior_pipeline.compute.ssh_sync.ssh_exec", fake_remote_env_ssh)
+
+    discovered = discover_remote_conda_envs(prof)
+    assert discovered["ok"] is True
+    assert discovered["profile_id"] == "hpc_cluster"
+    assert discovered["conda_available"] is True
+    assert discovered["tmux_available"] is True
+    assert len(discovered["discovered_envs"]) == 3
+    assert discovered["roles"]["lightning-pose"]["mapped"] is True
+    assert discovered["roles"]["anipose"]["mapped"] is False
+    assert discovered["gpus"][0]["name"] == "NVIDIA A100"
+
+    saved_role = save_remote_conda_role(
+        prof,
+        "anipose",
+        "/home/scientist/miniconda3/envs/bp_anipose/bin/python",
+    )
+    assert saved_role["ok"] is True
+    assert saved_role["role"] == "anipose"
+    assert saved_role["name"] == "bp_anipose"
+
+    with pytest.raises(ValueError, match="Unsupported environment role"):
+        save_remote_conda_role(prof, "invalid_role", "/usr/bin/python3")
 
 
 def test_wsl2_dali_patch_state_machine(tmp_path: Path) -> None:
