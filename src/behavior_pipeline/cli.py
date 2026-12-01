@@ -409,6 +409,41 @@ def main():
     # ── Environment Setup ─────────────────────────────────────────────────────
     setup_p = subparsers.add_parser("setup-envs", help="Map or create Conda environments for DLC/LP/Anipose.")
 
+    # -- Web Interface -------------------------------------------------------
+    ui_p = subparsers.add_parser(
+        "ui",
+        help="Launch the browser-based Behavior Pipeline management interface.",
+        description=(
+            "Start the local FastAPI + Uvicorn management server providing rig setup,\n"
+            "virtual camera configuration, synchronized multi-camera keypoint annotation,\n"
+            "pipeline execution monitoring, HPC backlog coordination, and static diagnostics."
+        ),
+    )
+    ui_p.add_argument(
+        "--host",
+        type=str,
+        default="127.0.0.1",
+        help="Bind address for the HTTP server (default: 127.0.0.1).",
+    )
+    ui_p.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="TCP port for the HTTP server (default: 8765).",
+    )
+    ui_p.add_argument(
+        "--config",
+        type=Path,
+        default=Path("config.yml"),
+        help="Default project config.yml path (default: config.yml).",
+    )
+    ui_p.add_argument(
+        "--open-browser",
+        action="store_true",
+        dest="open_browser",
+        help="Open the system web browser automatically after server startup.",
+    )
+
     # ── Orchestrator (Phase & Step) ───────────────────────────────────────────
     phase_p = subparsers.add_parser("phase", parents=[base_p, model_p, viz_p], help="Run an entire pipeline phase (local / hpc / 3d).")
     phase_p.add_argument("phase", choices=list(_orch.PHASE_STEPS), help="Phase to run.")
@@ -493,6 +528,9 @@ def main():
 
     if args.command == "setup-envs":
         _se.main()
+
+    elif args.command == "ui":
+        _handle_ui(args)
 
     elif args.command == "ssim-audit":
         from behavior_pipeline.analytics.ssim_audit import run_ssim_audit
@@ -1019,6 +1057,30 @@ def _handle_visualize_3d(args, cfg) -> None:
         anipose_viz=args.anipose_viz,
         anipose_project_dir=args.anipose_dir,
     )
+
+
+def _handle_ui(args) -> None:
+    """Launch the FastAPI + Uvicorn web management server."""
+    import threading
+    import webbrowser
+    import uvicorn
+    from behavior_pipeline.web.app import create_app
+
+    default_cfg = Path(args.config) if getattr(args, "config", None) else None
+    if default_cfg is not None and default_cfg.exists():
+        default_cfg = default_cfg.resolve()
+
+    app = create_app(default_config=default_cfg)
+    browser_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+    url = f"http://{browser_host}:{args.port}"
+    logger.info("Starting Behavior Pipeline Web UI at %s", url)
+
+    if getattr(args, "open_browser", False):
+        timer = threading.Timer(0.8, webbrowser.open, args=[url])
+        timer.daemon = True
+        timer.start()
+
+    uvicorn.run(app, host=args.host, port=int(args.port), log_level="info")
 
 
 if __name__ == "__main__":

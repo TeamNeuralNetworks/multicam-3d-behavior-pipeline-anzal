@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Behavior Pipeline -- Multi-Camera 3D Tracking Platform</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Instrumentation Header -->
+    <header class="topbar">
+      <div class="topbar-brand">
+        <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <circle cx="6" cy="6" r="2.5"></circle>
+          <circle cx="18" cy="6" r="2.5"></circle>
+          <circle cx="12" cy="18" r="2.5"></circle>
+          <line x1="8.2" y1="7.2" x2="10.8" y2="15.8"></line>
+          <line x1="15.8" y1="7.2" x2="13.2" y2="15.8"></line>
+          <line x1="8.5" y1="6" x2="15.5" y2="6"></line>
+        </svg>
+        <div>
+          <div class="brand-title">BEHAVIOR PIPELINE</div>
+          <div class="brand-subtitle">Multi-Camera 3D Tracking Control Plane</div>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <div class="control-group">
+          <label for="project-select">Workspace</label>
+          <select id="project-select" title="Registered project configurations"></select>
+          <button id="btn-open-project-modal" class="btn btn-secondary btn-sm" type="button">Open / Init</button>
+        </div>
+
+        <div class="control-group">
+          <label for="active-run-select">Analysis Run</label>
+          <select id="active-run-select" title="Active analysis_root dataset"></select>
+        </div>
+
+        <div class="control-group">
+          <label for="header-model-tag">Model Tag</label>
+          <input id="header-model-tag" type="text" class="input-compact" placeholder="default" />
+          <select id="header-view-mode" class="select-compact" title="Tracking paradigm">
+            <option value="multiview">Multiview (3D PCA)</option>
+            <option value="singleview">Singleview (2D)</option>
+          </select>
+          <button id="btn-apply-run-context" class="btn btn-secondary btn-sm" type="button">Apply</button>
+        </div>
+      </div>
+
+      <div class="topbar-telemetry">
+        <span id="gpu-pill" class="status-pill pill-neutral">GPU: Probing</span>
+        <span id="ws-pill" class="status-pill pill-pending">WS: Connecting</span>
+      </div>
+    </header>
+
+    <div class="workspace-body">
+      <!-- Left Navigation Rail -->
+      <aside class="nav-rail">
+        <nav class="nav-list" aria-label="Primary workflow navigation">
+          <button class="nav-item active" data-view="view-overview" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <rect x="3" y="3" width="7" height="7" rx="1"></rect>
+              <rect x="14" y="3" width="7" height="7" rx="1"></rect>
+              <rect x="3" y="14" width="7" height="7" rx="1"></rect>
+              <rect x="14" y="14" width="7" height="7" rx="1"></rect>
+            </svg>
+            <span>Overview &amp; Runner</span>
+          </button>
+
+          <button class="nav-item" data-view="view-rig" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14v-4z"></path>
+              <rect x="3" y="6" width="12" height="12" rx="2"></rect>
+            </svg>
+            <span>Rig, Sync &amp; Mirror</span>
+          </button>
+
+          <button class="nav-item" data-view="view-annotator" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <circle cx="12" cy="12" r="3"></circle>
+              <line x1="12" y1="2" x2="12" y2="6"></line>
+              <line x1="12" y1="18" x2="12" y2="22"></line>
+              <line x1="2" y1="12" x2="6" y2="12"></line>
+              <line x1="18" y1="12" x2="22" y2="12"></line>
+            </svg>
+            <span>Multi-Cam Annotator</span>
+          </button>
+
+          <button class="nav-item" data-view="view-hpc" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <rect x="2" y="4" width="20" height="6" rx="1"></rect>
+              <rect x="2" y="14" width="20" height="6" rx="1"></rect>
+              <circle cx="6" cy="7" r="1"></circle>
+              <circle cx="6" cy="17" r="1"></circle>
+            </svg>
+            <span>Compute &amp; HPC</span>
+          </button>
+
+          <button class="nav-item" data-view="view-reports" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+            </svg>
+            <span>Diagnostics &amp; Export</span>
+          </button>
+
+          <button class="nav-item" data-view="view-envs" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M12 2L2 7l10 5 10-5-10-5z"></path>
+              <path d="M2 17l10 5 10-5"></path>
+              <path d="M2 12l10 5 10-5"></path>
+            </svg>
+            <span>Environments &amp; Health</span>
+          </button>
+        </nav>
+
+        <div class="nav-footer">
+          <div class="nav-meta-label">Active Configuration</div>
+          <div id="sidebar-config-path" class="mono-path">None loaded</div>
+        </div>
+      </aside>
+
+      <!-- Main View Viewport -->
+      <main class="main-content">
+        <div id="global-toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+        <!-- VIEW 1: Overview & Pipeline Runner -->
+        <section id="view-overview" class="view-panel active">
+          <div class="view-header">
+            <div>
+              <h1>Pipeline Execution &amp; Readiness Overview</h1>
+              <p class="view-desc">Execute individual steps or full phases in isolated child processes, inspect per-trial stage completion, and monitor live output streams.</p>
+            </div>
+            <div class="header-actions">
+              <button id="btn-refresh-overview" class="btn btn-secondary" type="button">Refresh State</button>
+            </div>
+          </div>
+
+          <div class="summary-grid">
+            <div class="card metric-card">
+              <div class="metric-label">3D Triangulation Readiness</div>
+              <div id="readiness-fraction" class="metric-value">0 / 0 Trials</div>
+              <div class="progress-track">
+                <div id="readiness-bar" class="progress-fill" style="width: 0%"></div>
+              </div>
+              <div id="readiness-subtext" class="metric-sub">Tag: default_mv</div>
+            </div>
+
+            <div class="card execution-options-card">
+              <div class="card-title-row">
+                <h3>Execution Parameters</h3>
+                <div class="inline-controls">
+                  <label class="field-inline">
+                    <span>Compute Target</span>
+                    <select id="runner-profile-select"></select>
+                  </label>
+                  <label class="checkbox-inline">
+                    <input type="checkbox" id="runner-force" />
+                    <span>Force Re-run (--force)</span>
+                  </label>
+                  <label class="checkbox-inline">
+                    <input type="checkbox" id="runner-static-only" />
+                    <span>3D Static Plots Only</span>
+                  </label>
+                </div>
+              </div>
+              <div class="options-row">
+                <div class="slot-picker">
+                  <span class="field-label">Model Slots:</span>
+                  <label><input type="checkbox" class="runner-slot" value="0" /> 0</label>
+                  <label><input type="checkbox" class="runner-slot" value="1" /> 1</label>
+                  <label><input type="checkbox" class="runner-slot" value="2" /> 2</label>
+                  <label><input type="checkbox" class="runner-slot" value="3" /> 3</label>
+                  <label><input type="checkbox" class="runner-slot" value="4" /> 4</label>
+                </div>
+                <label class="field-inline">
+                  <span>Train Slots (--n)</span>
+                  <input type="number" id="runner-train-n" class="input-xs" min="1" max="5" placeholder="auto" />
+                </label>
+                <label class="field-inline">
+                  <span>Max Epochs</span>
+                  <input type="number" id="runner-max-epochs" class="input-sm" min="1" placeholder="config" />
+                </label>
+                <label class="field-inline">
+                  <span>Score Threshold</span>
+                  <input type="number" id="runner-score-threshold" class="input-xs" min="0" max="1" step="0.05" placeholder="0.50" />
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div id="phases-container" class="phases-grid"></div>
+
+          <div class="card">
+            <div class="card-title-row">
+              <div>
+                <h3>Configured Trial Completion Matrix</h3>
+                <p class="muted-note">Trials bearing a <code>.preflight_failed</code> sentinel are automatically excluded from downstream processing.</p>
+              </div>
+              <div class="inline-controls">
+                <button id="btn-select-all-trials" class="btn btn-secondary btn-sm" type="button">Select All Valid</button>
+                <button id="btn-save-trial-selection" class="btn btn-primary btn-sm" type="button">Save Trial Scope</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table" id="trials-matrix-table">
+                <thead>
+                  <tr>
+                    <th>Scope</th>
+                    <th>Trial</th>
+                    <th>Relative Path</th>
+                    <th>MP4</th>
+                    <th>Preflight</th>
+                    <th>Predictions</th>
+                    <th>EKS</th>
+                    <th>Pose-2D</th>
+                    <th>Pose-3D</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: Rig, Sync & Virtual Mirror Setup -->
+        <section id="view-rig" class="view-panel">
+          <div id="rig-wizard-mount"></div>
+        </section>
+
+        <!-- VIEW 3: Multi-Camera Keypoint Annotator -->
+        <section id="view-annotator" class="view-panel">
+          <div id="annotator-mount"></div>
+        </section>
+
+        <!-- VIEW 4: Compute & HPC Backlog Coordinator -->
+        <section id="view-hpc" class="view-panel">
+          <div id="hpc-coordinator-mount"></div>
+        </section>
+
+        <!-- VIEW 5: Diagnostics & avialsync Export -->
+        <section id="view-reports" class="view-panel">
+          <div id="reports-mount"></div>
+        </section>
+
+        <!-- VIEW 6: Environments & System Health -->
+        <section id="view-envs" class="view-panel">
+          <div id="envs-mount"></div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Bottom Streaming Terminal Log Dock -->
+    <section id="terminal-dock" class="terminal-dock">
+      <div class="terminal-header">
+        <div class="terminal-title-group">
+          <span class="terminal-heading">PROCESS OUTPUT STREAM</span>
+          <select id="job-select" title="Recent subprocess and remote jobs"></select>
+          <span id="active-job-badge" class="status-pill pill-neutral">IDLE</span>
+        </div>
+        <div class="terminal-actions">
+          <label class="checkbox-inline terminal-check">
+            <input type="checkbox" id="log-autoscroll" checked />
+            <span>Auto-scroll</span>
+          </label>
+          <button id="btn-cancel-job" class="btn btn-danger btn-sm" type="button" disabled>Cancel Job</button>
+          <button id="btn-clear-log" class="btn btn-secondary btn-sm" type="button">Clear View</button>
+          <button id="btn-toggle-dock" class="btn btn-secondary btn-sm" type="button">Collapse</button>
+        </div>
+      </div>
+      <pre id="terminal-output" class="terminal-body">Ready. Subprocess standard output and standard error stream here in real time.</pre>
+    </section>
+  </div>
+
+  <!-- Modal: Open / Initialize Workspace Project -->
+  <div id="modal-project" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-panel">
+      <div class="modal-header">
+        <h3>Open or Initialize Project Configuration</h3>
+        <button class="btn-close" data-close-modal="modal-project" type="button">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <label for="modal-config-path">Path to <code>config.yml</code> or Workspace Directory</label>
+          <div class="input-with-btn">
+            <input id="modal-config-path" type="text" placeholder="/path/to/experiment/config.yml" />
+            <button id="btn-browse-for-project" class="btn btn-secondary" type="button">Browse</button>
+          </div>
+        </div>
+        <div class="form-row">
+          <label for="modal-project-name">Display Label (Optional)</label>
+          <input id="modal-project-name" type="text" placeholder="Rodent_Reaching_Cohort_A" />
+        </div>
+        <div class="form-row">
+          <label class="checkbox-inline">
+            <input type="checkbox" id="modal-create-missing" checked />
+            <span>Bootstrap new <code>config.yml</code> from canonical template if file does not exist</span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" data-close-modal="modal-project" type="button">Cancel</button>
+        <button id="btn-confirm-open-project" class="btn btn-primary" type="button">Load Workspace</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Server Filesystem Browser -->
+  <div id="modal-fs-browser" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-panel modal-lg">
+      <div class="modal-header">
+        <h3>Filesystem Directory Selector</h3>
+        <button class="btn-close" data-close-modal="modal-fs-browser" type="button">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="fs-roots-bar" class="roots-bar"></div>
+        <div class="input-with-btn">
+          <input id="fs-current-input" type="text" />
+          <button id="btn-fs-go" class="btn btn-secondary" type="button">Navigate</button>
+          <button id="btn-fs-up" class="btn btn-secondary" type="button">Parent</button>
+        </div>
+        <div id="fs-meta-bar" class="muted-note"></div>
+        <div id="fs-entries-list" class="fs-entries"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" data-close-modal="modal-fs-browser" type="button">Cancel</button>
+        <button id="btn-fs-select-current" class="btn btn-primary" type="button">Select Current Path</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Static Diagnostic Plot Lightbox -->
+  <div id="modal-lightbox" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-panel modal-xl">
+      <div class="modal-header">
+        <h3 id="lightbox-title">Diagnostic Figure</h3>
+        <button class="btn-close" data-close-modal="modal-lightbox" type="button">&times;</button>
+      </div>
+      <div class="modal-body lightbox-body">
+        <img id="lightbox-img" alt="Diagnostic Plot" />
+        <div id="lightbox-path" class="mono-path"></div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

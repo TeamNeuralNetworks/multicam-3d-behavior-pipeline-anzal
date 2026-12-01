@@ -20,19 +20,29 @@ dependencies = [
     "scikit-learn",
     "tables",
     "ensemble-kalman-smoother",
+    "fastapi",
+    "uvicorn",
+    "python-multipart",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest",
     "pytest-mock",
+    "httpx",
 ]
 
 [project.scripts]
 behavior-pipeline = "behavior_pipeline.cli:main"
 
+[tool.setuptools]
+include-package-data = true
+
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+behavior_pipeline = ["web/static/*", "web/static/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
