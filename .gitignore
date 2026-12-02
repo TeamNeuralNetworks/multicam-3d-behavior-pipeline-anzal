@@ -57,3 +57,4 @@ __pycache__/
 test_inference_piepline/
 model_weights/
 /graphify-out/
+/.graphify-local/

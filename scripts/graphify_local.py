@@ -14,7 +14,8 @@ _VIEWER_INTEGRITY = "Ux6phic9PEHJ38YtrijhkzyJ8yQlH8i/+buBR8s3mAZOJrP1gwyvAcIYl3G
 
 def main() -> None:
     root = Path(__file__).resolve().parents[1]
-    output = root / "graphify-out"
+    output_root = root / ".graphify-local"
+    output = output_root / "graphify-out"
     viewer = output / "vis-network.min.js"
     has_viewer = viewer.is_file()
     if has_viewer:
@@ -24,13 +25,13 @@ def main() -> None:
     command = [sys.executable, "-m", "graphify"]
     environment = {**os.environ, "PYTHONUTF8": "1"}
     subprocess.run(
-        [*command, "extract", ".", "--code-only", "--force", "--max-workers", "1"],
+        [*command, "extract", ".", "--code-only", "--force", "--max-workers", "1", "--out", str(output_root)],
         cwd=root, env=environment, check=True,
     )
 
     render_options = [] if has_viewer else ["--no-viz"]
     subprocess.run(
-        [*command, "cluster-only", ".", "--no-label", *render_options],
+        [*command, "cluster-only", str(output_root), "--no-label", *render_options],
         cwd=root, env=environment, check=True,
     )
     if has_viewer:

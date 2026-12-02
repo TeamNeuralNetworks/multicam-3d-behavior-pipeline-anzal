@@ -622,7 +622,7 @@ Run the graph build from the base Conda environment. It uses Graphify's local co
 conda run -n base python scripts/graphify_local.py
 ```
 
-The command writes `graphify-out/graph.json` and `graphify-out/GRAPH_REPORT.md`. A copy of Graphify's pinned `vis-network.min.js` in that directory enables `graph.html` for offline browsing. The build verifies the library checksum and uses the local copy. [Pinned browser library](https://unpkg.com/vis-network@9.1.6/standalone/umd/vis-network.min.js)
+The command writes `graph.json` and `GRAPH_REPORT.md` under `.graphify-local/graphify-out/`. A copy of Graphify's pinned `vis-network.min.js` in that directory enables `graph.html` for offline browsing. The build verifies the library checksum and uses the local copy. The separate output directory keeps the offline graph available when the Git hook rebuilds `graphify-out/`. [Pinned browser library](https://unpkg.com/vis-network@9.1.6/standalone/umd/vis-network.min.js)
 
 ## 9. Documentation Index
 
