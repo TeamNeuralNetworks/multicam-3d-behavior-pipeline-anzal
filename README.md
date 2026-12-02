@@ -614,6 +614,16 @@ Accepts shared base, model, and visualization flags (`--parallel`/`--no-parallel
 
 ---
 
+### Local Graphify code graph
+
+Run the graph build from the base Conda environment. It uses Graphify's local code parsers and community clustering, with zero model calls. Graphify 0.9.38 is the tested `graphifyy` release.
+
+```bash
+conda run -n base python scripts/graphify_local.py
+```
+
+The command writes `graphify-out/graph.json` and `graphify-out/GRAPH_REPORT.md`. A copy of Graphify's pinned `vis-network.min.js` in that directory enables `graph.html` for offline browsing. The build verifies the library checksum and uses the local copy. [Pinned browser library](https://unpkg.com/vis-network@9.1.6/standalone/umd/vis-network.min.js)
+
 ## 9. Documentation Index
 
 | Document | Scope |

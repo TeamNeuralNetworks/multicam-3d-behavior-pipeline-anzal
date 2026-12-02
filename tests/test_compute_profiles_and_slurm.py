@@ -420,6 +420,9 @@ def test_backlog_coordinator_multi_batch_cycle(
         **kwargs: Any,
     ) -> dict[str, Any]:
         cleanup_calls.append(confirm_delete)
+        assert kwargs["trial_rel_paths"] == [
+            trial.relative_to(data_root).as_posix() for trial in uploaded_batches[-1]
+        ]
         batch_bytes = len(uploaded_batches[-1]) * 400
         return {
             "ok": True,
@@ -521,14 +524,16 @@ def test_backlog_coordinator_stop_event_cancels_active_job(
     assert cancelled_ids == ["77701"]
 
 
+@pytest.mark.parametrize("verified_count", [0, 1])
 def test_backlog_coordinator_aborts_if_local_pose3d_missing_without_cleanup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verified_count: int
 ) -> None:
     prof = _sample_hpc_profile()
     data_root = tmp_path / "data"
-    trial_dir = data_root / "run_1" / "trial_01"
-    trial_dir.mkdir(parents=True)
-    (trial_dir / "SideCam.mp4").write_bytes(b"x" * 100)
+    trials = [data_root / "run_1" / f"trial_{index:02d}" for index in range(verified_count + 1)]
+    for trial in trials:
+        trial.mkdir(parents=True)
+        (trial / "SideCam.mp4").write_bytes(b"x" * 100)
 
     cleanup_invoked = False
 
@@ -549,10 +554,16 @@ def test_backlog_coordinator_aborts_if_local_pose3d_missing_without_cleanup(
         "behavior_pipeline.compute.backlog_runner.poll_remote_job",
         lambda *a, **kw: {"ok": True, "job_id": "88801", "state": "COMPLETED", "terminal": True},
     )
-    # Sync succeeds, but produces NO local pose-3d CSV!
+    def fake_pull(*args, **kwargs):
+        for trial in trials[:verified_count]:
+            pose = trial / "pose-3d" / "default_sv"
+            pose.mkdir(parents=True)
+            (pose / "pose3d.csv").write_text("frame,x,y,z\n0,1,2,3\n", encoding="utf-8")
+        return {"ok": True, "errors": []}
+
     monkeypatch.setattr(
         "behavior_pipeline.compute.backlog_runner.sync_results_from_remote",
-        lambda *a, **kw: {"ok": True, "errors": [], "commands": []},
+        fake_pull,
     )
     monkeypatch.setattr(
         "behavior_pipeline.compute.backlog_runner.cleanup_remote_tracked_videos",
@@ -568,7 +579,7 @@ def test_backlog_coordinator_aborts_if_local_pose3d_missing_without_cleanup(
     )
     res = coordinator.run()
     assert res["ok"] is False
-    assert "0 of 1" in (res["error"] or "")
+    assert res["trials_completed"] == verified_count
     assert cleanup_invoked is False
 
 

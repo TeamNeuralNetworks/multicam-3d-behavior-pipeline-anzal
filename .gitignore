@@ -56,3 +56,4 @@ __pycache__/
 .DS_Store
 test_inference_piepline/
 model_weights/
+/graphify-out/

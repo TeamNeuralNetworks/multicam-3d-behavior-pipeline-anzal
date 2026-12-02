@@ -1282,6 +1282,7 @@ def test_eks_succeeds_when_one_camera_smooths_and_another_skips(monkeypatch, tmp
 
     cfg = {
         "paths": {"active_analysis_root": "default"},
+        "lightning_pose": {"eks_workers": 1},
         "cameras": ["FaceCam", "FrontCam"],
         "reference_camera": "SideCam",
     }

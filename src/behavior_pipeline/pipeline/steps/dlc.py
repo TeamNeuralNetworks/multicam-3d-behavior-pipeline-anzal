@@ -156,7 +156,17 @@ def run_dlc_setup(cfg, paths, ref_cam, projects_root, analysis_root, ann_cfg, fr
             symlink_path = dlc_source_videos / unique_name
             if symlink_path.exists() or symlink_path.is_symlink():
                 symlink_path.unlink()
-            symlink_path.symlink_to(vpath.resolve())
+            source = vpath.resolve()
+            try:
+                symlink_path.symlink_to(source)
+            except OSError:
+                if os.name != "nt":
+                    raise
+                # Preserve the trial-specific filename when Windows disallows symlinks.
+                try:
+                    symlink_path.hardlink_to(source)
+                except OSError:
+                    shutil.copy2(source, symlink_path)
             videos.append(str(symlink_path))
             
     if not videos:

@@ -426,6 +426,10 @@ def test_env_manager_inspect_map_and_provision(
 
     with pytest.raises(ValueError, match="Unsupported environment role"):
         map_environment("unknown_framework", str(lp_py), registry_path=registry_file)
+    saved_registry = registry_file.read_bytes()
+    with pytest.raises(ValueError, match="does not exist"):
+        map_environment("anipose", str(tmp_path / "missing-python"), registry_path=registry_file)
+    assert registry_file.read_bytes() == saved_registry
 
 
 def test_find_conda_executable_from_sys_executable_and_disk_scan_fallback(

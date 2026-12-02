@@ -178,11 +178,13 @@ def test_dlc_label_warns_empty_png(monkeypatch, tmp_path, caplog):
     assert "No extracted PNG frames found" in caplog.text
 
 
-def test_triangulate_validates_toml_syntax(monkeypatch, tmp_path, caplog):
+def test_triangulate_validates_toml_syntax(monkeypatch, tmp_path):
     """Verifies triangulate catches malformed TOML files."""
     pytest.importorskip("toml")
     calib_root = tmp_path / "calibration"
     calib_root.mkdir()
+    (calib_root / "config.toml").write_text('[pipeline]\n', encoding="utf-8")
+    monkeypatch.setattr("behavior_pipeline.pipeline.steps.anipose._require_env", lambda *args: None)
     
     # Write a purposely broken TOML
     bad_toml = calib_root / "calibration.toml"
@@ -190,11 +192,11 @@ def test_triangulate_validates_toml_syntax(monkeypatch, tmp_path, caplog):
     
     cfg = {"cameras": ["SideCam"]}
     paths = {
-        "analysis_root": tmp_path, 
+        "analysis_root": tmp_path,
+        "projects_root": tmp_path / "projects",
+        "raw_root": tmp_path,
         "calibration_root": calib_root,
-        "anipose_root": tmp_path / "anipose"
     }
-    paths["anipose_root"].mkdir()
     
     # dispatch should fail with a ValueError due to TOML syntax error
     with pytest.raises(ValueError, match="Syntax error in TOML"):
