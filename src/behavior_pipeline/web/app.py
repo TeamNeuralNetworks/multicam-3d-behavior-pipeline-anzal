@@ -100,6 +100,8 @@ class IngestRequest(BaseModel):
     preset: str = "slow"
     force: bool = False
     smart_sync: bool = True
+    flexible_layout: bool = True
+    convert_only: bool = False
 
 
 class CalibrationConfigRequest(BaseModel):
@@ -588,6 +590,7 @@ def create_app(
     def browse_filesystem(
         path: Optional[str] = Query(default=None),
         include_hidden: bool = Query(default=False),
+        include_videos: bool = Query(default=False),
     ) -> Dict[str, Any]:
         if path:
             target = Path(path).expanduser()
@@ -640,6 +643,15 @@ def create_app(
             if stat.S_ISREG(mode):
                 if child.suffix.lower() in video_exts:
                     video_count_here += 1
+                    if include_videos:
+                        entries.append(
+                            {
+                                "name": child.name,
+                                "path": str(child),
+                                "kind": "file",
+                                "file_type": "video",
+                            }
+                        )
                 elif child.name in ("config.yml", "config.yaml", "config.toml", "calibration.toml"):
                     entries.append(
                         {
@@ -756,14 +768,19 @@ def create_app(
         config_path: Optional[str] = Query(default=None),
         source_root: Optional[str] = Query(default=None),
     ) -> Dict[str, Any]:
-        cfg_path = _resolve_active_config(config_path)
-        cfg = _read_yaml_config(cfg_path)
-        paths_map = _resolve_cfg_paths_anchored(cfg, cfg_path)
-        cameras = list(cfg.get("cameras") or [])
-
         if source_root:
-            src = robust_resolve(source_root, config_dir=cfg_path.parent)
+            cfg: Dict[str, Any] = {}
+            cfg_dir: Optional[Path] = None
+            try:
+                cfg_path = _resolve_active_config(config_path)
+                cfg = _read_yaml_config(cfg_path)
+                cfg_dir = cfg_path.parent
+            except HTTPException:
+                if config_path:
+                    raise
+            src = robust_resolve(source_root, config_dir=cfg_dir) if cfg_dir else Path(source_root).expanduser().resolve()
             req_date = bool((cfg.get("conversion") or {}).get("require_date_hierarchy", False))
+            cameras = list(cfg.get("cameras") or [])
             discovered = adapters.discover_source_trials(
                 [src],
                 require_date_hierarchy=req_date,
@@ -775,6 +792,11 @@ def create_app(
                 "trials": discovered,
                 "total_trials": len(discovered),
             }
+
+        cfg_path = _resolve_active_config(config_path)
+        cfg = _read_yaml_config(cfg_path)
+        paths_map = _resolve_cfg_paths_anchored(cfg, cfg_path)
+        cameras = list(cfg.get("cameras") or [])
 
         analysis_root = paths_map["analysis_root"]
         tag = _effective_prediction_tag(cfg)
@@ -856,6 +878,18 @@ def create_app(
             vp = Path(video_path).expanduser().resolve()
             if not vp.exists():
                 raise HTTPException(status_code=404, detail=f"Video file not found: {vp}")
+            if vp.is_dir():
+                cam = camera or "SideCam"
+                found = adapters.resolve_camera_video(vp, cam, {})
+                if found is None:
+                    for ext in (".mp4", ".avi", ".mkv", ".mov"):
+                        matches = sorted(vp.glob(f"*{ext}"))
+                        if matches:
+                            found = matches[0]
+                            break
+                if found is None:
+                    raise HTTPException(status_code=404, detail=f"No video files found in directory: {vp}")
+                return found
             return vp
         cfg_path = _resolve_active_config(config_path)
         cfg = _read_yaml_config(cfg_path)
@@ -1019,6 +1053,8 @@ def create_app(
             raise HTTPException(status_code=400, detail="output_dir is required for ingestion.")
 
         cli_args: List[str] = ["ingest", "--output", str(Path(out_dir).expanduser().resolve())]
+        if cfg_path and not req.convert_only and not req.calibration_source:
+            cli_args.extend(["--config", str(cfg_path)])
         if req.calibration_source:
             cli_args.extend(["--calibration-source", str(Path(req.calibration_source).expanduser().resolve())])
         else:
@@ -1038,6 +1074,9 @@ def create_app(
                 ]
             )
             cli_args.append("--smart-sync" if req.smart_sync else "--no-smart-sync")
+            cli_args.append("--flexible-layout" if req.flexible_layout else "--no-flexible-layout")
+            if req.convert_only:
+                cli_args.append("--convert-only")
 
         if req.force:
             cli_args.append("--force")

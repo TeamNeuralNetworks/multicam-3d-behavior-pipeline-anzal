@@ -1420,3 +1420,76 @@ def test_cleanup_confirmation_requires_a_current_matching_audit(web_env, monkeyp
     assert confirmations == [files]
     assert client.post(endpoint, json=confirm).status_code == 409
 
+
+def test_stateless_sample_frame_preview_and_standalone_ingest_without_config(tmp_path: Path, monkeypatch):
+    raw_dir = tmp_path / "unconfigured_raw" / "session_alpha"
+    sample_mp4 = raw_dir / "SideCam.mp4"
+    _write_synthetic_mp4(sample_mp4, width=320, height=160, frames=8)
+
+    # Create an app instance with NO default_config and an empty database
+    app = create_app(default_config=None, db_path=tmp_path / "stateless.db")
+    captured_cli = {}
+
+    def fake_start_cli_job(kind, cli_args, **kwargs):
+        captured_cli["kind"] = kind
+        captured_cli["cli_args"] = list(cli_args)
+        captured_cli["config_path"] = kwargs.get("config_path")
+        return {"id": "job_conv_01", "kind": kind, "status": "running", "command": " ".join(cli_args)}
+
+    monkeypatch.setattr(app.state.jobs, "start_cli_job", fake_start_cli_job)
+
+    with TestClient(app) as client:
+        # 1. Default folder browse omits video files, while include_videos=true lists them as selectable
+        default_browse = client.get("/api/fs/browse", params={"path": str(raw_dir)}).json()
+        assert default_browse["video_count"] == 1
+        assert default_browse["entries"] == []
+
+        video_browse = client.get(
+            "/api/fs/browse", params={"path": str(raw_dir), "include_videos": "true"}
+        ).json()
+        assert len(video_browse["entries"]) == 1
+        assert video_browse["entries"][0]["name"] == "SideCam.mp4"
+        assert video_browse["entries"][0]["file_type"] == "video"
+
+        # 2. Sample frame info & JPEG decode work without any saved config.yml (for both file and folder paths)
+        info_file = client.get("/api/video/info", params={"video_path": str(sample_mp4)})
+        assert info_file.status_code == 200
+        assert info_file.json()["width"] == 320
+
+        info_dir = client.get("/api/video/info", params={"video_path": str(raw_dir), "camera": "SideCam"})
+        assert info_dir.status_code == 200
+        assert Path(info_dir.json()["video_path"]) == sample_mp4.resolve()
+
+        frame_resp = client.get(
+            "/api/video/frame",
+            params={"video_path": str(sample_mp4), "frame_index": 1, "crop": "160,0,320,160", "flip_h": "true"},
+        )
+        assert frame_resp.status_code == 200
+        decoded = cv2.imdecode(np.frombuffer(frame_resp.content, dtype=np.uint8), cv2.IMREAD_COLOR)
+        assert decoded is not None and decoded.shape == (160, 160, 3)
+
+        # 3. Source trial scan works without an active config.yml
+        scan_resp = client.get("/api/trials", params={"source_root": str(raw_dir.parent)})
+        assert scan_resp.status_code == 200
+        assert scan_resp.json()["total_trials"] == 1
+
+        # 4. Standalone conversion-only ingest triggers CLI --convert-only --flexible-layout without config.yml
+        out_dir = tmp_path / "converted_out"
+        ing_resp = client.post(
+            "/api/ingest",
+            json={
+                "dropzones": [str(raw_dir.parent)],
+                "output_dir": str(out_dir),
+                "smart_sync": False,
+                "flexible_layout": True,
+                "convert_only": True,
+            },
+        )
+        assert ing_resp.status_code == 200
+        assert "--convert-only" in captured_cli["cli_args"]
+        assert "--flexible-layout" in captured_cli["cli_args"]
+        assert "--no-smart-sync" in captured_cli["cli_args"]
+        assert captured_cli["config_path"] is None
+        assert not (out_dir / "config.yml").exists()
+
+

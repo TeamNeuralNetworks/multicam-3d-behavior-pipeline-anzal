@@ -32,6 +32,8 @@ behavior-pipeline ingest \
 3. Bootstraps or updates `/data/experiment_root/config.yml`, registers the new folder under `paths.analysis_roots`, sets `paths.active_analysis_root`, writes `.ingest_complete`, and automatically runs `step preflight` to verify `<= 2 ms` inter-camera synchronization.
 
 > **External Pre-Converted MP4s:** If `.mp4` recordings were received pre-converted without running `ingest`, execute `behavior-pipeline step adopt --analysis-root <run_folder>` followed by `behavior-pipeline step preflight`.
+>
+> **Standalone Conversion Only:** To batch-convert recordings (`.avi`, `.mp4`, `.mkv`, `.mov` at arbitrary folder depths) into H.264 `.mp4` without creating `config.yml` or running `preflight`, pass `--convert-only` (and `--no-smart-sync` if timestamp files are absent): `behavior-pipeline ingest --dropzone /media/lab/Raw_Data_Session --output /data/converted_mp4s --convert-only --no-smart-sync`.
 
 ### Optional Quality Check (New Rig or Changed CRF Only)
 ```bash

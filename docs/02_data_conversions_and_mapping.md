@@ -49,17 +49,11 @@ MJPEG sources often declare `yuvj420p` (full-range YUV). OpenCV's `VideoCapture`
 
 The explicit `-pix_fmt yuv420p` flag strips the range annotation and outputs a clean limited-range signal that all downstream tools handle correctly.
 
-### Source Directory Layout and Supported Input Containers
+### Source Directory Layout, Flexible Discovery, and Standalone Conversion
 
-By default, CLI `ingest` enforces a three-level date-prefixed directory hierarchy below each dropzone root:
+In default legacy mode (`behavior-pipeline ingest` without `--flexible-layout`, `--convert-only`, or `conversion.flexible_layout: true`), `ingest` scans `.avi` streams. When `.avi` files are nested four or more path components below a dropzone root (`<dropzone> / YYYY-MM-DD / Experiment_Name / Trial_Name / *.avi`), the top-level directory must match `^\d{4}-\d{2}-\d{2}$` (non-matching folders at depth `>= 4` are logged with `WARNING` and skipped); shallower `.avi` hierarchies (`1` to `3` components, such as `<dropzone>/*.avi` or `<dropzone>/trial/*.avi`) convert directly without requiring a date prefix.
 
-```text
-<dropzone> / YYYY-MM-DD / Experiment_Name / Trial_Name / *.avi
-```
-
-Any `.avi` file whose date-level ancestor does not match `^\d{4}-\d{2}-\d{2}$` is **skipped** with a `WARNING` log entry and excluded from conversion so unprocessed test folders are not ingested under unexpected paths.
-
-For heterogeneous acquisition rigs with custom directory depths or non-AVI recordings, configure flexible discovery under `conversion` in `config.yml` (or launch ingestion from `behavior-pipeline ui` Step 2: `Ingest`):
+For heterogeneous acquisition rigs with arbitrary directory depths or non-AVI recordings, pass `--flexible-layout` on the CLI, launch ingestion from `behavior-pipeline ui` Step 2 (`Ingest`), or configure `conversion` in `config.yml`:
 
 ```yaml
 conversion:
@@ -69,6 +63,20 @@ conversion:
 ```
 
 When `flexible_layout` or `video_extensions` is active (`discover_flexible_trials` in `ingest_adapters.py`), any directory at arbitrary nesting depth containing matching `.avi`, `.mp4`, `.mkv`, or `.mov` files (excluding pipeline-internal `RESERVED_DIRECTORIES`) is discovered as a trial and mirrored under `analysis_root` preserving its relative path.
+
+#### Minimal Standalone Batch Video Conversion (`--convert-only`)
+
+Operators who want to batch-convert recordings to all-keyframe H.264 `.mp4` with frame-count verification (`conversion_ledger.csv`) without configuring cameras, `bodyparts`, `config.yml`, or downstream Conda sub-environments can invoke `--convert-only` (which enables `--flexible-layout` automatically unless `--no-flexible-layout` is supplied and skips `config.yml` bootstrapping and `step preflight`):
+
+```bash
+behavior-pipeline ingest \
+  --dropzone /path/to/raw_recordings \
+  --output   /path/to/converted_mp4s \
+  --convert-only \
+  --no-smart-sync
+```
+
+Omit `--no-smart-sync` if `<Camera>-relative times.txt` hardware logs reside alongside the source videos and dropped-frame resampling is desired. In `behavior-pipeline ui`, the equivalent minimal workflow is available directly in Step 2 (`2. Ingest`) either by supplying **Raw Recordings Folder** and **Destination Output Folder** before saving Step 1, or by enabling **Convert videos only (skip sync check)** inside **Encoding & Sync Options**.
 
 ### The Auto-Crop Algorithm (Default)
 

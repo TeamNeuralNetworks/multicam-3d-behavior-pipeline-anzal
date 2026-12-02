@@ -260,6 +260,9 @@ def main():
     ingest_p.add_argument("--preset", type=str, default="slow", help="H.264 encoder preset.")
     ingest_p.add_argument("--force", action="store_true", help="Force re-encode even if MP4 exists.")
     
+    ingest_p.add_argument("--config", type=Path, default=None, help="Optional path to config.yml (defaults to <output>/config.yml when present).")
+    ingest_p.add_argument("--flexible-layout", action=argparse.BooleanOptionalAction, default=None, help="Discover .avi, .mp4, .mkv, and .mov files at arbitrary folder depths without requiring YYYY-MM-DD directories.")
+    ingest_p.add_argument("--convert-only", action="store_true", help="Convert videos and write conversion_ledger.csv without bootstrapping config.yml or running preflight.")
     ingest_p.add_argument("--smart-sync", action=argparse.BooleanOptionalAction, default=True, help="Use hardware TSVs to exactly duplicate dropped frames during ingest (defaults to True).")
 
     # ── Render ────────────────────────────────────────────────────────────────
@@ -615,6 +618,30 @@ def main():
         if run_output is None:
             timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             run_output = args.output / f"run_{timestamp}"
+
+        import yaml
+        config_path = args.config.resolve() if getattr(args, "config", None) else (args.output / "config.yml")
+        existing_cfg: dict = {}
+        if config_path.exists():
+            with open(config_path, "r", encoding="utf-8") as _cf:
+                existing_cfg = yaml.safe_load(_cf) or {}
+
+        conv_block = (existing_cfg.get("conversion") or {}) if isinstance(existing_cfg, dict) else {}
+        if args.flexible_layout is not None:
+            eff_flexible = bool(args.flexible_layout)
+        elif args.convert_only:
+            eff_flexible = True
+        else:
+            eff_flexible = bool(conv_block.get("flexible_layout", False))
+
+        ingest_kwargs: dict = {}
+        if eff_flexible or args.flexible_layout is not None:
+            ingest_kwargs["flexible_layout"] = eff_flexible
+        if existing_cfg and not args.convert_only:
+            ingest_kwargs["cfg"] = existing_cfg
+            if existing_cfg.get("reference_camera"):
+                ingest_kwargs["ref_cam"] = existing_cfg["reference_camera"]
+
         import behavior_pipeline.pipeline.batch_convert as _bc
         crop_data, ingest_stats = _bc.run_batch_ingestion(
             source_root=args.dropzone,
@@ -624,7 +651,8 @@ def main():
             gop=args.gop,
             preset=args.preset,
             force=args.force,
-            smart_sync=args.smart_sync
+            smart_sync=args.smart_sync,
+            **ingest_kwargs,
         )
 
         if crop_data:
@@ -638,15 +666,21 @@ def main():
         run_summary.reset("ingest")
         _orch._add_ingest_metrics(run_summary, ingest_stats, crop_data)
         run_summary.print_summary()
-        
-        config_path = args.output / "config.yml"
+
+        if args.convert_only:
+            logger.info(
+                "[ingest --convert-only] Video conversion complete -> %s (skipped config.yml bootstrap and preflight).",
+                run_output,
+            )
+            return
+
         if not config_path.exists():
             import shutil
+            config_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(REPO_ROOT / "config_template.yml", config_path)
             logger.info("Bootstrapped new config.yml to -> %s", config_path)
-            
-        import yaml
-        with open(config_path, "r") as f:
+
+        with open(config_path, "r", encoding="utf-8") as f:
             cfg_data = yaml.safe_load(f) or {}
             
         if "paths" not in cfg_data or cfg_data["paths"] is None:

@@ -121,7 +121,7 @@ export function mountCropDrawer(container) {
             </div>
           </div>
 
-          <details class="hig-disclosure">
+          <details id="crop-custom-video-details" class="hig-disclosure" open>
             <summary>Load Custom Video File</summary>
             <div class="disclosure-body">
               <div class="input-action-row">
@@ -138,6 +138,25 @@ export function mountCropDrawer(container) {
   bindCropDrawerEvents();
 }
 
+export function syncCropDrawerCameras(cameras, preferredRefCam = null) {
+  const camSel = document.getElementById("crop-source-cam-select");
+  if (!camSel) return;
+  const cams = Array.isArray(cameras) ? cameras : [];
+  const prev = camSel.value;
+  camSel.innerHTML = "";
+  for (const c of cams) {
+    const opt = document.createElement("option");
+    opt.value = c;
+    opt.textContent = c;
+    camSel.appendChild(opt);
+  }
+  if (prev && cams.includes(prev)) {
+    camSel.value = prev;
+  } else if (preferredRefCam && cams.includes(preferredRefCam)) {
+    camSel.value = preferredRefCam;
+  }
+}
+
 export async function syncCropDrawerFromConfig(snapshot, trialsList) {
   if (!snapshot) return;
   const cfg = snapshot.config || {};
@@ -148,18 +167,11 @@ export async function syncCropDrawerFromConfig(snapshot, trialsList) {
     drawerState.activeViewName = viewNames[0] || "";
   }
 
-  const camSel = document.getElementById("crop-source-cam-select");
-  if (camSel) {
-    camSel.innerHTML = "";
-    for (const c of cams) {
-      const opt = document.createElement("option");
-      opt.value = c;
-      opt.textContent = c;
-      camSel.appendChild(opt);
-    }
-    if (cfg.reference_camera && cams.includes(cfg.reference_camera)) {
-      camSel.value = cfg.reference_camera;
-    }
+  syncCropDrawerCameras(cams, cfg.reference_camera);
+
+  const customDetails = document.getElementById("crop-custom-video-details");
+  if (customDetails) {
+    customDetails.open = !trialsList || trialsList.length === 0;
   }
 
   const trialSel = document.getElementById("crop-trial-select");
@@ -303,7 +315,9 @@ async function loadBaseFrame() {
   const explicitEl = document.getElementById("crop-video-path");
   const explicitVideo = explicitEl ? explicitEl.value.trim() : "";
   if (!state.activeConfigPath && !explicitVideo) {
-    showToast("Open a workspace or choose a video file first.", true);
+    const customDetails = document.getElementById("crop-custom-video-details");
+    if (customDetails) customDetails.open = true;
+    showToast("Choose a sample video under Load Custom Video File or open a workspace first.", true);
     return;
   }
   const trialDir = document.getElementById("crop-trial-select").value;
@@ -313,6 +327,7 @@ async function loadBaseFrame() {
   const params = new URLSearchParams({ frame_index: String(frameIdx) });
   if (explicitVideo) {
     params.set("video_path", explicitVideo);
+    if (cam) params.set("camera", cam);
   } else {
     params.set("config_path", state.activeConfigPath);
     if (trialDir) params.set("trial_dir", trialDir);
@@ -376,9 +391,18 @@ function refreshSplitPreview() {
 
 function bindCropDrawerEvents() {
   document.getElementById("btn-crop-browse-video").addEventListener("click", () => {
-    openFolderBrowser(document.getElementById("crop-video-path").value, (chosen) => {
-      document.getElementById("crop-video-path").value = chosen;
-    });
+    const rawFallback = document.getElementById("cfg-raw-root");
+    const initial =
+      document.getElementById("crop-video-path").value.trim() ||
+      (rawFallback ? rawFallback.value.trim() : "");
+    openFolderBrowser(
+      initial,
+      (chosen) => {
+        document.getElementById("crop-video-path").value = chosen;
+        loadBaseFrame();
+      },
+      { allowFiles: true, includeVideos: true }
+    );
   });
 
   document.getElementById("btn-crop-load-frame").addEventListener("click", loadBaseFrame);

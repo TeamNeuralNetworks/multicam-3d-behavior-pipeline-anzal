@@ -297,11 +297,17 @@ let fsSelectCallback = null;
 let fsParentPath = null;
 let fsSelectedPath = null;
 let fsAllowFiles = false;
+let fsIncludeVideos = false;
 let fsNavigationId = 0;
 
-export async function openFolderBrowser(initialPath, onSelect, { allowFiles = false } = {}) {
+export async function openFolderBrowser(
+  initialPath,
+  onSelect,
+  { allowFiles = false, includeVideos = false } = {}
+) {
   fsSelectCallback = onSelect;
   fsAllowFiles = allowFiles;
+  fsIncludeVideos = Boolean(includeVideos);
   fsParentPath = null;
   document.getElementById("fs-current-input").value = initialPath || "";
   document.getElementById("fs-roots-bar").replaceChildren();
@@ -325,7 +331,10 @@ async function navigateFolderBrowser(targetPath, { fallback = false } = {}) {
   up.disabled = true;
   meta.textContent = "Opening folder...";
   try {
-    const q = targetPath ? `?path=${encodeURIComponent(targetPath)}` : "";
+    const params = new URLSearchParams();
+    if (targetPath) params.set("path", targetPath);
+    if (fsIncludeVideos) params.set("include_videos", "true");
+    const q = params.toString() ? `?${params.toString()}` : "";
     const data = await apiGet(`/api/fs/browse${q}`);
     if (navigationId !== fsNavigationId) return;
     fsParentPath = data.parent_path;
@@ -351,7 +360,10 @@ async function navigateFolderBrowser(targetPath, { fallback = false } = {}) {
     listEl.innerHTML = "";
     const entries = (data.entries || []).filter((entry) => entry.kind === "dir" || fsAllowFiles);
     if (entries.length === 0) {
-      listEl.innerHTML = `<div class="fs-entry"><span class="subtle-caption">No subfolders in this location</span></div>`;
+      const emptyMsg = fsAllowFiles
+        ? "No subfolders or selectable files in this location"
+        : "No subfolders in this location";
+      listEl.innerHTML = `<div class="fs-entry"><span class="subtle-caption">${emptyMsg}</span></div>`;
       return;
     }
     for (const entry of entries) {
@@ -359,7 +371,7 @@ async function navigateFolderBrowser(targetPath, { fallback = false } = {}) {
       row.className = "fs-entry";
       const tag = entry.kind === "dir"
         ? (entry.has_config_yml ? "Project Folder" : "Folder")
-        : "File";
+        : (entry.file_type === "video" ? "Video File" : "File");
       row.innerHTML = `<span>${escapeHtml(entry.name)}</span><span class="hig-pill pill-neutral">${escapeHtml(tag)}</span>`;
       row.addEventListener("click", () => {
         if (entry.kind === "dir") {
@@ -679,7 +691,7 @@ export async function switchView(viewId) {
 }
 
 async function refreshActiveView() {
-  if (!state.activeConfigPath && state.activeView !== "step-setup") {
+  if (!state.activeConfigPath && state.activeView !== "step-setup" && state.activeView !== "step-ingest") {
     return;
   }
   if (state.activeView === "step-setup") await refreshSetupStep();

@@ -437,6 +437,7 @@ def _dispatch(
             force         = bool(force),
             smart_sync    = conv.get("smart_sync", True),
             ref_cam       = ref_cam,
+            cfg           = cfg,
         )
         # Generate frame-loss diagnostic scatter plot if any crops occurred
         if crop_data:

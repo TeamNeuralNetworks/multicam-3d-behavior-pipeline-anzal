@@ -17,7 +17,14 @@ def test_skeleton_and_folder_selection_survive_saving_and_switching_views(tmp_pa
         pytest.skip("Chromium, Chrome or Edge is required for this browser test.")
 
     working = tmp_path / "new run"
-    (working / "raw files").mkdir(parents=True)
+    raw_dir = working / "raw files"
+    raw_dir.mkdir(parents=True)
+    import cv2
+    import numpy as np
+    writer = cv2.VideoWriter(str(raw_dir / "SideCam.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (320, 160))
+    assert writer.isOpened()
+    writer.write(np.full((160, 320, 3), 90, dtype=np.uint8))
+    writer.release()
     app = create_app(db_path=tmp_path / "browser.db")
     port = _find_free_port()
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
@@ -71,6 +78,31 @@ def test_skeleton_and_folder_selection_survive_saving_and_switching_views(tmp_pa
                     assert(connect.disabled, 'A rig without keypoints offered a connection');
                     get('rig-new-camera').value = 'SideCam';
                     get('btn-rig-add-camera').click();
+                    assert(get('crop-source-cam-select').value === 'SideCam',
+                        'Unsaved camera was not synced into the sample frame selector');
+
+                    // Sample frame view loads via custom video picker BEFORE saving config.yml
+                    const vcToggle = get('toggle-virtual-cameras');
+                    vcToggle.checked = true;
+                    vcToggle.dispatchEvent(new Event('change', {bubbles: true}));
+                    assert(!get('crop-drawer-wrapper').classList.contains('hidden'),
+                        'Crop drawer did not appear before saving config');
+                    assert(get('crop-custom-video-details').open,
+                        'Custom video disclosure was not open before trials were imported');
+                    get('crop-video-path').value = root + '/new run/raw files';
+                    get('btn-crop-browse-video').click();
+                    await wait(() => !select.disabled, 'Custom video folder did not load');
+                    const vidRow = [...get('fs-entries-list').children].find(
+                        entry => entry.firstElementChild.textContent === 'SideCam.mp4');
+                    assert(vidRow, 'Video file missing from custom video browser');
+                    vidRow.click();
+                    assert(select.textContent === 'Select File', 'Picker did not switch to Select File');
+                    select.click();
+                    await wait(() => get('crop-canvas-caption').textContent.includes('320 x 160 px'),
+                        'Sample frame preview did not render before saving workspace');
+                    assert(!app.state.activeConfigPath, 'Previewing a frame unexpectedly created a workspace');
+                    vcToggle.checked = false;
+                    vcToggle.dispatchEvent(new Event('change', {bubbles: true}));
                     for (const landmark of ['tail', 'nose', 'paw']) {
                         get('rig-new-bodypart').value = landmark;
                         get('btn-rig-add-bodypart').click();

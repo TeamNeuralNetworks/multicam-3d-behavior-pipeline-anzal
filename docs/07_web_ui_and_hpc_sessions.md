@@ -137,11 +137,11 @@ Step 1 establishes the canonical camera and anatomical landmark taxonomy enforce
 
 When a single physical camera captures both a direct view and one or more mirror-reflected views inside the same video file (for example, `SideCam.mp4` containing both `SideCam` and `MirrorSideCam`):
 
-1. Enable the **Split a camera into virtual or mirror views** switch. The viewport widens automatically and reveals the **Virtual & Mirror Camera Regions** interactive crop drawer (`crop_drawer.js`).
-2. Select a **Sample Trial**, **Source Camera** (or expand **Load Custom Video File** to browse to any sample `.mp4`/`.avi` recording before ingestion), enter a **Frame** index, and click **Load Frame** (`/api/video/info` and `/api/video/frame`).
+1. Enable the **Split a camera into virtual or mirror views** switch. The viewport widens automatically and reveals the **Virtual & Mirror Camera Regions** interactive crop drawer (`crop_drawer.js`) immediately in browser state without requiring **Save Rig Configuration** first. Camera chips added in Step 1 populate **Source Camera** immediately, while **Sample Trial** lists imported workspace trials once `config.yml` is saved and trials exist in `analysis_root`.
+2. To preview a sample frame **before** saving `config.yml` or importing data, use **Load Custom Video File** (expanded automatically whenever no workspace trials have been imported yet): click **Browse** (`/api/fs/browse?include_videos=true`) to select any `.mp4`, `.avi`, `.mkv`, or `.mov` video file (or a trial directory containing video files), or select a **Sample Trial** and **Source Camera** in an existing workspace, enter a **Frame** index, and click **Load Frame** (`/api/video/info` and `/api/video/frame`). Frame decoding and crop previews run statelessly in memory without writing files to disk.
 3. To add a derived view, type its name (e.g., `MirrorSideCam`) under **Add New View** and click **Add**, or select an existing view under **Virtual View**.
 4. Drag a bounding box directly on the `<canvas>` (or type exact pixel coordinates into **Left (`x1`)**, **Top (`y1`)**, **Right (`x2`)**, and **Bottom (`y2`)**), verify **Physical Source Camera** (`SideCam`), and check **Flip Horizontally** (and/or **Flip Vertically**) for mirror-reflected optics so left/right chirality matches direct views.
-5. Click **Preview** to verify the cropped and reflected image inside **Cropped View Preview**, then click **Save Virtual Views** (`POST /api/virtual-cameras/save`). Downstream extraction, inference, `eks2anipose` coordinate transformation, and `calibrate` video splitting apply these declarative `virtual_cameras` bounds automatically without duplicating raw trial videos.
+5. Click **Preview** to verify the cropped and reflected image inside **Cropped View Preview** in memory; nothing is written to `config.yml` until you explicitly click **Save Virtual Views** (`POST /api/virtual-cameras/save`). Downstream extraction, inference, `eks2anipose` coordinate transformation, and `calibrate` video splitting apply these declarative `virtual_cameras` bounds automatically without duplicating raw trial videos.
 
 ![Step 1 — Virtual and Mirror Camera Crop Drawer and Split View Preview](./images/ui_step1_virtual_cameras.png)
 
@@ -152,7 +152,7 @@ When a single physical camera captures both a direct view and one or more mirror
 Step 2 transcodes raw multi-camera recordings (or adopts pre-converted `.mp4` trees), validates inter-camera temporal synchronization, and scopes which trials participate in downstream steps:
 
 1. **Choose Import Source**:
-   - **Import Raw Videos**: Select or **Browse** to **Raw Recordings Folder** (`--dropzone`). Click **Scan** (`POST /api/ingest/scan`) to preview how many candidate trial directories and camera video streams (`.avi`, `.mp4`, `.mkv`, `.mov` at flexible directory depths) were detected before transcoding starts.
+   - **Import Raw Videos**: Select or **Browse** to **Raw Recordings Folder** (`--dropzone`). Click **Scan** (`GET /api/trials?source_root=...`) to preview how many candidate trial directories and camera video streams (`.avi`, `.mp4`, `.mkv`, `.mov` at flexible directory depths) were detected before transcoding starts (`Scan` works even before a Step 1 workspace has been saved). When no workspace `config.yml` is open yet, Step 2 also displays **Destination Output Folder** so recordings can be batch-converted directly without configuring Step 1 first.
    - **Adopt Existing MP4s**: Switch to **Adopt Existing MP4s** only when `.mp4` trial folders were converted externally without running `ingest`; select **Existing MP4 Trials Folder** to run `step adopt` + `step preflight`.
 2. **Select Synchronization Method (`sync.mode`)**:
    - **Bonsai Timestamp File** (`bonsai_tsv`): Uses `<Cam>-relative times.txt` hardware logs to repair dropped frames via causal nearest-neighbor resampling during import and enforce `<= 2.0 ms` inter-camera drift during verification.
@@ -160,7 +160,7 @@ Step 2 transcodes raw multi-camera recordings (or adopts pre-converted `.mp4` tr
    - **Video Frame Count Only** (`video_only`): Aligns cameras by container frame count (`ffprobe` minimum-length tail-crop) when external hardware timestamp files are not recorded.
 3. **Encoding & Sync Options *(optional disclosure)***:
    - Adjust **Video Quality (CRF)** (default `15`, visually lossless H.264 `yuv420p`), **Keyframe Interval** (default `1`, all-I-frame GOP for artifact-free random frame seeking), **Parallel Workers** (default `3`), and **Drift Tolerance (ms)** (default `2.0`).
-   - Toggle **Repair dropped frames from hardware timestamps** (`--smart-sync`), **Re-import existing videos** (`--force`), or click **Run SSIM Quality Audit** (`ssim-audit`) to quantify grayscale structural similarity against raw `.avi` sources.
+   - Toggle **Repair dropped frames from hardware timestamps** (`--smart-sync`), **Re-import existing videos** (`--force`), **Convert videos only (skip sync check)** (`--convert-only`, skipping `config.yml` updates and `preflight`), or click **Run SSIM Quality Audit** (`ssim-audit`) to quantify grayscale structural similarity against raw `.avi` sources.
 4. **Execute Import & Scope Trials**:
    - Click **Import & Verify Videos** (or **Verify Sync** to re-run `step preflight` alone).
    - Once trials exist in the workspace, the **Imported Trials** table lists every trial's folder path, MP4 count, and **Sync Status** (`Verified` vs. `Sync Failed`). Trials failing preflight carry `.preflight_failed` sentinels and are unchecked and disabled automatically so corrupted synchronization never enters training or tracking.
@@ -344,6 +344,11 @@ Step 8 packages calibrated 3D trajectories for synchronized video playback in `a
 1. Open **`3. Label`**, expand **Extract More / Outlier Frames** in the left sidebar, and click **Extract Outlier Frames** (`Confidence < 0.60`, `Jump (px) > 50`).
 2. Under **Image Adjustments -> Session Filter**, select **`Outlier Sessions Only`**, label the newly extracted failure postures across views, click **Save**, and click **Prepare Training Dataset**.
 3. In **`4. Train`**, expand **Advanced Training Options**, check **Re-train completed models**, and re-train; then re-run **`5. Track`** and **`7. Triangulate`** with their respective `Re-run` checkboxes enabled.
+
+### Recipe D: Standalone Batch Video Conversion Without Workspace Setup
+1. Launch `behavior-pipeline ui --open-browser` and click **`2. Ingest`** directly (no Step 1 camera, keypoint, or workspace save is required).
+2. Browse to **Raw Recordings Folder** (optionally click **Scan** to verify discovered folders) and **Destination Output Folder**.
+3. Set **Synchronization Method** to **Video Frame Count Only** when external timestamp logs are absent, then click **Import & Verify Videos** to convert all `.avi`, `.mp4`, `.mkv`, and `.mov` recordings to H.264 `.mp4` (`--convert-only --flexible-layout`).
 
 ---
 

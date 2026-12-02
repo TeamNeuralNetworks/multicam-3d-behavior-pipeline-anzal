@@ -177,3 +177,85 @@ def test_ingest_accepts_multiple_dropzones(monkeypatch, tmp_path: Path):
 
     assert seen["source_root"] == [source_a, source_b]
     assert seen["analysis_root"].parent == output
+
+
+def test_ingest_convert_only_and_config_flexible_forwarding(monkeypatch, tmp_path: Path):
+    import yaml
+
+    raw_dir = tmp_path / "raw_arbitrary"
+    raw_dir.mkdir()
+    out_only = tmp_path / "out_convert_only"
+    calls = []
+    preflight_called = []
+
+    monkeypatch.setattr(cli, "setup_logging", lambda: None)
+
+    def fake_run_batch_ingestion(source_root, analysis_root, **kwargs):
+        calls.append((source_root, analysis_root, dict(kwargs)))
+        analysis_root.mkdir(parents=True, exist_ok=True)
+        return [], {}
+
+    monkeypatch.setattr(cli._bc, "run_batch_ingestion", fake_run_batch_ingestion)
+    monkeypatch.setattr(
+        cli._orch,
+        "run_step",
+        lambda step, *a, **kw: preflight_called.append(step) or True,
+    )
+
+    # 1. --convert-only skips config.yml bootstrap and skips preflight while enabling flexible_layout
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "behavior-pipeline",
+            "ingest",
+            "--dropzone",
+            str(raw_dir),
+            "--output",
+            str(out_only),
+            "--convert-only",
+            "--no-smart-sync",
+        ],
+    )
+    cli.main()
+    assert len(calls) == 1
+    assert calls[0][2]["flexible_layout"] is True
+    assert calls[0][2]["smart_sync"] is False
+    assert "cfg" not in calls[0][2]
+    assert not (out_only / "config.yml").exists()
+    assert preflight_called == []
+
+    # 2. Standard ingest with pre-existing config.yml forwards cfg, ref_cam, and conversion.flexible_layout
+    out_cfg = tmp_path / "out_configured"
+    out_cfg.mkdir()
+    cfg_file = out_cfg / "config.yml"
+    cfg_file.write_text(
+        yaml.safe_dump(
+            {
+                "cameras": ["Overhead", "Lateral"],
+                "reference_camera": "Overhead",
+                "conversion": {"flexible_layout": True},
+                "sync": {"mode": "video_only"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "behavior-pipeline",
+            "ingest",
+            "--dropzone",
+            str(raw_dir),
+            "--output",
+            str(out_cfg),
+        ],
+    )
+    cli.main()
+    assert len(calls) == 2
+    assert calls[1][2]["flexible_layout"] is True
+    assert calls[1][2]["ref_cam"] == "Overhead"
+    assert calls[1][2]["cfg"]["sync"]["mode"] == "video_only"
+    assert preflight_called == ["preflight"]
+

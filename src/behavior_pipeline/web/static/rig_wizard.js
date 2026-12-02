@@ -13,7 +13,7 @@ import {
   showToast,
   state,
 } from "./app.js";
-import { mountCropDrawer, syncCropDrawerFromConfig } from "./crop_drawer.js";
+import { mountCropDrawer, syncCropDrawerCameras, syncCropDrawerFromConfig } from "./crop_drawer.js";
 
 let localCameras = [];
 let localBodyparts = [];
@@ -30,6 +30,8 @@ export function initRigWizard() {
   bindRigWizardEvents();
   populateSkeletonLandmarks();
   renderSkeleton();
+  syncCropDrawerCameras(localCameras);
+  syncStandaloneIngestControls();
 }
 
 function mountStep1Rig() {
@@ -183,6 +185,15 @@ function mountStep2Ingest() {
         <div id="raw-preview-summary" class="field-hint"></div>
       </div>
 
+      <div id="ingest-standalone-output-field" class="form-field hidden">
+        <label for="ingest-output-dir">Destination Output Folder</label>
+        <div class="input-action-row">
+          <input id="ingest-output-dir" type="text" placeholder="/path/to/converted_output" />
+          <button class="btn btn-secondary" data-browse-target="ingest-output-dir" type="button">Browse</button>
+        </div>
+        <div class="field-hint">Used for standalone batch conversion when no Step 1 workspace has been saved yet.</div>
+      </div>
+
       <div id="ingest-adopt-folder-field" class="form-field hidden">
         <label for="adopt-source-dir">Existing MP4 Trials Folder</label>
         <div class="input-action-row">
@@ -255,6 +266,10 @@ function mountStep2Ingest() {
               <label class="checkbox-row">
                 <input type="checkbox" id="ingest-force" />
                 <span>Re-import existing videos</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="ingest-convert-only" />
+                <span>Convert videos only (skip sync check)</span>
               </label>
             </div>
             <button id="btn-ingest-ssim" class="btn btn-secondary btn-sm" type="button">Run SSIM Quality Audit</button>
@@ -449,8 +464,26 @@ export async function refreshSetupStep() {
   }
 }
 
+function syncStandaloneIngestControls() {
+  const field = document.getElementById("ingest-standalone-output-field");
+  const outInput = document.getElementById("ingest-output-dir");
+  if (!field || !outInput) return;
+  const isStandalone = !state.activeConfigPath && ingestMode === "ingest";
+  field.classList.toggle("hidden", !isStandalone);
+  if (isStandalone && !outInput.value.trim()) {
+    const step1Root = document.getElementById("cfg-analysis-root");
+    if (step1Root && step1Root.value.trim()) {
+      outInput.value = step1Root.value.trim();
+    }
+  }
+}
+
 export async function refreshIngestStep() {
-  if (!state.activeConfigPath) return;
+  syncStandaloneIngestControls();
+  if (!state.activeConfigPath) {
+    renderIngestTrialsTable([]);
+    return;
+  }
   const configPath = state.activeConfigPath;
   try {
     const [snap, status] = await Promise.all([
@@ -540,6 +573,7 @@ function setIngestMode(mode) {
   });
   document.getElementById("ingest-raw-folder-field").classList.toggle("hidden", ingestMode !== "ingest");
   document.getElementById("ingest-adopt-folder-field").classList.toggle("hidden", ingestMode !== "adopt");
+  syncStandaloneIngestControls();
 }
 
 function setCalibBoardType(btype) {
@@ -638,6 +672,7 @@ function renderTaxonomyLists(preferredRefCam = null) {
 
   populateSkeletonLandmarks();
   renderSkeleton();
+  syncCropDrawerCameras(localCameras, refSel.value);
 }
 
 function skeletonPairExists(a, b) {
@@ -773,6 +808,10 @@ function bindRigWizardEvents() {
     }
   };
   document.getElementById("btn-rig-add-camera").addEventListener("click", addCamera);
+  document.getElementById("cfg-ref-camera").addEventListener("change", (ev) => {
+    rigDirty = true;
+    syncCropDrawerCameras(localCameras, ev.target.value);
+  });
   document.getElementById("rig-new-camera").addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") {
       ev.preventDefault();
@@ -891,14 +930,16 @@ function bindRigWizardEvents() {
 
   document.getElementById("btn-preview-raw-trials").addEventListener("click", async () => {
     const rawRoot = document.getElementById("ingest-source-dir").value.trim();
-    if (!rawRoot || !state.activeConfigPath) {
+    if (!rawRoot) {
       showToast("Choose a Raw Recordings Folder first.", true);
       return;
     }
     try {
-      const data = await apiGet(
-        `/api/trials?config_path=${encodeURIComponent(state.activeConfigPath)}&source_root=${encodeURIComponent(rawRoot)}`
-      );
+      const qs = new URLSearchParams({ source_root: rawRoot });
+      if (state.activeConfigPath) {
+        qs.set("config_path", state.activeConfigPath);
+      }
+      const data = await apiGet(`/api/trials?${qs.toString()}`);
       document.getElementById("raw-preview-summary").textContent =
         `Found ${data.total_trials} candidate trial folder(s) in ${data.root}.`;
     } catch (err) {
@@ -907,14 +948,13 @@ function bindRigWizardEvents() {
   });
 
   document.getElementById("btn-launch-ingest").addEventListener("click", async () => {
-    if (!state.activeConfigPath) {
-      showToast("Configure and save Step 1 (Rig) first.", true);
-      return;
-    }
     try {
-      await saveSyncSettingsToConfig();
-
       if (ingestMode === "adopt") {
+        if (!state.activeConfigPath) {
+          showToast("Configure and save Step 1 (Rig) before adopting workspace trials.", true);
+          return;
+        }
+        await saveSyncSettingsToConfig();
         const adoptDir = document.getElementById("adopt-source-dir").value.trim();
         const res = await apiPost("/api/pipeline/run-sequence", {
           config_path: state.activeConfigPath,
@@ -930,18 +970,39 @@ function bindRigWizardEvents() {
           showToast("Choose the Raw Recordings Folder to import.", true);
           return;
         }
-        const outRoot = document.getElementById("cfg-analysis-root").value.trim();
+        const convertOnly =
+          document.getElementById("ingest-convert-only").checked || !state.activeConfigPath;
+        const outRoot = state.activeConfigPath
+          ? document.getElementById("cfg-analysis-root").value.trim()
+          : (document.getElementById("ingest-output-dir").value.trim() ||
+             document.getElementById("cfg-analysis-root").value.trim());
+        if (!state.activeConfigPath && !outRoot) {
+          showToast("Choose a Destination Output Folder (or save Step 1 Rig) first.", true);
+          return;
+        }
+        if (state.activeConfigPath && !convertOnly) {
+          await saveSyncSettingsToConfig();
+        }
+        const syncMode = document.getElementById("cfg-sync-mode").value;
+        const smartSync =
+          syncMode === "video_only" ? false : document.getElementById("ingest-smart-sync").checked;
         const res = await apiPost("/api/ingest", {
-          config_path: state.activeConfigPath,
+          config_path: state.activeConfigPath || null,
           dropzones: [rawRoot],
           output_dir: outRoot || null,
           workers: Number(document.getElementById("ingest-workers").value) || 3,
           crf: Number(document.getElementById("ingest-crf").value) || 15,
           gop: Number(document.getElementById("ingest-gop").value) || 1,
-          smart_sync: document.getElementById("ingest-smart-sync").checked,
+          smart_sync: smartSync,
           force: document.getElementById("ingest-force").checked,
+          flexible_layout: true,
+          convert_only: convertOnly,
         });
-        showToast("Started video import and synchronization check.");
+        showToast(
+          convertOnly
+            ? "Started standalone video conversion."
+            : "Started video import and synchronization check."
+        );
         await focusJobInTerminal(res.job);
       }
     } catch (err) {

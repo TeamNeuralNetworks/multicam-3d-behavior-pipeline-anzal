@@ -51,8 +51,8 @@ behavior-pipeline ui --host 127.0.0.1 --port 8765 --config /path/to/experiment_d
 
 The browser interface requires zero Node.js or Docker dependencies and organizes the entire pipeline into an **8-step chronological top navigation bar** with real-time completion checkmarks, a continuous progress indicator (`X of 8 Complete`), an on-demand slide-up **Console** drawer (`POST /api/pipeline/run` and `POST /api/pipeline/run-sequence`), and dedicated **System** and **Compute Server Profiles** sheets:
 
-1. **`1. Rig` (`step-setup`)**: Configures the workspace directory, camera array, reference camera, canonical `bodyparts`, optional `skeleton` connections, and custom path overrides, paired with a toggleable HTML5 `<canvas>` Virtual Camera & Mirror Crop Drawer (`crop_drawer.js`) that previews cropped/reflected frames (`extract_preview_frame_jpeg`) and saves declarative `virtual_cameras` bounds to `config.yml`.
-2. **`2. Ingest` (`step-ingest`)**: Imports raw session recordings (`ingest`) or adopts pre-converted MP4 trials (`adopt`), configures timestamp synchronization (`sync.mode`: `bonsai_tsv`, `generic_table`, or `video_only`), executes inter-camera `preflight` verification while automatically excluding `.preflight_failed` trials, and persists trial scope subsets (`paths.selected_trials`).
+1. **`1. Rig` (`step-setup`)**: Configures the workspace directory, camera array, reference camera, canonical `bodyparts`, optional `skeleton` connections, and custom path overrides, paired with a toggleable HTML5 `<canvas>` Virtual Camera & Mirror Crop Drawer (`crop_drawer.js`). Toggling the drawer, selecting a sample recording under **Load Custom Video File** (`/api/fs/browse?include_videos=true`), and rendering cropped/reflected previews (`extract_preview_frame_jpeg`) execute statelessly in memory without saving `config.yml` or importing trial data; `virtual_cameras` bounds are persisted only when **Save Virtual Views** is clicked.
+2. **`2. Ingest` (`step-ingest`)**: Imports raw session recordings (`ingest` across `.avi`, `.mp4`, `.mkv`, and `.mov` at flexible directory depths) or adopts pre-converted MP4 trials (`adopt`), configures timestamp synchronization (`sync.mode`: `bonsai_tsv`, `generic_table`, or `video_only`), executes inter-camera `preflight` verification while automatically excluding `.preflight_failed` trials, and persists trial scope subsets (`paths.selected_trials`). Also supports standalone conversion-only mode (`Convert videos only`) directly from a source folder and destination folder without saving Step 1 rig metadata.
 3. **`3. Label` (`step-label`)**: Performs DeepLabCut-free multi-camera frame sampling (`uniform`, `kmean`, `mixed`, `add_frames`) via OpenCV and `scikit-learn` (`native_extractor.py`), transitions into a full-width synchronized multi-camera HTML5 `<canvas>` labeling studio (`annotator.js`), persists clicks atomically to 3-level MultiIndex `CollectedData_<scorer>.csv` files (`annotation_store.py`), triggers active-learning outlier extraction (`extract-outliers`), and builds Lightning Pose datasets (`build-lp`).
 4. **`4. Train` (`step-train`)**: Launches multi-view or single-view Lightning Pose ensemble training locally (`This Machine`) or submits disconnect-safe jobs (`Submit Detached Training` via `POST /api/compute/sessions/launch`) to remote SSH/HPC profiles via `sbatch` or detached `tmux` that survive closing the browser or stopping `behavior-pipeline ui`, alongside live `metrics.csv` convergence plots and the `Remote HPC Sessions (Reconnect & Logs)` panel.
 5. **`5. Track` (`step-track`)**: Displays per-substage completion (`Predict`, `Smooth (EKS)`, `Format 2D`) and offers a 3-way execution selector: local sequential execution (`This Machine`), disconnect-safe single-batch cluster/SSH submission (`Remote Session (tmux / Slurm)`), or the quota-aware `BacklogCoordinator` loop (`Quota-Batched HPC Loop`, `--budget-gb` or `--per-group`) with two-step verified raw video cleanup (`confirm_delete=False` audit prior to `confirm_delete=True`). Returning operators click `Refresh / Reconnect HPC` (`GET /api/compute/sessions?refresh=true`) to rediscover live `squeue` and `tmux` jobs, inspect tailed logs, attach via `tmux`, or pull completed `pose-3d` and prediction outputs.
@@ -199,6 +199,21 @@ behavior-pipeline step triangulate
 # Repeat from step 1 until sync_new_trials_to_hpc.sh reports 0 untracked trials remaining.
 ```
 
+### Workflow D: Standalone Batch Video Conversion (Minimal Input, No Pose Setup)
+
+When only parallel H.264 `.mp4` transcoding (`CRF 15`, `GOP 1`, `yuv420p`) and frame-count auditing (`conversion_ledger.csv`) are required — without configuring cameras, `bodyparts`, calibration, `config.yml`, or GPU Conda sub-environments (`ffmpeg` and `ffprobe` are the sole prerequisites when `--no-smart-sync` is passed):
+
+```bash
+# CLI: Convert .avi, .mp4, .mkv, and .mov files across arbitrary folder depths without bootstrapping config.yml or running preflight:
+behavior-pipeline ingest \
+  --dropzone /path/to/raw_videos \
+  --output   /path/to/converted_mp4s \
+  --convert-only \
+  --no-smart-sync
+```
+
+To execute the same standalone conversion in the browser (`behavior-pipeline ui`), navigate directly to **`2. Ingest`** without saving Step 1, select **Raw Recordings Folder** and **Destination Output Folder** (or check **Convert videos only (skip sync check)** under **Encoding & Sync Options** when a workspace is already open), and click **Import & Verify Videos**.
+
 ---
 
 ## 3. Installation and Environment Setup
@@ -250,12 +265,8 @@ On native Linux or HPC nodes where hardware NVDEC is supported, do not apply thi
 
 #### Step 1.1: Raw Video Ingestion (`behavior-pipeline ingest`)
 - **Environment:** `behavior-pipeline`
-- **Underlying Mechanics:** Traverses one or more `--dropzone` directories and re-encodes input video streams into H.264 `.mp4` (`yuv420p`, CRF 15, GOP 1 all-keyframe, preset `slow`). By default, scans `<dropzone>/YYYY-MM-DD/<experiment>/<trial>/*.avi` (skipping non-`YYYY-MM-DD` folders with a warning). When `conversion.flexible_layout: true` or `conversion.video_extensions` is configured in `config.yml` (or triggered via the Web Platform), discovers trials at arbitrary directory nesting depths across `.avi`, `.mp4`, `.mkv`, and `.mov` containers (`discover_flexible_trials`, with optional `conversion.require_date_hierarchy: true/false`).
-- **Generalized Synchronization Modes (`sync.mode`):** When `--smart-sync` is active (default), timestamp alignment and frame-drop repair follow `sync` in `config.yml` (`SyncSpec` in `ingest_adapters.py`):
-  - `bonsai_tsv` *(default)*: Parses headerless 3-column whitespace-delimited `<Cam>-relative times.txt` logs (`frame_index`, `relative_time`, `system_time` as float epoch seconds or Bonsai `DD-MM-YYYY;HH:MM:SS.ffffff`) and resamples dropped frames against `reference_camera` using causal nearest-neighbor tie-breaking; cameras missing a sidecar degrade per-camera to tail-cropping.
-  - `generic_table`: Parses headered or headerless CSV/TSV timestamp sidecars using configurable `pattern` (supporting `{camera}` placeholders, e.g., `"{camera}_timestamps.csv"`), `delimiter`, `timestamp_col` (0-based index or column name), `frame_col` (0-based index, column name, or `null` for sequential `0..N-1`), `time_unit` (`s`, `ms`, `us`, `ns`), and `tolerance_ms`.
-  - `video_only`: Skips external timestamp sidecars and aligns streams strictly by container frame count (`ffprobe` minimum-length tail-crop `-vframes N`).
-- **Configuration Persistence:** Creates `<output>/run_YYYYMMDD_HHMMSS/`, bootstraps `<output>/config.yml` if absent, registers the run under `paths.analysis_roots`, updates `paths.active_analysis_root`, writes `.ingest_complete`, and automatically triggers `step preflight`.
+- **Underlying Mechanics:** Traverses one or more `--dropzone` directories and re-encodes input video streams into H.264 `.mp4` (`yuv420p`, CRF 15, GOP 1 all-keyframe, preset `slow`). In default legacy mode (`--no-flexible-layout` without `conversion.flexible_layout` in `config.yml`), scans `.avi` files and enforces a top-level `YYYY-MM-DD` date directory whenever path nesting reaches four or more components (`<dropzone>/YYYY-MM-DD/<experiment>/<trial>/*.avi`), while accepting shallower `.avi` hierarchies (`1` to `3` path components) directly. When `--flexible-layout` or `--convert-only` is passed on the CLI, when `conversion.flexible_layout: true` or `conversion.video_extensions` is set in `config.yml`, or when launched via `behavior-pipeline ui`, discovers trials at arbitrary directory nesting depths across `.avi`, `.mp4`, `.mkv`, and `.mov` containers (`discover_flexible_trials`, with optional `conversion.require_date_hierarchy: true/false`).
+- **Configuration Persistence vs. Conversion-Only Mode:** Creates `<output>/run_YYYYMMDD_HHMMSS/` and writes `outputs/hardware_analysis/conversion_ledger.csv` plus `.ingest_complete`. In standard pipeline mode, bootstraps `<output>/config.yml` if absent (or updates `--config`), registers the run under `paths.analysis_roots`, updates `paths.active_analysis_root`, and automatically triggers `step preflight`. Passing `--convert-only` halts immediately after conversion and ledger verification without creating/modifying `config.yml` or invoking `preflight`.
 
 ```bash
 # Single or multi-dropzone ingestion:
@@ -537,12 +548,15 @@ Prints completion states and timestamps from `<analysis_root>/pipeline_state.jso
 ### `behavior-pipeline ingest`
 - `--dropzone PATH [PATH ...]`: One or more raw recording root directories (required unless `--calibration-source` is used).
 - `--output PATH`: Destination directory for `run_YYYYMMDD_HHMMSS/` and `config.yml` (required).
+- `--config PATH`: Optional path to `config.yml` (defaults to `<output>/config.yml` when present).
 - `--calibration-source DIR`: Convert per-camera calibration videos to H.264 and scaffold `<output>/calibration/` without ingesting trial data.
 - `--workers INT`: Concurrent FFmpeg workers (default: `3`).
 - `--crf INT`: H.264 Constant Rate Factor (default: `15`).
 - `--gop INT`: H.264 keyframe interval (default: `1`).
 - `--preset STR`: H.264 encoder preset (default: `slow`).
 - `--force`: Re-verify existing outputs (reuses latest `run_*` folder containing data).
+- `--flexible-layout` / `--no-flexible-layout`: Enable/disable arbitrary-depth multi-container discovery (`.avi`, `.mp4`, `.mkv`, `.mov`) without `YYYY-MM-DD` date directory requirements (enabled automatically under `--convert-only` or when `conversion.flexible_layout: true` in `config.yml`).
+- `--convert-only`: Transcode videos and write `conversion_ledger.csv` / `.ingest_complete` without bootstrapping `config.yml` or running `step preflight`.
 - `--smart-sync` / `--no-smart-sync`: Enable/disable timestamp sidecar frame-drop duplication (`bonsai_tsv` / `generic_table`; skipped automatically under `sync.mode: video_only`; default: `--smart-sync`).
 
 ### `behavior-pipeline phase {local,hpc,3d}` and `behavior-pipeline step <step_name>`
