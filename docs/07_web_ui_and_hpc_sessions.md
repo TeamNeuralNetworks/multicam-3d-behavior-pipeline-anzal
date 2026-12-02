@@ -10,10 +10,12 @@ Activate the base `behavior-pipeline` Conda environment and start the local Fast
 
 ```bash
 conda activate behavior-pipeline
-behavior-pipeline ui --host 127.0.0.1 --port 8765 --open-browser
+behavior-pipeline ui --host 127.0.0.1 --port 8765
 ```
 
-To pre-load an existing workspace configuration on startup, pass `--config /path/to/workspace/config.yml`. When accessing `behavior-pipeline ui` on a headless Linux workstation over SSH, forward port `8765` locally (`ssh -L 8765:127.0.0.1:8765 <user>@<workstation>`) and open `http://127.0.0.1:8765` in any local web browser.
+Local launch opens your default browser. In WSL, it opens the Windows default browser. After the last Web UI tab disconnects, the server waits 30 seconds before shutting down. Reopening a tab within that time keeps the server running. Conversion, environment provisioning, and quota-batched HPC coordination can finish before the backend exits. Detached Slurm and tmux jobs continue on the cluster.
+
+To pre-load a workspace configuration, pass `--config /path/to/workspace/config.yml`. Use `--keep-alive` to open the browser and keep the server running even after closing the tabs. For headless Linux or SSH, run `behavior-pipeline ui --no-browser` to keep the server running without opening a browser on the remote host. Forward port `8765` locally (`ssh -L 8765:127.0.0.1:8765 <user>@<workstation>`) and open `http://127.0.0.1:8765` in your browser.
 
 ### Underlying Architecture
 1. **Zero-Bundler ES-Module Frontend**: Served directly from `src/behavior_pipeline/web/static/` by FastAPI (`src/behavior_pipeline/web/app.py`), requiring neither Node.js nor Docker.
@@ -125,7 +127,7 @@ Step 1 establishes the canonical camera and anatomical landmark taxonomy enforce
 1. **Working Folder**: Confirm or browse to the workspace analysis directory (`paths.analysis_root`).
 2. **Cameras & Reference Camera**: Type each camera view identifier (for example, `SideCam`, `MirrorSideCam`, `FaceCam`, `FrontCam`) and click **Add** (or press `Enter`). Remove any entry via its `×` chip button. Select the primary synchronization anchor under **Reference Camera** (`reference_camera`).
 3. **Keypoints**: Add every anatomical landmark (`snout`, `head_bar`, `left_paw`, `right_paw`, `tail_base`). Case-sensitive string identity is propagated automatically to all downstream camera projects so multi-view PCA constraints never suffer from silent naming mismatches.
-4. **Skeleton Connections *(optional disclosure)***. Add at least two keypoints, expand **Skeleton Connections**, and pick a pair from the dropdowns. **Connect Landmarks** adds the pair to the list immediately. Save the rig to use the connections in the browser annotator and diagnostic overlays.
+4. **Skeleton Connections *(optional disclosure)***. Add at least two keypoints, expand **Skeleton Connections**, and pick a pair from the dropdowns. **Connect Landmarks** adds the pair to the list immediately and keeps both selected landmarks visible. Save the rig to use the connections in the browser annotator and diagnostic overlays.
 5. **Custom Folder Overrides *(optional disclosure)***: Expand **Custom Folder Overrides** to customize **Raw Video Source Folder** (`paths.raw_root`), **Training Projects Folder** (`paths.projects_root`), **Calibration Folder** (`paths.calibration_root`), or **Annotator Name** (`annotation.scorer`).
 6. Click **Save Rig Configuration** (`PUT /api/config`) to persist the selected folders, keypoints, and connections to `config.yml`. The saved **Raw Video Source Folder** is the default in **Ingest**. You can choose a different source in **Ingest** for the current import.
 

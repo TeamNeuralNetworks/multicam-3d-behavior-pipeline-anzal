@@ -98,6 +98,18 @@ class JobManager:
         self._procs: Dict[str, subprocess.Popen] = {}
         self._cancel_events: Dict[str, threading.Event] = {}
         self._cancelled_ids: set[str] = set()
+        self._workers: set[threading.Thread] = set()
+
+    def has_active_workers(self) -> bool:
+        """Return whether this server is still running pipeline or coordination work."""
+        with self._lock:
+            return any(worker.is_alive() for worker in self._workers)
+
+    def _start_worker(self, worker: threading.Thread) -> None:
+        with self._lock:
+            self._workers = {active for active in self._workers if active.is_alive()}
+            worker.start()
+            self._workers.add(worker)
 
     def _src_pythonpath(self) -> str:
         src_dir = str(Path(__file__).resolve().parents[2])
@@ -174,7 +186,7 @@ class JobManager:
             name=f"bp-job-reader-{job_id}",
             daemon=True,
         )
-        reader.start()
+        self._start_worker(reader)
         return job
 
     def start_cli_sequence_job(
@@ -318,7 +330,7 @@ class JobManager:
                     self.hub.publish({"type": "job_update", "job": updated})
 
         worker = threading.Thread(target=_sequence_worker, name=f"bp-seq-{job_id}", daemon=True)
-        worker.start()
+        self._start_worker(worker)
         return job
 
     def _stream_process_output(self, job_id: str, proc: subprocess.Popen) -> None:
@@ -458,7 +470,7 @@ class JobManager:
                 self.hub.publish({"type": "job_update", "job": updated})
 
         worker = threading.Thread(target=_runner, name=f"bp-task-{job_id}", daemon=True)
-        worker.start()
+        self._start_worker(worker)
         return job
 
     def cancel_job(self, job_id: str, grace_seconds: float = 2.0) -> Optional[Dict[str, Any]]:

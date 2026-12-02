@@ -43,6 +43,15 @@ def test_skeleton_and_folder_selection_survive_saving_and_switching_views(tmp_pa
                     const select = get('btn-fs-select-current');
                     const chips = get('rig-skeleton-chips');
                     const connect = get('btn-rig-add-skel');
+                    const firstEndpoint = get('rig-skel-a');
+                    const secondEndpoint = get('rig-skel-b');
+                    const hint = get('rig-skeleton-hint');
+                    const choosePair = (a, b) => {
+                        firstEndpoint.value = a;
+                        firstEndpoint.dispatchEvent(new Event('change', {bubbles: true}));
+                        secondEndpoint.value = b;
+                        secondEndpoint.dispatchEvent(new Event('change', {bubbles: true}));
+                    };
                     const chooseSubfolder = async (field, parent, child) => {
                         get(field).value = parent;
                         document.querySelector('[data-browse-target="' + field + '"]').click();
@@ -66,28 +75,44 @@ def test_skeleton_and_folder_selection_survive_saving_and_switching_views(tmp_pa
                         get('rig-new-bodypart').value = landmark;
                         get('btn-rig-add-bodypart').click();
                     }
-                    assert(get('rig-skel-a').value !== get('rig-skel-b').value, 'Both endpoints defaulted to the same landmark');
+                    assert(firstEndpoint.value !== secondEndpoint.value, 'Both endpoints defaulted to the same landmark');
+                    choosePair('nose', 'paw');
+                    assert(hint.textContent === 'Connect nose to paw.' && !connect.disabled, 'The selected pair was not shown');
                     connect.click();
-                    assert(chips.children.length === 1, 'The first connection did not appear');
-                    assert(get('rig-skel-b').value === 'paw', 'An existing pair was still offered');
+                    assert(chips.children.length === 1 && chips.textContent.includes('nose — paw'),
+                        'The selected connection did not appear');
+                    assert(firstEndpoint.value === 'nose' && secondEndpoint.value === 'paw',
+                        'Adding a connection changed the selection');
+                    assert(hint.textContent === 'nose and paw are connected.' && connect.disabled,
+                        'The connected pair was still offered');
+                    choosePair('paw', 'nose');
+                    assert(connect.disabled, 'The reversed connection was still offered');
+                    choosePair('tail', 'tail');
+                    assert(connect.disabled, 'A self-connection was offered');
+                    choosePair('nose', 'paw');
                     const work = await chooseSubfolder('cfg-analysis-root', root, 'new run');
                     get('btn-save-full-config').click();
                     await wait(() => Boolean(app.state.activeConfigPath), 'Workspace was not created');
                     const first = (await app.apiGet('/api/config')).config;
-                    assert(first.skeleton.some(pair => pair.join('-') === 'tail-nose'), 'First save dropped the connection');
+                    assert(first.skeleton.some(pair => pair.join('-') === 'nose-paw'), 'First save dropped the connection');
                     assert(first.paths.analysis_root === work, 'First save dropped the working folder');
                     await app.switchView('step-setup');
 
                     const raw = await chooseSubfolder('cfg-raw-root', work, 'raw files');
+                    choosePair('paw', 'tail');
                     connect.click();
                     await app.switchView('step-ingest');
                     await app.switchView('step-setup');
                     assert(get('cfg-raw-root').value === raw, 'Switching views reset the selected folder');
                     assert(chips.children.length === 2, 'Switching views reset the connections');
+                    assert(firstEndpoint.value === 'paw' && secondEndpoint.value === 'tail',
+                        'Switching views reset the selected endpoints');
                     get('btn-save-full-config').click();
                     await wait(async () => {
                         const config = (await app.apiGet('/api/config')).config;
-                        return config.paths.raw_root === raw && config.skeleton.length === 2;
+                        return config.paths.raw_root === raw
+                            && config.skeleton.length === 2
+                            && config.skeleton.some(pair => pair.join('-') === 'paw-tail');
                     }, 'Rig edits were not saved');
                     await app.switchView('step-ingest');
                     assert(get('ingest-source-dir').value === raw, 'Ingest kept the previous default source');

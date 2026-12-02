@@ -437,11 +437,23 @@ def main():
         default=Path("config.yml"),
         help="Default project config.yml path (default: config.yml).",
     )
-    ui_p.add_argument(
+    browser_group = ui_p.add_mutually_exclusive_group()
+    browser_group.add_argument(
         "--open-browser",
         action="store_true",
+        default=None,
+        help="Open the system web browser after startup (default for loopback addresses).",
+    )
+    browser_group.add_argument(
+        "--no-browser",
+        action="store_false",
         dest="open_browser",
-        help="Open the system web browser automatically after server startup.",
+        help="Run as a persistent server without opening a browser, for example over SSH.",
+    )
+    ui_p.add_argument(
+        "--keep-alive",
+        action="store_true",
+        help="Keep the server running after the browser is closed.",
     )
 
     # ── Orchestrator (Phase & Step) ───────────────────────────────────────────
@@ -1063,26 +1075,13 @@ def _handle_visualize_3d(args, cfg) -> None:
 
 def _handle_ui(args) -> None:
     """Launch the FastAPI + Uvicorn web management server."""
-    import threading
-    import webbrowser
-    import uvicorn
-    from behavior_pipeline.web.app import create_app
+    from behavior_pipeline.web.server import run_ui
 
     default_cfg = Path(args.config) if getattr(args, "config", None) else None
     if default_cfg is not None and default_cfg.exists():
         default_cfg = default_cfg.resolve()
 
-    app = create_app(default_config=default_cfg)
-    browser_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
-    url = f"http://{browser_host}:{args.port}"
-    logger.info("Starting Behavior Pipeline Web UI at %s", url)
-
-    if getattr(args, "open_browser", False):
-        timer = threading.Timer(0.8, webbrowser.open, args=[url])
-        timer.daemon = True
-        timer.start()
-
-    uvicorn.run(app, host=args.host, port=int(args.port), log_level="info")
+    run_ui(default_cfg, args.host, args.port, args.open_browser, args.keep_alive)
 
 
 if __name__ == "__main__":

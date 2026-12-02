@@ -28,6 +28,7 @@ export function initRigWizard() {
   mountStep2Ingest();
   mountStep6Calibrate();
   bindRigWizardEvents();
+  populateSkeletonLandmarks();
   renderSkeleton();
 }
 
@@ -635,33 +636,47 @@ function renderTaxonomyLists(preferredRefCam = null) {
     bpChips.appendChild(chip);
   });
 
+  populateSkeletonLandmarks();
   renderSkeleton();
 }
 
-function updateSkeletonControls() {
+function skeletonPairExists(a, b) {
+  return localSkeleton.some(([left, right]) =>
+    (left === a && right === b) || (left === b && right === a));
+}
+
+function populateSkeletonLandmarks() {
   const first = document.getElementById("rig-skel-a");
   const second = document.getElementById("rig-skel-b");
   const landmarks = [...new Set(localBodyparts)];
-  const neighbors = new Map(landmarks.map((name) => [name, new Set()]));
-  for (const [a, b] of localSkeleton) {
-    if (a !== b && neighbors.has(a) && neighbors.has(b)) {
-      neighbors.get(a).add(b);
-      neighbors.get(b).add(a);
-    }
-  }
-  function populate(select, options) {
+  function populate(select, fallback) {
     const previous = select.value;
-    select.replaceChildren(...options.map((name) => new Option(name, name)));
-    if (options.includes(previous)) select.value = previous;
-    select.disabled = options.length === 0;
+    select.replaceChildren(...landmarks.map((name) => new Option(name, name)));
+    select.value = landmarks.includes(previous) ? previous : (fallback || "");
+    select.disabled = landmarks.length < 2;
   }
-  populate(first, landmarks.filter((name) => neighbors.get(name).size < landmarks.length - 1));
-  populate(second, landmarks.filter((name) =>
-    first.value && name !== first.value && !neighbors.get(first.value).has(name)));
-  document.getElementById("btn-rig-add-skel").disabled = second.disabled;
-  document.getElementById("rig-skeleton-hint").textContent = landmarks.length < 2
-    ? "Add at least two keypoints to create a connection."
-    : second.disabled ? "All landmark pairs are connected." : "";
+  populate(first, landmarks.find((a) =>
+    landmarks.some((b) => a !== b && !skeletonPairExists(a, b))) || landmarks[0]);
+  populate(second, landmarks.find((b) => b !== first.value && !skeletonPairExists(first.value, b))
+    || landmarks.find((b) => b !== first.value));
+}
+
+function updateSkeletonControls() {
+  const a = document.getElementById("rig-skel-a").value;
+  const b = document.getElementById("rig-skel-b").value;
+  const connect = document.getElementById("btn-rig-add-skel");
+  const hint = document.getElementById("rig-skeleton-hint");
+  connect.disabled = true;
+  if (!a || !b) {
+    hint.textContent = "Add at least two keypoints to create a connection.";
+  } else if (a === b) {
+    hint.textContent = "Choose two different landmarks.";
+  } else if (skeletonPairExists(a, b)) {
+    hint.textContent = `${a} and ${b} are connected.`;
+  } else {
+    connect.disabled = false;
+    hint.textContent = `Connect ${a} to ${b}.`;
+  }
 }
 
 function renderSkeleton() {
@@ -783,17 +798,16 @@ function bindRigWizardEvents() {
     }
   });
 
-  document.getElementById("rig-skel-a").addEventListener("change", updateSkeletonControls);
+  for (const id of ["rig-skel-a", "rig-skel-b"]) {
+    document.getElementById(id).addEventListener("change", updateSkeletonControls);
+  }
   document.getElementById("btn-rig-add-skel").addEventListener("click", () => {
     const a = document.getElementById("rig-skel-a").value;
     const b = document.getElementById("rig-skel-b").value;
-    if (a && b && a !== b) {
-      const exists = localSkeleton.some((p) => (p[0] === a && p[1] === b) || (p[0] === b && p[1] === a));
-      if (!exists) {
-        localSkeleton.push([a, b]);
-        rigDirty = true;
-        renderSkeleton();
-      }
+    if (a && b && a !== b && !skeletonPairExists(a, b)) {
+      localSkeleton.push([a, b]);
+      rigDirty = true;
+      renderSkeleton();
     }
   });
 

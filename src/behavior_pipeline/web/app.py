@@ -473,6 +473,8 @@ def create_app(
     app.state.hub = hub
     app.state.jobs = jobs
     app.state.app_state = app_state
+    app.state.browser_connections = 0
+    app.state.browser_idle_since = None
 
     STATIC_DIR.mkdir(parents=True, exist_ok=True)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -541,10 +543,7 @@ def create_app(
 
     @app.websocket("/ws/events")
     async def websocket_events(ws: WebSocket) -> None:
-        await ws.accept()
-        sub = hub.subscribe()
-        _, queue = sub
-        try:
+        async def send_events(queue: asyncio.Queue) -> None:
             await ws.send_json(
                 {
                     "type": "hello",
@@ -557,12 +556,31 @@ def create_app(
                     await ws.send_json(event)
                 except asyncio.TimeoutError:
                     await ws.send_json({"type": "heartbeat"})
-        except WebSocketDisconnect:
-            pass
-        except Exception:
+
+        async def wait_for_disconnect() -> None:
+            async for _ in ws.iter_text():
+                pass
+
+        await ws.accept()
+        app.state.browser_connections += 1
+        app.state.browser_idle_since = None
+        sub = hub.subscribe()
+        sender = asyncio.create_task(send_events(sub[1]))
+        receiver = asyncio.create_task(wait_for_disconnect())
+        try:
+            done, _ = await asyncio.wait((sender, receiver), return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        except (WebSocketDisconnect, OSError):
             pass
         finally:
+            app.state.browser_connections -= 1
+            if app.state.browser_connections == 0:
+                app.state.browser_idle_since = time.monotonic()
             hub.unsubscribe(sub)
+            sender.cancel()
+            receiver.cancel()
+            await asyncio.gather(sender, receiver, return_exceptions=True)
 
     # -- Workspace & Filesystem Browser ----------------------------------------
 
