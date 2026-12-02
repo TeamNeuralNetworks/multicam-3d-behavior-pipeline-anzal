@@ -18,6 +18,8 @@ import { mountCropDrawer, syncCropDrawerFromConfig } from "./crop_drawer.js";
 let localCameras = [];
 let localBodyparts = [];
 let localSkeleton = [];
+let rigConfigPath = null;
+let rigDirty = false;
 let ingestMode = "ingest"; // "ingest" | "adopt"
 let calibBoardType = "checkerboard"; // "checkerboard" | "charuco"
 
@@ -26,6 +28,7 @@ export function initRigWizard() {
   mountStep2Ingest();
   mountStep6Calibrate();
   bindRigWizardEvents();
+  renderSkeleton();
 }
 
 function mountStep1Rig() {
@@ -39,7 +42,7 @@ function mountStep1Rig() {
       </div>
     </div>
 
-    <div class="hig-card">
+    <div class="hig-card" id="rig-config-card">
       <div class="form-field">
         <label for="cfg-analysis-root">Working Folder</label>
         <div class="input-action-row">
@@ -90,10 +93,11 @@ function mountStep1Rig() {
         <div class="disclosure-body">
           <div id="rig-skeleton-chips" class="chip-list"></div>
           <div class="input-action-row">
-            <select id="rig-skel-a"></select>
-            <select id="rig-skel-b"></select>
+            <select id="rig-skel-a" aria-label="First landmark"></select>
+            <select id="rig-skel-b" aria-label="Second landmark"></select>
             <button id="btn-rig-add-skel" class="btn btn-secondary btn-sm" type="button">Connect Landmarks</button>
           </div>
+          <div id="rig-skeleton-hint" class="field-hint" role="status"></div>
         </div>
       </details>
 
@@ -402,9 +406,14 @@ function mountStep6Calibrate() {
 
 export async function refreshSetupStep() {
   if (!state.activeConfigPath) return;
+  const configPath = state.activeConfigPath;
   try {
-    const snap = await apiGet(`/api/config?config_path=${encodeURIComponent(state.activeConfigPath)}`);
+    const snap = await apiGet(`/api/config?config_path=${encodeURIComponent(configPath)}`);
+    if (state.activeConfigPath !== configPath) return;
     state.configSnapshot = snap;
+    if (rigDirty && rigConfigPath === configPath) return;
+    rigConfigPath = configPath;
+    rigDirty = false;
     const cfg = snap.config || {};
     const paths = cfg.paths || {};
     const resolved = snap.resolved_paths || {};
@@ -431,7 +440,9 @@ export async function refreshSetupStep() {
     applyVirtualCameraToggleState();
 
     const trialsResp = await apiGet(`/api/trials?config_path=${encodeURIComponent(state.activeConfigPath)}`);
-    await syncCropDrawerFromConfig(snap, trialsResp.trials || []);
+    if (state.activeConfigPath === configPath) {
+      await syncCropDrawerFromConfig(snap, trialsResp.trials || []);
+    }
   } catch (err) {
     showToast(`Could not load rig settings: ${err.message}`, true);
   }
@@ -439,23 +450,27 @@ export async function refreshSetupStep() {
 
 export async function refreshIngestStep() {
   if (!state.activeConfigPath) return;
+  const configPath = state.activeConfigPath;
   try {
     const [snap, status] = await Promise.all([
-      apiGet(`/api/config?config_path=${encodeURIComponent(state.activeConfigPath)}`),
+      apiGet(`/api/config?config_path=${encodeURIComponent(configPath)}`),
       refreshPipelineStatus(),
     ]);
+    if (state.activeConfigPath !== configPath) return;
     state.configSnapshot = snap;
     const cfg = snap.config || {};
     const paths = cfg.paths || {};
     const resolved = snap.resolved_paths || {};
 
     const rawInput = document.getElementById("ingest-source-dir");
-    if (!rawInput.value) {
+    if (rawInput.dataset.editedFor !== configPath) {
       rawInput.value = paths.raw_root || resolved.raw_root || "";
+      delete rawInput.dataset.editedFor;
     }
     const adoptInput = document.getElementById("adopt-source-dir");
-    if (!adoptInput.value) {
+    if (adoptInput.dataset.editedFor !== configPath) {
       adoptInput.value = paths.analysis_root || resolved.analysis_root || "";
+      delete adoptInput.dataset.editedFor;
     }
 
     const sync = snap.sync || {};
@@ -587,6 +602,7 @@ function renderTaxonomyLists(preferredRefCam = null) {
     chip.innerHTML = `${escapeHtml(cam)} <button type="button" title="Remove camera" aria-label="Remove ${escapeHtml(cam)}">&times;</button>`;
     chip.querySelector("button").addEventListener("click", () => {
       localCameras.splice(idx, 1);
+      rigDirty = true;
       renderTaxonomyLists();
     });
     camChips.appendChild(chip);
@@ -613,22 +629,42 @@ function renderTaxonomyLists(preferredRefCam = null) {
       const removed = localBodyparts[idx];
       localBodyparts.splice(idx, 1);
       localSkeleton = localSkeleton.filter((pair) => pair[0] !== removed && pair[1] !== removed);
+      rigDirty = true;
       renderTaxonomyLists();
     });
     bpChips.appendChild(chip);
   });
 
-  for (const selId of ["rig-skel-a", "rig-skel-b"]) {
-    const sel = document.getElementById(selId);
-    sel.innerHTML = "";
-    for (const bp of localBodyparts) {
-      const opt = document.createElement("option");
-      opt.value = bp;
-      opt.textContent = bp;
-      sel.appendChild(opt);
+  renderSkeleton();
+}
+
+function updateSkeletonControls() {
+  const first = document.getElementById("rig-skel-a");
+  const second = document.getElementById("rig-skel-b");
+  const landmarks = [...new Set(localBodyparts)];
+  const neighbors = new Map(landmarks.map((name) => [name, new Set()]));
+  for (const [a, b] of localSkeleton) {
+    if (a !== b && neighbors.has(a) && neighbors.has(b)) {
+      neighbors.get(a).add(b);
+      neighbors.get(b).add(a);
     }
   }
+  function populate(select, options) {
+    const previous = select.value;
+    select.replaceChildren(...options.map((name) => new Option(name, name)));
+    if (options.includes(previous)) select.value = previous;
+    select.disabled = options.length === 0;
+  }
+  populate(first, landmarks.filter((name) => neighbors.get(name).size < landmarks.length - 1));
+  populate(second, landmarks.filter((name) =>
+    first.value && name !== first.value && !neighbors.get(first.value).has(name)));
+  document.getElementById("btn-rig-add-skel").disabled = second.disabled;
+  document.getElementById("rig-skeleton-hint").textContent = landmarks.length < 2
+    ? "Add at least two keypoints to create a connection."
+    : second.disabled ? "All landmark pairs are connected." : "";
+}
 
+function renderSkeleton() {
   const skelChips = document.getElementById("rig-skeleton-chips");
   skelChips.innerHTML = "";
   localSkeleton.forEach((pair, idx) => {
@@ -637,10 +673,12 @@ function renderTaxonomyLists(preferredRefCam = null) {
     chip.innerHTML = `${escapeHtml(pair[0])} — ${escapeHtml(pair[1])} <button type="button" title="Remove connection">&times;</button>`;
     chip.querySelector("button").addEventListener("click", () => {
       localSkeleton.splice(idx, 1);
-      renderTaxonomyLists();
+      rigDirty = true;
+      renderSkeleton();
     });
     skelChips.appendChild(chip);
   });
+  updateSkeletonControls();
 }
 
 function toggleGenericSyncFields() {
@@ -700,16 +738,21 @@ function bindRigWizardEvents() {
       const input = document.getElementById(btn.dataset.browseTarget);
       openFolderBrowser(input.value, (chosen) => {
         input.value = chosen;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
       });
     });
   });
 
   // Step 1: Cameras, Keypoints, Skeleton & Virtual Mirror Toggle
+  document.getElementById("rig-config-card").addEventListener("input", () => {
+    rigDirty = true;
+  });
   const addCamera = () => {
     const inp = document.getElementById("rig-new-camera");
     const v = inp.value.trim();
     if (v && !localCameras.includes(v)) {
       localCameras.push(v);
+      rigDirty = true;
       inp.value = "";
       renderTaxonomyLists();
     }
@@ -727,6 +770,7 @@ function bindRigWizardEvents() {
     const v = inp.value.trim();
     if (v && !localBodyparts.includes(v)) {
       localBodyparts.push(v);
+      rigDirty = true;
       inp.value = "";
       renderTaxonomyLists();
     }
@@ -739,6 +783,7 @@ function bindRigWizardEvents() {
     }
   });
 
+  document.getElementById("rig-skel-a").addEventListener("change", updateSkeletonControls);
   document.getElementById("btn-rig-add-skel").addEventListener("click", () => {
     const a = document.getElementById("rig-skel-a").value;
     const b = document.getElementById("rig-skel-b").value;
@@ -746,7 +791,8 @@ function bindRigWizardEvents() {
       const exists = localSkeleton.some((p) => (p[0] === a && p[1] === b) || (p[0] === b && p[1] === a));
       if (!exists) {
         localSkeleton.push([a, b]);
-        renderTaxonomyLists();
+        rigDirty = true;
+        renderSkeleton();
       }
     }
   });
@@ -758,24 +804,35 @@ function bindRigWizardEvents() {
 
   document.getElementById("btn-save-full-config").addEventListener("click", async () => {
     const analysisRoot = document.getElementById("cfg-analysis-root").value.trim();
-    if (!state.activeConfigPath && analysisRoot) {
+    let configPath = state.activeConfigPath;
+    let existing = state.configSnapshot?.config || {};
+    let cameras = [...localCameras];
+    let bodyparts = [...localBodyparts];
+    let skeleton = [...localSkeleton];
+    const refCam = document.getElementById("cfg-ref-camera").value;
+    if (!configPath && analysisRoot) {
       try {
-        await apiPost("/api/projects/open", {
+        const opened = await apiPost("/api/projects/open", {
           config_path: analysisRoot,
           create_if_missing: true,
         });
-        await reloadWorkspace();
+        configPath = opened.config_path;
+        existing = opened.config || {};
+        if (cameras.length === 0) cameras = existing.cameras || [];
+        if (bodyparts.length === 0) {
+          bodyparts = existing.bodyparts || [];
+          skeleton = existing.skeleton || [];
+        }
       } catch (err) {
         showToast(err.message, true);
         return;
       }
     }
-    if (!state.activeConfigPath) {
+    if (!configPath) {
       showToast("Choose a Working Folder first.", true);
       return;
     }
 
-    const existing = (state.configSnapshot && state.configSnapshot.config) || {};
     const paths = Object.assign({}, existing.paths || {});
     const rawRoot = document.getElementById("cfg-raw-root").value.trim();
     const projRoot = document.getElementById("cfg-projects-root").value.trim();
@@ -787,17 +844,18 @@ function bindRigWizardEvents() {
 
     const updated = {
       paths,
-      cameras: localCameras,
-      reference_camera: document.getElementById("cfg-ref-camera").value || localCameras[0],
-      bodyparts: localBodyparts,
-      skeleton: localSkeleton,
+      cameras,
+      reference_camera: refCam || (cameras.includes(existing.reference_camera) ? existing.reference_camera : cameras[0]),
+      bodyparts,
+      skeleton,
       annotation: Object.assign({}, existing.annotation || {}, {
-        scorer: document.getElementById("cfg-scorer").value.trim() || "researcher",
+        scorer: document.getElementById("cfg-scorer").value.trim() || existing.annotation?.scorer || "researcher",
       }),
     };
 
     try {
-      await apiPut("/api/config", { config_path: state.activeConfigPath, config: updated });
+      await apiPut("/api/config", { config_path: configPath, config: updated });
+      rigDirty = false;
       showToast("Rig configuration saved.");
       await reloadWorkspace();
     } catch (err) {
@@ -806,6 +864,11 @@ function bindRigWizardEvents() {
   });
 
   // Step 2: Ingest / Adopt & Sync
+  for (const id of ["ingest-source-dir", "adopt-source-dir"]) {
+    document.getElementById(id).addEventListener("input", (ev) => {
+      ev.target.dataset.editedFor = state.activeConfigPath || "";
+    });
+  }
   document.querySelectorAll("[data-ingest-mode]").forEach((btn) => {
     btn.addEventListener("click", () => setIngestMode(btn.dataset.ingestMode));
   });

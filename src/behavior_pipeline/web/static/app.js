@@ -295,20 +295,44 @@ export function openLightbox(title, imgUrl, diskPath = "") {
 
 let fsSelectCallback = null;
 let fsParentPath = null;
+let fsSelectedPath = null;
+let fsAllowFiles = false;
+let fsNavigationId = 0;
 
-export async function openFolderBrowser(initialPath, onSelect) {
+export async function openFolderBrowser(initialPath, onSelect, { allowFiles = false } = {}) {
   fsSelectCallback = onSelect;
+  fsAllowFiles = allowFiles;
+  fsParentPath = null;
+  document.getElementById("fs-current-input").value = initialPath || "";
+  document.getElementById("fs-roots-bar").replaceChildren();
+  document.getElementById("fs-entries-list").replaceChildren();
   document.getElementById("modal-fs-browser").classList.remove("hidden");
-  await navigateFolderBrowser(initialPath || "");
+  await navigateFolderBrowser(initialPath || "", { fallback: true });
 }
 
-async function navigateFolderBrowser(targetPath) {
+function setFolderBrowserSelection(path, isFile = false) {
+  fsSelectedPath = path;
+  const select = document.getElementById("btn-fs-select-current");
+  select.disabled = !path;
+  select.textContent = isFile ? "Select File" : "Select Folder";
+}
+
+async function navigateFolderBrowser(targetPath, { fallback = false } = {}) {
+  const navigationId = ++fsNavigationId;
+  const meta = document.getElementById("fs-meta-bar");
+  const up = document.getElementById("btn-fs-up");
+  setFolderBrowserSelection(null);
+  up.disabled = true;
+  meta.textContent = "Opening folder...";
   try {
     const q = targetPath ? `?path=${encodeURIComponent(targetPath)}` : "";
     const data = await apiGet(`/api/fs/browse${q}`);
+    if (navigationId !== fsNavigationId) return;
     fsParentPath = data.parent_path;
+    up.disabled = !fsParentPath;
     document.getElementById("fs-current-input").value = data.current_path;
-    document.getElementById("fs-meta-bar").textContent =
+    setFolderBrowserSelection(data.current_path);
+    meta.textContent =
       `${data.video_count} video file(s) in this folder` +
       (data.has_config_yml ? " · Project configuration detected" : "");
 
@@ -325,11 +349,12 @@ async function navigateFolderBrowser(targetPath) {
 
     const listEl = document.getElementById("fs-entries-list");
     listEl.innerHTML = "";
-    if (!data.entries || data.entries.length === 0) {
+    const entries = (data.entries || []).filter((entry) => entry.kind === "dir" || fsAllowFiles);
+    if (entries.length === 0) {
       listEl.innerHTML = `<div class="fs-entry"><span class="subtle-caption">No subfolders in this location</span></div>`;
       return;
     }
-    for (const entry of data.entries) {
+    for (const entry of entries) {
       const row = document.createElement("div");
       row.className = "fs-entry";
       const tag = entry.kind === "dir"
@@ -341,12 +366,19 @@ async function navigateFolderBrowser(targetPath) {
           navigateFolderBrowser(entry.path);
         } else {
           document.getElementById("fs-current-input").value = entry.path;
+          setFolderBrowserSelection(entry.path, true);
         }
       });
       listEl.appendChild(row);
     }
   } catch (err) {
-    showToast(`Could not browse folder: ${err.message}`, true);
+    if (navigationId !== fsNavigationId) return;
+    if (fallback && targetPath) {
+      await navigateFolderBrowser("");
+      return;
+    }
+    meta.textContent = `Could not browse folder: ${err.message}`;
+    up.disabled = !fsParentPath;
   }
 }
 
@@ -737,7 +769,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btn-browse-for-project").addEventListener("click", () => {
     openFolderBrowser(document.getElementById("modal-config-path").value, (chosen) => {
       document.getElementById("modal-config-path").value = chosen;
-    });
+    }, { allowFiles: true });
   });
 
   document.getElementById("project-select").addEventListener("change", async (ev) => {
@@ -836,16 +868,28 @@ window.addEventListener("DOMContentLoaded", async () => {
   });
 
   // Filesystem browser buttons
+  const folderPathInput = document.getElementById("fs-current-input");
+  folderPathInput.addEventListener("input", () => {
+    ++fsNavigationId;
+    document.getElementById("btn-fs-up").disabled = !fsParentPath;
+    setFolderBrowserSelection(null);
+  });
+  folderPathInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      navigateFolderBrowser(folderPathInput.value.trim());
+    }
+  });
   document.getElementById("btn-fs-go").addEventListener("click", () => {
-    navigateFolderBrowser(document.getElementById("fs-current-input").value.trim());
+    navigateFolderBrowser(folderPathInput.value.trim());
   });
   document.getElementById("btn-fs-up").addEventListener("click", () => {
     if (fsParentPath) navigateFolderBrowser(fsParentPath);
   });
   document.getElementById("btn-fs-select-current").addEventListener("click", () => {
-    const val = document.getElementById("fs-current-input").value.trim();
+    if (!fsSelectedPath) return;
     document.getElementById("modal-fs-browser").classList.add("hidden");
-    if (fsSelectCallback && val) fsSelectCallback(val);
+    if (fsSelectCallback) fsSelectCallback(fsSelectedPath);
   });
 
   connectWebSocket();

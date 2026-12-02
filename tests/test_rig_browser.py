@@ -1,0 +1,110 @@
+import asyncio
+import json
+import threading
+import time
+from urllib.request import urlopen
+
+import pytest
+import uvicorn
+
+from behavior_pipeline.web.app import create_app
+from scripts.generate_ui_screenshots import CdpBrowserSession, _find_free_port, discover_browser_executable
+
+
+def test_skeleton_and_folder_selection_survive_saving_and_switching_views(tmp_path):
+    browser_bin = discover_browser_executable()
+    if not browser_bin:
+        pytest.skip("Chromium, Chrome or Edge is required for this browser test.")
+
+    working = tmp_path / "new run"
+    (working / "raw files").mkdir(parents=True)
+    app = create_app(db_path=tmp_path / "browser.db")
+    port = _find_free_port()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{port}"
+
+    async def verify():
+        async with CdpBrowserSession(browser_bin, 1360, 900, 1) as browser:
+            await browser.goto(base_url)
+            await browser.evaluate("""
+                (async (root) => {
+                    const app = await import('/static/app.js');
+                    const get = (id) => document.getElementById(id);
+                    const assert = (condition, message) => { if (!condition) throw Error(message); };
+                    const wait = async (condition, message) => {
+                        const deadline = Date.now() + 5000;
+                        while (!(await condition())) {
+                            if (Date.now() >= deadline) throw Error(message);
+                            await new Promise(resolve => setTimeout(resolve, 25));
+                        }
+                    };
+                    const select = get('btn-fs-select-current');
+                    const chips = get('rig-skeleton-chips');
+                    const connect = get('btn-rig-add-skel');
+                    const chooseSubfolder = async (field, parent, child) => {
+                        get(field).value = parent;
+                        document.querySelector('[data-browse-target="' + field + '"]').click();
+                        await wait(() => !select.disabled, 'Parent folder did not load');
+                        const row = [...get('fs-entries-list').children].find(
+                            entry => entry.firstElementChild.textContent === child);
+                        assert(row, 'Folder missing from the picker: ' + child);
+                        row.click();
+                        assert(select.disabled, 'Picker still offered the parent while opening the child');
+                        await wait(() => !select.disabled, 'Child folder did not load');
+                        select.click();
+                        const chosen = get(field).value;
+                        assert(chosen.split(/[\\\\/]/).at(-1) === child, 'Picker selected the wrong folder');
+                        return chosen;
+                    };
+
+                    assert(connect.disabled, 'A rig without keypoints offered a connection');
+                    get('rig-new-camera').value = 'SideCam';
+                    get('btn-rig-add-camera').click();
+                    for (const landmark of ['tail', 'nose', 'paw']) {
+                        get('rig-new-bodypart').value = landmark;
+                        get('btn-rig-add-bodypart').click();
+                    }
+                    assert(get('rig-skel-a').value !== get('rig-skel-b').value, 'Both endpoints defaulted to the same landmark');
+                    connect.click();
+                    assert(chips.children.length === 1, 'The first connection did not appear');
+                    assert(get('rig-skel-b').value === 'paw', 'An existing pair was still offered');
+                    const work = await chooseSubfolder('cfg-analysis-root', root, 'new run');
+                    get('btn-save-full-config').click();
+                    await wait(() => Boolean(app.state.activeConfigPath), 'Workspace was not created');
+                    const first = (await app.apiGet('/api/config')).config;
+                    assert(first.skeleton.some(pair => pair.join('-') === 'tail-nose'), 'First save dropped the connection');
+                    assert(first.paths.analysis_root === work, 'First save dropped the working folder');
+                    await app.switchView('step-setup');
+
+                    const raw = await chooseSubfolder('cfg-raw-root', work, 'raw files');
+                    connect.click();
+                    await app.switchView('step-ingest');
+                    await app.switchView('step-setup');
+                    assert(get('cfg-raw-root').value === raw, 'Switching views reset the selected folder');
+                    assert(chips.children.length === 2, 'Switching views reset the connections');
+                    get('btn-save-full-config').click();
+                    await wait(async () => {
+                        const config = (await app.apiGet('/api/config')).config;
+                        return config.paths.raw_root === raw && config.skeleton.length === 2;
+                    }, 'Rig edits were not saved');
+                    await app.switchView('step-ingest');
+                    assert(get('ingest-source-dir').value === raw, 'Ingest kept the previous default source');
+                })(__ROOT__)
+            """.replace("__ROOT__", json.dumps(str(tmp_path))))
+
+    try:
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                with urlopen(f"{base_url}/api/health", timeout=1):
+                    break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+        asyncio.run(verify())
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)

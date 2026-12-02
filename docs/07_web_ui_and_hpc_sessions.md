@@ -125,9 +125,9 @@ Step 1 establishes the canonical camera and anatomical landmark taxonomy enforce
 1. **Working Folder**: Confirm or browse to the workspace analysis directory (`paths.analysis_root`).
 2. **Cameras & Reference Camera**: Type each camera view identifier (for example, `SideCam`, `MirrorSideCam`, `FaceCam`, `FrontCam`) and click **Add** (or press `Enter`). Remove any entry via its `×` chip button. Select the primary synchronization anchor under **Reference Camera** (`reference_camera`).
 3. **Keypoints**: Add every anatomical landmark (`snout`, `head_bar`, `left_paw`, `right_paw`, `tail_base`). Case-sensitive string identity is propagated automatically to all downstream camera projects so multi-view PCA constraints never suffer from silent naming mismatches.
-4. **Skeleton Connections *(optional disclosure)***: Expand **Skeleton Connections**, pick landmark pairs from the two dropdowns, and click **Connect Landmarks** to draw skeletal edges in the browser annotator and diagnostic overlays.
+4. **Skeleton Connections *(optional disclosure)***. Add at least two keypoints, expand **Skeleton Connections**, and pick a pair from the dropdowns. **Connect Landmarks** adds the pair to the list immediately. Save the rig to use the connections in the browser annotator and diagnostic overlays.
 5. **Custom Folder Overrides *(optional disclosure)***: Expand **Custom Folder Overrides** to customize **Raw Video Source Folder** (`paths.raw_root`), **Training Projects Folder** (`paths.projects_root`), **Calibration Folder** (`paths.calibration_root`), or **Annotator Name** (`annotation.scorer`).
-6. Click **Save Rig Configuration** (`PUT /api/config`) to persist all rig parameters to `config.yml`.
+6. Click **Save Rig Configuration** (`PUT /api/config`) to persist the selected folders, keypoints, and connections to `config.yml`. The saved **Raw Video Source Folder** is the default in **Ingest**. You can choose a different source in **Ingest** for the current import.
 
 ![Step 1 — Configure Camera Rig, Keypoints, Skeleton, and Folder Overrides](./images/ui_step1_rig.png)
 
