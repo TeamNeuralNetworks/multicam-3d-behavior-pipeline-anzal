@@ -51,6 +51,8 @@ The top-right utility bar provides three global operational controls visible fro
 
 ### 2.3 System Health and Local / WSL2 Conda Mapping (`System`)
 
+On Windows, start the UI inside WSL to use its Conda environments and GPU for local jobs. A UI started in native Windows runs local jobs and Conda there, and uses the default WSL distribution for remote SSH and rsync. Install both tools in that distribution. Use a mounted Windows drive for transfers from a native Windows UI, and copy the generated login command to PowerShell to reuse the server's WSL socket.
+
 Click **System** in the top-right utility bar to open the **System & Environments** sheet (`reports_envs.js`). Keep the segmented host selector set to **`This Machine (Local / WSL)`** to configure the local workstation:
 
 1. **System Health Cards**: Verify that **Conda**, **FFmpeg** (`ffmpeg` and `ffprobe`), and **GPU Accelerator** (`nvidia-smi` when training/predicting locally) report `Ready`. Note that `_find_conda_executable()` automatically discovers Conda installations across `CONDA_EXE`, `PATH`, `sys.executable` prefix inference, and standard `~/miniconda3`, `~/miniforge3`, `~/mambaforge`, `~/anaconda3`, and `/opt/conda` roots even if `conda` is not initialized on `PATH`.
@@ -213,7 +215,7 @@ Step 4 trains Lightning Pose neural network ensembles (`model_0` .. `model_4`) w
 1. **Choose Execution Target (`Run On`)**:
    - **`This Machine`**: Trains on local/WSL2 NVIDIA GPUs using dynamic free-VRAM gating (`max(6000 MiB, total_vram // 2)` and post-launch VRAM settle detection).
    - **`Remote GPU / HPC`**: Reveals the remote server strip:
-     - Select **Target Server**, verify the **Connected** badge (or click **Connect** / **Manage Servers...**), choose the session persistence override (`Profile Default Mode`, `Slurm Batch (sbatch)`, or `Detached tmux Session`), and leave **Sync dataset & config first** checked so `projects/` and `config.yml` transfer automatically over the multiplexed SSH socket prior to job submission.
+     - Select **Target Server**, verify the **Connected** badge (or click **Connect** / **Manage Servers...**), choose the session persistence override (`Profile Default Mode`, `Slurm Batch (sbatch)`, or `Detached tmux Session`), and leave **Upload local training inputs** checked to stage the configured projects, model weights, and transfer-learning checkpoints. The active workspace config is always staged separately from the input files.
 2. **Configure Architecture & Ensemble Size**:
    - Select **Multi-View** (`pca_multiview`) or **Single-View** under **Tracking Mode**, and set **Ensemble Size (Models)** (`1` – `5`, default `3`).
 3. **Advanced Training Options *(optional disclosure)***:
@@ -237,16 +239,16 @@ Step 5 displays real-time readiness across the three 2D tracking substages (**`1
 - Expand **Run Individual Sub-steps & Options** to tune **Kalman Smoothness Parameter** (`smooth_param`, default `10.0`), check **Re-run completed sub-steps** (`--force`), restrict **Model Slots**, or run individual buttons (**Predict**, **Smooth (EKS)**, **Format 2D**, or **Render Labeled Videos** for diagnostic 2D MP4 overlays).
 
 #### Mode B: `Remote Session (tmux / Slurm)` (Disconnect-Safe Single Batch)
-- Select **Target Server**, persistence mode (`Profile Default Mode`, `Slurm Batch (sbatch)`, or `Detached tmux Session`), and **Sync trials & config first**.
-- Check the pipeline stages to execute inside the remote job (**Predict**, **Smooth (EKS)**, **Format 2D**, and optionally **Triangulate 3D** when calibration is already present on the cluster, plus **Force re-run** if overwriting).
-- Click **Submit Detached Tracking** (`POST /api/compute/sessions/launch`). You can close the browser tab, disconnect VPN/Wi-Fi, or stop `behavior-pipeline ui` at any point without interrupting remote execution.
+- Select **Target Server**, persistence mode (`Profile Default Mode`, `Slurm Batch (sbatch)`, or `Detached tmux Session`), and **Upload local trials and dependencies**. Clear the upload checkbox to copy inputs already present under the server profile's data folder into the session workspace. The server-side copy expects the same trial paths relative to that folder, calibration under `calibration/`, and checkpoints under `outputs/<tag>/`.
+- Check the pipeline stages to execute inside the remote job (**Predict**, **Smooth (EKS)**, **Format 2D**, and optionally **Triangulate 3D** when calibration is available in the configured input folder, plus **Force re-run** if overwriting).
+- Click **Submit Detached Tracking** (`POST /api/compute/sessions/launch`). After the session card shows a remote ID, you can close the browser or stop the UI while the submitted job runs.
 
 ![Step 5 — Detached Remote Session Tracking and HPC Session Reconnection](./images/ui_step5_track_sessions.png)
 
 #### Inspecting Live Remote Logs, Attaching via `tmux`, and Pulling Results
 - In **Remote HPC Sessions (Reconnect & Logs)** (available on both Step 4 and Step 5), click **Refresh / Reconnect HPC** (`GET /api/compute/sessions?refresh=true`) to query live `squeue` and `tmux list-sessions` states over SSH and import any `bp_*` jobs started from either the UI or CLI.
 - Click **Logs** on any session row to open the **Remote Session Logs** modal, view tailed output (`Refresh Output`), and — for `tmux` sessions — copy the one-line terminal attachment command (`Copy Attach Command`: `ssh -t -p <port> <user>@<host> "tmux attach -t <session>"`).
-- Once a session reaches `COMPLETED`, click **Pull Results** (`POST /api/compute/sessions/{id}/pull`) to synchronize checkpoints, `predictions/`, `pose-2d/`, `pose-3d/`, `calibration.toml`, and `pipeline_state.json` locally while saving the remote `config.yml` separately as `config.hpc.yml` so local paths are preserved.
+- Once a session reaches `COMPLETED`, click **Pull Results** to download artifacts from that session's workspace and model tag. The original local dataset, project, calibration, and model locations are recorded at launch. Pulls preserve the local config and pipeline state. Sessions discovered without a recorded destination remain available for status, logs, and Stop.
 
 ![Remote Session Logs Modal and Interactive tmux Terminal Attachment](./images/ui_remote_logs_modal.png)
 
@@ -255,12 +257,12 @@ When processing large recording backlogs that exceed institutional HPC scratch s
 
 1. Select **`Quota-Batched HPC Loop`** and choose **Target Server**.
 2. Set **Batch Policy**:
-   - `Disk Quota Cap`: Uploads untracked trials sequentially up to **Disk Quota Cap (GiB)** (e.g., `50.0` GiB) per batch.
+   - `Disk Quota Cap` uses **Maximum Trial Upload per Batch (GiB)** to limit the selected trial files. Before each upload, the coordinator also checks remote filesystem space for the batch inputs. Per-account cluster quotas still apply.
    - `Trials per Experiment`: Stratified sampling of `N` untracked trials per experiment folder across recording days.
-   - `All Untracked Trials`: Processes all trials lacking local `pose-3d/<tag>/*.csv`.
-3. Optionally enable **Dry-run preview cycle only** or **Remove remote videos automatically after local 3D verification**.
-4. Click **Preview Batch** (`POST /api/hpc/backlog/preview`) to inspect candidate trial counts and byte totals, then click **Start HPC Batch Loop** (`POST /api/hpc/backlog/start`). `BacklogCoordinator` repeats `upload chunk -> submit cluster job -> poll until complete -> pull 2D/3D results -> optional verified video cleanup` automatically until zero untracked trials remain.
-5. **Manual Two-Step Remote Disk Cleanup**: Expand **Free Up Remote Disk Space (Verified Raw Video Cleanup)** and click **1. Run Cleanup Audit** (`confirm_delete=False`). Only after reviewing the dry-run report confirming which remote trial folders already possess non-empty `pose-3d/<tag>/*.csv` files does **2. Confirm Delete Verified Videos** (`confirm_delete=True`) unlock to delete top-level remote raw videos safely.
+   - `All Untracked Trials`: Processes all trials lacking a local `pose-3d/<tag>/*.csv` with finite XYZ coordinates.
+3. Optionally enable **Preview the first batch without connecting** or **Remove remote videos automatically after local 3D verification**. Automatic cleanup runs only when each trial in the batch has verified local 3D output and is restricted to that batch's remote videos.
+4. Click **Preview Batch** to inspect candidate trial counts and byte totals, then click **Start HPC Batch Loop**. The coordinator stages a workspace for each batch, runs it remotely, and downloads and verifies its results. It reports a blocked batch if no remaining trial fits the cap. A UI restart marks the local coordinator interrupted. Its already-submitted remote job remains available in **Remote HPC Sessions**.
+5. For manual cleanup, click **1. Run Cleanup Audit** and review the listed files before clicking **2. Confirm Delete Verified Videos**. The audit expires after ten minutes and applies to the matching workspace, server, tag, and unchanged file set.
 
 ![Step 5 — Quota-Batched HPC Backlog Loop and Two-Step Verified Video Cleanup](./images/ui_step5_quota_loop.png)
 
@@ -345,11 +347,10 @@ Step 8 packages calibrated 3D trajectories for synchronized video playback in `a
 
 ## 5. Disconnect-Safe Remote Session Persistence Mechanics
 
-1. **Detached Remote Process Execution (`compute/backlog_runner.py`)**:
-   - **Slurm Mode (`sbatch`)**: Stages `<remote_data_root>/.bp_jobs/<job_name>.sbatch` and submits via `sbatch`, writing stdout/stderr to `<remote_data_root>/.bp_jobs/<safe_name>_<job_id>.out` on compute nodes independent of login-node SSH pipes.
-   - **Detached `tmux` Mode**: Stages `<remote_data_root>/.bp_jobs/<tmux_session>.sh` and launches `tmux new-session -d -s bp_<name>_<ts> "bash -c 'bash <script> > <log> 2>&1; echo \$? > <exit>'"`. While active, `tmux has-session` reports `RUNNING`; once finished, `<exit>` distinguishes `COMPLETED` (`0`) from `FAILED` (`!= 0`).
-2. **SQLite Restart Survival (`web/db.py`)**:
-   - `WebDatabase._init_schema()` marks only orphaned local PIDs (`profile_id = 'local' AND (remote_job_id IS NULL OR remote_job_id = '')`) as `interrupted` when `behavior-pipeline ui` restarts, preserving all `remote_sessions` rows so returning operators immediately see active and completed cluster runs.
+1. Each web launch stages a portable config and its selected inputs under `<remote_data_root>/.bp_runs/<id>/`. Scripts and logs are stored in that workspace's `slurm_logs/` directory. The scheduler or detached terminal owns the running process after submission.
+2. Slurm status uses scheduler accounting. SGE, PBS, tmux, and nohup record the script's exit status. When a job disappears without a status record, the UI shows `UNKNOWN`. Train and Track refresh recorded remote sessions while visible.
+3. SQLite retains the remote job ID, execution profile, log path, and local result paths across restarts. A local subprocess or backlog coordinator that was active is marked `interrupted`. The remote job can still be inspected or stopped from its session row.
+4. The generic `/api/pipeline/run` and `/api/pipeline/run-sequence` endpoints return a `job` for local execution or a `session` for remote execution. Remote commands preserve the options for each individual pipeline step.
 
 ---
 

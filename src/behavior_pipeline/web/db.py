@@ -10,9 +10,10 @@ import json
 import os
 import sqlite3
 import threading
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 
 def _utc_now_iso() -> str:
@@ -34,13 +35,14 @@ class WebDatabase:
         self._lock = threading.RLock()
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        return conn
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            yield conn
 
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
@@ -130,8 +132,15 @@ class WebDatabase:
                    SET status = 'interrupted',
                        finished_at = ?
                  WHERE LOWER(status) IN ('running', 'cancelling', 'queued')
-                   AND profile_id = 'local'
-                   AND (remote_job_id IS NULL OR remote_job_id = '')
+                   AND ((profile_id = 'local' AND (remote_job_id IS NULL OR remote_job_id = ''))
+                        OR kind = 'hpc:backlog')
+                """,
+                (_utc_now_iso(),),
+            )
+            conn.execute(
+                """
+                UPDATE backlog_runs SET status = 'interrupted', finished_at = ?
+                 WHERE LOWER(status) IN ('running', 'cancelling', 'queued')
                 """,
                 (_utc_now_iso(),),
             )
@@ -398,6 +407,15 @@ class WebDatabase:
             conn.commit()
         return self.get_backlog_run(run_id)
 
+    def request_backlog_stop(self, run_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE backlog_runs SET status = 'cancelling' WHERE id = ? AND status = 'running'",
+                (run_id,),
+            )
+            conn.commit()
+        return self.get_backlog_run(run_id)
+
     def get_backlog_run(self, run_id: str) -> Optional[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
             row = conn.execute(
@@ -405,11 +423,12 @@ class WebDatabase:
             ).fetchone()
             return self._deserialize_backlog(row) if row else None
 
-    def list_backlog_runs(self, limit: int = 25) -> List[Dict[str, Any]]:
+    def list_backlog_runs(self, limit: int = 25, config_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+        where = "WHERE config_path = ?" if config_path else ""
+        params = (str(config_path), int(limit)) if config_path else (int(limit),)
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM backlog_runs ORDER BY started_at DESC LIMIT ?",
-                (int(limit),),
+                f"SELECT * FROM backlog_runs {where} ORDER BY started_at DESC LIMIT ?", params,
             ).fetchall()
             return [self._deserialize_backlog(r) for r in rows]
 
@@ -473,6 +492,8 @@ class WebDatabase:
                     exit_code = COALESCE(excluded.exit_code, remote_sessions.exit_code),
                     updated_at = excluded.updated_at,
                     summary_json = CASE WHEN ? THEN excluded.summary_json ELSE remote_sessions.summary_json END
+                WHERE remote_sessions.status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
+                   OR remote_sessions.status = excluded.status
                 """,
                 (
                     session_id,
@@ -505,31 +526,34 @@ class WebDatabase:
             ).fetchone()
             return self._deserialize_remote_session(row) if row else None
 
+    def has_remote_job(self, profile_id: str, mode: str, remote_job_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM remote_sessions WHERE profile_id = ? AND mode = ? AND remote_job_id = ? LIMIT 1",
+                (profile_id, mode, remote_job_id),
+            ).fetchone()
+        return row is not None
+
     def list_remote_sessions(
         self,
         profile_id: Optional[str] = None,
         limit: int = 50,
+        config_path: Optional[Path] = None,
     ) -> List[Dict[str, Any]]:
+        filters = []
+        params: List[Any] = []
+        if profile_id:
+            filters.append("profile_id = ?")
+            params.append(profile_id)
+        if config_path:
+            filters.append("(config_path = ? OR config_path IS NULL)")
+            params.append(str(config_path))
+        where = f"WHERE {' AND '.join(filters)}" if filters else ""
         with self._lock, self._connect() as conn:
-            if profile_id:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM remote_sessions
-                     WHERE profile_id = ?
-                     ORDER BY updated_at DESC, created_at DESC
-                     LIMIT ?
-                    """,
-                    (profile_id, int(limit)),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM remote_sessions
-                     ORDER BY updated_at DESC, created_at DESC
-                     LIMIT ?
-                    """,
-                    (int(limit),),
-                ).fetchall()
+            rows = conn.execute(
+                f"SELECT * FROM remote_sessions {where} ORDER BY created_at DESC, updated_at DESC LIMIT ?",
+                (*params, int(limit)),
+            ).fetchall()
             return [self._deserialize_remote_session(r) for r in rows]
 
     def delete_remote_session(self, session_id: str) -> bool:

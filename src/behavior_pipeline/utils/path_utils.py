@@ -19,9 +19,12 @@ RESERVED_DIRECTORIES = {
     "predictions",
     "outputs",
     "projects",
+    "models",
+    "dlc_projects",
     "comparisons",
     "calibration",
     ".snakemake",
+    ".bp_runs",
 }
 
 def get_trial_dirs(analysis_root: Path) -> List[Path]:

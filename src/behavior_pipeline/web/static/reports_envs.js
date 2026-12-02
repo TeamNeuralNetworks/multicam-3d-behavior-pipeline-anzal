@@ -166,6 +166,7 @@ function mountEnvsSheet() {
     </div>
 
     <div id="env-local-pane">
+      <p id="env-host-detail" class="field-hint hidden"></p>
       <div id="env-health-cards" class="form-grid-3" style="margin-bottom: 14px; gap: 10px;"></div>
 
       <div class="form-field" style="margin-bottom: 12px;">
@@ -461,7 +462,7 @@ function updateEnvHostBadge() {
   const info = cachedLocalEnvInfo || {};
   const isWsl = Boolean(info.is_wsl2 || info.host_platform === "wsl2");
   badge.className = `hig-pill ${isWsl ? "pill-running" : "pill-neutral"}`;
-  badge.textContent = isWsl ? "WSL2" : "Local";
+  badge.textContent = isWsl ? "WSL2" : info.host_platform === "win32" ? "Windows" : "Local";
 }
 
 function setEnvScope(scope) {
@@ -759,6 +760,9 @@ export async function refreshEnvsView() {
       ? `${gpus[0].name} (${gpus[0].memory_used_mib}/${gpus[0].memory_total_mib} MiB)`
       : "No NVIDIA GPU detected";
     const isWsl = Boolean(info.is_wsl2 || info.host_platform === "wsl2");
+    const hostDetail = document.getElementById("env-host-detail");
+    hostDetail.classList.toggle("hidden", info.host_platform !== "win32");
+    hostDetail.textContent = "Local jobs and Conda run in Windows. Remote SSH and rsync use your default WSL distribution. Start the UI inside WSL to run local jobs there.";
 
     healthCards.innerHTML =
       renderMiniHealthCard(

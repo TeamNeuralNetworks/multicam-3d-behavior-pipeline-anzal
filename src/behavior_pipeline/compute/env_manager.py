@@ -524,9 +524,12 @@ def map_environment(
     if not raw_target:
         raise ValueError("python_path must be a non-empty string.")
 
-    candidate = Path(raw_target)
+    candidate = Path(raw_target).expanduser()
     if candidate.is_dir():
         candidate = _python_in_conda_prefix(candidate)
+    candidate = candidate.resolve()
+    if not candidate.is_file():
+        raise ValueError(f"Python interpreter does not exist on this host: {candidate}")
 
     resolved_name = (
         str(env_name).strip()
@@ -655,7 +658,10 @@ def provision_environment(
             break
 
     if not resolved_py:
-        resolved_py = f"conda run -n {target_env_name} python"
+        return {
+            "ok": False, "role": canonical_role, "env_name": target_env_name, "python_path": None,
+            "commands": commands, "error": f"Conda did not report a Python interpreter for '{target_env_name}'.",
+        }
 
     mapping = map_environment(
         canonical_role,

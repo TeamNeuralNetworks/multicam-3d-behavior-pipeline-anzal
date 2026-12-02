@@ -1523,95 +1523,27 @@ def cleanup_remote_tracked_videos(
     model_tag: str,
     confirm_delete: bool = False,
     on_log: Optional[Callable[[str], None]] = None,
+    *,
+    approved_files: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     try:
-        from behavior_pipeline.compute import ssh_sync as _ss  # type: ignore
+        from behavior_pipeline.compute import ssh_sync
 
-        try:
-            res = _ss.cleanup_remote_tracked_videos(
-                profile=_coerce_peer_profile(profile_dict),
-                model_tag=model_tag,
-                confirm_delete=bool(confirm_delete),
-                on_log=on_log,
-            )
-            if isinstance(res, dict):
-                would_free = int(res.get("would_free_bytes", res.get("freed_bytes", 0)) or 0)
-                freed_now = int(res.get("freed_bytes", 0) or 0)
-                return {
-                    **res,
-                    "would_free_bytes": would_free,
-                    "freed_bytes": freed_now,
-                }
-            return res
-        except ValueError as exc:
-            return {
-                "ok": False,
-                "dry_run": not confirm_delete,
-                "files": [],
-                "would_free_bytes": 0,
-                "freed_bytes": 0,
-                "message": str(exc),
-                "error": str(exc),
-            }
-    except (ImportError, AttributeError):
-        pass
-
-    p = FallbackComputeProfile.from_dict(profile_dict)
-    if p.kind == "local" or not p.host or not p.remote_data_root:
-        msg = "Select an SSH or HPC profile with remote_data_root configured."
+        res = ssh_sync.cleanup_remote_tracked_videos(
+            _coerce_peer_profile(profile_dict),
+            model_tag=model_tag,
+            confirm_delete=confirm_delete,
+            on_log=on_log,
+            **({"approved_files": approved_files} if approved_files is not None else {}),
+        )
         return {
-            "ok": False,
-            "dry_run": not confirm_delete,
-            "files": [],
-            "would_free_bytes": 0,
-            "freed_bytes": 0,
-            "message": msg,
-            "error": msg,
+            **res,
+            "would_free_bytes": int(res.get("would_free_bytes", res.get("freed_bytes", 0)) or 0),
+            "freed_bytes": int(res.get("freed_bytes", 0) or 0),
         }
+    except (ImportError, ValueError, OSError) as exc:
+        return {"ok": False, "error": str(exc), "files": [], "would_free_bytes": 0, "freed_bytes": 0}
 
-    target = f"{p.user}@{p.host}" if p.user else p.host
-    ssh_cmd = ["ssh", "-o", "BatchMode=yes", "-p", str(p.port)]
-    if p.ssh_key_path:
-        ssh_cmd.extend(["-i", p.ssh_key_path])
-
-    action_cmd = 'rm -f "$vid"' if confirm_delete else "true"
-    remote_sh = (
-        f'ROOT="{p.remote_data_root}"; TAG="{model_tag}"; '
-        'find "$ROOT" -type d -name "$TAG" | while read -r tagdir; do '
-        '  case "$tagdir" in */pose-3d/*) '
-        '    tdir="$(dirname "$(dirname "$tagdir")")"; '
-        '    has_csv=$(find "$tagdir" -maxdepth 1 -name "*.csv" -size +0c | head -n 1); '
-        '    if [ -n "$has_csv" ]; then '
-        '      find "$tdir" -maxdepth 1 -type f \\( -iname "*.mp4" -o -iname "*.avi" -o -iname "*.mkv" -o -iname "*.mov" \\) | while read -r vid; do '
-        '        sz=$(stat -c %s "$vid" 2>/dev/null || echo 0); '
-        f'       echo "$sz|$vid"; {action_cmd}; '
-        "      done; "
-        "    fi ;; "
-        "  esac; "
-        "done"
-    )
-    res = subprocess.run([*ssh_cmd, target, remote_sh], capture_output=True, text=True, timeout=60)
-    files: List[str] = []
-    freed = 0
-    for line in res.stdout.splitlines():
-        if "|" in line:
-            sz_s, path_s = line.split("|", 1)
-            files.append(path_s.strip())
-            try:
-                freed += int(sz_s.strip())
-            except ValueError:
-                pass
-    if on_log:
-        mode_lbl = "Deleted" if confirm_delete else "Dry-run identified"
-        on_log(f"{mode_lbl} {len(files)} remote video(s) ({freed} bytes).")
-    return {
-        "ok": res.returncode == 0,
-        "dry_run": not confirm_delete,
-        "files": files,
-        "would_free_bytes": freed,
-        "freed_bytes": freed if confirm_delete else 0,
-        "stderr": res.stderr.strip(),
-    }
 
 
 def query_local_gpus() -> Dict[str, Any]:
@@ -2127,6 +2059,8 @@ def connect_profile_session(profile_dict: Dict[str, Any]) -> Dict[str, Any]:
         login_cmd = _ss.interactive_login_command(prof, socket_path=sock)
 
         status = _ss.check_master_connection(prof, socket_path=sock)
+        if not prof.use_control_master:
+            return {**status, "ok": status["connected"], "auth_required": False, "interactive_login_cmd": ""}
         if status.get("connected") and status.get("multiplex_active"):
             return {
                 "ok": True,
@@ -2172,7 +2106,10 @@ def connect_profile_session(profile_dict: Dict[str, Any]) -> Dict[str, Any]:
             "duo",
         )
         is_net_err = any(token in stderr_lower for token in net_errors)
-        auth_required = any(token in stderr_lower for token in auth_keywords) or not is_net_err
+        transport_error = is_net_err or "wsl" in stderr_lower or "unknown option" in stderr_lower
+        auth_required = not transport_error and (
+            not stderr_lower or any(token in stderr_lower for token in auth_keywords)
+        )
         msg = (
             "Interactive authentication (password or 2FA) is required. "
             "Authenticate once in your terminal; this Web UI reuses the multiplexed SSH socket for 12 hours."
@@ -2242,162 +2179,76 @@ def launch_detached_remote_session(
     profile_dict: Dict[str, Any],
     *,
     steps: List[str],
-    local_analysis_root: Optional[Path] = None,
-    config_dict: Optional[Dict[str, Any]] = None,
+    local_analysis_root: Path,
+    config_dict: Dict[str, Any],
+    paths: Dict[str, Path],
+    model_tag: str,
     extra_cli_args: Optional[List[str]] = None,
+    step_cli_args: Optional[List[List[str]]] = None,
     job_name: str = "bp_run",
     sync_before_submit: bool = True,
     trial_rel_paths: Optional[List[str]] = None,
-    session_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """
-    Optionally synchronize workspace inputs and launch a disconnect-safe Slurm or detached tmux session.
-    """
-    pid = str((profile_dict or {}).get("id") or "")
-    cleaned_steps = [str(s).strip() for s in (steps or []) if str(s).strip()]
-    if not cleaned_steps:
-        return {
-            "ok": False,
-            "session_id": "",
-            "profile_id": pid,
-            "mode": str(session_mode or (profile_dict or {}).get("session_mode") or "auto"),
-            "remote_job_id": None,
-            "tmux_session": None,
-            "tmux_attach_cmd": None,
-            "remote_script_path": "",
-            "remote_log_path": "",
-            "status": "FAILED",
-            "error": "At least one pipeline step is required.",
-        }
+    """Stage an isolated workspace and launch a disconnect-safe job."""
+    from behavior_pipeline.compute import backlog_runner, ssh_sync
 
     try:
-        from behavior_pipeline.compute import backlog_runner as _br  # type: ignore
-        from behavior_pipeline.compute import ssh_sync as _ss  # type: ignore
+        profile = _coerce_peer_profile(profile_dict)
+        if profile.kind not in {"ssh", "hpc"} or not profile.host:
+            raise ValueError("Select an SSH or HPC profile with a configured host.")
+        if not steps:
+            raise ValueError("At least one pipeline step is required.")
+        all_args = (extra_cli_args or []) + [arg for args in step_cli_args or [] for arg in args]
+        path_flags = {"--config", "--analysis-root", "--projects-root", "--model-dir", "--calibration-dir"}
+        if any(arg.split("=", 1)[0] in path_flags for arg in all_args):
+            raise ValueError("Remote paths are resolved from the workspace. Use workspace settings to change them.")
+        local_root = local_analysis_root.resolve()
+        allowed_trials = get_configured_trial_dirs(local_root, config_dict, strict=False)
+        trial_steps = {"build-lp", "predict", "eks", "eks2anipose", "triangulate", "label-videos", "visualize-3d"}
+        trial_dirs = []
+        if trial_rel_paths is not None:
+            allowed_by_path = {trial.resolve().relative_to(local_root).as_posix(): trial for trial in allowed_trials}
+            if not set(trial_rel_paths) <= allowed_by_path.keys():
+                raise ValueError("Select only verified trials in the active dataset.")
+            trial_dirs = [allowed_by_path[rel] for rel in dict.fromkeys(trial_rel_paths)]
+        elif trial_steps.intersection(steps):
+            trial_dirs = allowed_trials
+        if trial_steps.intersection(steps) and not trial_dirs:
+            raise ValueError("The active dataset has no verified trials selected for these steps.")
 
-        prof = _coerce_peer_profile(profile_dict)
-        if prof.kind not in {"ssh", "hpc"} or not prof.host:
-            return {
-                "ok": False,
-                "session_id": "",
-                "profile_id": prof.id,
-                "mode": prof.session_mode,
-                "remote_job_id": None,
-                "tmux_session": None,
-                "tmux_attach_cmd": None,
-                "remote_script_path": "",
-                "remote_log_path": "",
-                "status": "FAILED",
-                "error": "Select an SSH or HPC compute profile with a configured host.",
-            }
-
-        remote_root = prof.remote_data_root.rstrip("/") if prof.remote_data_root else ""
-        remote_config_path = f"{remote_root}/config.yml" if remote_root else "config.yml"
-
-        if (
-            sync_before_submit
-            and local_analysis_root is not None
-            and Path(local_analysis_root).exists()
-            and remote_root
-        ):
-            local_root = Path(local_analysis_root).resolve()
-            trial_dirs: List[Path] = []
-            if trial_rel_paths:
-                for rel in trial_rel_paths:
-                    cand = (local_root / rel).resolve()
-                    if cand.is_dir():
-                        trial_dirs.append(cand)
-            elif any(
-                s in {"predict", "eks", "eks2anipose", "triangulate", "label-videos", "visualize-3d"}
-                for s in cleaned_steps
-            ):
-                trial_dirs = get_configured_trial_dirs(local_root, config_dict or {}, strict=False)
-
-            sync_res = _ss.sync_trials_to_remote(
-                prof,
-                local_root,
-                trial_dirs,
-                include_projects=True,
-                include_calibration=True,
-                dry_run=False,
-            )
-            if not sync_res.get("ok"):
-                err_msg = "; ".join(sync_res.get("errors") or []) or "Failed to synchronize data to remote host."
-                return {
-                    "ok": False,
-                    "session_id": "",
-                    "profile_id": prof.id,
-                    "mode": str(session_mode or prof.session_mode),
-                    "remote_job_id": None,
-                    "tmux_session": None,
-                    "tmux_attach_cmd": None,
-                    "remote_script_path": "",
-                    "remote_log_path": "",
-                    "status": "FAILED",
-                    "error": err_msg,
-                }
-
-        raw_job_name = str(job_name or "bp_run").strip() or "bp_run"
-        effective_job_name = raw_job_name if raw_job_name.startswith("bp_") else f"bp_{raw_job_name}"
-        effective_mode = session_mode or prof.session_mode
-
-        sub_res = _br.submit_remote_job(
-            prof,
-            steps=cleaned_steps,
-            remote_config_path=remote_config_path,
-            extra_cli_args=extra_cli_args,
-            job_name=effective_job_name,
-            session_mode=effective_mode,
+        workspace = ssh_sync.new_remote_workspace(profile)
+        ssh_sync.stage_remote_workspace(
+            workspace, paths, config_dict, trial_dirs, steps, model_tag,
+            reuse_remote_root=None if sync_before_submit else profile.remote_data_root,
         )
-        if not sub_res.get("ok") or not sub_res.get("job_id"):
-            return {
-                "ok": False,
-                "session_id": "",
-                "profile_id": prof.id,
-                "mode": str(sub_res.get("mode") or sub_res.get("scheduler") or effective_mode),
-                "remote_job_id": None,
-                "tmux_session": sub_res.get("tmux_session"),
-                "tmux_attach_cmd": sub_res.get("tmux_attach_cmd"),
-                "remote_script_path": str(sub_res.get("remote_script_path") or ""),
-                "remote_log_path": str(sub_res.get("remote_log_path") or ""),
-                "status": "FAILED",
-                "error": str(sub_res.get("stderr") or sub_res.get("error") or "Remote job submission failed."),
-            }
-
-        remote_job_id = str(sub_res["job_id"])
-        resolved_mode = str(sub_res.get("mode") or sub_res.get("scheduler") or "slurm")
-        session_id = f"{prof.id}:{remote_job_id}"
+        effective_name = job_name if job_name.startswith("bp_") else f"bp_{job_name}"
+        submission = backlog_runner.submit_remote_job(
+            workspace, steps=steps, remote_config_path=f"{workspace.remote_data_root}/config.yml",
+            extra_cli_args=extra_cli_args, step_cli_args=step_cli_args, job_name=effective_name,
+        )
+        if not submission.get("ok") or not submission.get("job_id"):
+            raise RuntimeError(submission.get("stderr") or submission.get("error") or "Remote job submission failed.")
+        remote_id = str(submission["job_id"])
         return {
+            **submission,
             "ok": True,
-            "session_id": session_id,
-            "profile_id": prof.id,
-            "mode": resolved_mode,
-            "remote_job_id": remote_job_id,
-            "tmux_session": sub_res.get("tmux_session"),
-            "tmux_attach_cmd": sub_res.get("tmux_attach_cmd"),
-            "remote_script_path": str(sub_res.get("remote_script_path") or ""),
-            "remote_log_path": str(sub_res.get("remote_log_path") or ""),
-            "status": "RUNNING",
+            "profile_id": profile.id,
+            "remote_job_id": remote_id,
+            "session_id": f"{profile.id}:{workspace.remote_data_root.rsplit('/', 1)[-1]}",
+            "status": "PENDING" if submission["mode"] in {"slurm", "sge", "pbs", "custom"} else "RUNNING",
+            "workspace_profile": workspace.to_dict(),
             "error": None,
         }
-    except Exception as exc:
-        return {
-            "ok": False,
-            "session_id": "",
-            "profile_id": pid,
-            "mode": str(session_mode or (profile_dict or {}).get("session_mode") or "auto"),
-            "remote_job_id": None,
-            "tmux_session": None,
-            "tmux_attach_cmd": None,
-            "remote_script_path": "",
-            "remote_log_path": "",
-            "status": "FAILED",
-            "error": str(exc),
-        }
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {"ok": False, "error": str(exc)}
+
 
 
 def poll_and_discover_remote_sessions(
     profile_dict: Dict[str, Any],
     tracked_sessions: Optional[List[Dict[str, Any]]] = None,
+    *,
+    discover: bool = True,
 ) -> Dict[str, Any]:
     """
     Poll tracked remote sessions for status updates and discover untracked ``bp_*`` tmux/Slurm sessions.
@@ -2417,42 +2268,36 @@ def poll_and_discover_remote_sessions(
 
         updated_sessions: List[Dict[str, Any]] = []
         tracked_job_ids: set[str] = set()
-        single_poll = len(tracked) == 1
+        errors: List[str] = []
 
         for sess in tracked:
             rjid = str(sess.get("remote_job_id") or "")
             if rjid:
                 tracked_job_ids.add(rjid)
             cur_status = str(sess.get("status") or "RUNNING").upper()
-            if not rjid or (cur_status in _br.TERMINAL_JOB_STATES and not single_poll):
+            if not rjid or cur_status in _br.TERMINAL_JOB_STATES:
                 updated_sessions.append(dict(sess))
                 continue
 
+            summary = dict(sess.get("summary") or {})
+            saved_profile = summary.get("workspace_profile")
             poll_res = _br.poll_remote_job(
-                prof,
+                _coerce_peer_profile(saved_profile) if saved_profile else prof,
                 rjid,
                 mode=sess.get("mode"),
                 remote_log_path=sess.get("remote_log_path"),
+                remote_exit_path=summary.get("remote_exit_path"),
             )
-            if poll_res.get("ok"):
-                polled_state = str(poll_res.get("state") or "UNKNOWN")
-                next_status = polled_state if polled_state != "UNKNOWN" else cur_status
-                next_exit = (
-                    str(poll_res["exit_code"])
-                    if poll_res.get("exit_code") is not None
-                    else sess.get("exit_code")
-                )
-                updated_sessions.append(
-                    {
-                        **sess,
-                        "status": next_status,
-                        "exit_code": next_exit,
-                    }
-                )
-            else:
-                updated_sessions.append(dict(sess))
+            next_status = str(poll_res.get("state") or "UNKNOWN")
+            reason = poll_res.get("reason")
+            summary["status_message"] = reason if next_status in {"PENDING", "UNKNOWN", "FAILED"} else None
+            if not poll_res.get("ok"):
+                errors.append(str(reason or f"Could not poll remote job {rjid}."))
+            updated_sessions.append(
+                {**sess, "status": next_status, "exit_code": poll_res.get("exit_code"), "summary": summary}
+            )
 
-        live_res = _br.discover_live_remote_sessions(prof)
+        live_res = _br.discover_live_remote_sessions(prof) if discover else {"ok": True, "sessions": []}
         discovered_untracked: List[Dict[str, Any]] = []
         if live_res.get("ok"):
             jobs_dir = _br._remote_jobs_dir(prof)
@@ -2492,11 +2337,13 @@ def poll_and_discover_remote_sessions(
                     }
                 )
 
+        if not live_res.get("ok"):
+            errors.append(str(live_res.get("error") or "Could not discover remote sessions."))
         return {
-            "ok": True,
+            "ok": not errors,
             "updated_sessions": updated_sessions,
             "discovered_untracked": discovered_untracked,
-            "error": live_res.get("error") if not live_res.get("ok") else None,
+            "error": "; ".join(dict.fromkeys(errors)) or None,
         }
     except Exception as exc:
         return {
@@ -2550,36 +2397,23 @@ def read_remote_session_logs(
 
 def pull_remote_session_results(
     profile_dict: Dict[str, Any],
-    local_analysis_root: Path,
+    paths: Dict[str, Path],
+    model_tag: str,
+    steps: List[str],
 ) -> Dict[str, Any]:
-    """Download trained models, predictions, pose-3d CSVs, and state from the remote host."""
+    """Download only artifacts belonging to the recorded workspace and model tag."""
+    from behavior_pipeline.compute import ssh_sync
+
     log_lines: List[str] = []
     try:
-        from behavior_pipeline.compute import ssh_sync as _ss  # type: ignore
-
-        prof = _coerce_peer_profile(profile_dict)
-        res = _ss.sync_results_from_remote(
-            prof,
-            local_data_root=Path(local_analysis_root),
-            pull_models=True,
-            dry_run=False,
-            on_log=log_lines.append,
+        result = ssh_sync.pull_workspace_results(
+            _coerce_peer_profile(profile_dict), paths, model_tag, steps, on_log=log_lines.append,
         )
-        errs = [str(e) for e in (res.get("errors") or []) if str(e).strip()]
-        err_text = "; ".join(errs) if errs else None
-        return {
-            "ok": bool(res.get("ok", False)),
-            "stdout": "\n".join(log_lines),
-            "stderr": err_text or "",
-            "error": None if res.get("ok") else (err_text or "Failed to pull remote results."),
-        }
-    except Exception as exc:
-        return {
-            "ok": False,
-            "stdout": "\n".join(log_lines),
-            "stderr": str(exc),
-            "error": str(exc),
-        }
+        errors = "; ".join(result["errors"])
+        return {"ok": result["ok"], "stdout": "\n".join(log_lines), "stderr": errors, "error": errors or None}
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {"ok": False, "stdout": "\n".join(log_lines), "stderr": str(exc), "error": str(exc)}
+
 
 
 def cancel_detached_remote_session(

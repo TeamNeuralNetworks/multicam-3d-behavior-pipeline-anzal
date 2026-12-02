@@ -613,6 +613,7 @@ def patched_deterministic_adapters():
     orig_sess_status = adapters.check_profile_session_status
     orig_connect = adapters.connect_profile_session
     orig_read_logs = adapters.read_remote_session_logs
+    orig_poll_sessions = adapters.poll_and_discover_remote_sessions
 
     def _fake_inspect_environments() -> Dict[str, Any]:
         discovered = [
@@ -778,6 +779,9 @@ def patched_deterministic_adapters():
     adapters.check_profile_session_status = _fake_session_status  # type: ignore[assignment]
     adapters.connect_profile_session = _fake_session_status  # type: ignore[assignment]
     adapters.read_remote_session_logs = _fake_read_logs  # type: ignore[assignment]
+    adapters.poll_and_discover_remote_sessions = lambda profile, sessions, **kwargs: {
+        "ok": True, "updated_sessions": sessions, "discovered_untracked": [],
+    }
     try:
         yield
     finally:
@@ -787,6 +791,7 @@ def patched_deterministic_adapters():
         adapters.check_profile_session_status = orig_sess_status  # type: ignore[assignment]
         adapters.connect_profile_session = orig_connect  # type: ignore[assignment]
         adapters.read_remote_session_logs = orig_read_logs  # type: ignore[assignment]
+        adapters.poll_and_discover_remote_sessions = orig_poll_sessions
 
 
 def seed_database_records(app: Any, demo: Dict[str, Any]) -> None:

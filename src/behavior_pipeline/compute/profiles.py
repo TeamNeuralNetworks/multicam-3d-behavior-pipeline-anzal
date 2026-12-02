@@ -13,6 +13,7 @@ import os
 import posixpath
 import re
 import shlex
+import subprocess
 import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -26,7 +27,7 @@ VALID_PROFILE_KINDS: tuple[str, ...] = ("local", "ssh", "hpc")
 VALID_SCHEDULERS: tuple[str, ...] = ("slurm", "sge", "pbs", "custom")
 VALID_SESSION_MODES: tuple[str, ...] = ("auto", "slurm", "tmux", "nohup")
 
-_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:@/-]+$")
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:@/%-]+$")
 _SAFE_JOB_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -406,6 +407,10 @@ def render_scheduler_script(
     remote_config_path: str,
     job_name: str = "bp_job",
     extra_cli_args: list[str] | None = None,
+    *,
+    step_cli_args: list[list[str]] | None = None,
+    exit_path: str | None = None,
+    batch_log_path: str | None = None,
 ) -> str:
     """
     Generate a POSIX batch submission script for Slurm, SGE, PBS, or custom execution.
@@ -462,8 +467,8 @@ def render_scheduler_script(
         lines.append(f"#SBATCH --cpus-per-task={prof.cpus_per_task}")
         lines.append(f"#SBATCH --mem={prof.mem_gb}G")
         lines.append(f"#SBATCH --time={prof.walltime}")
-        lines.append(f"#SBATCH --output={log_dir}/{safe_job}_%j.out")
-        lines.append(f"#SBATCH --error={log_dir}/{safe_job}_%j.err")
+        lines.append(f"#SBATCH --output={_quote_posix(f'{log_dir}/{safe_job}_%j.out')}")
+        lines.append(f"#SBATCH --error={_quote_posix(f'{log_dir}/{safe_job}_%j.err')}")
         for directive in prof.extra_directives:
             lines.append(_normalize_directive(directive, "#SBATCH"))
 
@@ -482,7 +487,7 @@ def render_scheduler_script(
         lines.append(f"#$ -pe smp {prof.cpus_per_task}")
         lines.append(f"#$ -l h_vmem={prof.mem_gb}G")
         lines.append(f"#$ -l h_rt={prof.walltime}")
-        lines.append(f"#$ -o {log_dir}/{safe_job}_$JOB_ID.out")
+        lines.append(f"#$ -o {_quote_posix(batch_log_path) if batch_log_path else f'{log_dir}/{safe_job}_$JOB_ID.out'}")
         for directive in prof.extra_directives:
             lines.append(_normalize_directive(directive, "#$"))
 
@@ -504,7 +509,7 @@ def render_scheduler_script(
         lines.append(f"#PBS -l select={':'.join(select_parts)}")
         lines.append(f"#PBS -l walltime={prof.walltime}")
         lines.append("#PBS -j oe")
-        lines.append(f"#PBS -o {log_dir}/{safe_job}.out")
+        lines.append(f"#PBS -o {_quote_posix(batch_log_path or f'{log_dir}/{safe_job}.out')}")
         for directive in prof.extra_directives:
             lines.append(_normalize_directive(directive, "#PBS"))
 
@@ -514,6 +519,9 @@ def render_scheduler_script(
 
     lines.append("")
     lines.append("set -euo pipefail")
+    if exit_path:
+        record_exit = f'rc=$?; printf "%s\\n" "$rc" > {_quote_posix(exit_path)}'
+        lines.append(f"trap {shlex.quote(record_exit)} EXIT")
     lines.append("")
 
     if prof.module_loads:
@@ -534,13 +542,11 @@ def render_scheduler_script(
         lines.append("")
 
     quoted_cfg = _quote_posix(str(remote_config_path).strip())
-    formatted_extra = ""
-    if extra_cli_args:
-        cleaned_extra = [_quote_posix(str(arg)) for arg in extra_cli_args if str(arg).strip()]
-        if cleaned_extra:
-            formatted_extra = " " + " ".join(cleaned_extra)
-
-    for step_name in cleaned_steps:
+    if step_cli_args is not None and len(step_cli_args) != len(cleaned_steps):
+        raise ValueError("Provide one argument list for each pipeline step.")
+    for index, step_name in enumerate(cleaned_steps):
+        args = step_cli_args[index] if step_cli_args is not None else (extra_cli_args or [])
+        formatted_extra = "".join(f" {_quote_posix(str(arg))}" for arg in args if str(arg).strip())
         quoted_step = _quote_posix(step_name)
         lines.append(f"behavior-pipeline step {quoted_step} --config {quoted_cfg}{formatted_extra}")
 
@@ -567,8 +573,16 @@ def build_tmux_attach_command(
     if not prof.host:
         raise ValueError(f"ComputeProfile '{prof.id}' has no SSH 'host' configured.")
 
+    from behavior_pipeline.compute.ssh_sync import _identity_path, _posix_tool, control_socket_path
+
     target = f"{prof.user}@{prof.host}" if prof.user else prof.host
     parts: list[str] = ["ssh", "-t", "-p", str(prof.port)]
+    if prof.use_control_master:
+        parts.extend(["-S", control_socket_path(prof)])
+    if os.name == "nt":
+        if prof.ssh_key_path:
+            parts.extend(["-i", _identity_path(prof.ssh_key_path)])
+        return subprocess.list2cmdline(_posix_tool([*parts, target, f"tmux attach -t {quoted_session}"]))
     if prof.ssh_key_path:
         key_raw = (
             prof.ssh_key_path

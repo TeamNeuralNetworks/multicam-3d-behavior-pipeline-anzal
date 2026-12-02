@@ -751,6 +751,8 @@ def main():
                     with open(args.config, "w") as f:
                         yaml.dump(raw_cfg, f, default_flow_style=False, sort_keys=False)
                     logger.info("Automatically updated config.yml active_model_tag to -> %s", base_tag)
+            elif cfg["paths"].get("portable_workspace") and cfg["paths"].get("model_tag") and provided_multiview is None:
+                logger.info("[Auto-Tag] Using staged model tag: %s", cfg["paths"]["model_tag"])
             else:
                 # Fetch last used base tag from config (strip suffix for backward compat with old configs
                 # that had the suffix baked in), then re-derive the correct suffix from current multiview flag.

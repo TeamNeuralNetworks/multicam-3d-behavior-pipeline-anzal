@@ -1,9 +1,39 @@
 import sys
 import types
 import json
+import hashlib
 from pathlib import Path
 
 from behavior_pipeline.pipeline import lp_train_skip_eval
+
+
+def test_training_rebases_windows_project_paths_in_a_staged_workspace(tmp_path):
+    class Config(types.SimpleNamespace):
+        def get(self, key, default=None):
+            return getattr(self, key, default)
+
+    project = tmp_path / "projects" / "LP_Multiview_study_mv"
+    model_root = tmp_path / "models"
+    saved_root = r"C:\workspace\projects\LP_Multiview_study_mv"
+    old_checkpoint = r"D:\previous_model\best.ckpt"
+    key = hashlib.sha256(old_checkpoint.encode("utf-8")).hexdigest()
+    staged_checkpoint = model_root / ".checkpoints" / f"{key}.ckpt"
+    staged_checkpoint.parent.mkdir(parents=True)
+    staged_checkpoint.touch()
+    cfg = Config(
+        data=Config(
+            data_dir=saved_root,
+            video_dir=saved_root + r"\videos",
+            csv_file=[saved_root + r"\labels.csv", "other.csv"],
+        ),
+        model={"checkpoint": old_checkpoint},
+        eval={"test_videos_directory": "videos"},
+    )
+    lp_train_skip_eval._rebase_project_paths(cfg, project, model_root)
+    assert cfg.data.data_dir == str(project)
+    assert cfg.data.video_dir == str(project / "videos")
+    assert cfg.data.csv_file == [str(project / "labels.csv"), str(project / "other.csv")]
+    assert cfg.model["checkpoint"] == str(staged_checkpoint)
 
 
 def test_lp_train_launcher_skips_evaluation(monkeypatch, tmp_path: Path):

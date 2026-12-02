@@ -122,7 +122,9 @@ behavior-pipeline step train --force 0,2                  # Force retrain slots 
 
 ## 4. Cross-Machine and Local-to-HPC Deployment
 
-When annotation is performed on a local workstation and GPU training/inference executes on an HPC cluster:
+When annotation is performed locally and GPU training or inference runs on an HPC cluster, the Web UI can stage the active workspace and its dependencies in a dedicated remote directory. For training, it transfers the configured Lightning Pose projects and any referenced transfer-learning checkpoints. Follow the [Web UI remote training and tracking guide](07_web_ui_and_hpc_sessions.md) to submit and pull results.
+
+For the shell-based workflow, use the following steps.
 
 1. **Initial Transfer to HPC**: Run `./scripts/sync_to_hpc.sh` from WSL to synchronize DLC-extracted trial videos, `projects/`, pipeline source code, `calibration/`, `config.yml`, and `pipeline_state.json`.
 2. **Path Repair (`repath-dlc`)**: If you subsequently open or inspect DLC projects on another machine, execute `behavior-pipeline step repath-dlc` to rewrite `project_path` and `video_sets` in every DLC `config.yaml` without requiring DeepLabCut to be installed.

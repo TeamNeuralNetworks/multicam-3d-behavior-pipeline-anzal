@@ -385,10 +385,11 @@ class JobManager:
         profile_id: str = "local",
         config_path: Optional[Path] = None,
         summary: Optional[Dict[str, Any]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         """Run a non-execve Python workflow (SSH/Slurm submission, backlog loop, env provisioning) in a background thread."""
         job_id = uuid.uuid4().hex[:12]
-        cancel_event = threading.Event()
+        cancel_event = cancel_event if cancel_event is not None else threading.Event()
         with self._lock:
             self._cancel_events[job_id] = cancel_event
 

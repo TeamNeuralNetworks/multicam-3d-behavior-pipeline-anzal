@@ -16,8 +16,8 @@ import logging
 import os
 import re
 import shutil
-import subprocess
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -218,6 +218,7 @@ class RemoteCleanupRequest(BaseModel):
     profile_id: str
     model_tag: Optional[str] = None
     confirm_delete: bool = False
+    audit_id: Optional[str] = None
 
 
 class MapEnvRequest(BaseModel):
@@ -456,6 +457,8 @@ def create_app(
     jobs = JobManager(db=db, hub=hub)
     backlog_stop_events: Dict[str, threading.Event] = {}
     backlog_lock = threading.Lock()
+    cleanup_audits: Dict[str, Any] = {}
+    cleanup_lock = threading.Lock()
 
     app_state: Dict[str, Optional[Path]] = {"active_config": None}
     if default_config is not None:
@@ -1269,6 +1272,7 @@ def create_app(
 
         export_dir = analysis_root / "tracking_export"
         exported_csvs_count = len(list(export_dir.glob("*.csv"))) if export_dir.exists() else 0
+        has_trained_model = any((paths_map["model_dir"] / tag).rglob("*.ckpt"))
 
         return {
             "config_path": str(cfg_path),
@@ -1279,6 +1283,7 @@ def create_app(
             "bodyparts_count": len(cfg.get("bodyparts") or []),
             "annotation_sessions_count": sessions_count,
             "calibrated": is_calibrated,
+            "has_trained_model": has_trained_model,
             "exported_csvs_count": exported_csvs_count,
             "phases": phases_status,
             "configured_trials": trials_info["configured_count"],
@@ -1360,7 +1365,9 @@ def create_app(
             raise HTTPException(status_code=400, detail=f"Unsupported target_type: {req.target_type!r}")
 
         profiles = {p["id"]: p for p in adapters.load_compute_profiles(cfg_path)}
-        profile = profiles.get(req.profile_id) or profiles.get("local") or {"id": "local", "kind": "local"}
+        profile = profiles.get(req.profile_id)
+        if profile is None:
+            raise HTTPException(status_code=404, detail=f"Compute profile '{req.profile_id}' not found.")
 
         if profile.get("kind", "local") == "local":
             kind_label = f"{req.target_type}:{req.target_name}" if req.target_name else req.target_type
@@ -1373,63 +1380,37 @@ def create_app(
             )
             return {"job": job}
 
-        # Remote SSH / HPC job submission
-        steps_for_remote = [req.target_name] if req.target_type == "step" else list(PHASE_STEPS.get(req.target_name, [req.target_name]))
-        remote_cfg = f"{profile.get('remote_data_root', '.').rstrip('/')}/config.yml"
-
-        def _submit_remote(on_log, cancel_ev):
-            on_log(f"Submitting {steps_for_remote} to profile '{profile.get('name', profile['id'])}' ({profile.get('kind')})...")
-            try:
-                from behavior_pipeline.compute import backlog_runner as _br  # type: ignore
-
-                res = _br.submit_remote_job(
-                    profile=adapters._coerce_peer_profile(profile),
-                    steps=steps_for_remote,
-                    remote_config_path=remote_cfg,
-                    on_log=on_log,
-                )
-                if isinstance(res, dict) and res.get("ok") is False:
-                    raise RuntimeError(str(res.get("error") or res.get("stderr") or "Remote job submission failed."))
-                return {"remote_job_id": res.get("job_id") or res.get("remote_job_id"), "submission": res}
-            except ImportError:
-                script_text = adapters.render_scheduler_script(
-                    profile_dict=profile,
-                    steps=steps_for_remote,
-                    remote_config_path=remote_cfg,
-                    job_name=f"bp_{req.target_name or req.target_type}",
-                )
-                on_log("Generated batch submission script:")
-                on_log(script_text)
-                if not profile.get("host"):
-                    raise RuntimeError("Remote profile has no SSH host configured.")
-                target = f"{profile['user']}@{profile['host']}" if profile.get("user") else profile["host"]
-                ssh_cmd = ["ssh", "-o", "BatchMode=yes", "-p", str(profile.get("port", 22))]
-                if profile.get("ssh_key_path"):
-                    ssh_cmd.extend(["-i", profile["ssh_key_path"]])
-                submit_bin = "sbatch" if profile.get("scheduler", "slurm") == "slurm" else "qsub"
-                if profile.get("kind") == "ssh":
-                    submit_bin = "bash"
-                proc = subprocess.run(
-                    [*ssh_cmd, target, submit_bin],
-                    input=script_text,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                on_log(proc.stdout.strip())
-                if proc.returncode != 0:
-                    raise RuntimeError(proc.stderr.strip() or f"Remote {submit_bin} exited with {proc.returncode}")
-                m = re.search(r"(\d+)", proc.stdout)
-                return {"remote_job_id": m.group(1) if m else "remote"}
-
-        job = jobs.start_callable_job(
-            kind=f"remote:{req.target_type}:{req.target_name}",
-            description=f"[{profile['id']}] {' '.join(cli_args)}",
-            target_fn=_submit_remote,
-            profile_id=profile["id"],
-            config_path=cfg_path,
+        if req.target_type not in {"step", "phase"}:
+            raise HTTPException(status_code=400, detail="Remote execution requires a pipeline step or phase.")
+        init_dynamic_steps(cfg)
+        steps = [req.target_name] if req.target_type == "step" else list(PHASE_STEPS.get(req.target_name, []))
+        args_by_step = []
+        for step in steps:
+            args = []
+            if req.multiview is not None:
+                args.append("--multiview" if req.multiview else "--singleview")
+            if req.model_tag:
+                args.extend(["--model-tag", req.model_tag])
+            if req.score_threshold is not None and step == "triangulate":
+                args.extend(["--score-threshold", str(req.score_threshold)])
+            if req.static_only and step == "visualize-3d":
+                args.append("--static-only")
+            if req.force or req.slots:
+                args.append("--force")
+                if req.slots and step in REPEATABLE_STEPS:
+                    args.append(",".join(str(slot) for slot in req.slots))
+            if step == "train":
+                for flag, value in (("--n", req.train_n), ("--max-epochs", req.max_epochs),
+                                    ("--views", req.views), ("--training-mode", req.training_mode)):
+                    if value is not None:
+                        args.extend([flag, str(value)])
+            args_by_step.append(args)
+        if req.analysis_root:
+            paths_map["analysis_root"] = Path(req.analysis_root).expanduser().resolve()
+        return _launch_workspace_session(
+            cfg_path, cfg, paths_map, profile, steps,
+            job_name=f"bp_{req.target_name}", step_cli_args=args_by_step,
         )
-        return {"job": job}
 
     @app.post("/api/pipeline/run-sequence")
     def run_pipeline_sequence(req: PipelineSequenceRequest) -> Dict[str, Any]:
@@ -1460,7 +1441,9 @@ def create_app(
             cli_commands.append(cmd)
 
         profiles = {p["id"]: p for p in adapters.load_compute_profiles(cfg_path)}
-        profile = profiles.get(req.profile_id) or profiles.get("local") or {"id": "local", "kind": "local"}
+        profile = profiles.get(req.profile_id)
+        if profile is None:
+            raise HTTPException(status_code=404, detail=f"Compute profile '{req.profile_id}' not found.")
         seq_label = "+".join(cleaned_steps)
 
         if profile.get("kind", "local") == "local":
@@ -1474,62 +1457,15 @@ def create_app(
             )
             return {"job": job}
 
-        remote_cfg = f"{profile.get('remote_data_root', '.').rstrip('/')}/config.yml"
-
-        def _submit_remote_seq(on_log, _cancel_ev):
-            on_log(f"Submitting sequence {cleaned_steps} to profile '{profile.get('name', profile['id'])}' ({profile.get('kind')})...")
-            try:
-                from behavior_pipeline.compute import backlog_runner as _br  # type: ignore
-
-                res = _br.submit_remote_job(
-                    profile=adapters._coerce_peer_profile(profile),
-                    steps=cleaned_steps,
-                    remote_config_path=remote_cfg,
-                    on_log=on_log,
-                )
-                if isinstance(res, dict) and res.get("ok") is False:
-                    raise RuntimeError(str(res.get("error") or res.get("stderr") or "Remote sequence submission failed."))
-                return {"remote_job_id": res.get("job_id") or res.get("remote_job_id"), "submission": res}
-            except ImportError:
-                script_text = adapters.render_scheduler_script(
-                    profile_dict=profile,
-                    steps=cleaned_steps,
-                    remote_config_path=remote_cfg,
-                    job_name=f"bp_{cleaned_steps[0]}",
-                )
-                on_log("Generated batch submission script:")
-                on_log(script_text)
-                if not profile.get("host"):
-                    raise RuntimeError("Remote profile has no SSH host configured.")
-                target = f"{profile['user']}@{profile['host']}" if profile.get("user") else profile["host"]
-                ssh_cmd = ["ssh", "-o", "BatchMode=yes", "-p", str(profile.get("port", 22))]
-                if profile.get("ssh_key_path"):
-                    ssh_cmd.extend(["-i", profile["ssh_key_path"]])
-                submit_bin = "sbatch" if profile.get("scheduler", "slurm") == "slurm" else "qsub"
-                if profile.get("kind") == "ssh":
-                    submit_bin = "bash"
-                proc = subprocess.run(
-                    [*ssh_cmd, target, submit_bin],
-                    input=script_text,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                on_log(proc.stdout.strip())
-                if proc.returncode != 0:
-                    raise RuntimeError(proc.stderr.strip() or f"Remote {submit_bin} exited with {proc.returncode}")
-                m = re.search(r"(\d+)", proc.stdout)
-                return {"remote_job_id": m.group(1) if m else "remote"}
-
-        job = jobs.start_callable_job(
-            kind=f"remote:sequence:{seq_label}",
-            description=f"[{profile['id']}] sequence: {' -> '.join(cleaned_steps)}",
-            target_fn=_submit_remote_seq,
-            profile_id=profile["id"],
-            config_path=cfg_path,
-            summary={"steps": cleaned_steps},
+        cfg = _read_yaml_config(cfg_path)
+        paths_map = _resolve_cfg_paths_anchored(cfg, cfg_path)
+        if req.analysis_root:
+            paths_map["analysis_root"] = Path(req.analysis_root).expanduser().resolve()
+        return _launch_workspace_session(
+            cfg_path, cfg, paths_map, profile, cleaned_steps,
+            job_name=f"bp_{cleaned_steps[0]}",
+            step_cli_args=[[arg for arg in command[4:] if arg] for command in cli_commands],
         )
-        return {"job": job}
 
     @app.get("/api/jobs")
     def list_jobs(limit: int = Query(default=30, ge=1, le=200)) -> Dict[str, Any]:
@@ -1559,6 +1495,11 @@ def create_app(
         updated = jobs.cancel_job(job_id)
         if updated is None:
             raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+        run_id = (updated.get("summary") or {}).get("backlog_run_id")
+        if run_id and updated["status"] == "cancelling":
+            run = db.request_backlog_stop(run_id)
+            if run:
+                hub.publish({"type": "backlog_update", "run": run})
         return {"job": updated}
 
     # -- Compute Profiles & HPC Backlog Coordinator ----------------------------
@@ -1681,13 +1622,14 @@ def create_app(
                 out["summary"] = {}
 
         summary = out["summary"]
+        out["can_pull"] = bool(summary.get("workspace_profile") and summary.get("result_paths"))
+        out["status_message"] = summary.get("status_message")
         attach_cmd = out.get("tmux_attach_cmd") or summary.get("tmux_attach_cmd")
         prof = profiles_by_id.get(str(out.get("profile_id") or "")) or {}
         if not attach_cmd and out.get("tmux_session") and prof.get("host"):
-            port_part = f"-p {int(prof.get('port') or 22)} "
-            key_part = f"-i {prof['ssh_key_path']} " if prof.get("ssh_key_path") else ""
-            target = f"{prof['user']}@{prof['host']}" if prof.get("user") else str(prof["host"])
-            attach_cmd = f'ssh -t {port_part}{key_part}{target} "tmux attach -t {out["tmux_session"]}"'
+            from behavior_pipeline.compute.profiles import build_tmux_attach_command
+
+            attach_cmd = build_tmux_attach_command(prof, out["tmux_session"])
         out["tmux_attach_cmd"] = attach_cmd
         out["job_name"] = (
             out.get("job_name")
@@ -1698,6 +1640,15 @@ def create_app(
         )
         out["profile_name"] = prof.get("name") or out.get("profile_id")
         return out
+
+    def _recorded_session_profile(session: Dict[str, Any]) -> Dict[str, Any]:
+        profile = (session.get("summary") or {}).get("workspace_profile")
+        if profile:
+            return dict(profile)
+        config_path = session.get("config_path")
+        if config_path and not Path(config_path).is_file():
+            config_path = None
+        return _resolve_profile_by_id(session["profile_id"], config_path)
 
     def _persist_session_record(
         raw_item: Dict[str, Any],
@@ -1839,6 +1790,7 @@ def create_app(
     def list_detached_remote_sessions(
         profile_id: Optional[str] = Query(default=None),
         refresh: bool = Query(default=False),
+        discover: bool = Query(default=True),
         config_path: Optional[str] = Query(default=None),
         limit: int = Query(default=50, ge=1, le=200),
     ) -> Dict[str, Any]:
@@ -1854,7 +1806,8 @@ def create_app(
         if not hasattr(db, "list_remote_sessions"):
             return {"sessions": []}
 
-        tracked = db.list_remote_sessions(profile_id=profile_id, limit=limit)
+        tracked = db.list_remote_sessions(profile_id=profile_id, limit=limit, config_path=cfg_path)
+        errors = []
         if refresh and hasattr(adapters, "poll_and_discover_remote_sessions"):
             existing_by_id = {str(s.get("session_id")): s for s in tracked if s.get("session_id")}
             if profile_id:
@@ -1864,11 +1817,23 @@ def create_app(
                 target_profiles = [
                     p for p in profiles_by_id.values() if p.get("kind") != "local" and p.get("host")
                 ]
+            target_ids = {profile["id"] for profile in target_profiles}
+            for session in tracked:
+                saved_profile = (session.get("summary") or {}).get("workspace_profile")
+                if saved_profile and session["profile_id"] not in target_ids:
+                    target_profiles.append(saved_profile)
+                    target_ids.add(session["profile_id"])
 
             for prof in target_profiles:
                 pid = prof["id"]
                 prof_tracked = [s for s in tracked if s.get("profile_id") == pid]
-                poll_res = adapters.poll_and_discover_remote_sessions(prof, prof_tracked)
+                if not discover and not prof_tracked:
+                    continue
+                poll_res = adapters.poll_and_discover_remote_sessions(
+                    prof, prof_tracked, **({"discover": False} if not discover else {}),
+                )
+                if poll_res.get("error"):
+                    errors.append(f"{prof.get('name', pid)}: {poll_res['error']}")
                 for upd in poll_res.get("updated_sessions") or []:
                     saved = _persist_session_record(
                         upd,
@@ -1879,6 +1844,8 @@ def create_app(
                     )
                     existing_by_id[str(saved.get("session_id"))] = saved
                 for disc in poll_res.get("discovered_untracked") or []:
+                    if db.has_remote_job(pid, disc.get("mode") or "slurm", str(disc.get("remote_job_id") or "")):
+                        continue
                     saved = _persist_session_record(
                         disc,
                         default_profile_id=pid,
@@ -1888,83 +1855,95 @@ def create_app(
                     )
                     existing_by_id[str(saved.get("session_id"))] = saved
 
-            tracked = db.list_remote_sessions(profile_id=profile_id, limit=limit)
+            tracked = db.list_remote_sessions(profile_id=profile_id, limit=limit, config_path=cfg_path)
 
-        return {"sessions": [_enrich_remote_session_dict(s, profiles_by_id) for s in tracked]}
+        return {"sessions": [_enrich_remote_session_dict(s, profiles_by_id) for s in tracked], "errors": errors}
 
-    @app.post("/api/compute/sessions/launch")
-    def launch_detached_remote_session_endpoint(req: LaunchRemoteSessionRequest) -> Dict[str, Any]:
-        cleaned_steps = [str(s).strip() for s in (req.steps or []) if str(s).strip()]
-        if not cleaned_steps:
-            raise HTTPException(status_code=400, detail="steps must contain at least one pipeline step.")
+    def _launch_workspace_session(
+        cfg_path: Path,
+        cfg: Dict[str, Any],
+        paths_map: Dict[str, Path],
+        profile: Dict[str, Any],
+        steps: List[str],
+        *,
+        job_name: str,
+        extra_cli_args: Optional[List[str]] = None,
+        step_cli_args: Optional[List[List[str]]] = None,
+        sync_before_submit: bool = True,
+        trial_rel_paths: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        steps = [str(step).strip() for step in steps if str(step).strip()]
+        remote_steps = set(PHASE_STEPS["hpc"]) | set(PHASE_STEPS["3d"]) | {"build-lp"}
+        if not steps or not set(steps) <= remote_steps:
+            raise HTTPException(status_code=400, detail="Choose supported, headless pipeline steps for remote execution.")
 
-        cfg_path = _optional_active_config(req.config_path)
-        cfg_dict: Optional[Dict[str, Any]] = None
-        local_analysis_root: Optional[Path] = None
-        model_tag: Optional[str] = None
-        if cfg_path and cfg_path.exists():
-            cfg_dict = _read_yaml_config(cfg_path)
-            paths_map = _resolve_cfg_paths_anchored(cfg_dict, cfg_path)
-            local_analysis_root = paths_map["analysis_root"]
-            model_tag = _effective_prediction_tag(cfg_dict)
+        launch_cfg = json.loads(json.dumps(cfg))
+        args = (extra_cli_args or []) + [arg for options in step_cli_args or [] for arg in options]
+        if "--multiview" in args or "--singleview" in args:
+            launch_cfg.setdefault("lightning_pose", {})["multiview"] = "--multiview" in args
+            launch_cfg.setdefault("paths", {}).pop("model_tag", None)
+        for index, arg in enumerate(args):
+            if arg.startswith("--model-tag=") or (arg == "--model-tag" and index + 1 < len(args)):
+                tag = arg.split("=", 1)[1] if "=" in arg else args[index + 1]
+                launch_cfg.setdefault("paths", {})["active_model_tag"] = _strip_view_suffix(tag)
+                launch_cfg["paths"].pop("model_tag", None)
+        model_tag = _effective_prediction_tag(launch_cfg)
+        launch_res = adapters.launch_detached_remote_session(
+            profile,
+            steps=steps,
+            local_analysis_root=paths_map["analysis_root"],
+            config_dict=launch_cfg,
+            paths=paths_map,
+            model_tag=model_tag,
+            extra_cli_args=extra_cli_args,
+            step_cli_args=step_cli_args,
+            job_name=job_name,
+            sync_before_submit=sync_before_submit,
+            trial_rel_paths=trial_rel_paths,
+        )
+        if not launch_res.get("ok"):
+            raise HTTPException(status_code=400, detail=launch_res.get("error") or "Detached remote session launch failed.")
 
-        profiles_by_id = {p["id"]: p for p in adapters.load_compute_profiles(cfg_path)}
-        base_profile = profiles_by_id.get(req.profile_id)
-        if base_profile is None:
-            raise HTTPException(status_code=404, detail=f"Compute profile '{req.profile_id}' not found.")
-        if base_profile.get("kind") == "local":
-            raise HTTPException(status_code=400, detail="Detached remote sessions require an SSH or HPC profile.")
-
-        launch_profile = dict(base_profile)
-        if req.session_mode:
-            launch_profile["session_mode"] = req.session_mode
-
-        try:
-            launch_res = adapters.launch_detached_remote_session(
-                launch_profile,
-                steps=cleaned_steps,
-                local_analysis_root=local_analysis_root,
-                config_dict=cfg_dict,
-                extra_cli_args=list(req.extra_cli_args or []),
-                job_name=req.job_name or "bp_run",
-                sync_before_submit=bool(req.sync_before_submit),
-                trial_rel_paths=req.trial_rel_paths,
-            )
-        except AttributeError as exc:
-            raise HTTPException(status_code=501, detail=f"Detached remote session launch unavailable: {exc}") from exc
-
-        if isinstance(launch_res, dict) and launch_res.get("ok") is False:
-            raise HTTPException(
-                status_code=400,
-                detail=str(launch_res.get("error") or "Detached remote session launch failed."),
-            )
-
-        session_id = str(launch_res.get("session_id") or uuid.uuid4().hex[:12])
-        remote_job_id = str(launch_res.get("remote_job_id") or launch_res.get("tmux_session") or session_id)
-        mode_val = str(launch_res.get("mode") or launch_profile.get("session_mode") or "auto")
-        summary_meta: Dict[str, Any] = {
-            "job_name": req.job_name or "bp_run",
-            "tmux_attach_cmd": launch_res.get("tmux_attach_cmd"),
-            "extra_cli_args": list(req.extra_cli_args or []),
-        }
-
-        saved_raw = db.upsert_remote_session(
-            session_id,
-            profile_id=req.profile_id,
-            remote_job_id=remote_job_id,
-            mode=mode_val,
-            config_path=str(cfg_path) if cfg_path else None,
+        saved = db.upsert_remote_session(
+            launch_res["session_id"],
+            profile_id=profile["id"],
+            remote_job_id=launch_res["remote_job_id"],
+            mode=launch_res["mode"],
+            config_path=str(cfg_path),
             model_tag=model_tag,
             tmux_session=launch_res.get("tmux_session"),
             remote_script_path=launch_res.get("remote_script_path"),
             remote_log_path=launch_res.get("remote_log_path"),
-            steps=cleaned_steps,
-            status=str(launch_res.get("status") or "RUNNING"),
-            summary=summary_meta,
+            steps=steps,
+            status=launch_res.get("status", "PENDING"),
+            summary={
+                "job_name": job_name,
+                "tmux_attach_cmd": launch_res.get("tmux_attach_cmd"),
+                "remote_exit_path": launch_res.get("remote_exit_path"),
+                "workspace_profile": launch_res.get("workspace_profile"),
+                "result_paths": {key: str(paths_map[key]) for key in
+                                 ("analysis_root", "projects_root", "calibration_root", "model_dir")},
+            },
         )
-        enriched = _enrich_remote_session_dict(saved_raw, profiles_by_id)
-        hub.publish({"type": "remote_session_update", "session": enriched})
-        return {"session": enriched}
+        session = _enrich_remote_session_dict(saved, {profile["id"]: profile})
+        hub.publish({"type": "remote_session_update", "session": session})
+        return {"session": session}
+
+    @app.post("/api/compute/sessions/launch")
+    def launch_detached_remote_session_endpoint(req: LaunchRemoteSessionRequest) -> Dict[str, Any]:
+        cfg_path = _resolve_active_config(req.config_path)
+        cfg = _read_yaml_config(cfg_path)
+        profile = _resolve_profile_by_id(req.profile_id, str(cfg_path))
+        if profile.get("kind") == "local":
+            raise HTTPException(status_code=400, detail="Detached remote sessions require an SSH or HPC profile.")
+        if req.session_mode:
+            profile["session_mode"] = req.session_mode
+
+        return _launch_workspace_session(
+            cfg_path, cfg, _resolve_cfg_paths_anchored(cfg, cfg_path), profile, req.steps,
+            job_name=req.job_name or "bp_run", extra_cli_args=req.extra_cli_args,
+            sync_before_submit=req.sync_before_submit, trial_rel_paths=req.trial_rel_paths,
+        )
 
     @app.post("/api/compute/sessions/{session_id}/poll")
     def poll_remote_session_endpoint(
@@ -1977,14 +1956,12 @@ def create_app(
         if session is None:
             raise HTTPException(status_code=404, detail=f"Remote session '{session_id}' not found.")
 
-        cfg_path = _optional_active_config((req.config_path if req else None) or session.get("config_path"))
-        profiles_by_id = {p["id"]: p for p in adapters.load_compute_profiles(cfg_path)}
-        profile = profiles_by_id.get(session["profile_id"])
-        if profile is None:
-            raise HTTPException(status_code=404, detail=f"Compute profile '{session['profile_id']}' not found.")
+        profile = _recorded_session_profile(session)
+        cfg_path = Path(session["config_path"]) if session.get("config_path") else None
+        profiles_by_id = {session["profile_id"]: profile}
 
         try:
-            poll_res = adapters.poll_and_discover_remote_sessions(profile, [session])
+            poll_res = adapters.poll_and_discover_remote_sessions(profile, [session], discover=False)
         except AttributeError as exc:
             raise HTTPException(status_code=501, detail=f"Remote session polling unavailable: {exc}") from exc
 
@@ -2024,11 +2001,8 @@ def create_app(
         if session is None:
             raise HTTPException(status_code=404, detail=f"Remote session '{session_id}' not found.")
 
-        cfg_path = _optional_active_config(config_path or session.get("config_path"))
-        profiles_by_id = {p["id"]: p for p in adapters.load_compute_profiles(cfg_path)}
-        profile = profiles_by_id.get(session["profile_id"])
-        if profile is None:
-            raise HTTPException(status_code=404, detail=f"Compute profile '{session['profile_id']}' not found.")
+        profile = _recorded_session_profile(session)
+        profiles_by_id = {session["profile_id"]: profile}
 
         enriched = _enrich_remote_session_dict(session, profiles_by_id)
         try:
@@ -2054,27 +2028,19 @@ def create_app(
         if session is None:
             raise HTTPException(status_code=404, detail=f"Remote session '{session_id}' not found.")
 
-        cfg_path = _resolve_active_config((req.config_path if req else None) or session.get("config_path"))
-        cfg = _read_yaml_config(cfg_path)
-        paths_map = _resolve_cfg_paths_anchored(cfg, cfg_path)
-        analysis_root = paths_map["analysis_root"]
+        summary = session.get("summary") or {}
+        profile = summary.get("workspace_profile")
+        result_paths = summary.get("result_paths")
+        if not profile or not result_paths:
+            raise HTTPException(status_code=409, detail="This session has no recorded result destination. Pull its files from the server manually.")
+        if session["status"] != "COMPLETED":
+            raise HTTPException(status_code=409, detail="Refresh the session and wait for it to complete before pulling results.")
 
-        profiles_by_id = {p["id"]: p for p in adapters.load_compute_profiles(cfg_path)}
-        profile = profiles_by_id.get(session["profile_id"])
-        if profile is None:
-            raise HTTPException(status_code=404, detail=f"Compute profile '{session['profile_id']}' not found.")
-
-        try:
-            pull_res = adapters.pull_remote_session_results(profile, analysis_root)
-        except AttributeError as exc:
-            raise HTTPException(status_code=501, detail=f"Remote result synchronization unavailable: {exc}") from exc
-
-        hub.publish({"type": "step_state", "source": "remote_pull", "session_id": session_id})
-        return {
-            "session_id": session_id,
-            "analysis_root": str(analysis_root),
-            **pull_res,
-        }
+        paths = {name: Path(path) for name, path in result_paths.items()}
+        result = adapters.pull_remote_session_results(profile, paths, session["model_tag"], session["steps"])
+        if result.get("ok"):
+            hub.publish({"type": "step_state", "source": "remote_pull", "session_id": session_id})
+        return {"session_id": session_id, "analysis_root": str(paths["analysis_root"]), **result}
 
     @app.post("/api/compute/sessions/{session_id}/cancel")
     def cancel_remote_session_endpoint(
@@ -2087,17 +2053,20 @@ def create_app(
         if session is None:
             raise HTTPException(status_code=404, detail=f"Remote session '{session_id}' not found.")
 
-        cfg_path = _optional_active_config((req.config_path if req else None) or session.get("config_path"))
-        profiles_by_id = {p["id"]: p for p in adapters.load_compute_profiles(cfg_path)}
-        profile = profiles_by_id.get(session["profile_id"])
-        if profile is None:
-            raise HTTPException(status_code=404, detail=f"Compute profile '{session['profile_id']}' not found.")
+        profile = _recorded_session_profile(session)
+        cfg_path = Path(session["config_path"]) if session.get("config_path") else None
+        profiles_by_id = {session["profile_id"]: profile}
+        if session["status"] in {"COMPLETED", "FAILED", "CANCELLED"}:
+            return {"session": _enrich_remote_session_dict(session, profiles_by_id),
+                    "ok": True, "message": f"Remote session is already {session['status'].lower()}."}
 
         enriched_prev = _enrich_remote_session_dict(session, profiles_by_id)
         try:
             cancel_res = adapters.cancel_detached_remote_session(profile, enriched_prev)
         except AttributeError as exc:
             raise HTTPException(status_code=501, detail=f"Remote session cancellation unavailable: {exc}") from exc
+        if not cancel_res.get("ok"):
+            raise HTTPException(status_code=502, detail=cancel_res.get("message") or "Remote cancellation failed.")
 
         new_status = str(cancel_res.get("status") or "CANCELLED")
         saved = _persist_session_record(
@@ -2139,8 +2108,9 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/hpc/backlog")
-    def list_backlog_runs_endpoint() -> Dict[str, Any]:
-        return {"runs": db.list_backlog_runs(limit=25)}
+    def list_backlog_runs_endpoint(config_path: Optional[str] = Query(default=None)) -> Dict[str, Any]:
+        cfg_path = _optional_active_config(config_path)
+        return {"runs": db.list_backlog_runs(limit=25, config_path=cfg_path)}
 
     @app.post("/api/hpc/backlog/start")
     def start_backlog_run(req: BacklogStartRequest) -> Dict[str, Any]:
@@ -2155,6 +2125,8 @@ def create_app(
         profile = profiles.get(req.profile_id)
         if not profile:
             raise HTTPException(status_code=404, detail=f"Compute profile '{req.profile_id}' not found.")
+        if profile.get("kind") == "local" and not req.dry_run:
+            raise HTTPException(status_code=400, detail="Choose a remote compute profile for the backlog loop.")
 
         run_id = uuid.uuid4().hex[:10]
         stop_ev = threading.Event()
@@ -2174,13 +2146,35 @@ def create_app(
         )
         hub.publish({"type": "backlog_update", "run": backlog_record})
 
+        def _on_backlog_progress(progress: Dict[str, Any]) -> None:
+            job = progress.get("remote_job")
+            state = progress.get("current_job_state")
+            if job and state and progress.get("current_job_id"):
+                remote_id = job["remote_job_id"]
+                workspace_id = job["profile"]["remote_data_root"].rsplit("/", 1)[-1]
+                session_id = f"{profile['id']}:{workspace_id}"
+                session = db.upsert_remote_session(
+                    session_id, profile_id=profile["id"], remote_job_id=remote_id, mode=job.get("mode") or "slurm",
+                    config_path=str(cfg_path), model_tag=tag, remote_log_path=job.get("remote_log_path"),
+                    steps=job["steps"], status="PENDING" if state == "SUBMITTED" else state,
+                    summary={
+                        "job_name": f"HPC backlog batch {progress['batch_index']}",
+                        "backlog_run_id": run_id, "workspace_profile": job["profile"],
+                        "remote_exit_path": job.get("remote_exit_path"),
+                        "status_message": progress.get("current_job_reason") if state in {"UNKNOWN", "PENDING"} else None,
+                        "result_paths": {key: str(paths_map[key]) for key in
+                                         ("analysis_root", "projects_root", "calibration_root", "model_dir")},
+                    },
+                )
+                hub.publish({"type": "remote_session_update", "session": _enrich_remote_session_dict(session, profiles)})
+            db.update_backlog_run(
+                run_id, trials_completed=progress.get("trials_completed"),
+                summary={"phase": progress["phase"], "remaining_untracked": progress.get("remaining_untracked"),
+                         "current_job_id": progress.get("current_job_id"), "error": progress.get("error")},
+            )
+            hub.publish({"type": "backlog_progress", "run_id": run_id, "progress": progress})
+
         def _backlog_worker(on_log, job_cancel_ev):
-            combined_stop = stop_ev
-
-            def _check_cancel() -> None:
-                if job_cancel_ev.is_set():
-                    combined_stop.set()
-
             try:
                 try:
                     from behavior_pipeline.compute import BacklogCoordinator  # type: ignore
@@ -2194,15 +2188,15 @@ def create_app(
                         dry_run=req.dry_run,
                         cleanup_remote_videos=req.auto_cleanup,
                         cfg=cfg,
-                        stop_event=combined_stop,
+                        workspace_paths=paths_map,
+                        stop_event=job_cancel_ev,
                         on_log=on_log,
-                        on_progress=lambda prog: hub.publish({"type": "backlog_progress", "run_id": run_id, "progress": prog}),
+                        on_progress=_on_backlog_progress,
                     )
                     summary = coord.run()
                     batches = int(summary.get("batches_completed", 0))
                     trials_done = int(summary.get("trials_completed", 0))
                 except ImportError:
-                    _check_cancel()
                     sel = adapters.select_untracked_trials(
                         local_data_root=paths_map["analysis_root"],
                         model_tag=tag,
@@ -2223,7 +2217,7 @@ def create_app(
                             raise RuntimeError("Select an SSH or HPC compute profile for remote backlog execution (or enable dry_run).")
                         raise RuntimeError("SSH/HPC backlog execution requires reachable remote host.")
 
-                was_stopped = bool(summary.get("stopped")) or combined_stop.is_set()
+                was_stopped = bool(summary.get("stopped"))
                 finished_ts = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
                 if was_stopped:
                     job_cancel_ev.set()
@@ -2240,6 +2234,7 @@ def create_app(
                     return summary
 
                 if summary.get("ok") is False:
+                    job_cancel_ev.clear()
                     rec = db.update_backlog_run(
                         run_id,
                         status="failed",
@@ -2268,7 +2263,7 @@ def create_app(
                 if existing_rec and existing_rec.get("status") not in ("failed", "cancelled"):
                     rec = db.update_backlog_run(
                         run_id,
-                        status="cancelled" if combined_stop.is_set() else "failed",
+                        status="failed",
                         finished_at=datetime.datetime.now(tz=datetime.timezone.utc).isoformat(),
                         summary={"ok": False, "error": str(exc)},
                     )
@@ -2287,6 +2282,7 @@ def create_app(
                 profile_id=req.profile_id,
                 config_path=cfg_path,
                 summary={"backlog_run_id": run_id},
+                cancel_event=stop_ev,
             )
         except Exception:
             db.update_backlog_run(run_id, status="failed")
@@ -2301,9 +2297,11 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Backlog run not found: {run_id}")
         with backlog_lock:
             ev = backlog_stop_events.get(run_id)
-        if ev is not None:
+        if ev is None or rec["status"] != "running":
+            return {"run": rec}
+        updated = db.request_backlog_stop(run_id)
+        if updated and updated["status"] == "cancelling":
             ev.set()
-        updated = db.update_backlog_run(run_id, status="cancelling")
         if updated:
             hub.publish({"type": "backlog_update", "run": updated})
         return {"run": updated}
@@ -2317,11 +2315,28 @@ def create_app(
         profile = profiles.get(req.profile_id)
         if not profile:
             raise HTTPException(status_code=404, detail=f"Compute profile '{req.profile_id}' not found.")
-        res = adapters.cleanup_remote_tracked_videos(
-            profile_dict=profile,
-            model_tag=tag,
-            confirm_delete=req.confirm_delete,
-        )
+        audit_key = (str(cfg_path), profile, tag)
+        with cleanup_lock:
+            now = time.monotonic()
+            for audit_id, (expires_at, _, _) in list(cleanup_audits.items()):
+                if expires_at <= now:
+                    cleanup_audits.pop(audit_id)
+            audit = cleanup_audits.pop(req.audit_id, None) if req.confirm_delete else None
+        if req.confirm_delete:
+            if not audit or audit[1] != audit_key:
+                raise HTTPException(status_code=409, detail="Run a cleanup audit for this workspace, server, and model tag first.")
+            res = adapters.cleanup_remote_tracked_videos(
+                profile, tag, confirm_delete=True, approved_files=audit[2],
+            )
+            if not res["ok"]:
+                raise HTTPException(status_code=409, detail=res.get("error") or "Remote cleanup did not complete.")
+            return res
+        res = adapters.cleanup_remote_tracked_videos(profile, tag)
+        if res.get("ok") and res.get("file_details"):
+            audit_id = uuid.uuid4().hex
+            with cleanup_lock:
+                cleanup_audits[audit_id] = (time.monotonic() + 600, audit_key, res["file_details"])
+            res["audit_id"] = audit_id
         return res
 
     # -- Telemetry: GPUs & Training Loss Curves --------------------------------

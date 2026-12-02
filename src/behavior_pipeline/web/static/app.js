@@ -10,6 +10,8 @@ import {
   refreshTrainStep,
   refreshTrackStep,
   refreshComputeProfilesModal,
+  updateBacklogRun,
+  updateRemoteSession,
 } from "./hpc_coordinator.js";
 import {
   initReportsAndEnvs,
@@ -211,7 +213,7 @@ export function updateStepperAndProgress() {
       getStepStatus("preflight") === "done" ||
       (trials.length > 0 && readyTrials >= 1 && pendingTrials === 0),
     "step-label": getStepStatus("build-lp") === "done",
-    "step-train": getStepStatus("train") === "done",
+    "step-train": getStepStatus("train") === "done" || Boolean(status.has_trained_model),
     "step-track": getStepStatus("eks2anipose") === "done" || hasPose2d,
     "step-calibrate": getStepStatus("calibrate") === "done" || Boolean(status.calibrated),
     "step-triangulate": getStepStatus("triangulate") === "done" || (status.pose3d_ready_trials || 0) > 0,
@@ -504,13 +506,18 @@ function connectWebSocket() {
         }
       } else if (msg.type === "step_state") {
         refreshPipelineStatus();
-      } else if (msg.type === "backlog_update" && state.activeView === "step-track") {
-        refreshTrackStep();
+      } else if (msg.type === "remote_session_update" && msg.session) {
+        updateRemoteSession(msg.session);
+      } else if (msg.type === "backlog_update" && msg.run) {
+        updateBacklogRun(msg.run);
+      } else if (msg.type === "backlog_progress" && msg.run_id) {
+        updateBacklogRun({ id: msg.run_id }, msg.progress);
       }
     } catch (_err) {
       // ignore malformed message
     }
   });
+  ws.addEventListener("open", fetchSelectedJobLogs);
 
   ws.addEventListener("close", () => {
     setTimeout(connectWebSocket, 2500);

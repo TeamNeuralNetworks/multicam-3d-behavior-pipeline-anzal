@@ -656,6 +656,8 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
             if max_epochs is not None:
                 cmd.append(f"training.max_epochs={max_epochs}")
                 logger.info("  max_epochs overridden to %d for this run.", max_epochs)
+            if cfg.get("paths", {}).get("portable_workspace"):
+                cmd.extend(["--portable-model-root", str(paths["model_dir"])])
                 
             # Redirect stdout/stderr so parallel logs don't scramble the console
             log_fh = open(output_dir / "train.log", "w", encoding="utf-8")

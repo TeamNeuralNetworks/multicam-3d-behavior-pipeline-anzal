@@ -33,15 +33,21 @@ def _build_env_command(module_name: str, step: str, env_pkg_name: str, registry_
     
     # Inject LD_LIBRARY_PATH
     env = os.environ.copy()
-    env_root = Path(python_bin).parent.parent
-    env_bin = str(env_root / "bin")
-    env_lib = str(env_root / "lib")
+    python_dir = Path(python_bin).parent
+    env_root = python_dir if os.name == "nt" else python_dir.parent
+    env_bins = (
+        [env_root, env_root / "Library" / "bin", env_root / "Scripts"]
+        if os.name == "nt"
+        else [python_dir]
+    )
     
     current_path = env.get("PATH", "")
-    env["PATH"] = f"{env_bin}{os.pathsep}{current_path}" if current_path else env_bin
+    env["PATH"] = os.pathsep.join([*(str(path) for path in env_bins), *([current_path] if current_path else [])])
     
-    current_ld = env.get("LD_LIBRARY_PATH", "")
-    env["LD_LIBRARY_PATH"] = f"{env_lib}{os.pathsep}{current_ld}" if current_ld else env_lib
+    if os.name != "nt":
+        env_lib = str(env_root / "lib")
+        current_ld = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{env_lib}{os.pathsep}{current_ld}" if current_ld else env_lib
     
     # Inject PYTHONPATH so behavior_pipeline is available without pip installation
     src_dir = str(Path(__file__).resolve().parents[2])

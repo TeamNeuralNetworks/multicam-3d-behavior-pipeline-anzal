@@ -37,8 +37,11 @@ def test_build_env_command(tmp_path):
     assert python_bin == dummy_python
     
     # Ensure LD_LIBRARY_PATH was properly injected
-    expected_lib_path = str(Path(dummy_python).parent.parent / "lib")
-    assert expected_lib_path in env["LD_LIBRARY_PATH"]
+    if os.name == "nt":
+        assert str(Path(dummy_python).parent / "Library" / "bin") in env["PATH"]
+    else:
+        expected_lib_path = str(Path(dummy_python).parent.parent / "lib")
+        assert expected_lib_path in env["LD_LIBRARY_PATH"]
     
     # Ensure PATH was properly injected
     expected_bin_path = str(Path(dummy_python).parent)

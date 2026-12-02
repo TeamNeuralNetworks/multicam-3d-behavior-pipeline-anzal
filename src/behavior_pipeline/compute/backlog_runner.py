@@ -5,6 +5,7 @@ quota-aware iterative HPC backlog coordination.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import uuid
 import logging
 import posixpath
 import re
@@ -20,12 +21,18 @@ from behavior_pipeline.compute.profiles import (
     render_scheduler_script,
 )
 from behavior_pipeline.compute.ssh_sync import (
+    _directory_size_bytes,
     cleanup_remote_tracked_videos,
     has_valid_pose3d_csv,
+    new_remote_workspace,
+    parse_df_pk_output,
+    pull_workspace_results,
     select_untracked_trials,
     ssh_exec,
+    stage_remote_workspace,
     sync_results_from_remote,
     sync_trials_to_remote,
+    validate_remote_data_root,
 )
 from behavior_pipeline.utils.path_utils import robust_resolve
 
@@ -249,7 +256,7 @@ def parse_slurm_state(
         "terminal": False,
         "exit_code": None,
         "elapsed": None,
-        "reason": None,
+        "reason": "The job is not visible in Slurm queue or accounting data yet.",
     }
 
 
@@ -267,6 +274,7 @@ def submit_remote_job(
     *,
     job_name: str = "bp_job",
     session_mode: str | None = None,
+    step_cli_args: list[list[str]] | None = None,
     on_log: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """
@@ -288,8 +296,18 @@ def submit_remote_job(
         )
 
     render_prof = prof
-    if prof.kind == "ssh" and effective_mode == "slurm":
+    if effective_mode == "slurm":
         render_prof = ComputeProfile.from_dict({**prof.to_dict(), "kind": "hpc", "scheduler": "slurm"})
+
+    jobs_dir = _remote_jobs_dir(prof)
+    ts = datetime.now(tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:12]
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", job_name).strip("._-") or "bp_job"
+    remote_script_path = posixpath.join(jobs_dir, f"{safe_name}_{ts}.sh")
+    receipt = None
+    batch_log = None
+    if render_prof.kind == "hpc" and render_prof.scheduler in {"sge", "pbs"} and effective_mode == "auto":
+        receipt = posixpath.join(jobs_dir, f"{safe_name}_{ts}.exit")
+        batch_log = posixpath.join(jobs_dir, f"{safe_name}_{ts}.out")
 
     script_content = render_scheduler_script(
         render_prof,
@@ -297,12 +315,11 @@ def submit_remote_job(
         remote_config_path=remote_config_path,
         job_name=job_name,
         extra_cli_args=extra_cli_args,
+        step_cli_args=step_cli_args,
+        exit_path=receipt,
+        batch_log_path=batch_log,
     )
 
-    jobs_dir = _remote_jobs_dir(prof)
-    ts = datetime.now(tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", job_name).strip("._-") or "bp_job"
-    remote_script_path = posixpath.join(jobs_dir, f"{safe_name}_{ts}.sh")
     quoted_dir = shlex.quote(jobs_dir)
     quoted_script = shlex.quote(remote_script_path)
 
@@ -344,10 +361,9 @@ def submit_remote_job(
         quoted_log = shlex.quote(remote_log_path)
         quoted_exit = shlex.quote(exit_file_path)
 
-        submit_cmd = (
-            f"tmux new-session -d -s {quoted_tmux} "
-            f"\"bash -c 'bash {quoted_script} > {quoted_log} 2>&1; echo \\$? > {quoted_exit}'\""
-        )
+        command = f'bash {quoted_script} > {quoted_log} 2>&1; printf "%s\\n" "$?" > {quoted_exit}'
+        shell_command = f"bash -c {shlex.quote(command)}"
+        submit_cmd = f"tmux new-session -d -s {quoted_tmux} {shlex.quote(shell_command)}"
         _emit_log(on_log, f"Submitting remote job via detached tmux: {submit_cmd}")
         sub_res = ssh_exec(prof, submit_cmd)
         if not sub_res["ok"]:
@@ -385,7 +401,7 @@ def submit_remote_job(
 
     use_batch = (prof.kind == "hpc" and effective_mode != "nohup") or effective_mode == "slurm"
     if use_batch:
-        scheduler_kind = "slurm" if (prof.kind != "hpc" and effective_mode == "slurm") else prof.scheduler
+        scheduler_kind = render_prof.scheduler
         if scheduler_kind == "slurm":
             submit_cmd = f"sbatch {quoted_script}"
         elif scheduler_kind in {"sge", "pbs"}:
@@ -420,7 +436,7 @@ def submit_remote_job(
             }
 
         job_id = parse_submitted_job_id(scheduler_kind, sub_res["stdout"])
-        remote_log_path = f"{jobs_dir}/{safe_name}_{job_id}.out"
+        remote_log_path = batch_log or f"{jobs_dir}/{safe_name}_{job_id}.out"
         _emit_log(on_log, f"Remote job submitted with ID {job_id}.")
         return {
             "ok": True,
@@ -431,6 +447,7 @@ def submit_remote_job(
             "tmux_attach_cmd": None,
             "remote_script_path": remote_script_path,
             "remote_log_path": remote_log_path,
+            "remote_exit_path": receipt,
             "script_content": script_content,
             "stdout": sub_res["stdout"].strip(),
             "stderr": sub_res["stderr"].strip(),
@@ -439,10 +456,8 @@ def submit_remote_job(
     log_file_unquoted = posixpath.join(jobs_dir, f"{safe_name}_{ts}.out")
     log_file = shlex.quote(log_file_unquoted)
     exit_prefix = shlex.quote(posixpath.join(jobs_dir, "ssh_pid_"))
-    submit_cmd = (
-        f"nohup bash -c 'bash {quoted_script}; rc=$?; echo $rc > {exit_prefix}$$' "
-        f"> {log_file} 2>&1 < /dev/null & echo $!"
-    )
+    command = f'bash {quoted_script}; rc=$?; printf "%s\\n" "$rc" > {exit_prefix}$$'
+    submit_cmd = f"nohup setsid bash -c {shlex.quote(command)} > {log_file} 2>&1 < /dev/null & echo $!"
 
     _emit_log(on_log, f"Submitting remote job via ssh: {submit_cmd}")
     sub_res = ssh_exec(prof, submit_cmd)
@@ -486,6 +501,7 @@ def poll_remote_job(
     *,
     mode: str | None = None,
     remote_log_path: str | None = None,
+    remote_exit_path: str | None = None,
 ) -> dict[str, Any]:
     """
     Query the execution state of a remote Slurm, SGE, PBS, custom, detached tmux, or SSH PID job.
@@ -512,7 +528,7 @@ def poll_remote_job(
         tmux_probe = (
             f"if tmux has-session -t {quoted_id} 2>/dev/null; then echo RUNNING; "
             f"elif [ -f {quoted_exit} ]; then echo EXIT:$(cat {quoted_exit}); "
-            "else echo COMPLETED_NO_EXITFILE; fi"
+            "else echo UNKNOWN; fi"
         )
         res = ssh_exec(prof, tmux_probe)
         if not res["ok"]:
@@ -538,7 +554,7 @@ def poll_remote_job(
                 "exit_code": None,
                 "reason": None,
             }
-        if token.startswith("EXIT:"):
+        if re.fullmatch(r"EXIT:\d+", token):
             code = token.split(":", 1)[1].strip()
             final_state = "COMPLETED" if code == "0" else "FAILED"
             return {
@@ -555,15 +571,15 @@ def poll_remote_job(
             "ok": True,
             "job_id": safe_id,
             "mode": "tmux",
-            "state": "COMPLETED",
+            "state": "UNKNOWN",
             "raw_state": token,
-            "terminal": True,
-            "exit_code": "0",
-            "reason": None,
+            "terminal": False,
+            "exit_code": None,
+            "reason": "The tmux session ended without an exit record.",
         }
 
     if norm_mode == "slurm" or (
-        prof.kind == "hpc" and prof.scheduler == "slurm" and norm_mode != "nohup"
+        not norm_mode and prof.kind == "hpc" and prof.scheduler == "slurm"
     ):
         probe = (
             f'squeue -j {quoted_id} -h -o "%i|%T|%M|%R" 2>/dev/null || true; '
@@ -588,10 +604,13 @@ def poll_remote_job(
         parsed["ok"] = True
         return parsed
 
-    if prof.kind == "hpc" and prof.scheduler in {"sge", "pbs"} and norm_mode != "nohup":
+    if (norm_mode or prof.scheduler) in {"sge", "pbs"} and prof.kind == "hpc":
         probe = (
             f"qstat -j {quoted_id} 2>/dev/null || qstat {quoted_id} 2>/dev/null || echo __BP_QSTAT_ABSENT__"
         )
+        if remote_exit_path:
+            receipt = shlex.quote(remote_exit_path)
+            probe = f'if [ -s {receipt} ]; then echo EXIT:$(cat {receipt}); else {probe}; fi'
         res = ssh_exec(prof, probe)
         if not res["ok"]:
             return {
@@ -604,15 +623,20 @@ def poll_remote_job(
                 "reason": res["stderr"].strip(),
             }
         out = res["stdout"]
+        receipt_match = re.fullmatch(r"EXIT:(\d+)", out.strip())
+        if receipt_match:
+            code = receipt_match.group(1)
+            return {"ok": True, "job_id": safe_id, "state": "COMPLETED" if code == "0" else "FAILED",
+                    "raw_state": out.strip(), "terminal": True, "exit_code": code, "reason": None}
         if "__BP_QSTAT_ABSENT__" in out or not out.strip():
             return {
                 "ok": True,
                 "job_id": safe_id,
-                "state": "COMPLETED",
-                "raw_state": "DONE",
-                "terminal": True,
-                "exit_code": "0",
-                "reason": None,
+                "state": "UNKNOWN",
+                "raw_state": out.strip(),
+                "terminal": False,
+                "exit_code": None,
+                "reason": "The scheduler no longer lists this job and no exit record is available.",
             }
         lowered = out.lower()
         if "qw" in lowered or "queued" in lowered or " q " in lowered:
@@ -629,7 +653,7 @@ def poll_remote_job(
             "reason": None,
         }
 
-    if prof.kind == "hpc" and prof.scheduler == "custom" and norm_mode != "nohup":
+    if (norm_mode or prof.scheduler) == "custom" and prof.kind == "hpc":
         if not prof.custom_status_cmd:
             raise ValueError("Custom HPC profile requires 'custom_status_cmd' for polling.")
         cmd = (
@@ -654,9 +678,9 @@ def poll_remote_job(
     jobs_dir = _remote_jobs_dir(prof)
     exit_file = shlex.quote(posixpath.join(jobs_dir, f"ssh_pid_{safe_id}"))
     ssh_probe = (
-        f"if kill -0 {quoted_id} 2>/dev/null; then echo RUNNING; "
-        f"elif [ -f {exit_file} ]; then echo EXIT:$(cat {exit_file}); "
-        "else echo COMPLETED_NO_EXITFILE; fi"
+        f"if [ -s {exit_file} ]; then echo EXIT:$(cat {exit_file}); "
+        f"elif kill -0 {quoted_id} 2>/dev/null; then echo RUNNING; "
+        "else echo UNKNOWN; fi"
     )
     res = ssh_exec(prof, ssh_probe)
     if not res["ok"]:
@@ -680,7 +704,7 @@ def poll_remote_job(
             "exit_code": None,
             "reason": None,
         }
-    if token.startswith("EXIT:"):
+    if re.fullmatch(r"EXIT:\d+", token):
         code = token.split(":", 1)[1].strip()
         final_state = "COMPLETED" if code == "0" else "FAILED"
         return {
@@ -695,11 +719,11 @@ def poll_remote_job(
     return {
         "ok": True,
         "job_id": safe_id,
-        "state": "COMPLETED",
+        "state": "UNKNOWN",
         "raw_state": token,
-        "terminal": True,
-        "exit_code": "0",
-        "reason": None,
+        "terminal": False,
+        "exit_code": None,
+        "reason": "The remote process ended without an exit record.",
     }
 
 
@@ -897,12 +921,14 @@ def cancel_remote_job(
 
     if norm_mode == "tmux" or (not norm_mode and safe_id.startswith("bp_")):
         cancel_cmd = f"tmux kill-session -t {quoted_id}"
+    elif norm_mode == "nohup":
+        cancel_cmd = f"kill -TERM -- -{quoted_id} 2>/dev/null || kill -TERM {quoted_id}"
     elif norm_mode == "slurm" or (
-        prof.kind == "hpc" and prof.scheduler == "slurm" and norm_mode != "nohup"
+        not norm_mode and prof.kind == "hpc" and prof.scheduler == "slurm"
     ):
         cancel_cmd = f"scancel {quoted_id}"
     elif prof.kind == "hpc" and norm_mode != "nohup":
-        if prof.scheduler in {"sge", "pbs"}:
+        if (norm_mode or prof.scheduler) in {"sge", "pbs"}:
             cancel_cmd = f"qdel {quoted_id}"
         elif prof.scheduler == "custom" and prof.custom_cancel_cmd:
             cancel_cmd = (
@@ -963,6 +989,7 @@ class BacklogCoordinator:
         max_batches: int | None = None,
         max_unknown_polls: int = 20,
         cfg: dict | None = None,
+        workspace_paths: Mapping[str, Path] | None = None,
         stop_event: threading.Event | None = None,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
         on_log: Callable[[str], None] | None = None,
@@ -973,6 +1000,8 @@ class BacklogCoordinator:
             if isinstance(local_data_root, Path) and local_data_root.is_absolute()
             else robust_resolve(str(local_data_root))
         )
+        if not self.local_data_root.is_dir():
+            raise ValueError(f"Local dataset does not exist: {self.local_data_root}")
         self.model_tag = str(model_tag or "default_sv").strip()
         if remote_config_path:
             self.remote_config_path = str(remote_config_path).strip()
@@ -998,6 +1027,7 @@ class BacklogCoordinator:
         self.max_batches = max_batches
         self.max_unknown_polls = max(1, int(max_unknown_polls))
         self.cfg = cfg
+        self.workspace_paths = workspace_paths
         self.stop_event = stop_event if stop_event is not None else threading.Event()
         self.on_progress = on_progress
         self.on_log = on_log
@@ -1088,9 +1118,14 @@ class BacklogCoordinator:
             )
 
             if not batch_trials:
+                if total_untracked:
+                    error = f"{total_untracked} untracked trial(s) exceed the available batch budget."
+                    self._update_progress(phase="failed", running=False, error=error)
+                    return {"ok": False, "error": error, "batches_completed": len(batch_history),
+                            "trials_completed": total_verified, "batch_history": batch_history}
                 _emit_log(
                     self.on_log,
-                    f"All trials under {self.local_data_root} possess valid pose-3d/{self.model_tag} outputs.",
+                    f"No untracked verified trials remain under {self.local_data_root} for '{self.model_tag}'.",
                 )
                 break
 
@@ -1107,7 +1142,7 @@ class BacklogCoordinator:
             )
 
             if self.dry_run:
-                sync_preview = sync_trials_to_remote(
+                sync_preview = {"ok": True} if self.workspace_paths is not None else sync_trials_to_remote(
                     self.profile,
                     self.local_data_root,
                     batch_trials,
@@ -1116,6 +1151,11 @@ class BacklogCoordinator:
                     dry_run=True,
                     on_log=self.on_log,
                 )
+                if not sync_preview["ok"]:
+                    error = "; ".join(sync_preview.get("errors", [])) or "The transfer preview failed."
+                    self._update_progress(phase="failed", running=False, error=error)
+                    return {"ok": False, "error": error, "dry_run": True, "batches_completed": 0,
+                            "trials_completed": 0, "batch_history": batch_history}
                 batch_history.append(
                     {
                         "batch_index": batch_idx,
@@ -1128,15 +1168,38 @@ class BacklogCoordinator:
                 )
                 break
 
-            upload_res = sync_trials_to_remote(
-                self.profile,
-                self.local_data_root,
-                batch_trials,
-                include_projects=(batch_idx == 1 and self.include_projects),
-                include_calibration=(batch_idx == 1 and self.include_calibration),
-                dry_run=False,
-                on_log=self.on_log,
-            )
+            execution_profile = self.profile
+            remote_config_path = self.remote_config_path
+            if self.workspace_paths is not None:
+                execution_profile = new_remote_workspace(self.profile)
+                remote_config_path = f"{execution_profile.remote_data_root}/config.yml"
+                base_root = shlex.quote(validate_remote_data_root(self.profile.remote_data_root))
+                try:
+                    available = ssh_exec(self.profile, f"mkdir -p {base_root} && df -Pk {base_root}")
+                    if not available["ok"]:
+                        raise RuntimeError(available["stderr"].strip() or "Could not check remote free space.")
+                    free = parse_df_pk_output(available["stdout"])["free_bytes"]
+                    input_bytes = (
+                        selection["selected_bytes"]
+                        + _directory_size_bytes(self.workspace_paths["calibration_root"])
+                        + _directory_size_bytes(self.workspace_paths["model_dir"] / self.model_tag)
+                    )
+                    if free is None or input_bytes > free:
+                        raise RuntimeError("The remote filesystem does not have enough free space for this batch's inputs.")
+                    stage_remote_workspace(
+                        execution_profile, self.workspace_paths, self.cfg or {}, batch_trials,
+                        self.steps, self.model_tag, on_log=self.on_log,
+                    )
+                    upload_res = {"ok": True, "errors": []}
+                except (OSError, ValueError, RuntimeError) as exc:
+                    upload_res = {"ok": False, "errors": [str(exc)]}
+            else:
+                upload_res = sync_trials_to_remote(
+                    self.profile, self.local_data_root, batch_trials,
+                    include_projects=(batch_idx == 1 and self.include_projects),
+                    include_calibration=(batch_idx == 1 and self.include_calibration),
+                    dry_run=False, on_log=self.on_log,
+                )
             if not upload_res["ok"]:
                 err = "; ".join(upload_res["errors"]) or "Failed to upload trial batch."
                 self._update_progress(phase="failed", running=False, error=err)
@@ -1165,9 +1228,9 @@ class BacklogCoordinator:
                 }
 
             submit_res = submit_remote_job(
-                self.profile,
+                execution_profile,
                 steps=self.steps,
-                remote_config_path=self.remote_config_path,
+                remote_config_path=remote_config_path,
                 extra_cli_args=self.extra_cli_args,
                 job_name=f"bp_backlog_b{batch_idx}",
                 on_log=self.on_log,
@@ -1187,20 +1250,31 @@ class BacklogCoordinator:
                 }
 
             job_id = str(submit_res["job_id"])
+            poll_options = {
+                key: submit_res[key]
+                for key in ("mode", "remote_log_path", "remote_exit_path") if submit_res.get(key)
+            }
             self._update_progress(
                 phase="polling",
                 current_job_id=job_id,
                 current_job_state="SUBMITTED",
+                remote_job={
+                    "profile": execution_profile.to_dict(),
+                    "remote_job_id": job_id,
+                    "steps": self.steps,
+                    **poll_options,
+                },
             )
 
             unknown_polls = 0
             while True:
-                poll_res = poll_remote_job(self.profile, job_id)
+                poll_res = poll_remote_job(execution_profile, job_id, **poll_options)
                 job_state = poll_res.get("state", "UNKNOWN")
                 self._update_progress(
                     phase="polling",
                     current_job_id=job_id,
                     current_job_state=job_state,
+                    current_job_reason=poll_res.get("reason"),
                 )
 
                 if job_state == "COMPLETED":
@@ -1253,7 +1327,13 @@ class BacklogCoordinator:
                     unknown_polls = 0
 
                 if self.stop_event.wait(timeout=self.poll_interval_sec):
-                    cancel_remote_job(self.profile, job_id, on_log=self.on_log)
+                    cancel_options = {"mode": poll_options["mode"]} if "mode" in poll_options else {}
+                    result = cancel_remote_job(execution_profile, job_id, on_log=self.on_log, **cancel_options)
+                    if not result.get("ok"):
+                        error = result.get("stderr") or f"Could not cancel remote job {job_id}."
+                        self._update_progress(phase="failed", running=False, error=error)
+                        return {"ok": False, "error": error, "batches_completed": len(batch_history),
+                                "trials_completed": total_verified, "batch_history": batch_history}
                     self._update_progress(
                         phase="stopped",
                         running=False,
@@ -1273,13 +1353,14 @@ class BacklogCoordinator:
                     }
 
             self._update_progress(phase="downloading", current_job_id=None)
-            pull_res = sync_results_from_remote(
-                self.profile,
-                self.local_data_root,
-                pull_models=False,
-                dry_run=False,
-                on_log=self.on_log,
-            )
+            if self.workspace_paths is not None:
+                pull_res = pull_workspace_results(
+                    execution_profile, self.workspace_paths, self.model_tag, self.steps, on_log=self.on_log,
+                )
+            else:
+                pull_res = sync_results_from_remote(
+                    self.profile, self.local_data_root, pull_models=False, dry_run=False, on_log=self.on_log,
+                )
             if not pull_res["ok"]:
                 err = "; ".join(pull_res["errors"]) or "Failed to download results from remote."
                 self._update_progress(phase="failed", running=False, error=err)
@@ -1322,13 +1403,14 @@ class BacklogCoordinator:
 
             total_verified += len(verified_trials)
             batch_freed = 0
-            if self.cleanup_remote_videos:
+            if self.cleanup_remote_videos and not unverified_trials and not self.stop_event.is_set():
                 self._update_progress(phase="cleaning")
                 cleanup_res = cleanup_remote_tracked_videos(
-                    self.profile,
+                    execution_profile,
                     self.model_tag,
                     confirm_delete=True,
                     on_log=self.on_log,
+                    trial_rel_paths=[trial.relative_to(self.local_data_root).as_posix() for trial in verified_trials],
                 )
                 if cleanup_res.get("ok"):
                     batch_freed = int(cleanup_res.get("freed_bytes", 0))
@@ -1374,7 +1456,7 @@ class BacklogCoordinator:
             running=False,
             current_job_id=None,
             current_job_state=None,
-            remaining_untracked=0 if not self.dry_run else self._state.get("remaining_untracked"),
+            remaining_untracked=self._state.get("remaining_untracked"),
         )
         return {
             "ok": True,

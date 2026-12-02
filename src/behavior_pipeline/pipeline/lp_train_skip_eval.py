@@ -11,9 +11,50 @@ finished successfully.  The behavior pipeline runs inference in its own
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
+from pathlib import PurePosixPath
+
+
+def _rebase_project_paths(cfg, project_dir: Path, model_root: Path) -> None:
+    def parts(value):
+        return PurePosixPath(str(value).replace("\\", "/")).parts
+
+    original_root = parts(cfg.data.data_dir)
+
+    def project_path(value):
+        old = parts(value)
+        if original_root and old[:len(original_root)] == original_root:
+            return str(project_dir.joinpath(*old[len(original_root):]))
+        if not PurePosixPath(str(value).replace("\\", "/")).is_absolute() and not (
+            old and old[0].endswith(":")
+        ):
+            return str(project_dir.joinpath(*old))
+        return str(project_dir / old[-1])
+
+    cfg.data.data_dir = str(project_dir)
+    cfg.data.video_dir = project_path(cfg.data.video_dir)
+    csv_files = cfg.data.csv_file
+    cfg.data.csv_file = project_path(csv_files) if isinstance(csv_files, str) else [
+        project_path(value) for value in csv_files
+    ]
+    eval_cfg = cfg.get("eval", {})
+    if eval_cfg.get("test_videos_directory"):
+        eval_cfg["test_videos_directory"] = project_path(eval_cfg["test_videos_directory"])
+    model_cfg = cfg.get("model", {})
+    checkpoint = model_cfg.get("checkpoint")
+    if checkpoint:
+        key = hashlib.sha256(str(checkpoint).encode("utf-8")).hexdigest()
+        resolved = model_root / ".checkpoints" / f"{key}.ckpt"
+        if not resolved.is_file():
+            resolved = Path(project_path(checkpoint))
+        if not resolved.is_file() and Path(checkpoint).is_absolute():
+            resolved = Path(checkpoint)
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Transfer-learning checkpoint was not staged: {resolved}")
+        model_cfg["checkpoint"] = str(resolved)
 
 
 def main() -> int:
@@ -21,6 +62,7 @@ def main() -> int:
     parser.add_argument("config_file", type=Path)
     parser.add_argument("--output_dir", type=Path, required=True)
     parser.add_argument("--overrides", nargs="*", default=[])
+    parser.add_argument("--portable-model-root", type=Path)
     args = parser.parse_args()
 
     import hydra
@@ -40,6 +82,8 @@ def main() -> int:
         config_dir=str(args.config_file.parent.resolve()),
     ):
         cfg = hydra.compose(config_name=args.config_file.stem, overrides=args.overrides)
+    if args.portable_model_root is not None:
+        _rebase_project_paths(cfg, args.config_file.resolve().parent, args.portable_model_root.resolve())
 
     os.chdir(output_dir)
     train(cfg, model_dir=output_dir, skip_evaluation=True)

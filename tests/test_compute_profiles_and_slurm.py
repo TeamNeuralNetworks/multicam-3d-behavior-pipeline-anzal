@@ -5,6 +5,7 @@ job queue parsing, and iterative quota-aware BacklogCoordinator execution.
 from __future__ import annotations
 
 import threading
+import os
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from behavior_pipeline.compute import (
     save_compute_profiles,
     submit_remote_job,
 )
+from behavior_pipeline.compute.ssh_sync import control_socket_path
 
 
 def _load_web_database_cls() -> Any:
@@ -100,7 +102,8 @@ def test_compute_profile_validation_and_serialization() -> None:
 
     attach_cmd = build_tmux_attach_command(prof, "bp_train_20261201T174500Z")
     assert attach_cmd == (
-        'ssh -t -p 2222 -i ~/.ssh/id_ed25519 researcher@hpc-login.example.org '
+        ("wsl.exe --exec " if os.name == "nt" else "")
+        + f'ssh -t -p 2222 -S {control_socket_path(prof)} -i ~/.ssh/id_ed25519 researcher@hpc-login.example.org '
         '"tmux attach -t bp_train_20261201T174500Z"'
     )
 
@@ -599,7 +602,7 @@ def test_config_override_precedence_and_ssh_sge_job_lifecycle(
     def fake_ssh_pid(profile: Any, remote_cmd: str, **kwargs: Any) -> dict[str, Any]:
         if "cat >" in remote_cmd:
             return {"ok": True, "returncode": 0, "stdout": "", "stderr": ""}
-        if "nohup bash" in remote_cmd:
+        if "nohup setsid bash" in remote_cmd:
             return {"ok": True, "returncode": 0, "stdout": "42420\n", "stderr": ""}
         if "kill -0" in remote_cmd:
             return {"ok": True, "returncode": 0, "stdout": "EXIT:0\n", "stderr": ""}
@@ -838,8 +841,14 @@ def test_web_database_restart_survival_for_remote_sessions_and_jobs(tmp_path: Pa
     assert saved_sess["status"] == "RUNNING"
     assert saved_sess["steps"] == ["build-lp", "train"]
 
+    db1.create_backlog_run("backlog_1", "strasbourg_slurm", "/workspace/config.yml", "default_mv")
+    db1.create_job("backlog_job", "hpc:backlog", "HPC Backlog", profile_id="strasbourg_slurm")
+
     # Simulate shutting down behavior-pipeline ui and opening a fresh WebDatabase on the same file
     db2 = WebDatabase(db_path=db_file)
+    assert db2.get_backlog_run("backlog_1")["status"] == "interrupted"
+    assert db2.get_job("backlog_job")["status"] == "interrupted"
+    assert db2.request_backlog_stop("backlog_1")["status"] == "interrupted"
 
     local_after = db2.get_job("local_subproc_1")
     assert local_after is not None
@@ -882,3 +891,81 @@ def test_web_database_restart_survival_for_remote_sessions_and_jobs(tmp_path: Pa
 
     assert db2.delete_remote_session("strasbourg_slurm:bp_train_20261201T180000Z") is True
     assert db2.get_remote_session("strasbourg_slurm:bp_train_20261201T180000Z") is None
+
+
+def test_submission_uses_unique_scripts_and_explicit_scheduler(monkeypatch):
+    from behavior_pipeline.compute import backlog_runner
+
+    calls = []
+
+    def fake_ssh(profile, command, **kwargs):
+        calls.append((command, kwargs.get("stdin_text", "")))
+        return {"ok": True, "stdout": "Submitted batch job 42", "stderr": ""}
+
+    monkeypatch.setattr(backlog_runner, "ssh_exec", fake_ssh)
+    profile = _sample_hpc_profile(scheduler="sge")
+    first = submit_remote_job(
+        profile, ["predict", "triangulate"], "/scratch/lab/config.yml", session_mode="slurm",
+        step_cli_args=[["--force", "2"], ["--score-threshold", "0.8"]],
+    )
+    second = submit_remote_job(profile, ["predict"], "/scratch/lab/config.yml", session_mode="slurm")
+    assert calls[1][0].startswith("sbatch ") and first["mode"] == "slurm"
+    assert first["remote_script_path"] != second["remote_script_path"]
+    assert "step predict --config /scratch/lab/config.yml --force 2" in calls[0][1]
+    assert "step triangulate --config /scratch/lab/config.yml --score-threshold 0.8" in calls[0][1]
+
+
+@pytest.mark.parametrize(("mode", "job_id", "output"), [
+    ("tmux", "bp_train", "UNKNOWN"),
+    ("nohup", "42", "UNKNOWN"),
+    ("sge", "42", "__BP_QSTAT_ABSENT__"),
+    ("pbs", "42", "__BP_QSTAT_ABSENT__"),
+])
+def test_missing_remote_exit_record_is_unknown(monkeypatch, mode, job_id, output):
+    monkeypatch.setattr(
+        "behavior_pipeline.compute.backlog_runner.ssh_exec",
+        lambda *args, **kwargs: {"ok": True, "stdout": output, "stderr": ""},
+    )
+    result = poll_remote_job(_sample_hpc_profile(), job_id, mode=mode)
+    assert result["state"] == "UNKNOWN"
+    assert result["exit_code"] is None
+    assert not result["terminal"]
+
+
+def test_backlog_cancel_uses_actual_mode_and_reports_remote_failure(tmp_path, monkeypatch):
+    from behavior_pipeline.compute import backlog_runner
+
+    stop = threading.Event()
+    trial = tmp_path / "trial"
+    monkeypatch.setattr(backlog_runner, "select_untracked_trials", lambda *a, **k: {
+        "selected": [trial], "total_untracked": 1, "selected_bytes": 100,
+    })
+    monkeypatch.setattr(backlog_runner, "sync_trials_to_remote", lambda *a, **k: {"ok": True})
+    monkeypatch.setattr(backlog_runner, "submit_remote_job", lambda *a, **k: {
+        "ok": True, "job_id": "42", "mode": "nohup", "remote_log_path": "/scratch/lab/job.out",
+    })
+
+    def poll(profile, job_id, **kwargs):
+        assert kwargs["mode"] == "nohup"
+        stop.set()
+        return {"state": "RUNNING"}
+
+    def cancel(profile, job_id, **kwargs):
+        assert kwargs["mode"] == "nohup"
+        return {"ok": False, "stderr": "Connection expired"}
+
+    monkeypatch.setattr(backlog_runner, "poll_remote_job", poll)
+    monkeypatch.setattr(backlog_runner, "cancel_remote_job", cancel)
+    result = BacklogCoordinator(_sample_hpc_profile(), tmp_path, stop_event=stop).run()
+    assert not result["ok"] and not result.get("stopped")
+    assert "Connection expired" in result["error"]
+
+
+def test_backlog_budget_block_is_not_completion(tmp_path, monkeypatch):
+    subject = BacklogCoordinator(_sample_hpc_profile(), tmp_path, budget_gb=1.0)
+    monkeypatch.setattr("behavior_pipeline.compute.backlog_runner.select_untracked_trials", lambda *args, **kwargs: {
+        "selected": [], "total_untracked": 1, "selected_bytes": 0, "remaining": 1,
+    })
+    result = subject.run()
+    assert not result["ok"]
+    assert subject.status["remaining_untracked"] == 1

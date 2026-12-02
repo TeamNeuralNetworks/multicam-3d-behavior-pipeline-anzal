@@ -6,11 +6,15 @@ patch state transitions, and repository rule compliance.
 from __future__ import annotations
 
 import json
+import os
+import shlex
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from behavior_pipeline.compute import (
     CORRECT_DALI_PATCH_BLOCK,
@@ -359,12 +363,19 @@ def test_env_manager_inspect_map_and_provision(
     anipose_py.write_text("#!/bin/sh\n", encoding="utf-8")
 
     conda_cmds: list[list[str]] = []
+    environments = [fake_conda_root, lp_env, anipose_env]
 
     def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         conda_cmds.append(list(cmd))
         bin_stem = Path(cmd[0]).stem.lower()
+        if bin_stem in {"conda", "mamba"} and cmd[1:3] == ["create", "-n"]:
+            prefix = fake_conda_root / "envs" / cmd[3]
+            interpreter = prefix / "bin" / "python"
+            interpreter.parent.mkdir(parents=True)
+            interpreter.touch()
+            environments.append(prefix)
         if bin_stem in {"conda", "mamba"} and cmd[1:3] == ["env", "list"]:
-            out = json.dumps({"envs": [str(fake_conda_root), str(lp_env), str(anipose_env)]})
+            out = json.dumps({"envs": [str(prefix) for prefix in environments]})
             return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
         if cmd[0] == "nvidia-smi":
             return subprocess.CompletedProcess(
@@ -471,7 +482,7 @@ def test_ssh_control_persist_12h_login_and_remote_conda_discovery(
 
     login_cmd = interactive_login_command(prof, socket_path="/tmp/bp_ctl_test")
     assert login_cmd == (
-        "ssh -MNf -o ControlPersist=12h -S /tmp/bp_ctl_test -p 22 "
+        ("wsl.exe --exec " if os.name == "nt" else "") + "ssh -MNf -o ControlPersist=12h -S /tmp/bp_ctl_test -p 22 "
         "-i /home/scientist/.ssh/hpc_ed25519 scientist@cluster.university.edu"
     )
 
@@ -484,7 +495,7 @@ def test_ssh_control_persist_12h_login_and_remote_conda_discovery(
         lambda *a, **kw: {
             "ok": True,
             "returncode": 0,
-            "stdout": "TMUX_YES\nSLURM_YES\n",
+            "stdout": "TMUX_YES\nSCHEDULER_YES\n",
             "stderr": "",
         },
     )
@@ -661,3 +672,104 @@ def test_zero_emojis_and_pure_ascii_in_compute_subsystem() -> None:
         content = file_path.read_text(encoding="utf-8")
         non_ascii = [ch for ch in content if ord(ch) > 127]
         assert not non_ascii, f"Non-ASCII characters found in {file_path}: {non_ascii[:10]}"
+
+
+def test_stage_remote_workspace_uses_active_config_and_external_project_roots(tmp_path, monkeypatch):
+    from behavior_pipeline.compute import ssh_sync
+
+    analysis = tmp_path / "run"
+    trial = analysis / "day" / "trial"
+    projects, calibration, models = [tmp_path / name for name in ("projects", "calibration", "weights")]
+    for path in (trial, projects, calibration, models / "study_sv"):
+        path.mkdir(parents=True)
+    (calibration / "config.toml").write_text("[pipeline]\n", encoding="utf-8")
+    paths = dict(analysis_root=analysis, projects_root=projects, calibration_root=calibration, model_dir=models)
+    cfg = {"paths": {"analysis_roots": {"run": str(analysis)}, "active_analysis_root": "run"}}
+    profile = ssh_sync.new_remote_workspace(_remote_profile())
+    staged = {}
+    transfers = []
+
+    def fake_ssh(profile, command, *, stdin_text=None):
+        staged.update(yaml.safe_load(stdin_text))
+        return {"ok": True, "stderr": ""}
+
+    def fake_trials(profile, local, trials, **kwargs):
+        assert local == analysis and trials == [trial] and not kwargs["include_metadata"]
+        return {"ok": True, "errors": []}
+
+    def fake_rsync(command, **kwargs):
+        transfers.append(command)
+        return {"ok": True, "stderr": ""}
+
+    monkeypatch.setattr(ssh_sync, "ssh_exec", fake_ssh)
+    monkeypatch.setattr(ssh_sync, "sync_trials_to_remote", fake_trials)
+    monkeypatch.setattr(ssh_sync, "_run_rsync_command", fake_rsync)
+    ssh_sync.stage_remote_workspace(profile, paths, cfg, [trial], ["train", "triangulate"], "study_sv")
+
+    assert staged["paths"]["analysis_root"] == profile.remote_data_root
+    assert staged["paths"]["selected_trials"] == ["day/trial"]
+    assert "analysis_roots" not in staged["paths"]
+    assert [cmd[-1].split(profile.remote_data_root)[-1] for cmd in transfers] == [
+        "/projects/", "/calibration/", "/models/study_sv/",
+    ]
+    assert all("--copy-links" in cmd for cmd in transfers)
+    assert ssh_sync.new_remote_workspace(_remote_profile()).remote_data_root != profile.remote_data_root
+
+    transfers.clear()
+    result = ssh_sync.pull_workspace_results(profile, paths, "study_sv", ["train", "triangulate"])
+    assert result["ok"]
+    assert any("study_sv/" in cmd[-2] for cmd in transfers)
+    assert all("pipeline_state.json" not in " ".join(cmd) for cmd in transfers)
+
+
+def test_cleanup_requires_finite_points_and_an_unchanged_audit(tmp_path, monkeypatch):
+    from behavior_pipeline.compute import ssh_sync
+
+    def add_trial(name, csv_text):
+        trial = tmp_path / name
+        pose = trial / "pose-3d" / "study_sv"
+        pose.mkdir(parents=True)
+        (pose / "data.csv").write_text(csv_text, encoding="utf-8")
+        (trial / "SideCam.mp4").write_bytes(b"sample")
+        return trial / "SideCam.mp4"
+
+    audited = add_trial("audited", "nose_x,nose_y,nose_z\n1,2,3\n")
+    invalid = add_trial("invalid", "nose_x,nose_y,nose_z\n1,,3\n")
+
+    def local_remote_script(profile, command, *, stdin_text):
+        args = shlex.split(command)[3:]
+        proc = subprocess.run([sys.executable, "-B", "-", str(tmp_path), *args],
+                              input=stdin_text, text=True, capture_output=True, check=False)
+        return {"ok": proc.returncode == 0, "stdout": proc.stdout, "stderr": proc.stderr}
+
+    monkeypatch.setattr(ssh_sync, "ssh_exec", local_remote_script)
+    profile = _remote_profile()
+    preview = ssh_sync.cleanup_remote_tracked_videos(profile, "study_sv")
+    assert preview["files"] == [str(audited)]
+    new_trial = add_trial("new", "x,y,z\n1,2,3\n")
+    audited.write_bytes(b"modified")
+    failed = ssh_sync.cleanup_remote_tracked_videos(
+        profile, "study_sv", confirm_delete=True, approved_files=preview["file_details"],
+    )
+    assert not failed["ok"]
+    assert audited.exists() and new_trial.exists()
+    verified = ssh_sync.cleanup_remote_tracked_videos(
+        profile, "study_sv", confirm_delete=True, trial_rel_paths=["audited"],
+    )
+    assert verified["ok"]
+    assert not audited.exists() and new_trial.exists() and invalid.exists()
+
+
+def test_wsl_transport_keeps_posix_scripts_as_utf8_bytes(monkeypatch):
+    from behavior_pipeline.compute import ssh_sync
+
+    def fake_run(command, **kwargs):
+        if os.name == "nt":
+            assert command[:3] == ["wsl.exe", "--exec", "ssh"]
+        assert kwargs["input"] == b"#!/usr/bin/env bash\necho ready\n"
+        return subprocess.CompletedProcess(command, 0, stdout=b"ready\n", stderr=b"")
+
+    monkeypatch.setattr(ssh_sync.subprocess, "run", fake_run)
+    assert ssh_sync.ssh_exec(
+        _remote_profile(), "bash -s", stdin_text="#!/usr/bin/env bash\necho ready\n",
+    )["stdout"] == "ready\n"

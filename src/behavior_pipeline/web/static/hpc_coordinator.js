@@ -24,12 +24,21 @@ let trackMode = "local"; // "local" | "remote_session" | "hpc"
 let remoteSessions = [];
 let sessionStatusByProfile = {};
 let activeLogModalSessionId = null;
+let cleanupAuditId = null;
+let remoteRefreshPending = false;
+let backlogRuns = [];
 
 export function initHpcCoordinator() {
   mountStep4Train();
   mountStep5Track();
   mountComputeProfilesSheet();
   bindHpcEvents();
+  setInterval(() => {
+    if (!document.hidden && ["step-train", "step-track"].includes(state.activeView) &&
+        remoteSessions.some((session) => !["COMPLETED", "FAILED", "CANCELLED"].includes(session.status))) {
+      refreshRemoteSessions({ refreshRemote: true, discover: false });
+    }
+  }, 10000);
 }
 
 function mountStep4Train() {
@@ -79,7 +88,7 @@ function mountStep4Train() {
             </select>
             <label class="checkbox-row" style="font-size: 12.5px;">
               <input type="checkbox" id="train-sync-before" checked />
-              <span>Sync dataset &amp; config first</span>
+              <span>Upload local training inputs</span>
             </label>
           </div>
         </div>
@@ -286,7 +295,7 @@ function mountStep5Track() {
               </select>
               <label class="checkbox-row" style="font-size: 12.5px;">
                 <input type="checkbox" id="track-session-sync" checked />
-                <span>Sync trials &amp; config first</span>
+                <span>Upload local trials and dependencies</span>
               </label>
             </div>
           </div>
@@ -346,7 +355,7 @@ function mountStep5Track() {
           </div>
 
           <div class="form-field" id="backlog-budget-row">
-            <label for="backlog-budget-gb">Disk Quota Cap (GiB)</label>
+            <label for="backlog-budget-gb">Maximum Trial Upload per Batch (GiB)</label>
             <input id="backlog-budget-gb" type="number" step="0.5" min="0.1" value="50.0" />
           </div>
 
@@ -359,7 +368,7 @@ function mountStep5Track() {
         <div class="inline-row" style="margin: 10px 0;">
           <label class="checkbox-row">
             <input type="checkbox" id="backlog-dry-run" />
-            <span>Dry-run preview cycle only</span>
+            <span>Preview the first batch without connecting</span>
           </label>
           <label class="checkbox-row">
             <input type="checkbox" id="backlog-auto-cleanup" />
@@ -675,7 +684,7 @@ export async function refreshTrackStep() {
     const [snap, profResp, runsResp, sessResp, status] = await Promise.all([
       apiGet(`/api/config${q}`),
       apiGet(`/api/compute/profiles${q}`),
-      apiGet("/api/hpc/backlog"),
+      apiGet(`/api/hpc/backlog${q}`),
       apiGet(`/api/compute/sessions${q}`).catch(() => ({ sessions: [] })),
       refreshPipelineStatus(),
     ]);
@@ -1090,19 +1099,35 @@ async function refreshScriptPreview() {
 
 // -- Disconnect-Safe Remote HPC Sessions (List, Refresh, Logs, Pull, Cancel) --
 
-async function refreshRemoteSessions({ refreshRemote = false, profileId = "" } = {}) {
+async function refreshRemoteSessions({ refreshRemote = false, profileId = "", discover = true } = {}) {
+  if (remoteRefreshPending && !discover) return;
+  const configPath = state.activeConfigPath;
+  remoteRefreshPending = true;
   try {
     const params = new URLSearchParams();
-    if (state.activeConfigPath) params.set("config_path", state.activeConfigPath);
+    if (configPath) params.set("config_path", configPath);
     if (profileId && profileId !== "local") params.set("profile_id", profileId);
     if (refreshRemote) params.set("refresh", "true");
+    if (!discover) params.set("discover", "false");
     const qs = params.toString() ? `?${params.toString()}` : "";
     const res = await apiGet(`/api/compute/sessions${qs}`);
+    if (configPath !== state.activeConfigPath) return;
     remoteSessions = res.sessions || [];
     renderRemoteSessionsCards();
+    if (discover && res.errors?.length) showToast(res.errors.join("\n"), true);
   } catch (err) {
-    showToast(`Could not refresh remote HPC sessions: ${err.message}`, true);
+    if (discover) showToast(`Could not refresh remote HPC sessions: ${err.message}`, true);
+  } finally {
+    remoteRefreshPending = false;
   }
+}
+
+export function updateRemoteSession(session) {
+  if (session.config_path && session.config_path !== state.activeConfigPath) return;
+  const index = remoteSessions.findIndex((item) => item.session_id === session.session_id);
+  if (index >= 0) remoteSessions[index] = session;
+  else remoteSessions.unshift(session);
+  renderRemoteSessionsCards();
 }
 
 function renderRemoteSessionsCards() {
@@ -1131,12 +1156,14 @@ function renderRemoteSessionsCards() {
       const row = document.createElement("div");
       row.className = "session-row-card";
       const modeRaw = String(sess.mode || "slurm").toLowerCase();
-      const modeLabel = modeRaw === "tmux" ? "tmux" : modeRaw === "nohup" ? "nohup" : "Slurm";
+      const modeLabel = ({ tmux: "tmux", nohup: "nohup", slurm: "Slurm", sge: "SGE", pbs: "PBS" })[modeRaw] || modeRaw;
       const statusLabel = String(sess.status || "RUNNING").toUpperCase();
       const stepsSummary = Array.isArray(sess.steps) && sess.steps.length > 0 ? sess.steps.join(" -> ") : "remote job";
       const jobTitle = sess.job_name || sess.tmux_session || sess.remote_job_id || sess.session_id;
       const idSub = sess.remote_job_id && sess.remote_job_id !== jobTitle ? ` · ID ${sess.remote_job_id}` : "";
-      const isActive = ["RUNNING", "PENDING", "CONFIGURING", "COMPLETING", "QUEUED"].includes(statusLabel);
+      const isActive = ["RUNNING", "PENDING", "CONFIGURING", "COMPLETING", "QUEUED", "UNKNOWN"].includes(statusLabel);
+      const canPull = sess.can_pull && statusLabel === "COMPLETED";
+      const pullHint = sess.can_pull ? "Wait for the session to complete." : "This session has no recorded result destination.";
 
       row.innerHTML = `
         <div class="session-row-meta">
@@ -1150,10 +1177,11 @@ function renderRemoteSessionsCards() {
         sess.model_tag ? " · Tag " + escapeHtml(sess.model_tag) : ""
       }
           </div>
+          ${sess.status_message ? `<div class="field-hint">${escapeHtml(sess.status_message)}</div>` : ""}
         </div>
         <div class="session-row-actions">
           <button type="button" class="btn btn-secondary btn-sm btn-sess-logs">Logs</button>
-          <button type="button" class="btn btn-primary btn-sm btn-sess-pull">Pull Results</button>
+          <button type="button" class="btn btn-primary btn-sm btn-sess-pull" ${canPull ? "" : `disabled title="${escapeHtml(pullHint)}"`}>Pull Results</button>
           ${isActive ? `<button type="button" class="btn btn-danger-subtle btn-sm btn-sess-stop">Stop</button>` : ""}
         </div>
       `;
@@ -1186,14 +1214,14 @@ async function openRemoteSessionLogsModal(sess) {
 
 async function fetchActiveRemoteSessionLogs() {
   if (!activeLogModalSessionId) return;
+  const sessionId = activeLogModalSessionId;
   try {
     const q = state.activeConfigPath ? `&config_path=${encodeURIComponent(state.activeConfigPath)}` : "";
     const [pollRes, logRes] = await Promise.all([
-      apiPost(`/api/compute/sessions/${encodeURIComponent(activeLogModalSessionId)}/poll`, {
-        config_path: state.activeConfigPath,
-      }).catch(() => null),
-      apiGet(`/api/compute/sessions/${encodeURIComponent(activeLogModalSessionId)}/logs?tail_lines=160${q}`),
+      apiPost(`/api/compute/sessions/${encodeURIComponent(sessionId)}/poll`, {}).catch(() => null),
+      apiGet(`/api/compute/sessions/${encodeURIComponent(sessionId)}/logs?tail_lines=160${q}`),
     ]);
+    if (activeLogModalSessionId !== sessionId) return;
 
     const updatedSession = (pollRes && pollRes.session) || logRes.session;
     if (updatedSession) {
@@ -1220,7 +1248,7 @@ async function fetchActiveRemoteSessionLogs() {
       ? `Remote log file: ${logRes.remote_log_path}`
       : "";
     document.getElementById("remote-logs-output").textContent =
-      logRes.lines || logRes.error || "No log output written yet (job may still be pending in queue).";
+      logRes.lines || logRes.error || pollRes?.error || "No log output written yet (job may still be pending in queue).";
   } catch (err) {
     document.getElementById("remote-logs-output").textContent = `Could not read remote logs: ${err.message}`;
   }
@@ -1229,13 +1257,11 @@ async function fetchActiveRemoteSessionLogs() {
 async function pullRemoteSessionResults(sess) {
   try {
     showToast(`Pulling predictions, checkpoints, and 3D coordinates from '${sess.profile_id}'...`);
-    const res = await apiPost(`/api/compute/sessions/${encodeURIComponent(sess.session_id)}/pull`, {
-      config_path: state.activeConfigPath,
-    });
+    const res = await apiPost(`/api/compute/sessions/${encodeURIComponent(sess.session_id)}/pull`, {});
     if (res && res.ok === false) {
       throw new Error(res.error || res.stderr || "Remote rsync pull failed.");
     }
-    showToast("Synchronized remote results into local workspace.");
+    showToast(`Synchronized remote results into ${res.analysis_root}.`);
     await refreshPipelineStatus();
     if (state.activeView === "step-train") await refreshTrainStep();
     else if (state.activeView === "step-track") await refreshTrackStep();
@@ -1246,9 +1272,8 @@ async function pullRemoteSessionResults(sess) {
 
 async function cancelRemoteSession(sess) {
   try {
-    const res = await apiPost(`/api/compute/sessions/${encodeURIComponent(sess.session_id)}/cancel`, {
-      config_path: state.activeConfigPath,
-    });
+    const res = await apiPost(`/api/compute/sessions/${encodeURIComponent(sess.session_id)}/cancel`, {});
+    if (!res.ok) throw new Error(res.message || "Remote cancellation failed.");
     showToast(res.message || `Cancelled remote session '${sess.remote_job_id || sess.session_id}'.`);
     await refreshRemoteSessions({ refreshRemote: false });
   } catch (err) {
@@ -1257,6 +1282,7 @@ async function cancelRemoteSession(sess) {
 }
 
 function renderBacklogRuns(runs) {
+  backlogRuns = runs || [];
   const wrap = document.getElementById("backlog-runs-wrap");
   const tbody = document.querySelector("#backlog-runs-table tbody");
   if (!wrap || !tbody) return;
@@ -1272,7 +1298,9 @@ function renderBacklogRuns(runs) {
       <td class="mono-caption">${escapeHtml(r.id)}</td>
       <td>${escapeHtml(r.profile_id)}</td>
       <td class="mono-caption">${escapeHtml(r.model_tag || "")}</td>
-      <td><span class="hig-pill ${statusPillClass(r.status)}">${escapeHtml(r.status)}</span></td>
+      <td><span class="hig-pill ${statusPillClass(r.status)}">${escapeHtml(r.status)}</span>
+        ${r.summary?.error ? `<div class="field-hint">${escapeHtml(r.summary.error)}</div>` :
+          (r.status === "running" && r.summary?.phase ? `<div class="field-hint">${escapeHtml(r.summary.phase)}</div>` : "")}</td>
       <td>${r.batches_completed}</td>
       <td></td>
     `;
@@ -1282,8 +1310,12 @@ function renderBacklogRuns(runs) {
       stopBtn.className = "btn btn-danger-subtle btn-sm";
       stopBtn.textContent = "Stop";
       stopBtn.addEventListener("click", async () => {
-        await apiPost(`/api/hpc/backlog/${encodeURIComponent(r.id)}/stop`, {});
-        await refreshTrackStep();
+        try {
+          const res = await apiPost(`/api/hpc/backlog/${encodeURIComponent(r.id)}/stop`, {});
+          updateBacklogRun(res.run);
+        } catch (err) {
+          showToast(`Could not stop the backlog: ${err.message}`, true);
+        }
       });
       tr.lastElementChild.appendChild(stopBtn);
     }
@@ -1291,10 +1323,24 @@ function renderBacklogRuns(runs) {
   }
 }
 
+export function updateBacklogRun(run, progress = null) {
+  if (!run?.id) return;
+  if (run.config_path && run.config_path !== state.activeConfigPath) return;
+  const index = backlogRuns.findIndex((item) => item.id === run.id);
+  const runs = [...backlogRuns];
+  if (progress) {
+    if (index < 0) return;
+    runs[index] = { ...runs[index], summary: { phase: progress.phase, error: progress.error } };
+  } else if (index >= 0) runs[index] = run;
+  else runs.unshift(run);
+  renderBacklogRuns(runs);
+}
+
 function getBacklogBudgetParams() {
   const mode = document.getElementById("backlog-limit-mode").value;
   if (mode === "budget") {
-    return { budget_gb: Number(document.getElementById("backlog-budget-gb").value) || 50.0, per_group: null };
+    const gib = Number(document.getElementById("backlog-budget-gb").value) || 50.0;
+    return { budget_gb: gib * (1024 ** 3) / 1e9, per_group: null };
   }
   if (mode === "group") {
     return { budget_gb: null, per_group: Number(document.getElementById("backlog-per-group").value) || 5 };
@@ -1428,6 +1474,8 @@ function bindHpcEvents() {
   document.getElementById("btn-track-session-manage-servers").addEventListener("click", openComputeProfilesModal);
 
   document.getElementById("backlog-profile-select").addEventListener("change", () => {
+    cleanupAuditId = null;
+    document.getElementById("btn-cleanup-confirm").disabled = true;
     refreshStripConnectionBadge("backlog-profile-select", "backlog-conn-pill");
   });
   document.getElementById("btn-backlog-connect").addEventListener("click", () => {
@@ -1582,6 +1630,8 @@ function bindHpcEvents() {
   document.getElementById("btn-cleanup-dryrun").addEventListener("click", async () => {
     if (!state.activeConfigPath) return;
     const outBox = document.getElementById("cleanup-output-box");
+    cleanupAuditId = null;
+    document.getElementById("btn-cleanup-confirm").disabled = true;
     outBox.classList.remove("hidden");
     outBox.textContent = "Checking remote trial directories for verified 3D trajectories...";
     try {
@@ -1595,7 +1645,8 @@ function bindHpcEvents() {
       const msg = res.error || res.message || "";
       const list = (res.files || []).join("\n") || "No eligible remote videos found.";
       outBox.textContent = `Audit complete: ${res.files ? res.files.length : 0} video(s) eligible (${mb} MiB)\n${msg ? msg + "\n" : ""}${list}`;
-      document.getElementById("btn-cleanup-confirm").disabled = !(res.files && res.files.length > 0);
+      cleanupAuditId = res.audit_id || null;
+      document.getElementById("btn-cleanup-confirm").disabled = !cleanupAuditId;
     } catch (err) {
       outBox.textContent = `Cleanup audit failed: ${err.message}`;
     }
@@ -1604,11 +1655,16 @@ function bindHpcEvents() {
   document.getElementById("btn-cleanup-confirm").addEventListener("click", async () => {
     const outBox = document.getElementById("cleanup-output-box");
     outBox.classList.remove("hidden");
+    const auditId = cleanupAuditId;
+    cleanupAuditId = null;
+    document.getElementById("btn-cleanup-confirm").disabled = true;
+    if (!auditId) return;
     try {
       const res = await apiPost("/api/hpc/cleanup", {
         config_path: state.activeConfigPath,
         profile_id: document.getElementById("backlog-profile-select").value,
         confirm_delete: true,
+        audit_id: auditId,
       });
       const mb = (res.freed_bytes / (1024 ** 2)).toFixed(2);
       outBox.textContent = `Removed ${(res.files || []).length} verified remote video(s), freeing ${mb} MiB.`;

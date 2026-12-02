@@ -804,12 +804,14 @@ def test_peer_module_schemas_and_error_propagation(web_env, monkeypatch: pytest.
             dry_run=False,
             cleanup_remote_videos=False,
             cfg=None,
+            workspace_paths=None,
             stop_event=None,
             on_log=None,
             on_progress=None,
         ):
             captured_backlog_kwargs["cleanup_remote_videos"] = cleanup_remote_videos
             captured_backlog_kwargs["has_cfg"] = isinstance(cfg, dict)
+            captured_backlog_kwargs["analysis_root"] = workspace_paths["analysis_root"]
 
         def run(self):
             return {
@@ -891,7 +893,7 @@ def test_peer_module_schemas_and_error_propagation(web_env, monkeypatch: pytest.
     cl_local = client.post("/api/hpc/cleanup", json={"profile_id": "local", "confirm_delete": False})
     assert cl_local.status_code == 200
     assert cl_local.json()["ok"] is False
-    assert "remote profile" in cl_local.json()["message"]
+    assert "remote profile" in cl_local.json()["error"]
 
     cl_remote = client.post("/api/hpc/cleanup", json={"profile_id": "peer-hpc", "confirm_delete": False})
     assert cl_remote.status_code == 200
@@ -910,25 +912,23 @@ def test_peer_module_schemas_and_error_propagation(web_env, monkeypatch: pytest.
         if j_state["status"] in ("failed", "completed", "cancelled"):
             break
         time.sleep(0.05)
-    assert captured_backlog_kwargs == {"cleanup_remote_videos": True, "has_cfg": True}
+    assert captured_backlog_kwargs == {"cleanup_remote_videos": True, "has_cfg": True, "analysis_root": workspace.resolve()}
     assert client.get(f"/api/jobs/{job_id}").json()["job"]["status"] == "failed"
     runs_list = client.get("/api/hpc/backlog").json()["runs"]
     matching_run = next(r for r in runs_list if r["id"] == run_id)
     assert matching_run["status"] == "failed"
 
-    # Verify submit_remote_job ok=False marks callable job failed
+    # Remote step submission reports the scheduler error through the session API.
+    monkeypatch.setattr(
+        "behavior_pipeline.web.adapters.launch_detached_remote_session",
+        lambda *args, **kwargs: {"ok": False, "error": "sbatch: allocation expired"},
+    )
     rem_job = client.post(
         "/api/pipeline/run",
         json={"config_path": str(web_env["cfg_path"]), "target_type": "step", "target_name": "train", "profile_id": "peer-hpc"},
     )
-    assert rem_job.status_code == 200
-    rem_job_id = rem_job.json()["job"]["id"]
-    for _ in range(30):
-        rj = client.get(f"/api/jobs/{rem_job_id}").json()["job"]
-        if rj["status"] in ("failed", "completed"):
-            break
-        time.sleep(0.05)
-    assert client.get(f"/api/jobs/{rem_job_id}").json()["job"]["status"] == "failed"
+    assert rem_job.status_code == 400
+    assert "allocation expired" in rem_job.json()["detail"]
 
     # Verify env_manager.inspect_environments + dali_py_path normalization + set_wsl2_dali_patch ok=False -> 400
     envs = client.get("/api/environments")
@@ -1176,7 +1176,10 @@ def test_detached_remote_sessions_restart_survival_reconnect_logs_pull_and_cance
         steps,
         local_analysis_root=None,
         config_dict=None,
+        paths=None,
+        model_tag=None,
         extra_cli_args=None,
+        step_cli_args=None,
         job_name="bp_run",
         sync_before_submit=True,
         trial_rel_paths=None,
@@ -1196,6 +1199,7 @@ def test_detached_remote_sessions_restart_survival_reconnect_logs_pull_and_cance
         )
         return {
             "ok": True,
+            "workspace_profile": {**profile_dict, "remote_data_root": "/data/neuro/exp/.bp_runs/test"},
             "session_id": "sess_detached_01",
             "profile_id": profile_dict["id"],
             "mode": "tmux",
@@ -1257,7 +1261,7 @@ def test_detached_remote_sessions_restart_survival_reconnect_logs_pull_and_cance
         assert matched["remote_job_id"] == "bp_train_20261201T180000Z"
 
         # Mock live poll + discovery of an untracked Slurm batch session
-        def _fake_poll_and_discover(profile_dict, tracked_sessions):
+        def _fake_poll_and_discover(profile_dict, tracked_sessions, *, discover=True):
             assert profile_dict["id"] == "ssh-gpu-box"
             updated = []
             for ts in tracked_sessions:
@@ -1278,7 +1282,7 @@ def test_detached_remote_sessions_restart_survival_reconnect_logs_pull_and_cance
             return {
                 "ok": True,
                 "updated_sessions": updated,
-                "discovered_untracked": discovered,
+                "discovered_untracked": discovered if discover else [],
                 "error": None,
             }
 
@@ -1296,8 +1300,8 @@ def test_detached_remote_sessions_restart_survival_reconnect_logs_pull_and_cance
                 "error": None,
             }
 
-        def _fake_pull_results(profile_dict, local_analysis_root: Path):
-            captured_pull_calls.append((profile_dict["id"], Path(local_analysis_root)))
+        def _fake_pull_results(profile_dict, paths, model_tag, steps):
+            captured_pull_calls.append((profile_dict["id"], paths["analysis_root"], model_tag, steps))
             return {
                 "ok": True,
                 "stdout": "receiving incremental file list\ntrial_01/pose-3d/default_mv/trial_01.csv",
@@ -1339,11 +1343,14 @@ def test_detached_remote_sessions_restart_survival_reconnect_logs_pull_and_cance
         assert "tmux attach" in logs_resp.json()["tmux_attach_cmd"]
         assert captured_log_calls[-1] == ("ssh-gpu-box", "sess_detached_01", 80)
 
-        # Pull remote results into local analysis_root
-        pull_resp = client2.post("/api/compute/sessions/sess_detached_01/pull", json={"config_path": str(cfg_path)})
+        # Pull results into the dataset captured at launch, even if the request points elsewhere.
+        pull_resp = client2.post(
+            "/api/compute/sessions/sess_detached_01/pull",
+            json={"config_path": str(cfg_path.parent / "unrelated" / "config.yml")},
+        )
         assert pull_resp.status_code == 200
         assert pull_resp.json()["ok"] is True
-        assert captured_pull_calls[-1] == ("ssh-gpu-box", workspace.resolve())
+        assert captured_pull_calls[-1] == ("ssh-gpu-box", workspace.resolve(), "default_mv", ["train"])
 
         # Cancel discovered Slurm session and verify DB update
         disc_sid = s_disc["session_id"]
@@ -1356,4 +1363,34 @@ def test_detached_remote_sessions_restart_survival_reconnect_logs_pull_and_cance
         assert del_sess.status_code == 200
         remaining_ids = [s["session_id"] for s in client2.get("/api/compute/sessions").json()["sessions"]]
         assert disc_sid not in remaining_ids
+
+
+def test_cleanup_confirmation_requires_a_current_matching_audit(web_env, monkeypatch):
+    from behavior_pipeline.web import adapters
+
+    client = web_env["client"]
+    profile = {"id": "cluster", "name": "Cluster", "kind": "hpc", "host": "cluster.example",
+               "remote_data_root": "/scratch/lab/dataset"}
+    assert client.post("/api/compute/profiles", json={"profile": profile}).status_code == 200
+    files = [{"path": "/scratch/lab/dataset/trial/SideCam.mp4", "size_bytes": 100}]
+    confirmations = []
+
+    def fake_cleanup(profile, tag, confirm_delete=False, *, approved_files=None):
+        if confirm_delete:
+            confirmations.append(approved_files)
+        return {"ok": True, "files": [item["path"] for item in files], "file_details": files}
+
+    monkeypatch.setattr(adapters, "cleanup_remote_tracked_videos", fake_cleanup)
+    endpoint = "/api/hpc/cleanup"
+    payload = {"profile_id": "cluster", "model_tag": "study_sv"}
+    assert client.post(endpoint, json={**payload, "confirm_delete": True}).status_code == 409
+    audit = client.post(endpoint, json=payload).json()["audit_id"]
+    assert client.post(endpoint, json={**payload, "model_tag": "new_sv", "audit_id": audit,
+                                      "confirm_delete": True}).status_code == 409
+    assert not confirmations
+    audit = client.post(endpoint, json=payload).json()["audit_id"]
+    confirm = {**payload, "confirm_delete": True, "audit_id": audit}
+    assert client.post(endpoint, json=confirm).status_code == 200
+    assert confirmations == [files]
+    assert client.post(endpoint, json=confirm).status_code == 409
 
