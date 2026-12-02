@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import threading
 import time
 import uuid
@@ -577,15 +578,17 @@ def create_app(
         else:
             target = Path.cwd()
 
-        if target.is_file():
-            target = target.parent
         try:
+            if target.is_file():
+                target = target.parent
             target = target.resolve()
+            children = list(target.iterdir())
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=f"Permission denied: {target}") from exc
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise HTTPException(status_code=404, detail=f"Directory not found: {target}") from exc
         except OSError as exc:
             raise HTTPException(status_code=400, detail=f"Cannot resolve path: {exc}") from exc
-
-        if not target.exists() or not target.is_dir():
-            raise HTTPException(status_code=404, detail=f"Directory not found: {target}")
 
         roots: List[Dict[str, str]] = [
             {"label": "Current Working Directory", "path": str(Path.cwd().resolve())},
@@ -600,16 +603,23 @@ def create_app(
 
         entries: List[Dict[str, Any]] = []
         video_exts = {".mp4", ".avi", ".mkv", ".mov"}
-        try:
-            children = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=f"Permission denied: {target}") from exc
+
+        def has_config(directory: Path, name: str) -> bool:
+            try:
+                return (directory / name).exists()
+            except OSError:
+                return False
 
         video_count_here = 0
         for child in children:
             if not include_hidden and child.name.startswith("."):
                 continue
-            if child.is_file():
+            try:
+                mode = child.stat().st_mode
+            except OSError:
+                # Windows drive roots can contain entries which WSL cannot stat.
+                continue
+            if stat.S_ISREG(mode):
                 if child.suffix.lower() in video_exts:
                     video_count_here += 1
                 elif child.name in ("config.yml", "config.yaml", "config.toml", "calibration.toml"):
@@ -621,24 +631,23 @@ def create_app(
                         }
                     )
                 continue
-            if child.is_dir():
-                has_cfg = (child / "config.yml").exists()
-                has_toml = (child / "config.toml").exists()
+            if stat.S_ISDIR(mode):
                 entries.append(
                     {
                         "name": child.name,
                         "path": str(child),
                         "kind": "dir",
-                        "has_config_yml": has_cfg,
-                        "has_config_toml": has_toml,
+                        "has_config_yml": has_config(child, "config.yml"),
+                        "has_config_toml": has_config(child, "config.toml"),
                     }
                 )
 
+        entries.sort(key=lambda entry: (entry["kind"] != "dir", entry["name"].lower()))
         parent = str(target.parent) if target.parent != target else None
         return {
             "current_path": str(target),
             "parent_path": parent,
-            "has_config_yml": (target / "config.yml").exists(),
+            "has_config_yml": has_config(target, "config.yml"),
             "video_count": video_count_here,
             "roots": roots,
             "entries": entries,

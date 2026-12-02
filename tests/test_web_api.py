@@ -333,6 +333,32 @@ def test_project_open_config_crud_and_calibration_toml(web_env):
     assert "fisheye = true" in toml_text
 
 
+def test_folder_browser_skips_protected_entries(web_env, monkeypatch):
+    client = web_env["client"]
+    drive = web_env["tmp_path"] / "drive"
+    drive.mkdir()
+    protected = drive / "pagefile.sys"
+    protected.touch()
+    users = drive / "Users"
+    users.mkdir()
+    (drive / "camera.mp4").touch()
+    original_stat = Path.stat
+
+    def stat_with_protected_file(path, *args, **kwargs):
+        if path in {protected, users / "config.yml"}:
+            raise PermissionError(path)
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat_with_protected_file)
+    response = client.get("/api/fs/browse", params={"path": str(drive)})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["video_count"] == 1
+    assert [entry["name"] for entry in data["entries"]] == ["Users"]
+    assert not data["entries"][0]["has_config_yml"]
+    assert client.get("/api/fs/browse", params={"path": str(protected)}).status_code == 403
+
+
 def test_virtual_camera_crop_preview_and_save(web_env):
     client: TestClient = web_env["client"]
 
