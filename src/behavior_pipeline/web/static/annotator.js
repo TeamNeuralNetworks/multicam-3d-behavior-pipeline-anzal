@@ -227,7 +227,7 @@ export async function refreshAnnotator() {
     annState.bodyparts = data.bodyparts || [];
     setStudioMode(annState.sessions.length > 0);
     if (annState.sessions.length > 0) {
-      applySessionFilter();
+      await applySessionFilter();
     }
     await refreshPipelineStatus();
   } catch (err) {
@@ -242,7 +242,7 @@ function setStudioMode(hasSessions) {
   setWideStudio("label", isStudio);
 }
 
-function applySessionFilter() {
+async function applySessionFilter() {
   const mode = document.getElementById("ann-session-filter").value;
   annState.filteredSessions = annState.sessions.filter((s) => (mode === "outliers" ? Boolean(s.is_outlier) : true));
 
@@ -277,7 +277,7 @@ function applySessionFilter() {
     annState.activeSessionId = annState.filteredSessions[0].session_id;
   }
   sel.value = annState.activeSessionId;
-  selectSession(annState.activeSessionId, 0);
+  await selectSession(annState.activeSessionId, 0);
 }
 
 async function selectSession(sessionId, frameIdx = 0) {

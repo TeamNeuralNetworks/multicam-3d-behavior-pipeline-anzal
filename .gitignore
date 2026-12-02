@@ -5,6 +5,8 @@
 *.avi
 *.jpg
 *.png
+!/docs/images/
+!/docs/images/*.png
 /Calibration/
 /calibration/
 /Test_Raw_Data_4Exp/
