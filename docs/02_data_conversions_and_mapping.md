@@ -59,7 +59,7 @@ By default, CLI `ingest` enforces a three-level date-prefixed directory hierarch
 
 Any `.avi` file whose date-level ancestor does not match `^\d{4}-\d{2}-\d{2}$` is **skipped** with a `WARNING` log entry and excluded from conversion so unprocessed test folders are not ingested under unexpected paths.
 
-For heterogeneous acquisition rigs with custom directory depths or non-AVI recordings, configure flexible discovery under `conversion` in `config.yml` (or launch ingestion from `behavior-pipeline ui` View 2):
+For heterogeneous acquisition rigs with custom directory depths or non-AVI recordings, configure flexible discovery under `conversion` in `config.yml` (or launch ingestion from `behavior-pipeline ui` Step 2: `Ingest`):
 
 ```yaml
 conversion:
@@ -340,7 +340,7 @@ The `dlc_builder.py` replication algorithm:
 
 ### Native DeepLabCut-Free Multi-Camera Extraction and Atomic CSV Persistence
 
-When using `behavior-pipeline ui` (View 3) or setting `annotation.backend: native` in `config.yml` (or when `bp_deeplabcut` is absent), two native modules execute inside `behavior-pipeline` without importing `deeplabcut`:
+When using `behavior-pipeline ui` (Step 3: `Label`) or setting `annotation.backend: native` in `config.yml` (or when `bp_deeplabcut` is absent), two native modules execute inside `behavior-pipeline` without importing `deeplabcut`:
 
 1. **`native_extractor.py`**: Selects reference frames per trial (`uniform`, `kmean` on `64x64` grayscale vectors via `sklearn.cluster.KMeans`, or `mixed` 50/50, plus incremental `add_frames`), resolves derived virtual cameras to their `source_camera` video via `resolve_camera_video_path()`, extracts synchronized `img{frame:05d}.png` files across all configured cameras in parallel (`ThreadPoolExecutor`), and writes DLC-compatible `config.yaml` files enforcing the canonical `bodyparts` and `skeleton` lists.
 2. **`annotation_store.py`**: Reads and writes per-trial multi-camera annotations atomically under an intra-process `threading.RLock` wrapping `fasteners.InterProcessLock` and sibling temporary-file replacement. Saved `CollectedData_<scorer>.csv` files emit the exact 3-level MultiIndex header `(scorer, bodyparts, coords)` and 3-tuple row index `("labeled-data", "<trial>_<Cam>", "imgNNNNN.png")` consumed by `format_utils._read_dlc_csv` and `lp_builder.py` (`step build-lp --singleview` and `--multiview`).

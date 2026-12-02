@@ -1,6 +1,6 @@
 # Multi-Camera 3D Animal Behavior Tracking Protocol Pipeline
 
-This repository provides `behavior-pipeline`, a command-line orchestration framework and browser-based control plane (`behavior-pipeline ui`) for synchronized multi-camera 3D animal behavior tracking. It transforms multi-view recordings (`.avi`, `.mp4`, `.mkv`, `.mov`) into calibrated 3D kinematic trajectories by coordinating FFmpeg transcoding, configurable hardware or container timestamp synchronization (`bonsai_tsv`, `generic_table`, `video_only`), declarative N-view virtual/mirror camera geometry, native browser-based or DeepLabCut (DLC) multi-camera keypoint annotation, Lightning Pose (LP) ensemble training and inference, Paninski Lab Ensemble Kalman Smoothing (EKS), local/SSH/Slurm HPC backlog execution, and Anipose 3D triangulation across isolated Conda environments. Interactive 2D/3D synchronized trajectory-video playback is delegated to [`TeamNeuralNetworks/avialsync`](https://github.com/TeamNeuralNetworks/avialsync) via the generated `<analysis_root>/tracking_export/` bundle.
+This repository provides `behavior-pipeline`, a command-line orchestration framework and browser-based control plane (`behavior-pipeline ui`) for synchronized multi-camera 3D animal behavior tracking. It transforms multi-view recordings (`.avi`, `.mp4`, `.mkv`, `.mov`) into calibrated 3D kinematic trajectories by coordinating FFmpeg transcoding, configurable hardware or container timestamp synchronization (`bonsai_tsv`, `generic_table`, `video_only`), declarative N-view virtual/mirror camera geometry, native browser-based or DeepLabCut (DLC) multi-camera keypoint annotation, Lightning Pose (LP) ensemble training and inference, Paninski Lab Ensemble Kalman Smoothing (EKS), local/SSH/Slurm HPC backlog execution, and Anipose 3D triangulation across isolated Conda environments. Interactive 2D/3D synchronized trajectory-video playback is delegated to `avialsync` via the generated `<analysis_root>/tracking_export/` bundle (consult https://avialsync.readthedocs.io/en/stable/index.html if needed).
 
 ---
 
@@ -58,23 +58,64 @@ The browser interface requires zero Node.js or Docker dependencies and organizes
 5. **`5. Track` (`step-track`)**: Displays per-substage completion (`Predict`, `Smooth (EKS)`, `Format 2D`) and offers a 3-way execution selector: local sequential execution (`This Machine`), disconnect-safe single-batch cluster/SSH submission (`Remote Session (tmux / Slurm)`), or the quota-aware `BacklogCoordinator` loop (`Quota-Batched HPC Loop`, `--budget-gb` or `--per-group`) with two-step verified raw video cleanup (`confirm_delete=False` audit prior to `confirm_delete=True`). Returning operators click `Refresh / Reconnect HPC` (`GET /api/compute/sessions?refresh=true`) to rediscover live `squeue` and `tmux` jobs, inspect tailed logs, attach via `tmux`, or pull completed `pose-3d` and prediction outputs.
 6. **`6. Calibrate` (`step-calibrate`)**: Generates Anipose checkerboard or ChArUco `calibration/config.toml` files, imports raw calibration recordings (`ingest --calibration-source`), and solves multi-camera intrinsics and extrinsics (`step calibrate` -> `calibration.toml`).
 7. **`7. Triangulate` (`step-triangulate`)**: Summarizes verified trial readiness (`pose3d_ready_trials / configured_trials`), executes 3D reconstruction (`step triangulate`), and optionally chains static orthographic 3D plot generation (`step visualize-3d --static-only`).
-8. **`8. Export` (`step-export`)**: Exports ensemble-level `pose-3d` CSVs plus `avialsync_manifest.json` into `<analysis_root>/tracking_export/` (`POST /api/reports/export-avialsync`), displays static 3D and evaluation diagnostic figures, and surfaces `conversion_ledger.csv` and `ssim_report.csv` ledgers. Interactive 2D/3D synchronized trajectory-video playback is intentionally delegated to [`TeamNeuralNetworks/avialsync`](https://github.com/TeamNeuralNetworks/avialsync) consuming `<analysis_root>/tracking_export/`.
+8. **`8. Export` (`step-export`)**: Exports ensemble-level `pose-3d` CSVs plus `avialsync_manifest.json` into `<analysis_root>/tracking_export/` (`POST /api/reports/export-avialsync`), displays static 3D and evaluation diagnostic figures, and surfaces `conversion_ledger.csv` and `ssim_report.csv` ledgers. Interactive 2D/3D synchronized trajectory-video playback is intentionally delegated to `avialsync` consuming `<analysis_root>/tracking_export/` (consult https://avialsync.readthedocs.io/en/stable/index.html if needed).
 - **System & Compute Server Sheets (`System` / `Manage Servers...`)**: `System & Environments` switches between **`This Machine (Local / WSL)`** (inferring Conda installations even when `conda` is absent from `PATH`, mapping local environments, and toggling the WSL2 NVIDIA DALI CPU-reader patch) and **`Remote Server / HPC`** (scanning remote Conda installations over SSH and persisting `Lightning Pose + EKS` and `Anipose 3D` mappings directly to the HPC's `~/.behavior_pipeline_envs.json`). `Manage Servers...` configures `local`, `ssh`, and `hpc` (`slurm`, `sge`, `pbs`, `custom`) profiles, provides `Scan HPC Envs` auto-activation, and manages multiplexed OpenSSH `ControlMaster` sessions (`ControlPersist=12h`) with a ready-to-copy terminal login command for institutional 2FA/Duo authentication.
 
-#### Visual Overview of the Browser Control Plane
+#### Visual Walkthrough of the Browser Control Plane (100% UI Workflow)
 
-Refer to [`docs/07_web_ui_and_hpc_sessions.md`](docs/07_web_ui_and_hpc_sessions.md) for the complete architectural and step-by-step HPC session reference.
+Every pipeline stage can be operated end-to-end inside `behavior-pipeline ui` without manual CLI commands. Refer to [`docs/07_web_ui_and_hpc_sessions.md`](docs/07_web_ui_and_hpc_sessions.md) for the exhaustive pure-UI step-by-step manual covering all 17 interface views, disclosures, keyboard shortcuts, active-learning outlier refinement, and HPC reconnection recipes.
 
-| Stage / Sheet | Interface Preview |
-|---|---|
-| **Step 1 — Rig & Keypoints** (`step-setup`) | ![Step 1 — Rig and Keypoints](docs/images/ui_step1_rig.png) |
-| **Step 2 — Import & Verify Videos** (`step-ingest`) | ![Step 2 — Import and Verify Videos](docs/images/ui_step2_ingest.png) |
-| **Step 3 — Multi-Camera Labeling** (`step-label`) | ![Step 3 — Multi-Camera Keypoint Labeling](docs/images/ui_step3_label.png) |
-| **Step 4 — Train & Remote HPC Target** (`step-train`) | ![Step 4 — Train Pose Model and Remote HPC Target](docs/images/ui_step4_train_hpc.png) |
-| **Step 5 — Track & Reconnect Sessions** (`step-track`) | ![Step 5 — Track 2D Trajectories and Remote HPC Sessions](docs/images/ui_step5_track_sessions.png) |
-| **Step 8 — Export & Static Diagnostics** (`step-export`) | ![Step 8 — Export for avialsync and Static Diagnostics](docs/images/ui_step8_export.png) |
-| **System & Environments** (`Local / WSL` & `Remote HPC`) | ![System and Environments Sheet](docs/images/ui_system_envs.png) |
-| **Compute Server Profiles & 2FA Login** (`Manage Servers`) | ![Compute Server Profiles and 2FA SSH Session Modal](docs/images/ui_hpc_server_modal.png) |
+- **Workspace Initialization, Active Tag Popover & Live Process Console**: Open or bootstrap `config.yml` via **Open Workspace**, switch dataset runs and model tags via the **Tag** popover, and monitor or stop background subprocesses in the slide-up **Console** drawer.
+
+![Workspace Project Modal](./docs/images/ui_workspace_modal.png)
+
+![Active Model Popover and Slide-Up Console Drawer](./docs/images/ui_console_drawer.png)
+
+- **Step 1 — Configure Camera Rig, Keypoints & Virtual Mirror Regions (`1. Rig`)**: Define cameras, synchronization reference camera, canonical `bodyparts`, `skeleton` edges, and folder overrides, and toggle **Split a camera into virtual or mirror views** to draw `[x1, y1, x2, y2]` bounding boxes and reflections interactively on full-sensor frames.
+
+![Step 1 — Configure Camera Rig and Keypoints](./docs/images/ui_step1_rig.png)
+
+![Step 1 — Virtual and Mirror Camera Crop Regions](./docs/images/ui_step1_virtual_cameras.png)
+
+- **Step 2 — Import, Synchronize & Scope Trials (`2. Ingest`)**: Transcode raw recordings or adopt existing `.mp4` trees, select `bonsai_tsv`, `generic_table`, or `video_only` synchronization, tune CRF/GOP/worker settings, and filter verified trials in **Imported Trials** (automatically excluding `.preflight_failed` trials).
+
+![Step 2 — Import and Verify Videos](./docs/images/ui_step2_ingest.png)
+
+- **Step 3 — Native Multi-Camera Extraction & Labeling Studio (`3. Label`)**: Sample synchronized frames (`Mixed K-Means + Uniform`, `K-Means Diversity`, or `Uniform Temporal`), annotate all camera views side-by-side in the browser, extract active-learning outlier frames, and click **Prepare Training Dataset**.
+
+![Step 3 — Initial Synchronized Frame Extraction](./docs/images/ui_step3_extract.png)
+
+![Step 3 — Multi-Camera Keypoint Labeling Studio](./docs/images/ui_step3_label.png)
+
+- **Step 4 — Local or Disconnect-Safe HPC Ensemble Training (`4. Train`)**: Train multi-view or single-view ensembles locally or submit detached Slurm/`tmux` jobs while monitoring per-slot `metrics.csv` **Training Convergence** loss curves.
+
+![Step 4 — Train Pose Model and Training Convergence](./docs/images/ui_step4_train_hpc.png)
+
+- **Step 5 — 2D Prediction, EKS Smoothing, Quota-Batched HPC Loops & Remote Logs (`5. Track`)**: Execute `Predict -> Smooth (EKS) -> Format 2D` locally, submit detached `tmux`/Slurm sessions with live log tailing and `tmux attach` commands, or stream large backlogs under **Disk Quota Cap (GiB)** with two-step verified remote video cleanup.
+
+![Step 5 — Detached Remote Tracking and Session Reconnection](./docs/images/ui_step5_track_sessions.png)
+
+![Step 5 — Quota-Batched HPC Loop and Verified Video Cleanup](./docs/images/ui_step5_quota_loop.png)
+
+![Remote Session Logs and tmux Terminal Attachment](./docs/images/ui_remote_logs_modal.png)
+
+- **Steps 6 & 7 — Camera Calibration (`6. Calibrate`) & 3D Reconstruction (`7. Triangulate`)**: Configure checkerboard or ChArUco geometry, import calibration videos, solve multi-camera intrinsics/extrinsics, and reconstruct 3D trajectories paired with static three-view orthographic plots.
+
+![Step 6 — Calibrate Camera Array](./docs/images/ui_step6_calibrate.png)
+
+![Step 7 — Reconstruct 3D Trajectories](./docs/images/ui_step7_triangulate.png)
+
+- **Step 8 — `avialsync` Export, Figures Gallery & Quality Ledgers (`8. Export`)**: Export calibrated 3D CSVs and `avialsync_manifest.json` into `tracking_export/` for playback in `avialsync`, inspect 3D orthographic and raincloud figures, and review `conversion_ledger.csv` and `ssim_report.csv` tables.
+
+![Step 8 — Export for avialsync and Diagnostic Figures](./docs/images/ui_step8_export.png)
+
+- **System & Environments (`Local / WSL` & `Remote HPC`) and Compute Server Profiles (`Manage Servers...`)**: Map local/WSL2 and remote HPC Conda roles (`~/.behavior_pipeline_envs.json`), toggle the WSL2 DALI CPU reader patch, and establish 12-hour multiplexed 2FA/Duo SSH sessions.
+
+![System and Environments — Local and WSL2](./docs/images/ui_system_envs.png)
+
+![System and Environments — Remote Server and HPC](./docs/images/ui_system_remote_envs.png)
+
+![Compute Server Profiles and 2FA Multiplexed SSH Login](./docs/images/ui_hpc_server_modal.png)
 
 ### Workflow A: Initial Model Development (End-to-End from Raw Footage)
 
@@ -187,7 +228,7 @@ pip install -e ".[dev]"
 behavior-pipeline setup-envs
 ```
 
-`setup-envs` writes the resolved Python binary paths to `~/.behavior_pipeline_envs.json`. Whenever a CLI step requires Lightning Pose, Anipose, or DeepLabCut, the orchestrator automatically switches processes via `os.execve` without manual environment activation. Note that `bp_deeplabcut` (`DEEPLABCUT`) is **optional**: when using the browser-based Multi-Camera Keypoint Annotator (`behavior-pipeline ui`) or setting `annotation.backend: native` in `config.yml`, frame extraction and DLC-compatible CSV serialization execute natively inside `behavior-pipeline`. Refer to [`docs/environments.md`](docs/environments.md) for manual environment specifications.
+`setup-envs` writes the resolved Python binary paths to `~/.behavior_pipeline_envs.json`. Whenever a CLI step requires Lightning Pose, Anipose, or DeepLabCut, the orchestrator automatically switches processes via `os.execve` without manual environment activation. Note that `bp_deeplabcut` (`DEEPLABCUT`) is **optional**: when using the browser-based Multi-Camera Keypoint Annotator (`behavior-pipeline ui`) or setting `annotation.backend: native` in `config.yml`, frame extraction and DLC-compatible CSV serialization execute natively inside `behavior-pipeline`. Standard `pip install` package builds install strictly the runtime `behavior_pipeline` package and Web UI assets (excluding `scripts/`, `docs/`, and `tests/`), whereas cloning the Git repository additionally provides the auxiliary maintenance, HPC synchronization, and programmatic UI screenshot scripts under [`scripts/`](scripts/). Refer to [`docs/environments.md`](docs/environments.md) for manual environment specifications.
 
 ### WSL2 NVIDIA DALI Configuration (Local GPU Training/Prediction on Windows)
 
@@ -395,10 +436,13 @@ behavior-pipeline step visualize-3d --trail-len 230 --n-workers 8
 
 ---
 
-## 5. Auxiliary Scripts (`scripts/`)
+## 5. Auxiliary Scripts (`scripts/`, Git Clone Only)
+
+The helper scripts below are included when cloning the Git repository and are intentionally omitted from `pip` wheel/source package distributions (`pyproject.toml` and `MANIFEST.in`):
 
 | Script | Execution Host | Purpose and Usage |
 |---|---|---|
+| [`scripts/generate_ui_screenshots.py`](scripts/generate_ui_screenshots.py) | Developer Workstation / WSL | Programmatically seeds a synthetic 4-camera workspace, launches `behavior-pipeline ui` on an ephemeral port, renders all 17 Web UI documentation screenshots into `docs/images/` via headless Chromium/CDP, and verifies PNG CRCs (`--verify-only` supported). |
 | [`scripts/sync_to_hpc.sh`](scripts/sync_to_hpc.sh) | Local WSL | Initial rsync transfer of DLC-extracted trial videos, `projects/`, pipeline source code, `calibration/`, `config.yml`, and `pipeline_state.json` to HPC over a multiplexed SSH `ControlMaster` socket (`--dry-run` supported). |
 | [`scripts/sync_new_trials_to_hpc.sh`](scripts/sync_new_trials_to_hpc.sh) | Local WSL | Incremental upload of trials lacking local `pose-3d/<tag>/*.csv`. Supports `--tag <tag>`, `--dry-run`, `--budget-gb <N>` (sequential disk cap), or `--per-group <N>` (stratified sampling of first `N` trials per experiment folder). |
 | [`scripts/cleanup_hpc_videos.sh`](scripts/cleanup_hpc_videos.sh) | HPC Cluster | Frees HPC scratch quota by deleting top-level raw video files ONLY inside trial directories that already possess non-empty `pose-3d/<tag>/*.csv`. Defaults to dry-run preview; pass `--yes` to execute deletion. |
@@ -581,6 +625,6 @@ Accepts shared base, model, and visualization flags (`--parallel`/`--no-parallel
 | [`docs/04_active_learning_and_training.md`](docs/04_active_learning_and_training.md) | Multi-quality training, native browser vs DLC multi-camera annotation, ensemble slot scaling, outlier extraction heuristics, and partial-label rules |
 | [`docs/05_analytics_and_plots.md`](docs/05_analytics_and_plots.md) | Interpretation guide for SSIM audits, 3D orthographic/animated plots, raincloud error distributions, CSV error exports, and Web UI static diagnostics |
 | [`docs/06_file_layout.md`](docs/06_file_layout.md) | Authoritative directory, `config.yml`, `~/.behavior_pipeline/`, `tracking_export/`, metadata sidecar, `TAG_STEPS`, and sentinel reference |
-| [`docs/07_web_ui_and_hpc_sessions.md`](docs/07_web_ui_and_hpc_sessions.md) | Visual 8-step Web UI walkthrough, local/WSL & remote HPC Conda mapping, 2FA/SSH `ControlMaster` login, and disconnect-safe `tmux`/Slurm reconnection |
+| [`docs/07_web_ui_and_hpc_sessions.md`](docs/07_web_ui_and_hpc_sessions.md) | Complete screenshot-guided pure-UI operational manual (Steps 1–8), local/WSL & remote HPC Conda mapping, 2FA/SSH `ControlMaster` login, disconnect-safe `tmux`/Slurm reconnection, and programmatic UI screenshot generation |
 | [`docs/environments.md`](docs/environments.md) | Conda environment isolation architecture, optional `bp_deeplabcut` behavior, `setup-envs` / Web UI provisioning, and manual package specifications |
 | [`docs/known_issues.md`](docs/known_issues.md) | Documented failure modes and resolutions (WSL ghost directories, NTFS write locks, DALI NVDEC, K-Means bounds, calibration warp) |

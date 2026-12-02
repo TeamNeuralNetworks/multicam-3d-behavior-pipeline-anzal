@@ -19,8 +19,8 @@ Authoritative specification of all directories, data artifacts, provenance sidec
     ├── config.toml                                # Anipose project config written dynamically by step triangulate
     ├── calibration/                               # Calibration directory (or synchronized copy for Anipose)
     │   └── calibration.toml                       # Intrinsic and extrinsic camera matrices
-    ├── tracking_export/                           # Clean export bundle for TeamNeuralNetworks/avialsync
-    │   ├── avialsync_manifest.json                # Trial video + calibration_toml + bodyparts manifest (Web UI View 5)
+    ├── tracking_export/                           # Clean export bundle for avialsync
+    │   ├── avialsync_manifest.json                # Trial video + calibration_toml + bodyparts manifest (Web UI Step 8)
     │   └── <trial_slug>__<tag>__pose3d.csv        # Ensemble-level 3D CSVs (or mirrored 2D/3D CSVs via export_tracking_csvs.py)
     ├── outputs/
     │   ├── hardware_analysis/
@@ -56,13 +56,13 @@ When multiple `--dropzone` directories are passed to `ingest`, each source root 
 |---|---|---|
 | `paths.analysis_roots.<run_name>` | `ingest` | Absolute path to `run_YYYYMMDD_HHMMSS` |
 | `paths.active_analysis_root` | `ingest` / Web UI | Run identifier string (e.g., `run_20260625_153823`) |
-| `paths.selected_trials` | Web UI View 1 | Optional list of trial selectors scoping `get_configured_trial_dirs()` |
+| `paths.selected_trials` | Web UI Step 2 (`Ingest`) | Optional list of trial selectors scoping `get_configured_trial_dirs()` |
 | `paths.active_model_tag` | `step` / `phase --model-tag` / Web UI | Base tag **without** `_sv`/`_mv` suffix (e.g., `default`) |
 | `paths.model_dir` | `step` / `phase --model-dir` | Absolute path to model weights root |
 | `paths.calibration_root` | `ingest --calibration-source` / `step --calibration-dir` / Web UI | Normalized Anipose calibration project root |
-| `virtual_cameras.<ViewName>` | Web UI View 2 (`crop_drawer.js`) | `{source_camera, crop: [x1, y1, x2, y2], flip_horizontal, flip_vertical}` |
-| `sync` | Web UI View 2 | `{mode, pattern, delimiter, timestamp_col, frame_col, time_unit, tolerance_ms}` |
-| `compute_profiles` | Web UI View 4 (optional project scope) | Project-scoped `ComputeProfile` list |
+| `virtual_cameras.<ViewName>` | Web UI Step 1 (`crop_drawer.js`) | `{source_camera, crop: [x1, y1, x2, y2], flip_horizontal, flip_vertical}` |
+| `sync` | Web UI Step 2 (`Ingest`) | `{mode, pattern, delimiter, timestamp_col, frame_col, time_unit, tolerance_ms}` |
+| `compute_profiles` | Web UI `Manage Servers...` (optional project scope) | Project-scoped `ComputeProfile` list |
 | `lightning_pose.multiview` | `step` / `phase --multiview` or `--singleview` / Web UI | `true` or `false` |
 | `lightning_pose.multiview_overrides.losses_to_use` | `step` / `phase --use-temporal` | `["pca_multiview", "temporal"]` |
 | `anipose.triangulation.score_threshold` | `step` / `phase --score-threshold` / Web UI | Float in `[0.0, 1.0]` |

@@ -1,0 +1,15 @@
+include LICENSE
+include README.md
+include pyproject.toml
+recursive-include src/behavior_pipeline/web/static *
+recursive-include src/behavior_pipeline/utils *.json
+prune scripts
+prune docs
+prune tests
+prune outputs
+prune .agents
+prune .vscode
+exclude .agent_rules.md
+exclude CHANGELOG.md
+exclude config_template.yml
+global-exclude __pycache__ *.py[cod] *.log

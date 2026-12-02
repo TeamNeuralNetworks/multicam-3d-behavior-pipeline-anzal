@@ -43,7 +43,10 @@ include-package-data = true
 where = ["src"]
 
 [tool.setuptools.package-data]
-behavior_pipeline = ["web/static/*", "web/static/**/*"]
+behavior_pipeline = ["web/static/*", "web/static/**/*", "utils/*.json"]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["tests/*", "scripts/*", "docs/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

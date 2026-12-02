@@ -6,7 +6,7 @@
 *.jpg
 *.png
 !/docs/images/
-!/docs/images/*.png
+!/docs/images/**
 /Calibration/
 /calibration/
 /Test_Raw_Data_4Exp/

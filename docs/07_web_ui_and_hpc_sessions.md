@@ -1,194 +1,394 @@
-# Web Platform Visual Reference and Disconnect-Safe HPC Session Architecture
+# Browser Control Plane Guide (`behavior-pipeline ui`) and Disconnect-Safe HPC Sessions
 
-This document specifies the visual layout, operational workflows, and underlying server-cluster coordination mechanics of the browser control plane (`behavior-pipeline ui`). It covers the chronological 8-step pipeline interface, local/WSL2 and remote HPC Conda environment selection, institutional 2FA/SSH `ControlMaster` authentication, and disconnect-safe `tmux` and Slurm session persistence across browser and server restarts.
+This document provides the complete operational manual and architectural reference for executing the entire multi-camera 3D tracking protocol through the browser control plane (`behavior-pipeline ui`) without invoking individual command-line pipeline steps. Every stage — from workspace creation, Conda environment mapping, virtual mirror geometry, hardware-synchronized video ingestion, and multi-camera keypoint labeling through local or Slurm/`tmux` GPU training, quota-bounded inference, camera calibration, 3D triangulation, diagnostic screening, and `avialsync` export — is covered below with programmatic interface screenshots.
 
 ---
 
-## 1. Architectural Overview of `behavior-pipeline ui`
+## 1. Launching the Browser Control Plane and Architectural Overview
 
-`behavior-pipeline ui` exposes a zero-bundler ES-module frontend served by FastAPI and Uvicorn (`src/behavior_pipeline/web/app.py`), backed by a Write-Ahead Logging (WAL) SQLite state store (`~/.behavior_pipeline/web_state.db`) and a live WebSocket event stream (`/ws/events`).
+Activate the base `behavior-pipeline` Conda environment and start the local FastAPI + Uvicorn server:
 
 ```bash
 conda activate behavior-pipeline
-behavior-pipeline ui --host 127.0.0.1 --port 8765 --config /path/to/experiment_data/config.yml --open-browser
+behavior-pipeline ui --host 127.0.0.1 --port 8765 --open-browser
 ```
 
-### Design Principles and Subprocess Isolation
-1. **Chronological Progressive Disclosure**: Rather than exposing raw YAML files or multi-pane terminal grids simultaneously, the interface presents one focused stage at a time across an 8-step top navigation bar (`1. Rig` through `8. Export`) with real-time completion verification (`X of 8 Complete`), an on-demand slide-up process console, and modal configuration sheets (`System & Environments` and `Compute Server Profiles`).
-2. **Child-Process `os.execve` Isolation**: Local CLI executions initiated from the browser are spawned via `subprocess.Popen([sys.executable, "-m", "behavior_pipeline.cli", ...])` inside `web/jobs.py`. When a step transitions into `bp_lightning-pose-eks` or `bp_anipose` via `os.execve`, only the child worker process is replaced; the parent FastAPI server remains uninterrupted.
-3. **Externalized Video Playback (`avialsync`)**: To keep headless SSH tunnels lightweight, the web control plane serves single-frame JPEG/PNG inspections and static diagnostic plots while delegating synchronized multi-camera 2D/3D video playback to [`TeamNeuralNetworks/avialsync`](https://github.com/TeamNeuralNetworks/avialsync) via `<analysis_root>/tracking_export/`.
+To pre-load an existing workspace configuration on startup, pass `--config /path/to/workspace/config.yml`. When accessing `behavior-pipeline ui` on a headless Linux workstation over SSH, forward port `8765` locally (`ssh -L 8765:127.0.0.1:8765 <user>@<workstation>`) and open `http://127.0.0.1:8765` in any local web browser.
+
+### Underlying Architecture
+1. **Zero-Bundler ES-Module Frontend**: Served directly from `src/behavior_pipeline/web/static/` by FastAPI (`src/behavior_pipeline/web/app.py`), requiring neither Node.js nor Docker.
+2. **WAL-Mode SQLite Persistence (`~/.behavior_pipeline/web_state.db`)**: Tracks recent workspaces, subprocess jobs, streamed stdout/stderr logs, quota-batched HPC runs, and disconnect-safe `remote_sessions` across browser refreshes and server restarts.
+3. **Subprocess `os.execve` Isolation**: Local pipeline steps launched from the UI run inside isolated child processes (`subprocess.Popen([sys.executable, "-m", "behavior_pipeline.cli", ...])` in `web/jobs.py`). When a step switches into `bp_lightning-pose-eks` or `bp_anipose` via `os.execve`, only the child worker transitions while the Uvicorn server remains active.
+4. **Lightweight Inspection and `avialsync` Playback**: Single-frame video previews (`/api/video/frame`) and static Matplotlib diagnostics (`/api/reports/image`) render directly in the browser, while interactive frame-synchronized 2D/3D multi-camera video playback is handled by `avialsync` consuming `<analysis_root>/tracking_export/` (consult the `avialsync` documentation at https://avialsync.readthedocs.io/en/stable/index.html if needed).
 
 ---
 
-## 2. Chronological 8-Step Pipeline Walkthrough
+## 2. Global Navigation, Workspaces, Environments, and Server Profiles
 
-The top stepper evaluates project configuration, trial sentinels, `pipeline_state.json`, and output directories continuously to mark completed stages.
+Before running pipeline stages for the first time on a machine or cluster, configure your workspace, Conda environments, and (if applicable) remote SSH/HPC server profiles from the top utility bar.
 
-| Step | Navigation Label | Completion Criterion | Primary Artifacts |
+### 2.1 Opening or Creating a Workspace (`Open Workspace`)
+
+1. Click the workspace pill next to **Behavior Pipeline** in the top-left utility bar (`Open Workspace` or the active project name) to open the **Workspace Project** modal.
+2. Select an existing project under **Recent Workspaces**, or click **Browse** next to **Workspace Folder or Configuration File** to navigate the host filesystem via the built-in folder picker (`/api/fs/browse`).
+3. Supply an optional human-readable **Project Name** and leave **Create a new project configuration automatically if this folder is empty** checked when initializing a new experiment directory.
+4. Click **Open Workspace** (`POST /api/projects/open`). If `config.yml` does not yet exist in the target folder, the server scaffolds one automatically from canonical defaults and registers the workspace in `web_state.db`.
+
+![Opening or Creating a Workspace Project](./images/ui_workspace_modal.png)
+
+### 2.2 Active Dataset, Model Tag, and Live Process Console (`Tag` & `Console`)
+
+The top-right utility bar provides three global operational controls visible from every step:
+
+1. **Active Model & Dataset Popover (`Tag: <name> (Multi-View | Single-View)`)**:
+   - **Recording Dataset**: Switches `paths.active_analysis_root` when multiple `run_YYYYMMDD_HHMMSS` batches have been ingested into the same workspace.
+   - **Model Tag**: Sets `paths.active_model_tag` (the `_mv` or `_sv` suffix is appended automatically based on Tracking Mode) so multiple models can coexist cleanly without overwriting prior predictions or 3D reconstructions.
+   - **Tracking Mode**: Toggles `lightning_pose.multiview` between **Multi-View** (`pca_multiview` cross-camera geometry) and **Single-View** (independent per-camera models). Click **Apply** (`POST /api/config/active-run`) to persist changes.
+2. **Inline Active Job Banner**: Whenever a local subprocess or HPC coordinator job is active, a live status banner appears above the current step displaying the humanized task name, most recent log line, **View Logs**, and **Stop**.
+3. **Slide-Up Process Console (`>_ Console`)**: Clicking **Console** toggles the bottom log drawer streamed over `/ws/events`, allowing operators to switch across historical jobs, toggle **Auto-scroll**, **Clear** output, or click **Stop Job** (`POST /api/jobs/{id}/cancel`).
+
+![Active Model Popover and Slide-Up Process Console](./images/ui_console_drawer.png)
+
+### 2.3 System Health and Local / WSL2 Conda Mapping (`System`)
+
+Click **System** in the top-right utility bar to open the **System & Environments** sheet (`reports_envs.js`). Keep the segmented host selector set to **`This Machine (Local / WSL)`** to configure the local workstation:
+
+1. **System Health Cards**: Verify that **Conda**, **FFmpeg** (`ffmpeg` and `ffprobe`), and **GPU Accelerator** (`nvidia-smi` when training/predicting locally) report `Ready`. Note that `_find_conda_executable()` automatically discovers Conda installations across `CONDA_EXE`, `PATH`, `sys.executable` prefix inference, and standard `~/miniconda3`, `~/miniforge3`, `~/mambaforge`, `~/anaconda3`, and `/opt/conda` roots even if `conda` is not initialized on `PATH`.
+2. **Isolated Conda Environments**:
+   - Select an existing discovered environment from the dropdown (or enter an explicit Python binary path) for **Lightning Pose + EKS** (`lightning-pose`) and **Anipose 3D** (`anipose`), then click **Save Mapping** (`POST /api/environments/map`) to update `~/.behavior_pipeline_envs.json`.
+   - **DeepLabCut (Optional Legacy)** (`DEEPLABCUT`) is strictly optional; leave it unmapped when extracting and labeling frames natively in Step 3 (`Label`).
+   - If a sub-environment has not been created yet, click **Provision** (`POST /api/environments/provision`) to build it in the background and stream installation progress to the **Console** drawer.
+3. **WSL2 NVIDIA DALI CPU Video Reader Patch**: On Windows Subsystem for Linux (`WSL2` badge), hardware NVDEC decoding is unavailable to NVIDIA DALI. Click **Apply WSL2 CPU Patch** (`POST /api/environments/dali`) to configure `fn.experimental.readers.video(device="cpu")` with GPU tensor transfer inside `bp_lightning-pose-eks`. On native Linux workstations, click **Use Native GPU Reader**.
+
+![System and Environments — Local and WSL2 Configuration](./images/ui_system_envs.png)
+
+### 2.4 Remote Server / HPC Conda Environment Mapping (`System` -> `Remote Server / HPC`)
+
+When GPU training or batched inference will execute on a remote SSH GPU server or institutional Slurm cluster, switch the segmented selector in **System & Environments** to **`Remote Server / HPC`**:
+
+1. Choose the cluster or server profile under **Target Server** (or click **Manage Servers...** to add one first) and click **Scan Remote Environments** (`GET /api/compute/profiles/{id}/environments`).
+2. Inspect the four remote readiness cards (**SSH Session**, **Remote Conda**, **tmux**, and **Remote GPUs**). Note that Slurm login nodes typically report `Queue Only` for GPUs because accelerators are allocated inside compute jobs via `sbatch`.
+3. Select the remote Conda environments for **Lightning Pose + EKS** and **Anipose 3D**, then click **Save Remote Mapping** (`POST /api/compute/profiles/{id}/environments/map`). This writes `~/.behavior_pipeline_envs.json` atomically on the remote host over SSH without manual terminal editing.
+
+![System and Environments — Remote Server and HPC Role Mapping](./images/ui_system_remote_envs.png)
+
+### 2.5 Compute Server Profiles and Institutional 2FA / Duo SSH Login (`Manage Servers...`)
+
+Click **Manage Servers...** (accessible from **System**, Step 4, or Step 5) to configure remote execution targets stored in `~/.behavior_pipeline/compute_profiles.json`:
+
+1. **Create or Select a Server Profile**:
+   - Click **New Server Profile** or select an existing entry in **Saved Server**.
+   - Set **Display Name**, **Profile Identifier**, and **Server Type**: `SSH GPU Server` (`ssh`, for standalone Linux multi-GPU machines) or `HPC Cluster (Slurm / SGE / PBS)` (`hpc`, for scheduled clusters).
+2. **Connection & Session Persistence**:
+   - Populate **Host**, **Username & Port**, optional **SSH Key Path**, and **Session Persistence Mode**:
+     - `Auto (Slurm / Detached tmux)`: Uses batch submission (`sbatch`/`qsub`) on `hpc` profiles and detached `tmux` sessions on `ssh` servers.
+     - `Slurm Batch (sbatch)`: Submits `#SBATCH` scripts to Slurm compute nodes.
+     - `Detached tmux Session`: Runs inside a detached `tmux` session (`bp_<job>_<timestamp>`) on the remote host.
+     - `Background nohup`: POSIX fallback when neither Slurm nor `tmux` is available.
+3. **Establish a 12-Hour Multiplexed SSH Session (Including Duo / 2FA)**:
+   - Click **Connect SSH Session** (`POST /api/compute/profiles/{id}/connect`).
+   - If key-based login succeeds without an interactive challenge, an OpenSSH `ControlMaster` socket (`ControlPersist=12h`) opens immediately and displays **Connected (Multiplexed)**.
+   - If the cluster requires interactive Duo Push, TOTP, or password authentication, the modal displays a one-line login command (`ssh -MNf -o ControlPersist=12h -S /tmp/bp_ctl_...`). Click **Copy Login Command**, run it once in a local terminal to complete 2FA, and return to the browser; all Web UI environment scans, `rsync` transfers, job launches, log tailing, and result pulls reuse that authenticated socket for 12 hours across browser and server restarts.
+4. **Remote Paths, Base Conda Environment, and Cluster Resources**:
+   - Enter **Remote Data Folder** (`remote_data_root`) and **Remote Pipeline Folder** (`remote_pipeline_root`).
+   - Click **Scan HPC Envs** to populate **Remote Conda Environments**; selecting the base orchestrator environment fills **Environment Activation** (`conda activate behavior-pipeline`) automatically.
+   - For `HPC Cluster` profiles, set **Scheduler** (`Slurm`, `SGE`, `PBS`, `Custom`), **Partition**, **Account**, **GPUs & GPU Type**, **CPUs & Memory (GB)**, and **Walltime**.
+   - Expand **Preview Generated Batch Script & Module Loads** to add `module load` lines (e.g., `cuda/12.1`) or custom `#SBATCH` directives, click **Update Script Preview** to inspect the exact generated batch script, and click **Save Profile** (optionally clicking **Test SSH & Cluster** to verify connectivity).
+
+![Compute Server Profiles and 2FA Multiplexed SSH Login Modal](./images/ui_hpc_server_modal.png)
+
+---
+
+## 3. Complete Step-by-Step Pure-UI Pipeline Walkthrough (Steps 1 – 8)
+
+The top navigation bar organizes the tracking protocol into eight chronological stages with automatic completion verification (`X of 8 Complete`) and a continuous top progress bar.
+
+| Step | Tab Label | UI Completion Criterion | Underlying Configuration / Artifact Written |
 |---:|---|---|---|
-| 1 | `1. Rig` | Active `config.yml` with `>= 1` camera and `>= 1` keypoint | `config.yml` (`cameras`, `bodyparts`, `virtual_cameras`) |
-| 2 | `2. Ingest` | `preflight` marked `done` or all discovered trials `.preflight_ok` | `<run>/` MP4s, `conversion_ledger.csv`, `.preflight_ok` |
-| 3 | `3. Label` | `build-lp:<tag>` marked `done` | `CollectedData_<scorer>.csv`, `projects/LP_*` |
-| 4 | `4. Train` | `train` marked `done` | `outputs/<tag>/{single,multiview}/model_<0..4>/` |
-| 5 | `5. Track` | `eks2anipose:<tag>` marked `done` or trial `pose-2d` HDF5 files present | `<trial>/predictions/<tag>/*_eks.csv`, `pose-2d/<tag>/*.h5` |
-| 6 | `6. Calibrate` | `calibrate` marked `done` or `calibration.toml` present | `<calibration_root>/config.toml`, `calibration.toml` |
-| 7 | `7. Triangulate` | `triangulate:<tag>` marked `done` or `pose3d_ready_trials > 0` | `<trial>/pose-3d/<tag>/*.csv`, `outputs/3D_trajectory/` |
-| 8 | `8. Export` | `>= 1` exported CSV in `<analysis_root>/tracking_export/` | `*__pose3d.csv`, `avialsync_manifest.json` |
-
-### Step 1: Rig & Keypoints (`step-setup`)
-
-Configures the camera array, synchronization reference camera, anatomical `bodyparts` taxonomy, skeletal connectivity, and optional directory overrides. For single-sensor split-mirror optics, expanding the Virtual Camera & Mirror Crop Drawer renders full-sensor frames onto an HTML5 `<canvas>` so operators can define `[x1, y1, x2, y2]` bounding boxes and horizontal/vertical reflections declaratively under `virtual_cameras` in `config.yml`.
-
-![Step 1 — Rig and Keypoints](images/ui_step1_rig.png)
-
-### Step 2: Import & Verify Videos (`step-ingest`)
-
-Executes multi-dropzone FFmpeg H.264 transcoding (`ingest`) or adopts pre-converted `.mp4` trial trees (`step adopt`), configures hardware timestamp alignment (`bonsai_tsv`, `generic_table`, or `video_only`), runs inter-camera temporal drift verification (`step preflight`), and scopes active trial subsets (`paths.selected_trials`) while automatically excluding `.preflight_failed` directories.
-
-![Step 2 — Import and Verify Videos](images/ui_step2_ingest.png)
-
-### Step 3: Label Keypoints (`step-label`)
-
-Extracts synchronized multi-camera frames via OpenCV and `scikit-learn` (`uniform`, `kmean`, or `mixed` sampling) without requiring a local X11/Napari display or `bp_deeplabcut`. Entering the labeling studio expands the viewport to render synchronized camera canvases side-by-side, serializing coordinates atomically to 3-level MultiIndex `CollectedData_<scorer>.csv` tables under process-level file locks (`fasteners.InterProcessLock`), supporting K-Means active-learning outlier extraction (`extract-outliers`), and assembling Lightning Pose training datasets (`build-lp`).
-
-![Step 3 — Multi-Camera Keypoint Labeling](images/ui_step3_label.png)
-
-### Step 4: Train Pose Model (`step-train`)
-
-Trains multi-view (`pca_multiview`) or single-view Lightning Pose ensembles (`model_0` through `model_4`) either on the local GPU workstation (`This Machine`) or as a disconnect-safe remote session (`Remote GPU / HPC`). When training metrics (`metrics.csv`) are present on disk, the convergence panel renders per-slot training and validation loss trajectories across epochs.
-
-![Step 4 — Train Pose Model and Remote HPC Target](images/ui_step4_train_hpc.png)
-
-### Step 5: Predict & Smooth 2D Trajectories (`step-track`)
-
-Tracks substage readiness across `1. Predict`, `2. Smooth (EKS)`, and `3. Format 2D`, and provides a three-way execution selector:
-1. **`This Machine`**: Chains `predict -> eks -> eks2anipose` sequentially in local child processes.
-2. **`Remote Session (tmux / Slurm)`**: Submits a single detached batch or `tmux` session to a configured remote server and lists active/completed runs in the `Remote HPC Sessions (Reconnect & Logs)` panel.
-3. **`Quota-Batched HPC Loop`**: Launches `BacklogCoordinator` to iterate over untracked trial chunks bounded by `--budget-gb` or `--per-group`, paired with two-step verified remote video cleanup (`confirm_delete=False` audit prior to `confirm_delete=True` deletion).
-
-![Step 5 — Track 2D Trajectories and Remote HPC Sessions](images/ui_step5_track_sessions.png)
-
-### Steps 6 & 7: Camera Calibration (`step-calibrate`) and 3D Reconstruction (`step-triangulate`)
-
-- **Step 6 (`Calibrate`)**: Writes checkerboard or ChArUco board parameters to `<calibration_root>/config.toml`, transcodes raw calibration recordings (`ingest --calibration-source`), automatically splits combined virtual-camera calibration videos (`split_virtual_calibration_videos`), and solves multi-camera intrinsics and extrinsics (`step calibrate` -> `calibration.toml`).
-- **Step 7 (`Triangulate`)**: Displays verified trial reconstruction progress, executes `anipose triangulate` across configured trials (`<trial>/pose-3d/<tag>/*.csv`) with dynamic directory nesting resolution, and optionally generates three-panel orthographic 3D static plots (`step visualize-3d --static-only`).
-
-### Step 8: Export & Diagnostics (`step-export`)
-
-Packages ensemble-level `pose-3d` CSVs alongside `avialsync_manifest.json` into `<analysis_root>/tracking_export/` for synchronized multi-view playback in `avialsync`, renders a lightbox gallery of 3D orthographic and evaluation raincloud plots, and exposes `conversion_ledger.csv` and `ssim_report.csv` quality audit tables.
-
-![Step 8 — Export for avialsync and Static Diagnostics](images/ui_step8_export.png)
+| 1 | `1. Rig` | Active `config.yml` with `>= 1` camera and `>= 1` keypoint | `config.yml` (`cameras`, `reference_camera`, `bodyparts`, `skeleton`, `virtual_cameras`) |
+| 2 | `2. Ingest` | `preflight` marked `done` or all discovered trials verified | `<run>/` H.264 MP4s, `conversion_ledger.csv`, `.preflight_ok`, `paths.selected_trials` |
+| 3 | `3. Label` | `build-lp:<tag>` marked `done` | `projects/<Cam>_DLC-.../CollectedData_<scorer>.csv`, `projects/LP_*` |
+| 4 | `4. Train` | `train` marked `done` | `outputs/<tag>/{single,multiview}/model_<0..4>/` (`.ckpt`, `metrics.csv`, `train_status.json`) |
+| 5 | `5. Track` | `eks2anipose:<tag>` marked `done` or trial `pose-2d` HDF5 files present | `<trial>/predictions/<tag>/*_eks.csv`, `<trial>/pose-2d/<tag>/*.h5` |
+| 6 | `6. Calibrate` | `calibrate` marked `done` or `calibration.toml` present | `<calibration_root>/config.toml`, `<calibration_root>/calibration.toml` |
+| 7 | `7. Triangulate` | `triangulate:<tag>` marked `done` or `pose3d_ready_trials > 0` | `<trial>/pose-3d/<tag>/*.csv`, `outputs/3D_trajectory/static_plots/` |
+| 8 | `8. Export` | `>= 1` exported CSV in `<analysis_root>/tracking_export/` | `<analysis_root>/tracking_export/*__pose3d.csv`, `avialsync_manifest.json` |
 
 ---
 
-## 3. Local / WSL2 and Remote HPC Conda Environment Selection
+### Step 1: Configure Camera Rig & Keypoints (`1. Rig`)
 
-Opening **System** in the top utility bar launches the `System & Environments` sheet (`reports_envs.js`), which features a segmented host selector: **`This Machine (Local / WSL)`** | **`Remote Server / HPC`**.
+Step 1 establishes the canonical camera and anatomical landmark taxonomy enforced across frame extraction, Lightning Pose PCA covariance matrices, and Anipose 3D triangulation:
 
-![System and Environments Sheet](images/ui_system_envs.png)
+1. **Working Folder**: Confirm or browse to the workspace analysis directory (`paths.analysis_root`).
+2. **Cameras & Reference Camera**: Type each camera view identifier (for example, `SideCam`, `MirrorSideCam`, `FaceCam`, `FrontCam`) and click **Add** (or press `Enter`). Remove any entry via its `×` chip button. Select the primary synchronization anchor under **Reference Camera** (`reference_camera`).
+3. **Keypoints**: Add every anatomical landmark (`snout`, `head_bar`, `left_paw`, `right_paw`, `tail_base`). Case-sensitive string identity is propagated automatically to all downstream camera projects so multi-view PCA constraints never suffer from silent naming mismatches.
+4. **Skeleton Connections *(optional disclosure)***: Expand **Skeleton Connections**, pick landmark pairs from the two dropdowns, and click **Connect Landmarks** to draw skeletal edges in the browser annotator and diagnostic overlays.
+5. **Custom Folder Overrides *(optional disclosure)***: Expand **Custom Folder Overrides** to customize **Raw Video Source Folder** (`paths.raw_root`), **Training Projects Folder** (`paths.projects_root`), **Calibration Folder** (`paths.calibration_root`), or **Annotator Name** (`annotation.scorer`).
+6. Click **Save Rig Configuration** (`PUT /api/config`) to persist all rig parameters to `config.yml`.
 
-### Underlying Mechanics: Local and WSL2 Conda Discovery (`compute/env_manager.py`)
+![Step 1 — Configure Camera Rig, Keypoints, Skeleton, and Folder Overrides](./images/ui_step1_rig.png)
 
-When `behavior-pipeline ui` is invoked directly via an absolute interpreter path (for example, `/home/user/miniconda3/envs/behavior-pipeline/bin/behavior-pipeline`) without `conda` initialized on `PATH`, `_find_conda_executable()` locates Conda deterministically in four stages:
-1. `CONDA_EXE` environment variable (if executable exists on disk).
-2. `shutil.which("conda")` or `shutil.which("mamba")`.
-3. Prefix inference from `Path(sys.executable).resolve()`: when running inside `<conda_root>/envs/<name>/bin/python`, probes `<conda_root>/bin/conda`, `<conda_root>/condabin/conda`, and `<conda_root>/Scripts/conda.exe`.
-4. Canonical installation roots (`~/miniconda3`, `~/miniforge3`, `~/mambaforge`, `~/anaconda3`, `/opt/conda`), falling back to direct `<conda_root>/envs/*` directory enumeration even if `conda env list --json` cannot execute.
+#### Splitting a Single Sensor into Virtual or Mirror Views (`Virtual & Mirror Camera Regions`)
 
-On Windows Subsystem for Linux (`is_wsl2: true`), the sheet displays a `WSL2` host badge and provides one-click controls to apply or revert the NVIDIA DALI CPU video reader patch (`scripts/patch_dali_wsl2.py`) inside the mapped `bp_lightning-pose-eks` environment.
+When a single physical camera captures both a direct view and one or more mirror-reflected views inside the same video file (for example, `SideCam.mp4` containing both `SideCam` and `MirrorSideCam`):
 
-### Remote HPC Conda Inspection and Role Persistence
+1. Enable the **Split a camera into virtual or mirror views** switch. The viewport widens automatically and reveals the **Virtual & Mirror Camera Regions** interactive crop drawer (`crop_drawer.js`).
+2. Select a **Sample Trial**, **Source Camera** (or expand **Load Custom Video File** to browse to any sample `.mp4`/`.avi` recording before ingestion), enter a **Frame** index, and click **Load Frame** (`/api/video/info` and `/api/video/frame`).
+3. To add a derived view, type its name (e.g., `MirrorSideCam`) under **Add New View** and click **Add**, or select an existing view under **Virtual View**.
+4. Drag a bounding box directly on the `<canvas>` (or type exact pixel coordinates into **Left (`x1`)**, **Top (`y1`)**, **Right (`x2`)**, and **Bottom (`y2`)**), verify **Physical Source Camera** (`SideCam`), and check **Flip Horizontally** (and/or **Flip Vertically**) for mirror-reflected optics so left/right chirality matches direct views.
+5. Click **Preview** to verify the cropped and reflected image inside **Cropped View Preview**, then click **Save Virtual Views** (`POST /api/virtual-cameras/save`). Downstream extraction, inference, `eks2anipose` coordinate transformation, and `calibrate` video splitting apply these declarative `virtual_cameras` bounds automatically without duplicating raw trial videos.
 
-Switching the segmented control to **`Remote Server / HPC`** allows operators to configure remote environments without manually editing JSON files over SSH:
-1. Select a configured cluster or workstation in **Target Server** and click **Scan Remote Environments** (`GET /api/compute/profiles/{profile_id}/environments`).
-2. Over the multiplexed SSH connection, `discover_remote_conda_envs()` inspects remote Conda installations (`conda`/`mamba` plus standard user/system `envs/` prefixes), reads the remote `~/.behavior_pipeline_envs.json` registry, checks `tmux` availability, and queries visible `nvidia-smi` accelerators.
-3. Select the appropriate discovered remote environment for **Lightning Pose + EKS** (`lightning-pose`) and **Anipose 3D** (`anipose`), then click **Save Remote Mapping** (`POST /api/compute/profiles/{profile_id}/environments/map`). The backend validates the role key and writes `~/.behavior_pipeline_envs.json` atomically on the remote host so all subsequent Slurm or `tmux` pipeline steps transition into the exact remote Python interpreters automatically.
-
----
-
-## 4. HPC Server Profiles and Institutional 2FA / SSH Session Login
-
-Clicking **Manage Servers...** from Step 4, Step 5, or the `System & Environments` sheet opens the **Compute Server Profiles** modal (`hpc_coordinator.js`), persisted in `~/.behavior_pipeline/compute_profiles.json` and optionally mirrored under `compute.profiles` in `config.yml`.
-
-![Compute Server Profiles and 2FA SSH Session Modal](images/ui_hpc_server_modal.png)
-
-### Step-by-Step Configuration and 2FA Authentication Protocol
-
-1. **Create or Select a Profile**: Choose `SSH GPU Server` (`kind: "ssh"`) for standalone multi-GPU Linux servers or `HPC Cluster (Slurm / SGE / PBS)` (`kind: "hpc"`) for scheduled institutional clusters.
-2. **Configure Connection & Session Persistence**:
-   - Enter `Host`, `Username`, `Port`, optional `SSH Key Path`, and select a **Session Persistence Mode** (`session_mode`):
-     - `Auto (Slurm / Detached tmux)` (`auto`): Uses scheduler batch submission (`sbatch`/`qsub`) on `hpc` profiles and detached `tmux` sessions on `ssh` servers (falling back to `nohup` only if `tmux` is absent).
-     - `Slurm Batch (sbatch)` (`slurm`): Submits batch scripts via `sbatch` with `#SBATCH` resource directives.
-     - `Detached tmux Session` (`tmux`): Launches jobs inside a detached `tmux` session (`bp_<job>_<timestamp>`) on the target host.
-     - `Background nohup` (`nohup`): POSIX background fallback when neither Slurm nor `tmux` is installed.
-3. **Establish a Multiplexed SSH Session (Supporting Duo / 2FA)**:
-   - Click **Connect SSH Session** (`POST /api/compute/profiles/{profile_id}/connect`).
-   - For key-authenticated hosts without interactive second-factor prompts, the backend establishes an OpenSSH `ControlMaster` socket immediately (`ControlPersist=12h`) and updates the status badge to **Connected (Multiplexed)**.
-   - For institutional clusters requiring interactive Duo Push, TOTP passcodes, or keyboard-interactive passwords (`BatchMode=yes` returns `auth_required: true`), the modal displays the exact one-line terminal command:
-     ```bash
-     ssh -MNf -o ControlPersist=12h -S /tmp/bp_ctl_<user>_<hash> -p 22 <user>@<host>
-     ```
-   - Click **Copy Login Command**, execute it once in any local terminal to complete the 2FA challenge, and return to the browser. All subsequent Web UI environment scans, `rsync` transfers, job submissions, log tailing, and result pulls reuse the authenticated socket non-interactively for 12 hours — even if `behavior-pipeline ui` is restarted.
-4. **Select Remote Paths & Base Environment**:
-   - Specify `Remote Data Folder` (`remote_data_root`) and `Remote Pipeline Folder` (`remote_pipeline_root`).
-   - Click **Scan HPC Envs** to populate the **Remote Conda Environments** dropdown; selecting the orchestrator environment automatically populates `conda activate <env_name>` into **Environment Activation** (`env_activate`).
-5. **Configure Cluster Resources (`hpc` Profiles)**:
-   - Set `Scheduler` (`Slurm`, `SGE`, `PBS`, `Custom`), `Partition`, `Account`, `GPUs`, `GPU Type`, `CPUs`, `Memory (GB)`, and `Walltime`.
-   - Expand **Preview Generated Batch Script & Module Loads** to specify `module load` lines (for example, `cuda/12.1`), `#SBATCH` directives, and inspect the exact generated batch script prior to submission.
+![Step 1 — Virtual and Mirror Camera Crop Drawer and Split View Preview](./images/ui_step1_virtual_cameras.png)
 
 ---
 
-## 5. Disconnect-Safe `tmux` and Slurm Execution and Reconnection
+### Step 2: Import & Verify Videos (`2. Ingest`)
 
-Long-running neural network training (`step train`) and multi-trial video inference (`step predict`, `step eks`) frequently span hours. Executing remote jobs through a browser-tied HTTP request or local foreground SSH pipe risks job termination if a laptop sleeps, a VPN drops, or `behavior-pipeline ui` is stopped.
+Step 2 transcodes raw multi-camera recordings (or adopts pre-converted `.mp4` trees), validates inter-camera temporal synchronization, and scopes which trials participate in downstream steps:
 
-### Underlying Persistence Mechanics
+1. **Choose Import Source**:
+   - **Import Raw Videos**: Select or **Browse** to **Raw Recordings Folder** (`--dropzone`). Click **Scan** (`POST /api/ingest/scan`) to preview how many candidate trial directories and camera video streams (`.avi`, `.mp4`, `.mkv`, `.mov` at flexible directory depths) were detected before transcoding starts.
+   - **Adopt Existing MP4s**: Switch to **Adopt Existing MP4s** only when `.mp4` trial folders were converted externally without running `ingest`; select **Existing MP4 Trials Folder** to run `step adopt` + `step preflight`.
+2. **Select Synchronization Method (`sync.mode`)**:
+   - **Bonsai Timestamp File** (`bonsai_tsv`): Uses `<Cam>-relative times.txt` hardware logs to repair dropped frames via causal nearest-neighbor resampling during import and enforce `<= 2.0 ms` inter-camera drift during verification.
+   - **Custom CSV / TSV** (`generic_table`): Reveals **Filename Pattern** (e.g., `{camera}_timestamps.csv`), **Column Separator**, **Timestamp Column**, and **Time Unit** (`Seconds`, `Milliseconds`, `Microseconds`, `Nanoseconds`).
+   - **Video Frame Count Only** (`video_only`): Aligns cameras by container frame count (`ffprobe` minimum-length tail-crop) when external hardware timestamp files are not recorded.
+3. **Encoding & Sync Options *(optional disclosure)***:
+   - Adjust **Video Quality (CRF)** (default `15`, visually lossless H.264 `yuv420p`), **Keyframe Interval** (default `1`, all-I-frame GOP for artifact-free random frame seeking), **Parallel Workers** (default `3`), and **Drift Tolerance (ms)** (default `2.0`).
+   - Toggle **Repair dropped frames from hardware timestamps** (`--smart-sync`), **Re-import existing videos** (`--force`), or click **Run SSIM Quality Audit** (`ssim-audit`) to quantify grayscale structural similarity against raw `.avi` sources.
+4. **Execute Import & Scope Trials**:
+   - Click **Import & Verify Videos** (or **Verify Sync** to re-run `step preflight` alone).
+   - Once trials exist in the workspace, the **Imported Trials** table lists every trial's folder path, MP4 count, and **Sync Status** (`Verified` vs. `Sync Failed`). Trials failing preflight carry `.preflight_failed` sentinels and are unchecked and disabled automatically so corrupted synchronization never enters training or tracking.
+   - Uncheck any verified trials you wish to omit from the current run (or click **Select All**) and click **Save Selection** to persist `paths.selected_trials` in `config.yml`.
+
+![Step 2 — Import and Verify Videos with Encoding Options and Trial Scope Table](./images/ui_step2_ingest.png)
+
+---
+
+### Step 3: Label Synchronized Frames (`3. Label`)
+
+Step 3 performs native OpenCV + `scikit-learn` multi-camera frame extraction and browser-based keypoint annotation without requiring DeepLabCut, Qt, or a local X11/Napari display.
+
+#### 3.1 Initial Frame Sampling (`Extract Synchronized Frames`)
+
+When entering Step 3 before any frames have been extracted, the interface displays the **Extract Synchronized Frames** card:
+
+1. Set **Number of Frames** (for example, `40` total frames distributed across configured trials).
+2. Expand **Sampling Options** to choose **Sampling Strategy**:
+   - `Mixed K-Means + Uniform` *(recommended default)*: 50% appearance-clustered K-Means frames (`64x64` grayscale embeddings capturing rapid postures) + 50% uniform temporal coverage.
+   - `K-Means Diversity`: Pure posture/appearance diversity sampling.
+   - `Uniform Temporal`: Evenly spaced frame indices.
+   Check **Re-extract existing frames** only if replacing previously sampled frames.
+3. Click **Extract Frames** (`POST /api/annotator/extract`). `native_extractor.py` samples reference-camera indices and extracts the exact time-matched frames across all physical and virtual cameras in parallel.
+
+![Step 3 — Initial Synchronized Multi-Camera Frame Extraction](./images/ui_step3_extract.png)
+
+#### 3.2 Synchronized Multi-Camera Labeling Studio, Active Learning, and Dataset Assembly
+
+Once extracted sessions exist, Step 3 expands into the full-width **Multi-Camera Labeling Studio** (`annotator.js`):
+
+1. **Select Session & Frame**: Use the **Session** dropdown in the top studio bar (which displays per-camera label completion counts such as `SideCam 3/3 · MirrorSideCam 3/3`) and step across frames using `<` / `>` (`[` and `]` keys) or the frame selector dropdown.
+2. **Place & Occlude Landmarks Across All Views**:
+   - Select an anatomical landmark in the left **Keypoints** palette (or press number keys `1` – `9`). Each row reports how many camera views have been labeled on the current frame (`4/4`).
+   - **Left-click** inside each camera canvas (`SideCam`, `MirrorSideCam`, `FaceCam`, `FrontCam`) to place `(x, y)` coordinates.
+   - **Right-click** on a canvas (or click **Occlude**; hold `Shift` while clicking **Occlude** to clear across all views) when a landmark is physically occluded in that view.
+   - **Scroll wheel** zooms smoothly around the cursor (`0.5x` – `8.0x`); **Shift + Drag** (or middle-mouse drag) pans the zoomed canvas.
+3. **Image Adjustments *(sidebar disclosure)***: Adjust **Brightness** and **Contrast** sliders for dark exposures without modifying disk PNGs, filter **Session Filter** (`All Sessions` vs. `Outlier Sessions Only`), toggle **Show skeleton lines** or **Auto-advance keypoint** (automatically stepping to the next landmark after each click), or click **Reset Zoom & Pan**.
+4. **Active Learning & Incremental Sampling *(sidebar disclosure: `Extract More / Outlier Frames`)***:
+   - **Add Frames per Trial**: Append `N` additional synchronized frames to existing trials without overwriting saved labels.
+   - **Extract Outlier Frames**: After a pilot prediction pass, set **Confidence <** (default `0.60`) and **Jump (px) >** (default `50`) and click **Extract Outlier Frames** (`POST /api/annotator/extract-outliers`). This runs the 3-stage heuristic (low confidence + high-confidence kinematic jump detection + coordinate K-Means clustering) to deposit `outliers_<timestamp>` sessions ready for relabeling under `Outlier Sessions Only`.
+5. **Save & Prepare Training Dataset**:
+   - Click **Save** (`Ctrl + S`; also auto-saved automatically whenever advancing frames or switching sessions). Coordinates are serialized atomically via `fasteners.InterProcessLock` into DeepLabCut-compatible 3-level MultiIndex `CollectedData_<scorer>.csv` files.
+   - Once at least 3 frames are labeled across your active landmarks, click **Prepare Training Dataset** (`POST /api/annotator/build-lp`) to assemble single-view and/or multi-view Lightning Pose datasets (`projects/LP_*`).
+
+![Step 3 — Multi-Camera Keypoint Labeling Studio and Outlier Refinement Controls](./images/ui_step3_label.png)
+
+---
+
+### Step 4: Train Pose Model (`4. Train`)
+
+Step 4 trains Lightning Pose neural network ensembles (`model_0` .. `model_4`) with persistent per-slot random seeds (`training_seeds.json`) for uncertainty-weighted Kalman smoothing:
+
+1. **Choose Execution Target (`Run On`)**:
+   - **`This Machine`**: Trains on local/WSL2 NVIDIA GPUs using dynamic free-VRAM gating (`max(6000 MiB, total_vram // 2)` and post-launch VRAM settle detection).
+   - **`Remote GPU / HPC`**: Reveals the remote server strip:
+     - Select **Target Server**, verify the **Connected** badge (or click **Connect** / **Manage Servers...**), choose the session persistence override (`Profile Default Mode`, `Slurm Batch (sbatch)`, or `Detached tmux Session`), and leave **Sync dataset & config first** checked so `projects/` and `config.yml` transfer automatically over the multiplexed SSH socket prior to job submission.
+2. **Configure Architecture & Ensemble Size**:
+   - Select **Multi-View** (`pca_multiview`) or **Single-View** under **Tracking Mode**, and set **Ensemble Size (Models)** (`1` – `5`, default `3`).
+3. **Advanced Training Options *(optional disclosure)***:
+   - Customize **Maximum Epochs** (default `300`), **Backbone Network** (default `resnet50_animal_ap10k`), and **Image Size (Height x Width)** (default `256 x 256`).
+   - Optionally check specific **Model Slots** (`0` .. `4`), check **Re-train completed models** (`--force`) after relabeling outliers, or click **Rebuild LP Dataset** to refresh `projects/LP_*` before training.
+4. **Launch & Monitor Convergence**:
+   - Click **Train Pose Model** (local) or **Submit Detached Training** (`POST /api/compute/sessions/launch` for Slurm/`tmux`).
+   - Whenever per-slot `metrics.csv` logs exist in `outputs/`, the **Training Convergence** card renders solid training loss and dashed validation loss trajectories across epochs.
+   - Detached cluster or `tmux` runs appear in **Remote HPC Sessions (Reconnect & Logs)** with **Refresh / Reconnect HPC**, **Logs**, **Pull Results**, and **Stop** actions.
+
+![Step 4 — Train Pose Model on Local or Remote HPC with Live Training Convergence](./images/ui_step4_train_hpc.png)
+
+---
+
+### Step 5: Predict & Smooth 2D Trajectories (`5. Track`)
+
+Step 5 displays real-time readiness across the three 2D tracking substages (**`1. Predict`** -> **`2. Smooth (EKS)`** -> **`3. Format 2D`**) and provides three execution modes depending on dataset scale and hardware location:
+
+#### Mode A: `This Machine` (Local GPU + Multi-Core CPU)
+- Chains batched GPU video inference (`predict`), Paninski Lab single-camera Ensemble Kalman Smoothing (`eks`), and Anipose MultiIndex HDF5 conversion with virtual-camera crop/flip coordinate math (`eks2anipose`) across all selected verified trials when clicking **Run Prediction & Smoothing**.
+- Expand **Run Individual Sub-steps & Options** to tune **Kalman Smoothness Parameter** (`smooth_param`, default `10.0`), check **Re-run completed sub-steps** (`--force`), restrict **Model Slots**, or run individual buttons (**Predict**, **Smooth (EKS)**, **Format 2D**, or **Render Labeled Videos** for diagnostic 2D MP4 overlays).
+
+#### Mode B: `Remote Session (tmux / Slurm)` (Disconnect-Safe Single Batch)
+- Select **Target Server**, persistence mode (`Profile Default Mode`, `Slurm Batch (sbatch)`, or `Detached tmux Session`), and **Sync trials & config first**.
+- Check the pipeline stages to execute inside the remote job (**Predict**, **Smooth (EKS)**, **Format 2D**, and optionally **Triangulate 3D** when calibration is already present on the cluster, plus **Force re-run** if overwriting).
+- Click **Submit Detached Tracking** (`POST /api/compute/sessions/launch`). You can close the browser tab, disconnect VPN/Wi-Fi, or stop `behavior-pipeline ui` at any point without interrupting remote execution.
+
+![Step 5 — Detached Remote Session Tracking and HPC Session Reconnection](./images/ui_step5_track_sessions.png)
+
+#### Inspecting Live Remote Logs, Attaching via `tmux`, and Pulling Results
+- In **Remote HPC Sessions (Reconnect & Logs)** (available on both Step 4 and Step 5), click **Refresh / Reconnect HPC** (`GET /api/compute/sessions?refresh=true`) to query live `squeue` and `tmux list-sessions` states over SSH and import any `bp_*` jobs started from either the UI or CLI.
+- Click **Logs** on any session row to open the **Remote Session Logs** modal, view tailed output (`Refresh Output`), and — for `tmux` sessions — copy the one-line terminal attachment command (`Copy Attach Command`: `ssh -t -p <port> <user>@<host> "tmux attach -t <session>"`).
+- Once a session reaches `COMPLETED`, click **Pull Results** (`POST /api/compute/sessions/{id}/pull`) to synchronize checkpoints, `predictions/`, `pose-2d/`, `pose-3d/`, `calibration.toml`, and `pipeline_state.json` locally while saving the remote `config.yml` separately as `config.hpc.yml` so local paths are preserved.
+
+![Remote Session Logs Modal and Interactive tmux Terminal Attachment](./images/ui_remote_logs_modal.png)
+
+#### Mode C: `Quota-Batched HPC Loop` (High-Throughput Scratch Quota Automation)
+When processing large recording backlogs that exceed institutional HPC scratch storage quotas:
+
+1. Select **`Quota-Batched HPC Loop`** and choose **Target Server**.
+2. Set **Batch Policy**:
+   - `Disk Quota Cap`: Uploads untracked trials sequentially up to **Disk Quota Cap (GiB)** (e.g., `50.0` GiB) per batch.
+   - `Trials per Experiment`: Stratified sampling of `N` untracked trials per experiment folder across recording days.
+   - `All Untracked Trials`: Processes all trials lacking local `pose-3d/<tag>/*.csv`.
+3. Optionally enable **Dry-run preview cycle only** or **Remove remote videos automatically after local 3D verification**.
+4. Click **Preview Batch** (`POST /api/hpc/backlog/preview`) to inspect candidate trial counts and byte totals, then click **Start HPC Batch Loop** (`POST /api/hpc/backlog/start`). `BacklogCoordinator` repeats `upload chunk -> submit cluster job -> poll until complete -> pull 2D/3D results -> optional verified video cleanup` automatically until zero untracked trials remain.
+5. **Manual Two-Step Remote Disk Cleanup**: Expand **Free Up Remote Disk Space (Verified Raw Video Cleanup)** and click **1. Run Cleanup Audit** (`confirm_delete=False`). Only after reviewing the dry-run report confirming which remote trial folders already possess non-empty `pose-3d/<tag>/*.csv` files does **2. Confirm Delete Verified Videos** (`confirm_delete=True`) unlock to delete top-level remote raw videos safely.
+
+![Step 5 — Quota-Batched HPC Backlog Loop and Two-Step Verified Video Cleanup](./images/ui_step5_quota_loop.png)
+
+---
+
+### Step 6: Calibrate Camera Array (`6. Calibrate`)
+
+Step 6 configures physical calibration target geometry, imports raw calibration recordings if needed, splits combined virtual-camera calibration videos automatically, and solves intrinsic and extrinsic camera matrices via Anipose:
+
+1. **Select Board Type & Geometry**:
+   - Choose **Checkerboard** or **ChArUco** under **Board Type**.
+   - Enter **Grid Dimensions (Rows x Columns)** (inner corner intersections for checkerboards, e.g., `6 x 9`) and physical **Square Size (mm)** (e.g., `20.0`, which defines the world coordinate units of triangulated 3D outputs).
+   - When **ChArUco** is selected, additional inputs appear for **Marker Size (mm)** and **ArUco Bits & Dictionary Size**.
+2. **Import Raw Calibration Videos *(optional disclosure)***:
+   - If calibration videos are still raw `.avi`/`.mp4`/`.mkv`/`.mov` files, expand **Import Raw Calibration Videos...**, browse to **Calibration Recordings Folder**, and click **Import Videos** (`ingest --calibration-source`). Note that derived virtual views such as `MirrorSideCam` do not need separate raw calibration files — `step calibrate` splits `<SourceCam>.mp4` into direct and virtual views automatically while preserving `<SourceCam>_combined.mp4`.
+3. **Lens & Board File Options *(optional disclosure)***:
+   - Toggle **Fisheye lens distortion model** for wide-angle optics, check **Re-calibrate from scratch** (`--force`) when replacing an existing `calibration.toml`, or click **Save Board Config Only** (`POST /api/calibration/config`) to write `<calibration_root>/config.toml` without solving yet.
+4. Click **Calibrate Cameras** to run `anipose calibrate` and verify that the header badge updates to **`Calibrated`**.
+
+![Step 6 — Calibrate Camera Array and Board Configuration](./images/ui_step6_calibrate.png)
+
+---
+
+### Step 7: Reconstruct 3D Trajectories (`7. Triangulate`)
+
+Step 7 combines solved camera calibration (`calibration.toml`) with formatted 2D poses (`<trial>/pose-2d/<tag>/*.h5`) to reconstruct 3D world coordinates (`<trial>/pose-3d/<tag>/*.csv`):
+
+1. **Verify Readiness Banner**: Confirm that the status badge reads **`Calibration Ready`** and check how many verified trials already have formatted 2D poses (`X of Y verified trials reconstructed (Z have 2D poses)`).
+2. **Static 3D Orthographic Screening**: Leave **Also generate static 3D trajectory plots** checked (default) so `step visualize-3d --static-only` runs immediately after triangulation to produce three-view orthographic world projections (`XY`, `XZ`, `YZ`) for rapid visual quality control in Step 8.
+3. **Triangulation Options *(optional disclosure)***:
+   - Set **Confidence Threshold** (`anipose.triangulation.score_threshold`, `0.0` – `1.0`, e.g., `0.45`) to filter low-likelihood 2D detections prior to triangulation.
+   - Check **Re-run completed trials** (`--force`) after updating calibration or threshold settings, or click **Run Static Plots Only** to regenerate 3D static PNGs without re-triangulating.
+4. Click **Reconstruct 3D Trajectories** (`POST /api/pipeline/run-sequence`). Post-triangulation finite-coordinate auditing verifies that valid non-NaN 3D coordinates were reconstructed across trials.
+
+![Step 7 — Reconstruct 3D Trajectories and Orthographic Plot Options](./images/ui_step7_triangulate.png)
+
+---
+
+### Step 8: Export & Diagnostics (`8. Export`)
+
+Step 8 packages calibrated 3D trajectories for synchronized video playback in `avialsync` and surfaces static kinematic plots, ensemble error distributions, and video quality ledgers:
+
+1. **Export for `avialsync`**:
+   - Click **Export 3D Trajectories** (`POST /api/reports/export-avialsync`).
+   - The exporter copies verified ensemble-level `pose-3d` CSVs (`<trial_slug>__<tag>__pose3d.csv`) and writes `avialsync_manifest.json` (containing `calibration_toml`, `bodyparts`, `cameras`, and resolved per-camera video paths) into `<analysis_root>/tracking_export/`.
+   - Open `<analysis_root>/tracking_export/` in `avialsync` for interactive synchronized 2D multi-camera video and 3D skeletal playback (consult https://avialsync.readthedocs.io/en/stable/index.html if needed).
+2. **3D & Evaluation Figures Gallery**:
+   - Displays all generated 3D orthographic static plots (`outputs/3D_trajectory/static_plots/`), evaluation raincloud/error plots (`outputs/evaluation/`), and hardware frame-drop summaries.
+   - Click any figure thumbnail to inspect it at full resolution inside the **Figure Preview** lightbox modal (with its exact disk path), or click **Run Evaluation Plots** to execute `behavior-pipeline evaluate` from the UI.
+3. **Sync & Quality Ledgers *(disclosure)***:
+   - Expand **Sync & Quality Ledgers** to inspect the **Video Conversion Ledger** (`conversion_ledger.csv` frame counts, mismatches, and CRF settings) and **SSIM Quality Report** (`ssim_report.csv`, with a **Run SSIM Quality Audit** button if not yet generated).
+
+![Step 8 — Export for avialsync, Diagnostic Figures Gallery, and Quality Ledgers](./images/ui_step8_export.png)
+
+---
+
+## 4. End-to-End Pure-UI Quick Recipes
+
+### Recipe A: Commissioning a New Rig & Training First Ensemble (100% in Browser)
+1. Launch `behavior-pipeline ui --open-browser`, click **Open Workspace**, select a new folder, and click **Open Workspace**.
+2. Open **System**, map `bp_lightning-pose-eks` and `bp_anipose` (and click **Apply WSL2 CPU Patch** if on WSL2).
+3. In **`1. Rig`**, add cameras, set **Reference Camera**, add keypoints + skeleton edges, optionally configure **Split a camera into virtual or mirror views**, and click **Save Rig Configuration**.
+4. In **`2. Ingest`**, select **Raw Recordings Folder**, choose **Synchronization Method**, and click **Import & Verify Videos**.
+5. In **`3. Label`**, click **Extract Frames** (`Mixed K-Means + Uniform`), click landmarks across all camera views, click **Save**, and click **Prepare Training Dataset**.
+6. In **`4. Train`**, choose **This Machine** or **Remote GPU / HPC**, set **Ensemble Size** (`3`), and click **Train Pose Model** / **Submit Detached Training**.
+7. In **`5. Track`**, run **This Machine** -> **Run Prediction & Smoothing** (or **Submit Detached Tracking** -> **Pull Results**).
+8. In **`6. Calibrate`**, import raw calibration videos if needed, set board dimensions/square size, and click **Calibrate Cameras**.
+9. In **`7. Triangulate`**, click **Reconstruct 3D Trajectories** (with static 3D plots checked).
+10. In **`8. Export`**, screen the 3D static plots in the gallery and click **Export 3D Trajectories** for playback in `avialsync`.
+
+### Recipe B: Routine Inference on New Recording Sessions (Pre-Trained Model & Existing Calibration)
+1. Open the existing workspace in `behavior-pipeline ui` (or create a workspace pointing **Custom Folder Overrides -> Calibration Folder** to your existing calibration directory).
+2. In **`2. Ingest`**, import the new day's raw folder via **Import & Verify Videos** (which updates the active dataset run automatically).
+3. Skip Steps 3, 4, and 6: go directly to **`5. Track`** and run prediction + smoothing locally or via HPC, then **`7. Triangulate`** -> **Reconstruct 3D Trajectories**, and **`8. Export`** -> **Export 3D Trajectories**.
+
+### Recipe C: Active Learning Refinement When Tracking Jitters on Novel Subjects
+1. Open **`3. Label`**, expand **Extract More / Outlier Frames** in the left sidebar, and click **Extract Outlier Frames** (`Confidence < 0.60`, `Jump (px) > 50`).
+2. Under **Image Adjustments -> Session Filter**, select **`Outlier Sessions Only`**, label the newly extracted failure postures across views, click **Save**, and click **Prepare Training Dataset**.
+3. In **`4. Train`**, expand **Advanced Training Options**, check **Re-train completed models**, and re-train; then re-run **`5. Track`** and **`7. Triangulate`** with their respective `Re-run` checkboxes enabled.
+
+---
+
+## 5. Disconnect-Safe Remote Session Persistence Mechanics
 
 1. **Detached Remote Process Execution (`compute/backlog_runner.py`)**:
-   - **Slurm Mode (`sbatch`)**: Stages `<remote_data_root>/.bp_jobs/<job_name>.sbatch` and submits via `sbatch`, writing stdout/stderr to `<remote_data_root>/.bp_jobs/<safe_name>_<job_id>.out`. The job executes on compute nodes completely independent of the login node SSH session.
-   - **Detached `tmux` Mode**: Stages `<remote_data_root>/.bp_jobs/<tmux_session>.sh` and invokes:
-     ```bash
-     tmux new-session -d -s bp_train_20261201T180000Z \
-       "bash -c 'bash <script_path> > <log_path> 2>&1; echo \$? > <exit_path>'"
-     ```
-     When the `tmux` session is active, `tmux has-session -t <id>` reports `RUNNING`. Once the inner command finishes, the session exits cleanly and the persisted `<exit_path>` sentinel distinguishes `COMPLETED` (`EXIT:0`) from `FAILED` (`EXIT:<non-zero>`).
+   - **Slurm Mode (`sbatch`)**: Stages `<remote_data_root>/.bp_jobs/<job_name>.sbatch` and submits via `sbatch`, writing stdout/stderr to `<remote_data_root>/.bp_jobs/<safe_name>_<job_id>.out` on compute nodes independent of login-node SSH pipes.
+   - **Detached `tmux` Mode**: Stages `<remote_data_root>/.bp_jobs/<tmux_session>.sh` and launches `tmux new-session -d -s bp_<name>_<ts> "bash -c 'bash <script> > <log> 2>&1; echo \$? > <exit>'"`. While active, `tmux has-session` reports `RUNNING`; once finished, `<exit>` distinguishes `COMPLETED` (`0`) from `FAILED` (`!= 0`).
 2. **SQLite Restart Survival (`web/db.py`)**:
-   - Every launched or discovered remote run is recorded in the `remote_sessions` table of `web_state.db` (`session_id`, `profile_id`, `mode`, `remote_job_id`, `tmux_session`, `remote_script_path`, `remote_log_path`, `steps_json`, `status`, `exit_code`).
-   - When `WebDatabase._init_schema()` initializes upon restarting `behavior-pipeline ui`, **only** orphaned local subprocess jobs (`profile_id = 'local' AND (remote_job_id IS NULL OR remote_job_id = '')`) are marked `interrupted`. Remote sessions and remote-linked jobs remain `RUNNING` in SQLite so returning operators never lose visibility into active cluster workloads.
-
-### Operational Workflow: Launch, Disconnect, and Reconnect
-
-1. **Submit Detached Workload**:
-   - On Step 4 (`Train`), select `Remote GPU / HPC` and click **Submit Detached Training**; or on Step 5 (`Track`), select `Remote Session (tmux / Slurm)` and click **Submit Detached Tracking** (`POST /api/compute/sessions/launch`).
-   - If `Sync dataset & config first` / `Sync trials & config first` is enabled, input artifacts synchronize over the multiplexed SSH socket before the detached Slurm or `tmux` job starts.
-2. **Safe Disconnection**:
-   - Close the browser tab, disconnect from Wi-Fi/VPN, or terminate `behavior-pipeline ui` (`Ctrl+C`) at any time. Neither Slurm compute allocations nor detached `tmux` sessions receive `SIGHUP`.
-3. **Reconnect and Discover Sessions**:
-   - Later, launch `behavior-pipeline ui` again and navigate to Step 4 or Step 5. Previously launched sessions load immediately from `web_state.db`.
-   - Click **Refresh / Reconnect HPC** (`GET /api/compute/sessions?refresh=true`). The backend executes a single SSH probe combining `tmux list-sessions` (filtering `bp_*` sessions) and `squeue -u "$USER"` (filtering `bp_*` Slurm jobs), updating completion states for tracked runs and importing any untracked `bp_*` jobs started directly from the CLI.
-4. **Inspect Live Output or Attach via Terminal**:
-   - Click **Logs** on any session row (`GET /api/compute/sessions/{session_id}/logs?tail_lines=160`) to inspect tailed remote output in the `Remote Session Logs` modal.
-   - For `tmux` sessions, the modal also provides a ready-to-copy terminal attachment command (`ssh -t -p <port> <user>@<host> "tmux attach -t <tmux_session>"`).
-5. **Pull Completed Results**:
-   - Once a session reaches `COMPLETED`, click **Pull Results** (`POST /api/compute/sessions/{session_id}/pull`). `sync_results_from_remote()` transfers trained checkpoints (`outputs/`), `predictions/`, `pose-2d/`, `pose-3d/`, `calibration.toml`, and `pipeline_state.json` into the local `analysis_root` while storing the remote `config.yml` separately as `config.hpc.yml` so local filesystem paths remain intact.
+   - `WebDatabase._init_schema()` marks only orphaned local PIDs (`profile_id = 'local' AND (remote_job_id IS NULL OR remote_job_id = '')`) as `interrupted` when `behavior-pipeline ui` restarts, preserving all `remote_sessions` rows so returning operators immediately see active and completed cluster runs.
 
 ---
 
-## 6. HPC & Environment Web API Endpoint Summary
+## 6. Programmatic UI Screenshot Generation (`scripts/generate_ui_screenshots.py`)
+
+All interface screenshots in `docs/images/` are generated programmatically — never by ad-hoc manual captures or temporary scripts — via [`scripts/generate_ui_screenshots.py`](../scripts/generate_ui_screenshots.py).
+
+- **Git Clone vs. `pip` Distribution Separation**: Contributors cloning the Git repository receive [`scripts/generate_ui_screenshots.py`](../scripts/generate_ui_screenshots.py) alongside `docs/` and `tests/`, whereas `pip install` wheel and source distributions (`pyproject.toml` and `MANIFEST.in`) package strictly the runtime `behavior_pipeline` module and static web UI assets without extra repository scripts.
+- **Deterministic Reproduction**: Running the script constructs a temporary synthetic 4-camera dataset in `tempfile.TemporaryDirectory()`, launches `create_app()` on an ephemeral loopback port with sanitized paths (`/data/reaching_cohort_01`), drives headless Chromium/Chrome/Edge over the Chrome DevTools Protocol (`websockets`), captures all 17 PNG views at `2x` scale, and verifies PNG chunk CRCs:
+
+```bash
+conda activate behavior-pipeline
+python scripts/generate_ui_screenshots.py
+
+# Validate existing PNGs in docs/images/ without regenerating:
+python scripts/generate_ui_screenshots.py --verify-only
+```
+
+---
+
+## 7. Web API Endpoint Summary
 
 | Method & Endpoint | Backend Adapter / Database Call | Purpose |
 |---|---|---|
-| `GET /api/environments` | `adapters.inspect_environments()` + `get_wsl2_dali_status()` | Inspect local/WSL2 Conda environments, role mappings, FFmpeg, GPUs, and WSL2 DALI status |
-| `POST /api/environments/map` | `adapters.map_environment(...)` | Persist local/WSL2 role interpreter path in `~/.behavior_pipeline_envs.json` |
-| `GET /api/compute/profiles/{id}/environments` | `adapters.inspect_remote_environments(profile)` | Discover remote HPC Conda environments, `tmux`, GPUs, and remote `~/.behavior_pipeline_envs.json` |
-| `POST /api/compute/profiles/{id}/environments/map` | `adapters.save_remote_environment_mapping(profile, role, python_path)` | Atomically update role mapping inside remote `~/.behavior_pipeline_envs.json` |
-| `GET /api/compute/profiles/{id}/session-status` | `adapters.check_profile_session_status(profile)` | Check OpenSSH `ControlMaster` multiplex socket health, `tmux`, and scheduler availability |
-| `POST /api/compute/profiles/{id}/connect` | `adapters.connect_profile_session(profile)` | Open `ControlPersist=12h` socket or return `auth_required` + 2FA `interactive_login_cmd` |
-| `POST /api/compute/profiles/{id}/disconnect` | `adapters.disconnect_profile_session(profile)` | Close active OpenSSH `ControlMaster` socket (`ssh -O exit`) |
-| `GET /api/compute/sessions` | `db.list_remote_sessions(...)` + optional `adapters.poll_and_discover_remote_sessions(...)` | List persisted remote sessions and optionally poll/discover live `bp_*` Slurm & `tmux` jobs |
-| `POST /api/compute/sessions/launch` | `adapters.launch_detached_remote_session(...)` + `db.upsert_remote_session(...)` | Optionally sync inputs, submit detached Slurm/`tmux`/`nohup` run, and record in SQLite |
-| `POST /api/compute/sessions/{id}/poll` | `adapters.poll_and_discover_remote_sessions(...)` + `db.upsert_remote_session(...)` | Refresh status of a single tracked remote session |
-| `GET /api/compute/sessions/{id}/logs` | `adapters.read_remote_session_logs(profile, session, tail_lines)` | Tail remote scheduler/`tmux` output log and return `tmux_attach_cmd` |
-| `POST /api/compute/sessions/{id}/pull` | `adapters.pull_remote_session_results(profile, analysis_root)` | Pull remote checkpoints, predictions, `pose-2d`, and `pose-3d` artifacts locally |
-| `POST /api/compute/sessions/{id}/cancel` | `adapters.cancel_detached_remote_session(profile, session)` | Cancel active Slurm job (`scancel`) or kill detached `tmux` session (`tmux kill-session`) |
-| `DELETE /api/compute/sessions/{id}` | `db.delete_remote_session(session_id)` | Remove a finished session entry from local SQLite tracking |
+| `POST /api/projects/open` | `db.register_project(...)` | Open or bootstrap a workspace `config.yml` |
+| `GET / PUT /api/config` | `_build_config_snapshot(...)` / `_write_yaml_config(...)` | Read or update `config.yml` rig, sync, and path settings |
+| `POST /api/config/active-run` | `_write_yaml_config(...)` | Switch active dataset run, model tag, tracking mode, or `selected_trials` |
+| `POST /api/virtual-cameras/save` | `virtual_cameras` config writer | Persist declarative `[x1, y1, x2, y2]` and flip specs |
+| `GET /api/video/info` & `/api/video/frame` | `adapters.probe_video_info` / `extract_preview_frame_jpeg` | Decode single-frame JPEG previews and virtual crop splits |
+| `POST /api/annotator/extract` | `native_extractor` | DeepLabCut-free synchronized multi-camera frame sampling |
+| `GET / POST /api/annotator/frame` | `annotation_store` | Load or atomically save 3-level MultiIndex `CollectedData_*.csv` |
+| `POST /api/annotator/extract-outliers` | `jobs.start_cli_job("step", "extract-outliers")` | Active-learning low-confidence + kinematic-jump K-Means extraction |
+| `POST /api/annotator/build-lp` | `jobs.start_cli_job("step", "build-lp")` | Build single-view or multi-view Lightning Pose training tables |
+| `POST /api/pipeline/run` & `/run-sequence` | `jobs.start_cli_job(...)` | Spawn isolated local subprocesses streamed over `/ws/events` |
+| `GET / POST /api/calibration/config` | Anipose `config.toml` reader/writer | Configure checkerboard or ChArUco calibration targets |
+| `GET /api/environments` & `POST /map` | `adapters.inspect_environments()` / `map_environment(...)` | Discover and map local/WSL2 Conda environments |
+| `GET / POST /api/environments/dali` | `adapters.get_wsl2_dali_status()` / `set_wsl2_dali_patch(...)` | Inspect or toggle WSL2 NVIDIA DALI CPU video reader patch |
+| `GET / POST /api/compute/profiles/{id}/environments[/map]` | `adapters.inspect_remote_environments` / `save_remote_environment_mapping` | Scan remote HPC Conda installations and persist `~/.behavior_pipeline_envs.json` |
+| `POST /api/compute/profiles/{id}/connect` | `adapters.connect_profile_session(profile)` | Open 12h SSH `ControlMaster` socket or return 2FA login command |
+| `GET / POST /api/compute/sessions[/launch]` | `db.list_remote_sessions` / `adapters.launch_detached_remote_session` | Launch, poll, tail logs, cancel, or pull detached Slurm/`tmux` sessions |
+| `POST /api/hpc/backlog/start` & `/api/hpc/cleanup` | `BacklogCoordinator` / `cleanup_remote_tracked_videos` | Run quota-bounded HPC batch loops and two-step verified video cleanup |
+| `GET /api/reports/summary` & `POST /export-avialsync` | Report scanner & manifest builder | Serve diagnostic plots, CSV ledgers, and export `tracking_export/` for `avialsync` |
