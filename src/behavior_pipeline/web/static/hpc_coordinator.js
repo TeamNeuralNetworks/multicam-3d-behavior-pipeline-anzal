@@ -407,6 +407,8 @@ function mountStep5Track() {
               Audits remote trial folders that already have verified 3D trajectories on disk before allowing raw video deletion.
             </p>
             <div class="inline-row">
+              <label for="cleanup-session-select">Cleanup workspace</label>
+              <select id="cleanup-session-select"><option value="">Server data root</option></select>
               <button id="btn-cleanup-dryrun" class="btn btn-secondary btn-sm" type="button">1. Run Cleanup Audit</button>
               <button id="btn-cleanup-confirm" class="btn btn-danger-subtle btn-sm" type="button" disabled>2. Confirm Delete Verified Videos</button>
             </div>
@@ -1147,6 +1149,16 @@ function renderRemoteSessionsCards() {
   const trainList = document.getElementById("train-sessions-list");
   const trackList = document.getElementById("track-sessions-list");
 
+  const cleanupSelect = document.getElementById("cleanup-session-select");
+  if (cleanupSelect) {
+    const current = cleanupSelect.value;
+    const profileId = document.getElementById("backlog-profile-select")?.value;
+    const options = remoteSessions.filter(session => session.profile_id === profileId &&
+      session.status === "COMPLETED" && session.steps?.includes("triangulate") && session.summary?.workspace_profile);
+    cleanupSelect.replaceChildren(new Option("Server data root", ""),
+      ...options.map(session => new Option(`Batch ${session.remote_job_id} ? ${session.model_tag}`, session.session_id)));
+    if (options.some(session => session.session_id === current)) cleanupSelect.value = current;
+  }
   const hasSessions = remoteSessions.length > 0;
   if (trainCard) {
     trainCard.classList.toggle("hidden", !hasSessions && trainRunOn !== "remote");
@@ -1377,11 +1389,11 @@ function trainingContext(snapshot) {
   return JSON.stringify([snapshot?.config_path, snapshot?.resolved_paths?.analysis_root, snapshot?.effective_model_tag]);
 }
 
-async function saveTrainingForm(configPath, form, existing) {
+async function saveTrainingForm(configPath, form, baseline) {
   const { ensemble_size, ...options } = form;
-  const lightning_pose = { ...existing, ...options };
+  const lightning_pose = { ...baseline.lightning_pose, ...options };
   delete lightning_pose.image_resize;
-  await apiPut("/api/config", { config_path: configPath, config: { ensemble_size, lightning_pose } });
+  await apiPut("/api/config", { config_path: configPath, baseline, config: { ensemble_size, lightning_pose } });
 }
 
 async function saveTrackingSmoothness(configPath, smoothParam) {
@@ -1389,6 +1401,7 @@ async function saveTrackingSmoothness(configPath, smoothParam) {
   if (config.lightning_pose?.smooth_param === smoothParam) return;
   await apiPut("/api/config", {
     config_path: configPath,
+    baseline: config,
     config: { lightning_pose: { ...config.lightning_pose, smooth_param: smoothParam } },
   });
 }
@@ -1435,7 +1448,7 @@ function bindHpcEvents() {
     train.disabled = true;
     try {
       const { config } = await getWorkspaceConfig(configPath);
-      await saveTrainingForm(configPath, form, config.lightning_pose);
+      await saveTrainingForm(configPath, form, config);
       const res = await apiPost("/api/annotator/build-lp", {
         config_path: configPath,
         force: true,
@@ -1487,7 +1500,7 @@ function bindHpcEvents() {
         showToast("Use Rebuild LP Dataset to apply the selected view mode, backbone, and image size before training.", true);
         return;
       }
-      await saveTrainingForm(configPath, form, lp);
+      await saveTrainingForm(configPath, form, config);
 
       if (remote) {
         const extraArgs = [isMv ? "--multiview" : "--singleview", "--n", String(nModels), "--max-epochs", String(maxEpochs)];
@@ -1699,6 +1712,10 @@ function bindHpcEvents() {
     }
   });
 
+  document.getElementById("cleanup-session-select").addEventListener("change", () => {
+    cleanupAuditId = null;
+    document.getElementById("btn-cleanup-confirm").disabled = true;
+  });
   document.getElementById("btn-cleanup-dryrun").addEventListener("click", async () => {
     if (!state.activeConfigPath) return;
     const outBox = document.getElementById("cleanup-output-box");
@@ -1710,6 +1727,7 @@ function bindHpcEvents() {
       const res = await apiPost("/api/hpc/cleanup", {
         config_path: state.activeConfigPath,
         profile_id: document.getElementById("backlog-profile-select").value,
+        session_id: document.getElementById("cleanup-session-select").value || null,
         confirm_delete: false,
       });
       const dryBytes = res.would_free_bytes ?? res.freed_bytes ?? 0;
@@ -1736,10 +1754,13 @@ function bindHpcEvents() {
       const res = await apiPost("/api/hpc/cleanup", {
         config_path: state.activeConfigPath,
         profile_id: document.getElementById("backlog-profile-select").value,
+        session_id: document.getElementById("cleanup-session-select").value || null,
         confirm_delete: true,
         audit_id: auditId,
       });
       if (!res.ok) {
+        cleanupAuditId = res.audit_id || auditId;
+        document.getElementById("btn-cleanup-confirm").disabled = false;
         const deleted = res.file_details?.filter(file => file.deleted).length || 0;
         const audit = res.log_file ? ` Audit: ${res.log_file}` : "";
         throw new Error(`${res.error || "Cleanup did not complete."} Deleted ${deleted} file(s).${audit}`);
@@ -1748,6 +1769,8 @@ function bindHpcEvents() {
       outBox.textContent = `Removed ${(res.files || []).length} verified remote video(s), freeing ${mb} MiB.`;
       document.getElementById("btn-cleanup-confirm").disabled = true;
     } catch (err) {
+      cleanupAuditId ||= auditId;
+      document.getElementById("btn-cleanup-confirm").disabled = false;
       outBox.textContent = `Remote deletion failed: ${err.message}`;
     }
   });

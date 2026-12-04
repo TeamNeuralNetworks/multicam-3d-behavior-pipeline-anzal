@@ -797,6 +797,7 @@ async function saveSyncSettingsToConfig() {
   }
   await apiPut("/api/config", {
     config_path: configPath,
+    baseline: existing,
     config: {
       paths,
       sync: Object.assign({}, existing.sync || {}, {
@@ -951,6 +952,7 @@ function bindRigWizardEvents() {
       if (paths.analysis_root && paths.analysis_root !== analysisRoot) {
         delete paths.active_analysis_root;
         delete paths.selected_trials;
+        delete paths.trial_scope;
       }
       paths.analysis_root = analysisRoot;
     }
@@ -969,7 +971,7 @@ function bindRigWizardEvents() {
     };
 
     try {
-      await apiPut("/api/config", { config_path: configPath, config: updated });
+      await apiPut("/api/config", { config_path: configPath, baseline: existing, config: updated });
       rigDirty = false;
       showToast("Rig configuration saved.");
       await reloadWorkspace();
@@ -1065,9 +1067,12 @@ function bindRigWizardEvents() {
           while (Object.hasOwn(roots, run)) run = `${base} (${suffix++})`;
           paths.analysis_roots = { ...roots, [run]: preview.root };
         }
-        if (paths.active_analysis_root !== run) delete paths.selected_trials;
+        if (paths.active_analysis_root !== run) {
+          delete paths.selected_trials;
+          delete paths.trial_scope;
+        }
         paths.active_analysis_root = run;
-        await apiPut("/api/config", { config_path: configPath, config: { paths } });
+        await apiPut("/api/config", { config_path: configPath, baseline: config, config: { paths } });
         await reloadWorkspace();
         showToast(`Opened adopted run: ${run}.`);
       } else {

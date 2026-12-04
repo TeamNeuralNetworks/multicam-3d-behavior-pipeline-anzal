@@ -48,7 +48,7 @@ def save_state(state: dict, repo_root: Path) -> None:
         _publish_state(path, state)
 
 
-def record_steps(repo_root: Path, **statuses: str) -> dict:
+def record_steps(repo_root: Path, *, scopes: dict[str, list[str]] | None = None, **statuses: str) -> dict:
     """Commit only the supplied results to the latest shared state."""
     path = _state_path(repo_root).resolve()
     with locked_path(path):
@@ -60,8 +60,36 @@ def record_steps(repo_root: Path, **statuses: str) -> dict:
             state = _blank_state()
         for step, status in statuses.items():
             mark_step(state, step, status)
+            if scopes and step in scopes:
+                state["steps"][step]["trial_scope"] = scopes[step]
         _publish_state(path, state)
     return state
+
+
+def reconcile_hpc_state(analysis_root: Path) -> list[str]:
+    """Fill pending remote step records from the legacy pull, preserving local results."""
+    local_path = _state_path(analysis_root).resolve()
+    remote_path = analysis_root / "pipeline_state.hpc.json"
+    remote = json.loads(remote_path.read_text(encoding="utf-8"))
+    if remote.get("version") != STATE_VERSION or not isinstance(remote.get("steps"), dict):
+        raise ValueError(f"Unrecognized pipeline state format at {remote_path}")
+    allowed = {"build-lp", *PHASE_STEPS["hpc"], *PHASE_STEPS["3d"]}
+    with locked_path(local_path):
+        local = json.loads(local_path.read_text(encoding="utf-8")) if local_path.exists() else _blank_state()
+        if local.get("version") != STATE_VERSION or not isinstance(local.get("steps"), dict):
+            raise ValueError(f"Unrecognized pipeline state format at {local_path}")
+        imported = []
+        for step, result in remote["steps"].items():
+            step_name = step.split(":", 1)[0]
+            if step_name not in allowed or not isinstance(result, dict) or result.get("status") != "done":
+                continue
+            if (local["steps"].get(step) or {}).get("status", "pending") != "pending":
+                continue
+            local["steps"][step] = result.copy()
+            imported.append(step)
+        if imported:
+            _publish_state(local_path, local)
+    return imported
 
 
 def mark_step(state: dict, step: str, status: str) -> None:

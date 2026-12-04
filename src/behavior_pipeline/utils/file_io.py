@@ -116,20 +116,24 @@ def publish_files(files: dict[Path, Path], directory: Path) -> None:
         previous = staging / "previous"
         previous.mkdir()
         backups = {}
+        candidates = {}
         published = []
         recovery_needed = False
         try:
-            for source, target in files.items():
-                candidate = staging / target.name
+            for index, (source, target) in enumerate(files.items()):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                name = f"{index}-{target.name}"
+                candidate = staging / name
+                candidates[target] = candidate
                 shutil.copyfile(source, candidate)
                 preserve_access(candidate, target)
                 if target.exists():
-                    backup = previous / target.name
+                    backup = previous / name
                     shutil.copyfile(target, backup)
                     preserve_access(backup, target)
                     backups[target] = backup
             for target in files.values():
-                (staging / target.name).replace(target)
+                candidates[target].replace(target)
                 published.append(target)
         except OSError as exc:
             for target in reversed(published):

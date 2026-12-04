@@ -32,7 +32,7 @@ from typing import Dict, List, Union
 import pandas as pd
 import yaml
 
-from behavior_pipeline.core.virtual_cameras import is_derived_virtual_camera
+from behavior_pipeline.core.virtual_cameras import is_derived_virtual_camera, resolve_physical_camera_mp4
 from behavior_pipeline.pipeline.ingest_adapters import (
     SyncSpec,
     find_sync_sidecar,
@@ -168,6 +168,13 @@ def verify_trial_sync(trial_dir: Path, config_path: Union[Path, str, dict]) -> N
             f"remain after filtering derived virtual views from {cameras}."
         )
 
+    try:
+        camera_mp4s = {camera: resolve_physical_camera_mp4(trial_dir, camera, cameras)
+                       for camera in active_cameras}
+    except ValueError as exc:
+        _mark_failed(trial_dir)
+        raise IngestError(str(exc)) from exc
+
     # -- Mode: video_only (frame-count verification without sidecars) ----------
     if sync_spec.mode == "video_only":
         from behavior_pipeline.pipeline.batch_convert import probe_frames_fast as _count_frames
@@ -175,8 +182,8 @@ def verify_trial_sync(trial_dir: Path, config_path: Union[Path, str, dict]) -> N
         mp4_counts: Dict[str, int] = {}
         mp4_issues: List[str] = []
         for cam in active_cameras:
-            mp4 = trial_dir / f"{cam}.mp4"
-            if not mp4.exists():
+            mp4 = camera_mp4s[cam]
+            if mp4 is None:
                 mp4_issues.append(f"  {cam}: MP4 missing -- re-run ingest")
                 mp4_counts[cam] = -1
             else:
@@ -233,8 +240,8 @@ def verify_trial_sync(trial_dir: Path, config_path: Union[Path, str, dict]) -> N
                     "  [MP4 CHECK] Skipping %s -- no sync sidecar found.", _cam
                 )
                 continue
-            _mp4 = trial_dir / f"{_cam}.mp4"
-            if not _mp4.exists():
+            _mp4 = camera_mp4s[_cam]
+            if _mp4 is None:
                 _mp4_issues.append(f"  {_cam}: MP4 missing -- re-run ingest")
                 _mp4_frame_counts[_cam] = -1
             else:

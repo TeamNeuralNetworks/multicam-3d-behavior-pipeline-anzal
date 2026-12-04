@@ -281,8 +281,7 @@ export async function refreshExportStep() {
     state.reportsSummary = summary;
     updateStepperAndProgress();
 
-    const exportedCount = (summary.exported_csvs || [])
-      .filter((path) => path.endsWith(`__${summary.model_tag}__pose3d.csv`)).length;
+    const exportedCount = (summary.exported_csvs || []).length;
     const badge = document.getElementById("export-status-badge");
     const resultEl = document.getElementById("avialsync-export-result");
 

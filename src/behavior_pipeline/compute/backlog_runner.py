@@ -264,15 +264,17 @@ def parse_slurm_state(
     }
 
 
-def _available_space(report: str) -> int | None:
+def _space_limits(report: str) -> tuple[int | None, int | None]:
     disk, _, quota = report.partition("__BP_QUOTA__")
     free = parse_df_pk_output(disk)["free_bytes"]
     if free is None:
-        return None
-    device = disk.strip().splitlines()[-1].split()[0]
+        return None, None
+    row = disk.strip().splitlines()[-1].split()
+    devices = {row[0], row[-1]}
+    remaining = []
     for line in quota.splitlines():
         fields = line.split()
-        if len(fields) < 4 or fields[0] != device:
+        if len(fields) < 4 or fields[0] not in devices:
             continue
         try:
             used, soft, hard = (int(value.rstrip("*")) for value in fields[1:4])
@@ -280,8 +282,8 @@ def _available_space(report: str) -> int | None:
             continue
         limits = [limit for limit in (soft, hard) if limit > 0]
         if limits:
-            free = min(free, max(0, min(limits) - used) * 1024)
-    return free
+            remaining.append(max(0, min(limits) - used) * 1024)
+    return free, min(remaining) if remaining else None
 
 
 def _remote_jobs_dir(profile: ComputeProfile) -> str:
@@ -410,6 +412,30 @@ def submit_remote_job(
                 found = ssh_exec(prof, f"tmux has-session -t ={quoted_tmux} || test -f {quoted_exit}")
                 if found["ok"]:
                     return found
+            else:
+                job_name_arg = shlex.quote(safe_name)
+                if scheduler == "pbs":
+                    lookup_cmd = f"qselect -N {job_name_arg}"
+                elif scheduler == "sge":
+                    script = (
+                        "import sys, xml.etree.ElementTree as ET; "
+                        "tree = ET.parse(sys.stdin); "
+                        "[print(job.findtext('JB_job_number')) for job in tree.iter('job_list') "
+                        "if job.findtext('JB_name') == sys.argv[1]]"
+                    )
+                    lookup_cmd = f"qstat -xml | python3 -c {shlex.quote(script)} {job_name_arg}"
+                elif scheduler == "custom" and prof.custom_find_job_cmd:
+                    lookup_cmd = prof.custom_find_job_cmd.replace("{job_name}", job_name_arg)
+                elif scheduler == "ssh":
+                    lookup_cmd = f"cat {quoted_pid_file}"
+                else:
+                    lookup_cmd = None
+                if lookup_cmd:
+                    found = ssh_exec(prof, lookup_cmd)
+                    ids = {line.strip() for line in found["stdout"].splitlines()
+                           if _SAFE_JOB_ID_RE.fullmatch(line.strip())}
+                    if found["ok"] and len(ids) == 1:
+                        return {**found, "stdout": ids.pop()}
         return result
 
     use_tmux = effective_mode == "tmux" or (
@@ -521,7 +547,10 @@ def submit_remote_job(
     log_file_unquoted = posixpath.join(jobs_dir, f"{safe_name}_{ts}.out")
     log_file = shlex.quote(log_file_unquoted)
     exit_prefix = shlex.quote(posixpath.join(jobs_dir, "ssh_pid_"))
+    quoted_pid_file = shlex.quote(f"{jobs_dir}/{safe_name}_{ts}.pid")
     command = f'bash {quoted_script}; rc=$?; printf "%s\\n" "$rc" > {exit_prefix}$$'
+    if submission_key:
+        command = f'printf "%s\n" "$$" > {quoted_pid_file}.tmp && mv {quoted_pid_file}.tmp {quoted_pid_file} && ' + command
     submit_cmd = f"nohup setsid bash -c {shlex.quote(command)} > {log_file} 2>&1 < /dev/null & echo $!"
 
     _emit_log(on_log, f"Submitting remote job via ssh: {submit_cmd}")
@@ -1295,15 +1324,30 @@ class BacklogCoordinator:
                         available = ssh_exec(
                             execution_profile,
                             f"mkdir -p {root} && df -Pk {root} && "
-                            "printf '\n__BP_QUOTA__\n' && (quota -vw 2>/dev/null || true)",
+                            "printf '\n__BP_QUOTA__\n' && ( (quota -vw; quota -gvw) 2>/dev/null || true)",
                         )
                         if not available["ok"]:
                             raise RuntimeError(available["stderr"].strip() or "Could not check remote free space.")
-                        free = _available_space(available["stdout"])
+                        filesystem_free, quota_free = _space_limits(available["stdout"])
+                        if execution_profile.quota_bytes_cmd:
+                            command = execution_profile.quota_bytes_cmd.replace("{path}", root)
+                            quota_result = ssh_exec(execution_profile, command)
+                            quota_value = quota_result["stdout"].strip()
+                            if not quota_result["ok"] or not quota_value.isdecimal():
+                                raise RuntimeError("The configured quota command did not return available bytes.")
+                            quota_free = min(int(quota_value), quota_free) if quota_free is not None else int(quota_value)
+                        free = min(filesystem_free, quota_free) if filesystem_free is not None and quota_free is not None else filesystem_free
+                        if quota_free is None:
+                            _emit_log(self.on_log, "Account quota is unavailable. The space estimate uses filesystem free space.")
+                        else:
+                            _emit_log(self.on_log, f"Remote quota has {quota_free:,} bytes available.")
+
                         input_bytes = (
                             selection["selected_bytes"]
                             + _directory_size_bytes(workspace_paths["calibration_root"])
                             + _directory_size_bytes(workspace_paths["model_dir"] / self.model_tag)
+                            + (_directory_size_bytes(workspace_paths["projects_root"])
+                               if set(steps) & {"train", "build-lp"} else 0)
                         )
                         staged = ssh_exec(execution_profile, f"du -sk {root}")
                         staged_fields = staged["stdout"].split()
@@ -1408,7 +1452,7 @@ class BacklogCoordinator:
             )
 
             unknown_polls = 0
-            while not pending or pending["phase"] != "downloading":
+            while not pending or pending["phase"] not in {"downloading", "cleaning"}:
                 poll_res = poll_remote_job(execution_profile, job_id, **poll_options)
                 job_state = poll_res.get("state", "UNKNOWN")
                 self._update_progress(
@@ -1426,6 +1470,8 @@ class BacklogCoordinator:
                     break
 
                 if job_state in {"FAILED", "CANCELLED"}:
+                    # Only a confirmed terminal state permits the next Start to submit a new batch.
+                    persist(None)
                     err = (
                         f"Remote job {job_id} terminated in state '{job_state}' "
                         f"(exit_code={poll_res.get('exit_code')})."
@@ -1498,35 +1544,37 @@ class BacklogCoordinator:
                         "error": None,
                     }
 
-            self._update_progress(phase="downloading", current_job_state="COMPLETED")
-            if self.workspace_paths is not None:
-                pull_res = pull_workspace_results(
-                    execution_profile, workspace_paths, self.model_tag, steps, on_log=self.on_log,
-                )
-            else:
-                pull_res = sync_results_from_remote(
-                    self.profile, self.local_data_root, pull_models=False, dry_run=False, on_log=self.on_log,
-                )
-            if not pull_res["ok"]:
-                err = "; ".join(pull_res["errors"]) or "Failed to download results from remote."
-                self._update_progress(phase="failed", running=False, error=err)
-                return {
-                    "ok": False,
-                    "stopped": False,
-                    "dry_run": False,
-                    "batches_completed": len(batch_history),
-                    "trials_completed": total_verified,
-                    "freed_remote_bytes": total_freed_bytes,
-                    "batch_history": batch_history,
-                    "error": err,
-                }
+            cleanup_plan = pending.get("cleanup") if pending else None
+            if cleanup_plan is None:
+                self._update_progress(phase="downloading", current_job_state="COMPLETED")
+                if self.workspace_paths is not None:
+                    pull_res = pull_workspace_results(
+                        execution_profile, workspace_paths, self.model_tag, steps, on_log=self.on_log,
+                    )
+                else:
+                    pull_res = sync_results_from_remote(
+                        self.profile, self.local_data_root, pull_models=False, dry_run=False, on_log=self.on_log,
+                    )
+                if not pull_res["ok"]:
+                    err = "; ".join(pull_res["errors"]) or "Failed to download results from remote."
+                    self._update_progress(phase="failed", running=False, error=err)
+                    return {
+                        "ok": False,
+                        "stopped": False,
+                        "dry_run": False,
+                        "batches_completed": len(batch_history),
+                        "trials_completed": total_verified,
+                        "freed_remote_bytes": total_freed_bytes,
+                        "batch_history": batch_history,
+                        "error": err,
+                    }
 
             self._update_progress(phase="verifying")
             trial_paths = [trial.relative_to(self.local_data_root).as_posix() for trial in batch_trials]
             cleanup_preview = None
             downloaded = {}
             if self.workspace_paths is not None:
-                cleanup_preview = cleanup_remote_tracked_videos(
+                cleanup_preview = cleanup_plan or cleanup_remote_tracked_videos(
                     execution_profile, self.model_tag, trial_rel_paths=trial_paths,
                 )
                 if cleanup_preview.get("ok"):
@@ -1563,20 +1611,31 @@ class BacklogCoordinator:
             total_verified += len(verified_trials)
             batch_freed = 0
             cleanup_error = None
-            if self.cleanup_remote_videos and not unverified_trials and not self.stop_event.is_set():
+            if (self.cleanup_remote_videos or cleanup_plan) and not unverified_trials and not self.stop_event.is_set():
                 if cleanup_preview is None:
                     cleanup_error = "Automatic cleanup requires an isolated batch with verified downloads."
-                else:
+                elif cleanup_preview["file_details"]:
+                    if cleanup_plan is None:
+                        pending["cleanup"] = {
+                            "ok": True, "outputs": downloaded, "file_details": cleanup_preview["file_details"],
+                            "journal_id": pending["submission_key"],
+                        }
+                        pending["phase"] = "cleaning"
+                        persist(pending)
                     self._update_progress(phase="cleaning")
                     cleanup_res = cleanup_remote_tracked_videos(
                         execution_profile, self.model_tag, confirm_delete=True, on_log=self.on_log,
                         trial_rel_paths=trial_paths, approved_files=cleanup_preview["file_details"],
-                        expected_outputs=downloaded,
+                        expected_outputs=downloaded, journal_id=pending["submission_key"],
                     )
                     batch_freed = int(cleanup_res.get("freed_bytes", 0))
                     total_freed_bytes += batch_freed
                     if not cleanup_res.get("ok"):
                         cleanup_error = cleanup_res.get("error") or "Remote cleanup did not complete."
+                        self._update_progress(phase="failed", running=False, error=cleanup_error)
+                        return {"ok": False, "error": cleanup_error, "trials_completed": total_verified,
+                                "batches_completed": len(batch_history), "batch_history": batch_history,
+                                "cleanup": cleanup_res}
                 if cleanup_error:
                     _emit_log(self.on_log, cleanup_error)
 

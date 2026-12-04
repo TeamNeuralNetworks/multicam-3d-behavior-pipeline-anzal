@@ -232,26 +232,32 @@ def is_derived_virtual_camera(cam: str, cfg: dict | None) -> bool:
     return bool(spec is not None and spec.source_camera != cam)
 
 
+def resolve_physical_camera_mp4(trial_dir: Path, camera: str, cameras: list[str] | None = None) -> Path | None:
+    """Resolve an exact or unambiguous camera token in a published MP4 name."""
+    from behavior_pipeline.pipeline.ingest_adapters import match_camera_from_stem
+
+    exact = trial_dir / f"{camera}.mp4"
+    if exact.is_file():
+        return exact
+    names = list(dict.fromkeys([*(cameras or []), camera]))
+    matches = [path for path in trial_dir.iterdir()
+               if path.suffix.lower() == ".mp4" and path.is_file()
+               and match_camera_from_stem(path.stem, names) == camera] if trial_dir.is_dir() else []
+    if len(matches) > 1:
+        raise ValueError(f"Multiple MP4s match camera {camera!r} in {trial_dir}: "
+                         + ", ".join(sorted(path.name for path in matches)))
+    return matches[0] if matches else None
+
+
 def resolve_camera_video(trial_dir: Path, cam: str, cfg: dict | None = None) -> Path | None:
-    """Resolve the MP4 video path for *cam* inside *trial_dir*.
-
-    Returns ``trial_dir / f"{cam}.mp4"`` when present on disk; otherwise, if
-    *cam* is a derived virtual camera in ``get_virtual_cameras(cfg)``, falls
-    back to ``trial_dir / f"{spec.source_camera}.mp4"`` when present.
-    Returns ``None`` if neither video file exists.
-    """
     trial_path = Path(trial_dir)
-    direct_mp4 = trial_path / f"{cam}.mp4"
-    if direct_mp4.exists():
-        return direct_mp4
-
-    specs = get_virtual_cameras(cfg)
-    spec = specs.get(cam)
+    cameras = (cfg or {}).get("cameras")
+    direct = resolve_physical_camera_mp4(trial_path, cam, cameras)
+    if direct is not None:
+        return direct
+    spec = get_virtual_cameras(cfg).get(cam)
     if spec is not None and spec.source_camera != cam:
-        source_mp4 = trial_path / f"{spec.source_camera}.mp4"
-        if source_mp4.exists():
-            return source_mp4
-
+        return resolve_physical_camera_mp4(trial_path, spec.source_camera, cameras)
     return None
 
 

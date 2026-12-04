@@ -1417,7 +1417,7 @@ def test_cleanup_confirmation_requires_a_current_matching_audit(web_env, monkeyp
     outputs = {"trial": {pose3d.name: file_digest(pose3d)}}
     confirmations = []
 
-    def fake_cleanup(profile, tag, confirm_delete=False, *, approved_files=None, expected_outputs=None):
+    def fake_cleanup(profile, tag, confirm_delete=False, *, approved_files=None, expected_outputs=None, journal_id=None):
         if confirm_delete:
             assert expected_outputs == outputs
             confirmations.append(approved_files)

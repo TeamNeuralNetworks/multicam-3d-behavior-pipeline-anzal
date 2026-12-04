@@ -531,6 +531,38 @@ def auto_build_lp(
 #  DLC-NATIVE LP BUILDER  (build_lp_from_dlc)
 # ══════════════════════════════════════════════════════════════════════════════
 
+def dlc_label_folders(dlc_config: Path, trials: Sequence[Path] | None = None,
+                      analysis_root: Path | None = None) -> list[Path]:
+    """Collect DLC labeled sessions that belong to the requested trials."""
+    labeled_root = dlc_config.parent / "labeled-data"
+    if not labeled_root.is_dir():
+        return []
+    folders = sorted(folder for folder in labeled_root.iterdir() if folder.is_dir()
+                     and any(folder.glob("img*.png")) and any(folder.glob("CollectedData_*.csv")))
+    if trials is None or analysis_root is None:
+        return folders
+    from behavior_pipeline.pipeline.native_extractor import _match_ref_folder_to_trial
+    from behavior_pipeline.utils.path_utils import get_trial_dirs
+
+    candidates = get_trial_dirs(analysis_root)
+    eligible = {trial.resolve() for trial in trials}
+    if eligible == {trial.resolve() for trial in candidates}:
+        return folders
+    with dlc_config.open(encoding="utf-8") as handle:
+        cfg = yaml.safe_load(handle) or {}
+    camera = re.sub(r"_dlc$", "", cfg.get("Task", ""), flags=re.IGNORECASE)
+    result = []
+    for folder in folders:
+        try:
+            trial, _ = _match_ref_folder_to_trial(folder.name, camera, candidates, cfg, strict=True)
+        except RuntimeError as exc:
+            logger.warning("%s", exc)
+            continue
+        if trial.resolve() in eligible:
+            result.append(folder)
+    return result
+
+
 def build_lp_from_dlc(
     dlc_config: Path,
     output_lp_dir: Path,
@@ -545,6 +577,7 @@ def build_lp_from_dlc(
     active_bodyparts: Optional[List[str]] = None,
     force: bool = False,
     trial_scope_root: Optional[Path] = None,
+    label_folders: Optional[Sequence[Path]] = None,
 ) -> Path:
     """Scaffold a ready-to-train Lightning Pose project from a single DLC project.
 
@@ -649,12 +682,8 @@ def build_lp_from_dlc(
 
     # ── Find labeled-data frames ──────────────────────────────────────────────
     labeled_data_root = dlc_project_dir / "labeled-data"
-    frame_dirs = [
-        d for d in labeled_data_root.iterdir()
-        if d.is_dir()
-        and any(d.glob("img*.png"))
-        and any(d.glob("CollectedData_*.csv"))
-    ] if labeled_data_root.exists() else []
+    frame_dirs = (list(label_folders) if label_folders is not None
+                  else dlc_label_folders(dlc_config))
 
     if not frame_dirs:
         raise FileNotFoundError(
@@ -1008,6 +1037,9 @@ def build_lp_from_dlc(
     _write_metadata_sidecar(lp_config_path, {
         "pipeline_step": "build-lp", "environment_role": "orchestrator",
         "inputs": [input_identity(path) for path in original_inputs],
+        "dlc_labels": {"config": str(dlc_config.absolute()),
+                       "files": [record[2].relative_to(dlc_project_dir).as_posix()
+                                 for record in frame_dir_records]},
         "trial_scope": {"root": str(trial_scope_root.resolve()), "trials": [str(path) for path in video_roots]}
         if trial_scope_root is not None and video_dir is not None else None,
     })

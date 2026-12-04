@@ -242,20 +242,28 @@ def run_step(
     _tag = _prediction_dir_name_from_cfg(cfg) if step in TAG_STEPS else ""
     state_key = f"{step}:{_tag}" if _tag else step
 
-    if step not in REPEATABLE_STEPS and not force and step_done(state, state_key):
-        logger.info("[SKIP] %s — already done (use --force to re-run)", step)
+    target_root = paths.get("analysis_root", repo_root)
+    scope = None
+    if step in TAG_STEPS | {"preflight", "dlc-setup", "build-secondary", "extract-outliers"}:
+        from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+
+        scope = sorted(trial.resolve().relative_to(target_root.resolve()).as_posix()
+                       for trial in get_configured_trial_dirs(target_root, cfg, strict=False,
+                                                              include_failed=step == "preflight" and bool(force)))
+    same_scope = scope is None or state["steps"].get(state_key, {}).get("trial_scope") == scope
+    if step not in REPEATABLE_STEPS and not force and step_done(state, state_key) and same_scope:
+        logger.info("[SKIP] %s already completed for this selection.", step)
         return True
 
-    if not force and _sentinel_exists(step, paths, cfg):
-        logger.info("[SKIP] %s — output already exists; marking done", step)
+    if not force and same_scope and _sentinel_exists(step, paths, cfg):
+        logger.info("[SKIP] %s output already exists.", step)
         mark_step(state, state_key, "done")
         return True
 
+    scopes = {state_key: scope} if scope is not None else None
     logger.info("=" * 72)
     logger.info("  STEP: %s", step)
     logger.info("=" * 72)
-
-    target_root = paths.get("analysis_root", repo_root)
 
     # Steps that read trial data require the analysis root to exist.
     # Catch a missing/unmounted directory early with a clear message.
@@ -286,13 +294,13 @@ def run_step(
         # Interactive steps call sys.exit(0) after the GUI closes cleanly.
         # Catch it here so we can mark the step done before the process exits.
         if se.code == 0:
-            state.update(record_steps(target_root, **{state_key: "done"}))
+            state.update(record_steps(target_root, scopes=scopes, **{state_key: "done"}))
             logger.info("[DONE] %s — marked complete.", step)
         sys.exit(se.code)
     except Exception as exc:
         logger.error("[FAIL] %s: %s", step, exc)
         try:
-            state.update(record_steps(target_root, **{state_key: "failed"}))
+            state.update(record_steps(target_root, scopes=scopes, **{state_key: "failed"}))
         except (OSError, ValueError) as audit_error:
             logger.error("Could not save pipeline state at %s: %s", target_root, audit_error)
         run_summary.print_summary()
@@ -303,7 +311,7 @@ def run_step(
     else:
         logger.error("[FAIL] %s failed to complete.", step)
     try:
-        state.update(record_steps(target_root, **{state_key: "done" if success else "failed"}))
+        state.update(record_steps(target_root, scopes=scopes, **{state_key: "done" if success else "failed"}))
     except (OSError, ValueError) as exc:
         logger.error("Could not save the %s result to pipeline state at %s: %s", step, target_root, exc)
         return False

@@ -93,6 +93,9 @@ def configured_trial_selectors(cfg: dict | None) -> List[str]:
     selectors: List[str] = []
     ann = cfg.get("annotation", {}) or {}
     paths = cfg.get("paths", {}) or {}
+    explicit = _as_trial_selector_list(paths.get("selected_trials"))
+    if explicit:
+        return list(dict.fromkeys(explicit))
 
     # When all three legacy path components are present (labeling_date +
     # labeling_experiment + labeling_trial), labeling_trial is a path segment,
@@ -108,7 +111,7 @@ def configured_trial_selectors(cfg: dict | None) -> List[str]:
     else:
         selectors.extend(_as_trial_selector_list(ann.get("labeling_trial")))
 
-    for key in ("selected_trials", "trial_names", "active_trials"):
+    for key in ("trial_names", "active_trials"):
         selectors.extend(_as_trial_selector_list(paths.get(key)))
 
     seen = set()
@@ -178,7 +181,7 @@ def get_configured_trial_dirs(
             return [by_relative[norm]]
         if selector in by_name:
             return by_name[selector]
-        if runtime_scope is None and selector == legacy_path:
+        if runtime_scope is None and not _as_trial_selector_list(((cfg or {}).get("paths") or {}).get("selected_trials")) and selector == legacy_path:
             # Older projects can use a root already inside the date/experiment tree.
             suffix = Path(legacy_path).parts
             return [trial for path, trial in by_absolute.items()

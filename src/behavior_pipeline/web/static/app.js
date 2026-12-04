@@ -572,7 +572,11 @@ function connectWebSocket(reconnecting = false) {
             (msg.job.config_path || null) === state.activeConfigPath) {
           refreshPipelineStatus();
           refreshActiveView();
-          if (msg.job.status === "failed") {
+          const result = msg.job.summary?.ingest_result;
+          if (result) {
+            showToast(`Conversion ${result.conversion} ? Verification ${result.verification} ? Audit ${result.audit} ? Activation ${result.activation}. ${result.output_dir}`,
+              msg.job.status === "failed");
+          } else if (msg.job.status === "failed") {
             showToast(`${humanizeJobKind(msg.job.kind)} failed. Open Console for details.`, true);
           }
         }
@@ -901,6 +905,7 @@ window.addEventListener("DOMContentLoaded", async () => {
           if (runSel.value) paths.active_analysis_root = runSel.value;
           else delete paths.active_analysis_root;
           delete paths.selected_trials;
+          delete paths.trial_scope;
         }
       }
       paths.active_model_tag = (document.getElementById("header-model-tag").value.trim() || "default")
@@ -908,6 +913,7 @@ window.addEventListener("DOMContentLoaded", async () => {
       delete paths.model_tag;
       await apiPut("/api/config", {
         config_path: configPath,
+        baseline: config,
         config: {
           paths,
           lightning_pose: {

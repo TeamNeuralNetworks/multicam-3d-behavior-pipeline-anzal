@@ -242,6 +242,9 @@ def main():
     viz_p.add_argument("--static-only", dest="static_only", action="store_true", default=False, help="[visualize-3d] Skip video render — produce static PNG plots only")
 
     subparsers = parser.add_subparsers(dest="command", required=True)
+    reconcile_p = subparsers.add_parser("reconcile-hpc-state", help="Merge completed legacy HPC records into local pending steps.")
+    reconcile_p.add_argument("--analysis-root", type=Path, default=Path.cwd())
+
 
     # ── Ingest (Powered by orchestrator's batch_convert) ──────────────────────
     ingest_p = subparsers.add_parser(
@@ -547,6 +550,16 @@ def main():
     if args.command == "setup-envs":
         _se.main()
 
+    elif args.command == "reconcile-hpc-state":
+        from behavior_pipeline.core.state import reconcile_hpc_state
+
+        try:
+            imported = reconcile_hpc_state(args.analysis_root.resolve())
+        except (OSError, ValueError) as exc:
+            logger.error("Could not reconcile HPC state: %s", exc)
+            raise SystemExit(1) from exc
+        logger.info("Imported HPC step records: %s", ", ".join(imported) or "none")
+
     elif args.command == "ui":
         _handle_ui(args)
 
@@ -619,99 +632,119 @@ def main():
             timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             run_output = args.output / f"run_{timestamp}"
 
-        import yaml
-        config_path = args.config.resolve() if getattr(args, "config", None) else (args.output / "config.yml")
-        existing_cfg: dict = {}
-        if config_path.exists():
-            with open(config_path, "r", encoding="utf-8") as _cf:
-                existing_cfg = yaml.safe_load(_cf) or {}
-
-        conv_block = (existing_cfg.get("conversion") or {}) if isinstance(existing_cfg, dict) else {}
-        if args.flexible_layout is not None:
-            eff_flexible = bool(args.flexible_layout)
-        elif args.convert_only:
-            eff_flexible = True
-        else:
-            eff_flexible = bool(conv_block.get("flexible_layout", False))
-
-        ingest_kwargs: dict = {}
-        if eff_flexible or args.flexible_layout is not None:
-            ingest_kwargs["flexible_layout"] = eff_flexible
-        if existing_cfg and not args.convert_only:
-            ingest_kwargs["cfg"] = existing_cfg
-            if existing_cfg.get("reference_camera"):
-                ingest_kwargs["ref_cam"] = existing_cfg["reference_camera"]
-
-        import behavior_pipeline.pipeline.batch_convert as _bc
-        crop_data, ingest_stats = _bc.run_batch_ingestion(
-            source_root=args.dropzone,
-            analysis_root=run_output,
-            max_workers=args.workers,
-            crf=args.crf,
-            gop=args.gop,
-            preset=args.preset,
-            force=args.force,
-            smart_sync=args.smart_sync,
-            **ingest_kwargs,
-        )
-
-        if crop_data:
-            from behavior_pipeline.analytics.metrics import plot_crop_statistics
-            summary_dir = run_output / "outputs" / "hardware_analysis"
-            try:
-                summary_dir.mkdir(parents=True, exist_ok=True)
-                plot_crop_statistics(crop_data, summary_dir)
-            except OSError as exc:
-                logger.warning("Could not write frame-loss diagnostics at %s: %s", summary_dir, exc)
-
-        # Print ingest summary box now; preflight will print its own box after.
-        run_summary.reset("ingest")
-        _orch._add_ingest_metrics(run_summary, ingest_stats, crop_data)
-        run_summary.print_summary()
-
-        if ingest_stats.get("failed") or ingest_stats.get("total") == 0:
-            logger.error("Ingest did not publish every video. Inspect available outputs at %s.", run_output)
-            raise SystemExit(1)
-        logger.info("Converted videos saved at %s.", run_output)
-        audit_errors = ingest_stats.get("audit_errors", [])
-        for error in audit_errors:
-            logger.error("%s", error)
-        if args.convert_only:
-            if audit_errors:
-                raise SystemExit(1)
-            return
-
-        from copy import deepcopy
-        from behavior_pipeline.core.state import load_state
-
-        initial = existing_cfg or load_config_template(REPO_ROOT)
-        verify_cfg = deepcopy(initial)
-        verify_paths = verify_cfg.setdefault("paths", {})
-        verify_paths["analysis_root"] = str(run_output.resolve())
-        verify_paths.pop("active_analysis_root", None)
-        if "trial_paths" in ingest_stats:
-            verify_paths["trial_scope"] = ingest_stats["trial_paths"]
-        paths_dict = _orch.resolve_paths(verify_cfg)
-        paths_dict["analysis_root"] = run_output.resolve()
-        paths_dict["config_path"] = config_path.resolve()
-        if not _orch.run_step("preflight", verify_cfg, paths_dict, load_state(run_output), REPO_ROOT,
-                              force=True):
-            logger.error("The run at %s could not be verified and was not activated.", run_output)
-            raise SystemExit(1)
-        if audit_errors:
-            logger.error("The run at %s was verified but has incomplete conversion records.", run_output)
-            raise SystemExit(1)
-
+        outcome = {"output_dir": str(run_output.resolve()), "conversion": "pending", "audit": "pending",
+                   "verification": "skipped" if args.convert_only else "pending",
+                   "activation": "skipped" if args.convert_only else "pending"}
         try:
-            with edit_config(config_path, initial=initial) as cfg_data:
-                config_paths = cfg_data.setdefault("paths", {})
-                config_paths.setdefault("analysis_roots", {})[run_output.name] = str(run_output.resolve())
-                config_paths["active_analysis_root"] = run_output.name
-        except (OSError, ValueError, yaml.YAMLError) as exc:
-            logger.error("Verified run saved at %s. Could not activate it in %s: %s",
-                         run_output, config_path, exc)
-            raise SystemExit(1) from exc
-        logger.info("Activated %s in %s.", run_output, config_path)
+            import yaml
+            config_path = args.config.resolve() if getattr(args, "config", None) else (args.output / "config.yml")
+            existing_cfg: dict = {}
+            if config_path.exists():
+                with open(config_path, "r", encoding="utf-8") as _cf:
+                    existing_cfg = yaml.safe_load(_cf) or {}
+
+            conv_block = (existing_cfg.get("conversion") or {}) if isinstance(existing_cfg, dict) else {}
+            if args.flexible_layout is not None:
+                eff_flexible = bool(args.flexible_layout)
+            elif args.convert_only:
+                eff_flexible = True
+            else:
+                eff_flexible = bool(conv_block.get("flexible_layout", False))
+
+            ingest_kwargs: dict = {}
+            if eff_flexible or args.flexible_layout is not None:
+                ingest_kwargs["flexible_layout"] = eff_flexible
+            if existing_cfg and not args.convert_only:
+                ingest_kwargs["cfg"] = existing_cfg
+                if existing_cfg.get("reference_camera"):
+                    ingest_kwargs["ref_cam"] = existing_cfg["reference_camera"]
+
+            import behavior_pipeline.pipeline.batch_convert as _bc
+            outcome["conversion"] = "failed"
+            crop_data, ingest_stats = _bc.run_batch_ingestion(
+                source_root=args.dropzone,
+                analysis_root=run_output,
+                max_workers=args.workers,
+                crf=args.crf,
+                gop=args.gop,
+                preset=args.preset,
+                force=args.force,
+                smart_sync=args.smart_sync,
+                **ingest_kwargs,
+            )
+
+            if crop_data:
+                from behavior_pipeline.analytics.metrics import plot_crop_statistics
+                summary_dir = run_output / "outputs" / "hardware_analysis"
+                try:
+                    summary_dir.mkdir(parents=True, exist_ok=True)
+                    plot_crop_statistics(crop_data, summary_dir)
+                except OSError as exc:
+                    logger.warning("Could not write frame-loss diagnostics at %s: %s", summary_dir, exc)
+
+            # Print ingest summary box now; preflight will print its own box after.
+            run_summary.reset("ingest")
+            _orch._add_ingest_metrics(run_summary, ingest_stats, crop_data)
+            run_summary.print_summary()
+
+            outcome.update(published=ingest_stats.get("completed", 0), failed=ingest_stats.get("failed", 0),
+                           audit="failed" if ingest_stats.get("audit_errors") else "saved",
+                           audit_errors=ingest_stats.get("audit_errors", []))
+            if ingest_stats.get("failed") or ingest_stats.get("total") == 0:
+                logger.error("Ingest did not publish every video. Inspect available outputs at %s.", run_output)
+                raise SystemExit(1)
+            outcome["conversion"] = "saved"
+            logger.info("Converted videos saved at %s.", run_output)
+            audit_errors = ingest_stats.get("audit_errors", [])
+            for error in audit_errors:
+                logger.error("%s", error)
+            if args.convert_only:
+                if audit_errors:
+                    raise SystemExit(1)
+                return
+
+            from copy import deepcopy
+            from behavior_pipeline.core.state import load_state
+
+            initial = existing_cfg or load_config_template(REPO_ROOT)
+            verify_cfg = deepcopy(initial)
+            verify_paths = verify_cfg.setdefault("paths", {})
+            verify_paths["analysis_root"] = str(run_output.resolve())
+            verify_paths.pop("active_analysis_root", None)
+            if "trial_paths" in ingest_stats:
+                verify_paths["trial_scope"] = ingest_stats["trial_paths"]
+            paths_dict = _orch.resolve_paths(verify_cfg)
+            paths_dict["analysis_root"] = run_output.resolve()
+            paths_dict["config_path"] = config_path.resolve()
+            outcome["verification"] = "failed"
+            if not _orch.run_step("preflight", verify_cfg, paths_dict, load_state(run_output), REPO_ROOT,
+                                  force=True):
+                logger.error("The run at %s could not be verified and was not activated.", run_output)
+                raise SystemExit(1)
+            outcome["verification"] = "verified"
+            if audit_errors:
+                logger.error("The run at %s was verified but has incomplete conversion records.", run_output)
+                raise SystemExit(1)
+
+            outcome["activation"] = "failed"
+            try:
+                with edit_config(config_path, initial=initial) as cfg_data:
+                    config_paths = cfg_data.setdefault("paths", {})
+                    config_paths.setdefault("analysis_roots", {})[run_output.name] = str(run_output.resolve())
+                    if config_paths.get("active_analysis_root") != run_output.name:
+                        config_paths.pop("selected_trials", None)
+                        config_paths.pop("trial_scope", None)
+                    config_paths["active_analysis_root"] = run_output.name
+            except (OSError, ValueError, yaml.YAMLError) as exc:
+                logger.error("Verified run saved at %s. Could not activate it in %s: %s",
+                             run_output, config_path, exc)
+                raise SystemExit(1) from exc
+            outcome["activation"] = "activated"
+            logger.info("Activated %s in %s.", run_output, config_path)
+        finally:
+            if os.environ.get("BEHAVIOR_JOB_EVENTS"):
+                import json
+                print("[INGEST_RESULT] " + json.dumps(outcome), flush=True)
 
     elif args.command in ["phase", "step", "status", "render", "evaluate", "visualize-3d"]:
         # --- Auto-Context Resolution ---

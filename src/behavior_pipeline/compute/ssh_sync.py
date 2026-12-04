@@ -1154,7 +1154,7 @@ def pull_workspace_results(
     if "build-lp" in steps:
         download("projects/", paths["projects_root"], ("--exclude=*.mp4", "--exclude=dlc_source_videos/"))
     if "calibrate" in steps:
-        download("calibration/", paths["calibration_root"], ("--include=*.toml", "--exclude=*"))
+        download("calibration/", paths["calibration_root"], ("--include=*.toml", "--include=*.metadata.json", "--exclude=*"))
     if set(steps) & {"predict", "eks", "eks2anipose", "triangulate", "label-videos", "visualize-3d"}:
         filters = [f"--include=**/{folder}/{tag}/***" for folder in ("predictions", "pose-2d", "pose-3d")]
         if "label-videos" in steps:
@@ -1164,6 +1164,13 @@ def pull_workspace_results(
         download("", paths["analysis_root"], ("--exclude=/projects/", "--exclude=/models/",
                  "--exclude=/calibration/", "--exclude=/slurm_logs/", *filters,
                  "--include=*/", "--exclude=*", "--prune-empty-dirs"))
+    if not errors:
+        from behavior_pipeline.core.provenance import record_workspace_locations
+
+        try:
+            record_workspace_locations(dict(paths), root)
+        except (OSError, ValueError) as exc:
+            errors.append(f"Could not record downloaded provenance paths: {exc}")
     return {"ok": not errors, "errors": errors}
 
 
@@ -1438,9 +1445,10 @@ def verify_cleanup_download(
     return verified
 
 
-def _cleanup_audit(data_root, model_tag, trial_scope, approved_files, expected_outputs, do_delete):
+def _cleanup_audit(data_root, model_tag, trial_scope, approved_files, expected_outputs, do_delete,
+                   journal_id=None):
     import os
-    import tempfile
+    import uuid
     from pathlib import Path
 
     data_root = data_root.resolve()
@@ -1455,6 +1463,7 @@ def _cleanup_audit(data_root, model_tag, trial_scope, approved_files, expected_o
     freed_bytes = 0
     error = None
     log_file = None
+    absent_after_attempt = set()
 
     def video_identity(path):
         status = path.lstat()
@@ -1481,47 +1490,71 @@ def _cleanup_audit(data_root, model_tag, trial_scope, approved_files, expected_o
                 if path.suffix.lower() in extensions and not path.is_symlink() and path.is_file()
             ]
             videos.extend(found)
-            if found or trial_scope is not None:
+            if found or trial_scope is not None or do_delete:
                 outputs[relative] = hashes
 
         if do_delete:
             if outputs != expected_outputs:
                 raise ValueError("Remote 3D results or trial videos changed since download verification.")
-            if {entry["path"]: entry for entry in videos} != approved_files:
-                raise ValueError("Audited files changed. Run the cleanup audit again.")
+            current = {entry["path"]: entry for entry in videos}
+            path = data_root / f"cleanup_hpc_videos_{journal_id or uuid.uuid4().hex}.log"
+            with path.open("a+", encoding="utf-8") as audit:
+                if os.name == "posix":
+                    import fcntl
+                    fcntl.flock(audit, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                log_file = str(path)
+                audit.seek(0)
+                events = [json.loads(line) for line in audit if line.strip()]
+                approval = {"event": "approved", "model_tag": model_tag,
+                            "files": list(approved_files.values()), "outputs": outputs}
+                if events and events[0] != approval:
+                    raise ValueError("Cleanup journal belongs to a different approved file set.")
 
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", prefix="cleanup_hpc_videos_", suffix=".log",
-                dir=data_root, delete=False,
-            ) as audit:
-                log_file = audit.name
+                deleted = {event["path"] for event in events if event["event"] == "deleted"}
+                attempted = {event["path"] for event in events if event["event"] == "attempt"}
+                confirmed_absent = {event["path"] for event in events if event["event"] == "absent_after_attempt"}
+                absent_after_attempt = {name for name in attempted if name not in current and name not in deleted}
+                remaining = {name: entry for name, entry in approved_files.items()
+                             if name not in deleted | absent_after_attempt}
+                if current != remaining:
+                    raise ValueError("Audited files changed. Run the cleanup audit again.")
 
                 def record(event):
                     audit.write(json.dumps(event) + "\n")
                     audit.flush()
                     os.fsync(audit.fileno())
 
-                record({"event": "approved", "model_tag": model_tag, "files": videos, "outputs": outputs})
+                if not events:
+                    record(approval)
                 if os.name == "posix":
                     fd = os.open(data_root, os.O_RDONLY)
                     try:
                         os.fsync(fd)
                     finally:
                         os.close(fd)
+                for name in sorted(absent_after_attempt - confirmed_absent):
+                    record({"event": "absent_after_attempt", "path": name})
+
+                videos = [dict(entry, deleted=name in deleted, absent_after_attempt=name in absent_after_attempt)
+                          for name, entry in approved_files.items()]
+                freed_bytes = sum(entry["size_bytes"] for entry in videos if entry["deleted"])
                 for entry in videos:
-                    path = Path(entry["path"])
-                    record({"event": "attempt", "path": str(path)})
+                    name = entry["path"]
+                    if name not in remaining:
+                        continue
+                    video = Path(name)
+                    record({"event": "attempt", "path": name})
                     try:
-                        if path.is_symlink() or video_identity(path) != entry:
+                        if video.is_symlink() or video_identity(video) != remaining[name]:
                             raise OSError("file changed since approval")
-                        path.unlink()
+                        video.unlink()
                     except OSError as exc:
                         entry["error"] = str(exc)
-                        record({"event": "failed", "path": str(path), "error": str(exc)})
-                        raise OSError(f"Could not delete {path}: {exc}") from exc
+                        record({"event": "failed", "path": name, "error": str(exc)})
+                        raise OSError(f"Could not delete {video}: {exc}") from exc
                     entry["deleted"] = True
                     freed_bytes += entry["size_bytes"]
-                    record({"event": "deleted", "path": str(path)})
+                    record({"event": "deleted", "path": name})
     except (OSError, ValueError) as exc:
         error = str(exc)
 
@@ -1533,6 +1566,7 @@ def _cleanup_audit(data_root, model_tag, trial_scope, approved_files, expected_o
         "files": [entry["path"] for entry in videos], "file_details": videos,
         "would_free_bytes": sum(entry["size_bytes"] for entry in videos),
         "freed_bytes": freed_bytes, "log_file": log_file,
+        "absent_after_attempt": sorted(absent_after_attempt),
     }
 
 
@@ -1545,6 +1579,7 @@ def cleanup_remote_tracked_videos(
     trial_rel_paths: Sequence[str] | None = None,
     approved_files: Sequence[Mapping[str, Any]] | None = None,
     expected_outputs: Mapping[str, Mapping[str, str]] | None = None,
+    journal_id: str | None = None,
 ) -> dict[str, Any]:
     """
     Preview or delete raw top-level trial videos on a remote host for tracked trials.
@@ -1572,6 +1607,8 @@ def cleanup_remote_tracked_videos(
         str(item["path"]): {key: item[key] for key in ("path", "size_bytes", "mtime_ns", "inode", "device")}
         for item in approved_files
     }
+    if journal_id is not None and not re.fullmatch(r"[a-f0-9]{12,32}", journal_id):
+        raise ValueError("Invalid cleanup journal identifier.")
     mode_flag = "DELETE" if do_delete else "DRY_RUN"
 
     _emit_log(
@@ -1588,7 +1625,7 @@ def cleanup_remote_tracked_videos(
         inspect.getsource(_cleanup_audit),
         f"print(json.dumps(_cleanup_audit(Path(sys.argv[1]), sys.argv[2], "
         f"{list(trial_rel_paths) if trial_rel_paths is not None else None!r}, "
-        f"{file_manifest!r}, {dict(expected_outputs or {})!r}, sys.argv[3] == 'DELETE')))",
+        f"{file_manifest!r}, {dict(expected_outputs or {})!r}, sys.argv[3] == 'DELETE', {journal_id!r})))",
     ))
     res = ssh_exec(prof, remote_cmd, stdin_text="from __future__ import annotations\n" + script)
 

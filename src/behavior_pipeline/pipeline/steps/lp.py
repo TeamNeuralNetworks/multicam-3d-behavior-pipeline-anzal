@@ -122,13 +122,14 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
 
     # ── Resolve active bodyparts once for all generated LP projects ──────────
     canonical_bodyparts = _configured_bodyparts(cfg)
-    all_label_csvs = []
-    
-    if canonical_bodyparts:
-        for cam in cameras:
-            dlc_cfg_path = next(dlc_root.glob(f"{cam}*/config.yaml"), None)
-            if not dlc_cfg_path: continue
-            all_label_csvs.extend((dlc_cfg_path.parent / "labeled-data").rglob("CollectedData_*.csv"))
+    camera_labels = {}
+    for cam in cameras:
+        dlc_cfg_path = next(dlc_root.glob(f"{cam}*/config.yaml"), None)
+        if dlc_cfg_path:
+            folders = _lp.dlc_label_folders(dlc_cfg_path, trial_dirs, paths["analysis_root"])
+            camera_labels[cam] = (dlc_cfg_path, folders)
+    all_label_csvs = [next(iter(sorted(folder.glob("CollectedData_*.csv"))))
+                     for _, folders in camera_labels.values() for folder in folders]
     active_bodyparts_list = None
     dropped_bodyparts: set = set()
     if canonical_bodyparts:
@@ -167,17 +168,16 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
     skipped_cams: list = []
     cam_label_counts: dict = {}
     for cam in cameras:
-        dlc_cfg_path = next(dlc_root.glob(f"{cam}*/config.yaml"), None)
+        dlc_cfg_path, folders = camera_labels.get(cam, (None, []))
         if dlc_cfg_path is None:
             logger.warning("No DLC project for %s – skipping.", cam)
             skipped_cams.append(f"{cam} (no DLC project)")
             continue
-        labeled_csvs = list((dlc_cfg_path.parent / "labeled-data").rglob("CollectedData_*.csv"))
-        if not labeled_csvs:
+        if not folders:
             logger.warning("No labeled data for %s – skipping.", cam)
             skipped_cams.append(f"{cam} (no labeled data)")
             continue
-        cam_label_counts[cam] = len(labeled_csvs)
+        cam_label_counts[cam] = len(folders)
         # Include analysis root in the LP project name so each quality
         # set gets its own directory (LP_FaceCam_cfr_15_GOP_30, etc.)
         lp_out = projects_root / f"LP_{cam}{suffix}"
@@ -187,6 +187,7 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
             output_lp_dir = lp_out,
             video_dir     = trial_dirs,
             trial_scope_root = paths["analysis_root"],
+            label_folders = folders,
             max_epochs    = lp_cfg.get("max_epochs",   750),
             backbone      = lp_cfg.get("backbone",     "resnet50_animal_ap10k"),
             image_resize  = image_resize,
@@ -906,7 +907,7 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                     f"but CSV not found: {raw_csv}. Log: {log_path}"
                 )
             observed_inputs = v_preds / "prediction_inputs.json"
-            inputs = json.loads(observed_inputs.read_text(encoding="utf-8")) if observed_inputs.exists() else []
+            observed = json.loads(observed_inputs.read_text(encoding="utf-8")) if observed_inputs.exists() else {}
             pred_dir = trial_slot_pred_dir(trial_dir, pred_dir_name, slot_label)
             pred_dir.mkdir(parents=True, exist_ok=True)
             dest_csv = pred_dir / f"{cam}.csv"
@@ -920,7 +921,7 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                     "ensemble_slots": [slot_label],
                     "pipeline_step": "predict",
                     "environment_role": "lightning-pose",
-                    "inputs": inputs,
+                    **observed,
                     "output_sha256": file_digest(dest_csv),
                     "config_inputs": {
                         f"virtual_cameras.{cam}": cfg["virtual_cameras"].get(cam),

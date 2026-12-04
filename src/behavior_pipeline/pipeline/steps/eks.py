@@ -127,6 +127,8 @@ def _eks_one_job(args: tuple) -> dict:
                     "inputs": inputs,
                     "output_sha256": file_digest(csv_output),
                     "smooth_param": smooth_param,
+                    "config_inputs": {"lightning_pose.smooth_param": smooth_param},
+                    "config_defaults": {"lightning_pose.smooth_param": 10.0},
                     "timestamp": now_ts,
                 },
             )

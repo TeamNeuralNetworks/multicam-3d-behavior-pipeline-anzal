@@ -42,7 +42,7 @@ from behavior_pipeline.core.config import (
     load_config_template,
 )
 from behavior_pipeline.core.state import load_state
-from behavior_pipeline.core.provenance import freshness
+from behavior_pipeline.core.provenance import freshness, load_workspace_locations
 from behavior_pipeline.utils.file_io import atomic_destination
 from behavior_pipeline.utils.path_utils import (
     get_configured_trial_dirs,
@@ -77,6 +77,48 @@ class OpenProjectRequest(BaseModel):
 class SaveConfigRequest(BaseModel):
     config_path: Optional[str] = None
     config: Dict[str, Any]
+    baseline: Optional[Dict[str, Any]] = None
+
+
+def _current_export_files(directory: Path, tag: str) -> list[str]:
+    path = directory / "avialsync_manifest.json"
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        if manifest.get("model_tag") != tag:
+            return []
+        return sorted({str(candidate) for entry in manifest["trials"]
+                       if (candidate := Path(entry["exported_csv"]).resolve()).parent == directory.resolve()
+                       and candidate.is_file()})
+    except (OSError, KeyError, TypeError, ValueError):
+        return []
+
+
+def _merge_config_edits(current: dict, baseline: dict, edited: dict) -> None:
+    """Apply just the submitted edits and identify concurrent edits to the same field."""
+    missing = object()
+
+    def update(target: dict, before: dict, after: dict, prefix: str = "") -> None:
+        for key in before.keys() | after.keys():
+            old = before.get(key, missing)
+            new = after.get(key, missing)
+            if old == new:
+                continue
+            live = target.get(key, missing)
+            field = f"{prefix}{key}"
+            if isinstance(new, dict) and (isinstance(old, dict) or old is missing) and (
+                isinstance(live, dict) or live is missing
+            ):
+                child = dict(live) if isinstance(live, dict) else {}
+                update(child, old if isinstance(old, dict) else {}, new, field + ".")
+                target[key] = child
+            elif live != old and live != new:
+                raise HTTPException(status_code=409, detail=f"{field} changed since it was loaded. Reload the workspace.")
+            elif new is missing:
+                target.pop(key, None)
+            else:
+                target[key] = new
+
+    update(current, {key: baseline[key] for key in edited if key in baseline}, edited)
 
 
 class ActiveRunRequest(BaseModel):
@@ -225,6 +267,7 @@ class BacklogStartRequest(BaseModel):
 class RemoteCleanupRequest(BaseModel):
     config_path: Optional[str] = None
     profile_id: str
+    session_id: Optional[str] = None
     model_tag: Optional[str] = None
     confirm_delete: bool = False
     audit_id: Optional[str] = None
@@ -705,7 +748,10 @@ def create_app(
     def save_config(req: SaveConfigRequest) -> Dict[str, Any]:
         cfg_path = _resolve_active_config(req.config_path)
         with edit_config(cfg_path) as config:
-            config.update(req.config or {})
+            if req.baseline is None:
+                config.update(req.config)
+            else:
+                _merge_config_edits(config, req.baseline, req.config)
             _validate_config_payload(config)
         snapshot = _build_config_snapshot(cfg_path)
         db.register_project(
@@ -730,8 +776,10 @@ def create_app(
             if req.selected_trials is not None:
                 if req.selected_trials:
                     cfg["paths"]["selected_trials"] = list(req.selected_trials)
+                    cfg["paths"].pop("trial_scope", None)
                 else:
                     cfg["paths"].pop("selected_trials", None)
+                    cfg["paths"]["trial_scope"] = []
         return _build_config_snapshot(cfg_path)
 
     # -- Rig, Trials, Virtual Cameras, Ingest & Calibration -------------------
@@ -783,6 +831,10 @@ def create_app(
         trial_rows: List[Dict[str, Any]] = []
         pose3d_ready_count = 0
         checked_freshness = {}
+        try:
+            locations = load_workspace_locations(analysis_root)
+        except (ValueError, OSError):
+            locations = {}
 
         for tdir in all_raw:
             is_selected = tdir.resolve() in configured_set
@@ -836,7 +888,8 @@ def create_app(
                     "preflight_error": failed_sentinel.read_text(encoding="utf-8", errors="replace").strip() if is_failed else None,
                     "mp4_files": mp4s,
                     "camera_videos": cam_videos,
-                    "pose_3d_freshness": {file.name: freshness(file, cfg, checked_freshness)
+                    "pose_3d_freshness": {file.name: freshness(file, cfg, checked_freshness, locations=locations,
+                                                                          workspace_paths=paths_map)
                                           for file in pose3d_files},
                     "matrix": {
                         "mp4": bool(mp4s),
@@ -1297,6 +1350,8 @@ def create_app(
 
         raw_state = load_state(analysis_root) if analysis_root.exists() else {"steps": {}}
         steps_dict = raw_state.get("steps") or {}
+        selected_scope = sorted(path.relative_to(analysis_root).as_posix()
+                                for path in get_configured_trial_dirs(analysis_root, cfg, strict=False))
 
         phases_status: Dict[str, List[Dict[str, Any]]] = {}
         for phase_name, step_list in PHASE_STEPS.items():
@@ -1304,11 +1359,14 @@ def create_app(
             for step in step_list:
                 scoped_key = f"{step}:{tag}" if step in TAG_STEPS else step
                 entry = steps_dict.get(scoped_key) or steps_dict.get(step) or {"status": "pending", "ts": None}
+                state_status = entry.get("status", "pending")
+                if "trial_scope" in entry and entry["trial_scope"] != selected_scope:
+                    state_status = "pending"
                 cards.append(
                     {
                         "step": step,
                         "state_key": scoped_key,
-                        "status": entry.get("status", "pending"),
+                        "status": state_status,
                         "ts": entry.get("ts"),
                         "interactive": step in INTERACTIVE_STEPS and step != "extract-outliers",
                         "repeatable": step in REPEATABLE_STEPS,
@@ -1331,7 +1389,7 @@ def create_app(
                 sessions_count = 0
 
         export_dir = analysis_root / "tracking_export"
-        exported_csvs_count = len(list(export_dir.glob("*.csv"))) if export_dir.exists() else 0
+        exported_csvs_count = len(_current_export_files(export_dir, tag))
         has_trained_model = any((paths_map["model_dir"] / tag).rglob("*.ckpt"))
 
         return {
@@ -2376,31 +2434,76 @@ def create_app(
         if not profile:
             raise HTTPException(status_code=404, detail=f"Compute profile '{req.profile_id}' not found.")
         local_root = _resolve_cfg_paths_anchored(cfg, cfg_path)["analysis_root"]
-        audit_key = (str(cfg_path), profile, tag, local_root)
-        with cleanup_lock:
-            now = time.monotonic()
-            for audit_id, (expires_at, _, _) in list(cleanup_audits.items()):
-                if expires_at <= now:
-                    cleanup_audits.pop(audit_id)
-            audit = cleanup_audits.pop(req.audit_id, None) if req.confirm_delete else None
+        if req.session_id:
+            session = db.get_remote_session(req.session_id)
+            if (not session or session.get("config_path") != str(cfg_path)
+                    or session["profile_id"] != req.profile_id):
+                raise HTTPException(status_code=404, detail="Remote batch was not found in this workspace.")
+            summary = session.get("summary") or {}
+            profile = summary.get("workspace_profile")
+            result_paths = summary.get("result_paths") or {}
+            if (session["status"] != "COMPLETED" or "triangulate" not in session.get("steps", [])
+                    or not profile or "analysis_root" not in result_paths):
+                raise HTTPException(status_code=409, detail="Cleanup needs a completed isolated 3D batch.")
+            tag = session["model_tag"]
+            local_root = Path(result_paths["analysis_root"])
+
+        from hashlib import sha256
+        from behavior_pipeline.utils.file_io import locked_path
+
+        audit_key = (str(cfg_path), profile, tag, str(local_root), req.session_id)
+        scope_key = sha256(json.dumps(audit_key, sort_keys=True).encode()).hexdigest()[:20]
+        pending_path = local_root / ".bp_runs" / f"cleanup-{scope_key}.json"
+
+        def pending_cleanup():
+            return json.loads(pending_path.read_text(encoding="utf-8")) if pending_path.is_file() else None
+
         if req.confirm_delete:
-            if not audit or audit[1] != audit_key:
-                raise HTTPException(status_code=409, detail="Run a cleanup audit for this workspace, server, and model tag first.")
-            preview = audit[2]
-            expected = preview["outputs"]
-            if adapters.verify_cleanup_download(local_root, tag, expected) != expected:
-                raise HTTPException(status_code=409, detail="Local 3D results have changed since the audit.")
-            return adapters.cleanup_remote_tracked_videos(
-                profile, tag, confirm_delete=True, approved_files=preview["file_details"],
-                expected_outputs=expected,
-            )
+            try:
+                with locked_path(pending_path, timeout=0):
+                    pending = pending_cleanup()
+                    if pending is None:
+                        with cleanup_lock:
+                            audit = cleanup_audits.get(req.audit_id)
+                        if not audit or audit[0] <= time.monotonic() or audit[1] != audit_key:
+                            raise HTTPException(status_code=409, detail="Run a cleanup audit for this workspace and batch first.")
+                        pending = {**audit[2], "audit_id": req.audit_id}
+                    elif pending["audit_id"] != req.audit_id:
+                        raise HTTPException(status_code=409, detail="Reload the pending cleanup audit before confirming.")
+                    expected = pending["outputs"]
+                    if adapters.verify_cleanup_download(local_root, tag, expected) != expected:
+                        raise HTTPException(status_code=409, detail="Local 3D results have changed since the audit.")
+                    if not pending_path.exists():
+                        with atomic_destination(pending_path) as staged:
+                            staged.write_text(json.dumps(pending), encoding="utf-8")
+                    result = adapters.cleanup_remote_tracked_videos(
+                        profile, tag, confirm_delete=True, approved_files=pending["file_details"],
+                        expected_outputs=expected, journal_id=pending["audit_id"],
+                    )
+                    if result.get("ok"):
+                        pending_path.unlink(missing_ok=True)
+                        with cleanup_lock:
+                            cleanup_audits.pop(req.audit_id, None)
+                    else:
+                        result["audit_id"] = pending["audit_id"]
+                    return result
+            except OSError as exc:
+                raise HTTPException(status_code=409, detail=f"Could not record cleanup approval: {exc}") from exc
+
+        pending = pending_cleanup()
+        if pending:
+            return {**pending, "message": "Cleanup was interrupted. Confirm to resume the same approved file set."}
         res = adapters.cleanup_remote_tracked_videos(profile, tag)
         if res.get("ok") and res.get("file_details"):
             expected = res.get("outputs", {})
             if expected and adapters.verify_cleanup_download(local_root, tag, expected) == expected:
                 audit_id = uuid.uuid4().hex
                 with cleanup_lock:
-                    cleanup_audits[audit_id] = (time.monotonic() + 600, audit_key, res)
+                    now = time.monotonic()
+                    for stale_id, (expires_at, _, _) in list(cleanup_audits.items()):
+                        if expires_at <= now:
+                            cleanup_audits.pop(stale_id)
+                    cleanup_audits[audit_id] = (now + 600, audit_key, res)
                 res["audit_id"] = audit_id
             else:
                 res["error"] = "Download and validate matching 3D results for every trial before cleanup."
@@ -2563,7 +2666,7 @@ def create_app(
         )
 
         export_dir = analysis_root / "tracking_export"
-        exported_csvs = sorted(str(p.resolve()) for p in export_dir.glob("*.csv")) if export_dir.exists() else []
+        exported_csvs = _current_export_files(export_dir, _effective_prediction_tag(cfg))
 
         return {
             "analysis_root": str(analysis_root),
@@ -2614,6 +2717,10 @@ def create_app(
             raise HTTPException(status_code=400, detail="Invalid model tag.")
         export_dir = (analysis_root / "tracking_export").resolve()
         cameras = list(cfg.get("cameras") or [])
+        try:
+            locations = load_workspace_locations(analysis_root)
+        except (ValueError, OSError):
+            locations = {}
         candidates = []
         trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False)
         for trial in trial_dirs:
@@ -2647,7 +2754,7 @@ def create_app(
                 "trial_dir": str(trial.resolve()),
                 "source_pose3d_csv": str(source.resolve()),
                 "source_model_tag": actual_tag,
-                "freshness": freshness(source, cfg),
+                "freshness": freshness(source, cfg, locations=locations, workspace_paths=paths_map),
                 "camera_videos": videos,
             }))
 

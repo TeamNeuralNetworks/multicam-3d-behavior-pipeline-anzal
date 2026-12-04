@@ -44,12 +44,17 @@ def main() -> int:
     from behavior_pipeline.core.provenance import input_identity
 
     model_inputs = []
+    selection = None
     if getattr(model, "cfg", None) is not None:
         from lightning_pose.utils.io import ckpt_path_from_base_path
 
         checkpoint = ckpt_path_from_base_path(str(model_dir), model_name=model.cfg.model.model_name)
         if checkpoint:
-            model_inputs = [input_identity(Path(checkpoint)), input_identity(model_dir / "config.yaml")]
+            ckpt = Path(checkpoint)
+            model_inputs = [input_identity(ckpt), input_identity(model_dir / "config.yaml")]
+            if ckpt.parent.name == "checkpoints" and ckpt.parent.parent.name.startswith("version_"):
+                selection = {"model_logs": str(ckpt.parent.parent.parent.absolute()),
+                             "checkpoint": str(ckpt.absolute())}
 
     for video_file, output_dir in zip(args.video_files, args.output_dirs):
         inputs = [input_identity(video_file), *model_inputs] if model_inputs else []
@@ -64,7 +69,7 @@ def main() -> int:
             generate_labeled_video=not args.skip_viz,
         )
         if inputs:
-            (output_dir / "prediction_inputs.json").write_text(json.dumps(inputs), encoding="utf-8")
+            (output_dir / "prediction_inputs.json").write_text(json.dumps({"inputs": inputs, "checkpoint_selection": selection}), encoding="utf-8")
 
     return 0
 

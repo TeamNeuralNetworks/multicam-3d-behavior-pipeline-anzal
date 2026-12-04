@@ -14,7 +14,7 @@ from behavior_pipeline.core.env import _require_env
 from behavior_pipeline.core.provenance import input_identity
 from behavior_pipeline.core.utils import _write_metadata_sidecar, _prediction_dir_name_from_cfg
 from behavior_pipeline.utils.log_utils import run_summary
-from behavior_pipeline.utils.file_io import atomic_destination, file_digest, publish_copy, publish_files
+from behavior_pipeline.utils.file_io import file_digest, publish_files
 from behavior_pipeline.utils.path_utils import (
     trial_pose2d_dir,
     trial_pose3d_dir,
@@ -450,130 +450,113 @@ def run_ingest_calibration(
             f"(case-insensitive, any of: .mp4 .avi .mkv .mov .mts):\n{expected_names}"
         )
 
-    converted: List[str] = []
-    skipped: List[str] = []
-    for cam, src in source_files.items():
-        combined = calib_vid_dir / f"{cam}_combined.mp4"
-        dst = combined if combined.exists() else calib_vid_dir / f"{cam}.mp4"
-        if dst.exists() and not force:
-            logger.info("[calib-ingest] %s already exists — skip (use --force to re-encode)", dst.name)
-            skipped.append(cam)
-            continue
-        logger.info("[calib-ingest] Converting %s -> %s", src.name, dst.name)
-        with tempfile.TemporaryDirectory(prefix="bp-calibration-") as workdir:
-            encoded = Path(workdir) / dst.name
+    from behavior_pipeline.core.virtual_cameras import split_virtual_calibration_videos
+
+    config_toml = calib_root / "config.toml"
+    with tempfile.TemporaryDirectory(prefix="bp-calibration-import-") as workdir:
+        staged_root = Path(workdir)
+        staged_videos = staged_root / "calibration"
+        staged_videos.mkdir()
+        for cam, src in source_files.items():
+            combined = calib_vid_dir / f"{cam}_combined.mp4"
+            dst = combined if combined.exists() else calib_vid_dir / f"{cam}.mp4"
+            if dst.exists() and not force:
+                continue
+            encoded = staged_videos / dst.name
+            logger.info("[calib-ingest] Converting %s to %s", src.name, dst.name)
             result = subprocess.run(
-                ["ffmpeg", "-y", "-i", str(src), "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                 "-crf", "15", "-an", str(encoded)],
+                ["ffmpeg", "-y", "-nostdin", "-i", str(src), "-c:v", "libx264",
+                 "-pix_fmt", "yuv420p", "-crf", "15", "-an", str(encoded)],
                 capture_output=True, text=True,
             )
-            if result.returncode != 0:
-                raise RuntimeError(f"ffmpeg failed converting {src.name} -> {dst.name}:\n" + result.stderr[-2000:])
-            publish_copy(encoded, dst)
-        converted.append(cam)
-        info = _probe_video_format(dst)
-        if info:
-            logger.info(
-                "[calib-ingest]   [OK] %s: %s %s %sx%s @ %s fps",
-                cam, info.get("codec"), info.get("pix_fmt"), info.get("width"), info.get("height"), info.get("fps"),
-            )
+            if result.returncode != 0 or not encoded.is_file() or not encoded.stat().st_size:
+                raise RuntimeError(f"ffmpeg failed converting {src.name} to {dst.name}: " + result.stderr[-2000:])
 
-    # Board settings are replaced only when explicitly requested.
-    config_toml = calib_root / "config.toml"
-    if not config_toml.exists() or reset_board_config:
-        cam_list_toml = ", ".join(f'"{c}"' for c in cameras)
-        with atomic_destination(config_toml) as staged:
-            staged.write_text(
-                "# ─────────────────────────────────────────────────────────────────────\n"
-                "# EDIT REQUIRED: fill in board_size and board_square_side_length below\n"
-                "# before running: behavior-pipeline step calibrate\n"
-                "# ─────────────────────────────────────────────────────────────────────\n\n"
+        if any(staged_videos.iterdir()):
+            split_virtual_calibration_videos(staged_root, effective_cfg, force=force)
+        files = {video: calib_vid_dir / video.name for video in sorted(staged_videos.glob("*.mp4"))}
+        if not config_toml.exists() or reset_board_config:
+            staged_config = staged_root / "config.toml"
+            names = ", ".join(json.dumps(camera) for camera in cameras)
+            staged_config.write_text(
+                "# Set the physical board dimensions before running calibration.\n"
                 "nesting = 0\n\n"
                 "[calibration]\n"
                 'board_type = "checkerboard"\n'
-                "\n"
-                "# board_size: [inner_rows, inner_cols] — count INNER corners, not squares\n"
-                "# Example: a 9-column × 7-row checkerboard has [6, 8] inner corners\n"
-                "board_size = [6, 9]  # <-- REPLACE with your checkerboard inner corner count\n"
-                "\n"
-                "# Physical size of one square in millimetres\n"
-                "board_square_side_length = 20  # <-- REPLACE with actual square size in mm\n\n"
-                "[cameras]\n"
-                f"names = [{cam_list_toml}]\n",
+                "board_size = [6, 9] # Inner corner counts\n"
+                "board_square_side_length = 20 # Millimetres\n\n"
+                f"[cameras]\nnames = [{names}]\n",
                 encoding="utf-8",
             )
-            logger.warning(
-                "[calib-ingest] Generated config.toml template at:\n  %s\n\n"
-                "  *** ACTION REQUIRED before running 'calibrate' ***\n\n"
-                "  Edit these two fields to match YOUR checkerboard:\n\n"
-                "    board_size = [inner_rows, inner_cols]\n"
-                "        Count the INNER corners (intersections), not the squares.\n"
-                "        A 9×7 checker = 8×6 inner corners → board_size = [6, 8]\n\n"
-                "    board_square_side_length = <mm>\n"
-                "        Physical size of one square in millimetres.\n\n"
-                "  Then run:\n"
-                "    behavior-pipeline step calibrate",
-                config_toml,
-            )
-    else:
-        logger.info("[calib-ingest] config.toml already exists — not overwriting: %s", config_toml)
-
-    if converted:
-        from behavior_pipeline.core.virtual_cameras import split_virtual_calibration_videos
-
-        split_virtual_calibration_videos(calib_root, effective_cfg, force=force)
-
-    logger.info(
-        "[calib-ingest] Done. %d video(s) converted, %d skipped.\n"
-        "  Calibration videos: %s\n"
-        "  Config template:    %s",
-        len(converted), len(skipped), calib_vid_dir, config_toml,
-    )
+            files[staged_config] = config_toml
+        if files:
+            publish_files(files, calib_root)
+    logger.info("[calib-ingest] Calibration project available at %s", calib_root)
     return calib_root
 
 
 def run_calibrate(cfg, calib_root, analysis_root=None, force=False):
     _require_env("anipose", "calibrate", "anipose")
-    if (calib_root / "calibration.toml").exists() and not force:
-        logger.info("calibration.toml already exists – skipping.")
+    calib_toml = calib_root / "calibration.toml"
+    if calib_toml.exists() and not force:
+        logger.info("Calibration already exists at %s.", calib_toml)
         return True
+    _calibration_preflight(cfg, calib_root, analysis_root if analysis_root is not None else calib_root.parent)
 
-    _analysis_root = analysis_root if analysis_root is not None else calib_root.parent
-    _calibration_preflight(cfg, calib_root, _analysis_root)
-
-    # Auto-crop virtual and split-mirror calibration videos across all configured
-    # source cameras (searching only top-level and one subdirectory deep to avoid
-    # touching trial directories).
     from behavior_pipeline.core.virtual_cameras import split_virtual_calibration_videos
-
-    try:
-        split_virtual_calibration_videos(calib_root, cfg, force=force)
-    except Exception as e:
-        logger.warning("Failed to auto-split calibration video(s): %s", e)
 
     anipose_bin = shutil.which("anipose") or shutil.which("anipose.exe")
     if not anipose_bin:
-        raise RuntimeError(
-            "The 'anipose' binary was not found on PATH. "
-            "Activate the anipose conda environment before running calibrate."
-        )
-    subprocess.run([anipose_bin, "calibrate"], cwd=str(calib_root), check=True)
-    calib_toml = calib_root / "calibration.toml"
-    if not calib_toml.exists():
-        raise RuntimeError(
-            "Anipose calibrate exited successfully but did not produce calibration.toml. "
-            "This usually means too few checkerboard corners were detected across cameras. "
-            f"Check calibration videos in {calib_root} and ensure the checkerboard pattern "
-            "is clearly visible and consistently detected from all camera views."
-        )
+        raise RuntimeError("The Anipose executable was not found on PATH.")
+    board_config = calib_root / "config.toml"
+    source_videos = {video.name: video for video in sorted(calib_root.glob("*.mp4"))}
+    source_videos.update({video.name: video for video in sorted((calib_root / "calibration").glob("*.mp4"))})
+    with tempfile.TemporaryDirectory(prefix="bp-calibration-solve-") as workdir:
+        workspace = Path(workdir)
+        videos = workspace / "calibration"
+        videos.mkdir()
+        for name, source in source_videos.items():
+            staging = videos / name
+            try:
+                staging.symlink_to(source.resolve())
+            except OSError:
+                shutil.copyfile(source, staging)
+
+        generated = set(split_virtual_calibration_videos(workspace, cfg, force=force))
+        generated.update(video for video in videos.glob("*_combined.mp4") if video.name not in source_videos)
+        for combined in videos.glob("*_combined.mp4"):
+            # Retain combined recordings as inputs for future crop changes. The solver needs one video per view.
+            combined.rename(workspace / combined.name)
+        generated = {workspace / path.name if path.name.endswith("_combined.mp4") else path for path in generated}
+
+        settings = _load_toml_file(board_config)
+        settings.update(nesting=0, path=str(workspace))
+        pipeline = settings.setdefault("pipeline", {})
+        pipeline.update(calibration_videos="calibration", calibration_results=".")
+        initial = settings.get("calibration", {}).get("calibration_init")
+        if initial and not Path(initial).is_absolute():
+            settings["calibration"]["calibration_init"] = str((calib_root / initial).resolve())
+        _write_toml_file(settings, workspace / "config.toml")
+        subprocess.run([anipose_bin, "calibrate"], cwd=str(workspace), check=True)
+        solved = workspace / "calibration.toml"
+        if not solved.is_file() or not _load_toml_file(solved):
+            raise RuntimeError("Anipose produced no calibration solution. Check board visibility in the input videos.")
+
+        files = {path: calib_root / "calibration" / path.name for path in sorted(generated)}
+        used_inputs = [input_identity(board_config)]
+        used_inputs.extend(input_identity(files.get(path, source_videos.get(path.name, path)), snapshot=path)
+                           for path in sorted(videos.glob("*.mp4")))
+        sidecar = solved.with_suffix(".metadata.json")
+        sidecar.write_text(json.dumps({
+            "pipeline_step": "calibrate", "environment_role": "anipose",
+            "inputs": used_inputs, "output_sha256": file_digest(solved),
+            "config_inputs": {"virtual_cameras": cfg.get("virtual_cameras"), "preprocess": cfg.get("preprocess")},
+        }, indent=2), encoding="utf-8")
+        files[sidecar] = calib_toml.with_suffix(".metadata.json")
+        files[solved] = calib_toml
+        publish_files(files, calib_root)
     run_summary.add_custom_metric("Calibration root", str(calib_root))
     run_summary.add_custom_metric("Calibration file", str(calib_toml))
-    board_files = [calib_root / "config.toml", *sorted((calib_root / "calibration").glob("*.mp4"))]
-    _write_metadata_sidecar(calib_toml, {
-        "pipeline_step": "calibrate", "environment_role": "anipose",
-        "inputs": [input_identity(path) for path in board_files if path.is_file()],
-        "config_inputs": {"virtual_cameras": cfg.get("virtual_cameras"), "preprocess": cfg.get("preprocess")},
-    })
     return True
 
 
@@ -729,6 +712,7 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
                         "environment_role": "anipose",
                         "inputs": provenance[trial],
                         "triangulation": triangulation_cfg,
+                        "workspace_inputs": {"calibration_root": str(calib_root.resolve())},
                         "config_inputs": {
                             "triangulation": cfg.get("triangulation"),
                             "anipose.triangulation": (cfg.get("anipose") or {}).get("triangulation"),

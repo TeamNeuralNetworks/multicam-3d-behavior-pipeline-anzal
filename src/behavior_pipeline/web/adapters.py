@@ -1529,6 +1529,7 @@ def cleanup_remote_tracked_videos(
     *,
     approved_files: Optional[List[Dict[str, Any]]] = None,
     expected_outputs: Optional[Dict[str, Dict[str, str]]] = None,
+    journal_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     try:
         from behavior_pipeline.compute import ssh_sync
@@ -1540,6 +1541,7 @@ def cleanup_remote_tracked_videos(
             on_log=on_log,
             **({"approved_files": approved_files} if approved_files is not None else {}),
             **({"expected_outputs": expected_outputs} if expected_outputs is not None else {}),
+            **({"journal_id": journal_id} if journal_id is not None else {}),
         )
         return {
             **res,

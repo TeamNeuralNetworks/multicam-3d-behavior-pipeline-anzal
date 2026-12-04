@@ -98,6 +98,8 @@ class ComputeProfile:
     custom_submit_cmd: str = ""
     custom_status_cmd: str = ""
     custom_cancel_cmd: str = ""
+    custom_find_job_cmd: str = ""
+    quota_bytes_cmd: str = ""
 
     def __post_init__(self) -> None:
         self.id = str(self.id or "").strip()
@@ -165,6 +167,10 @@ class ComputeProfile:
         self.custom_submit_cmd = str(self.custom_submit_cmd or "").strip()
         self.custom_status_cmd = str(self.custom_status_cmd or "").strip()
         self.custom_cancel_cmd = str(self.custom_cancel_cmd or "").strip()
+        self.custom_find_job_cmd = str(self.custom_find_job_cmd or "").strip()
+        self.quota_bytes_cmd = str(self.quota_bytes_cmd or "").strip()
+        if self.custom_find_job_cmd and "{job_name}" not in self.custom_find_job_cmd:
+            raise ValueError("custom_find_job_cmd must include {job_name}.")
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the compute profile into a JSON/YAML-safe dictionary."""

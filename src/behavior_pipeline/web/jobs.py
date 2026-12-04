@@ -15,6 +15,7 @@ invoking `[sys.executable, "-m", "behavior_pipeline.cli", ...]`.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -140,6 +141,8 @@ class JobManager:
         env = os.environ.copy()
         env["PYTHONPATH"] = self._src_pythonpath()
         env["PYTHONUNBUFFERED"] = "1"
+        if kind == "ingest":
+            env["BEHAVIOR_JOB_EVENTS"] = "1"
         env.setdefault("MPLBACKEND", "Agg")
         # Ensure PYTEST_CURRENT_TEST does not leak into child CLI processes,
         # because load_config() returns {} when PYTEST_CURRENT_TEST is set.
@@ -335,10 +338,17 @@ class JobManager:
 
     def _stream_process_output(self, job_id: str, proc: subprocess.Popen) -> None:
         seq = 0
+        outcome = None
         try:
             assert proc.stdout is not None
             for raw_line in proc.stdout:
                 clean = strip_ansi(raw_line.rstrip("\r\n"))
+                if clean.startswith("[INGEST_RESULT] "):
+                    try:
+                        outcome = json.loads(clean.removeprefix("[INGEST_RESULT] "))
+                        continue
+                    except ValueError:
+                        pass
                 seq += 1
                 entry = self.db.append_job_log(job_id, seq, clean, stream="stdout")
                 self.hub.publish({"type": "job_log", **entry})
@@ -379,9 +389,12 @@ class JobManager:
             else:
                 final_status = "failed"
 
+            current = self.db.get_job(job_id) if outcome is not None else None
+            summary = {**(current.get("summary") or {}), "ingest_result": outcome} if current else None
             updated = self.db.update_job(
                 job_id,
                 status=final_status,
+                summary=summary,
                 exit_code=exit_code,
                 finished_at=_utc_now_iso(),
             )

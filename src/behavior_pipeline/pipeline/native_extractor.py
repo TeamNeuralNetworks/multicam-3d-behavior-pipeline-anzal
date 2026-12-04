@@ -140,8 +140,11 @@ def resolve_camera_video_path(
 
     Returns ``(video_path, used_virtual_fallback)``.
     """
-    direct_mp4 = trial_dir / f"{camera}.mp4"
-    if direct_mp4.exists():
+    from behavior_pipeline.core.virtual_cameras import resolve_physical_camera_mp4
+
+    cameras = (cfg or {}).get("cameras")
+    direct_mp4 = resolve_physical_camera_mp4(trial_dir, camera, cameras)
+    if direct_mp4 is not None:
         return direct_mp4, False
 
     for ext in (".avi", ".mkv", ".mov"):
@@ -152,8 +155,8 @@ def resolve_camera_video_path(
     source_map = _virtual_camera_source_map(cfg)
     source_cam = source_map.get(camera)
     if source_cam and source_cam != camera:
-        fallback_mp4 = trial_dir / f"{source_cam}.mp4"
-        if fallback_mp4.exists():
+        fallback_mp4 = resolve_physical_camera_mp4(trial_dir, source_cam, cameras)
+        if fallback_mp4 is not None:
             return fallback_mp4, True
         for ext in (".avi", ".mkv", ".mov"):
             alt_fb = trial_dir / f"{source_cam}{ext}"
@@ -859,6 +862,8 @@ def _match_ref_folder_to_trial(
     ref_cam: str,
     all_trial_dirs: Sequence[Path],
     ref_dlc_cfg: dict,
+    *,
+    strict: bool = False,
 ) -> Tuple[Path, bool]:
     """Map a reference ``labeled-data/<folder>`` directory to its source trial directory.
 
@@ -889,9 +894,11 @@ def _match_ref_folder_to_trial(
     if stripped.endswith(suffix):
         stripped = stripped[: -len(suffix)]
 
-    for td in all_trial_dirs:
-        if td.name == stripped:
-            return td, is_outlier
+    named = [td for td in all_trial_dirs if td.name == stripped]
+    if len(named) == 1 or (named and not strict):
+        return named[0], is_outlier
+    if strict:
+        raise RuntimeError(f"Cannot identify a unique source trial for DLC labels in {ref_folder_name!r}.")
 
     # 3. Substring match (longest trial name first to prevent prefix ambiguity).
     for td in sorted(all_trial_dirs, key=lambda p: len(p.name), reverse=True):
