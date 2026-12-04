@@ -1527,3 +1527,52 @@ def test_config_edits_merge_independent_fields_and_reject_same_field_conflict(we
     }})
     assert conflict.status_code == 409
     assert "lightning_pose.smooth_param" in conflict.json()["detail"]
+
+
+def test_manual_cleanup_selects_isolated_session_and_resumes_after_restart(web_env, monkeypatch):
+    from behavior_pipeline.utils.file_io import file_digest
+    from behavior_pipeline.web import adapters
+    from behavior_pipeline.web.app import create_app
+    from behavior_pipeline.web.db import WebDatabase
+
+    client = web_env["client"]
+    cfg = web_env["cfg_path"]
+    root = web_env["workspace"]
+    profile = {"id": "cluster", "name": "Cluster", "kind": "hpc", "host": "cluster.example",
+               "remote_data_root": "/scratch/lab/dataset"}
+    assert client.post("/api/compute/profiles", json={"profile": profile}).status_code == 200
+    isolated = {**profile, "remote_data_root": profile["remote_data_root"] + "/.bp_runs/batch"}
+    db = WebDatabase(web_env["db_file"])
+    db.upsert_remote_session(
+        "cluster:batch", profile_id="cluster", remote_job_id="123", mode="slurm",
+        config_path=str(cfg), model_tag="test_sv", steps=["triangulate"], status="COMPLETED",
+        summary={"workspace_profile": isolated, "result_paths": {"analysis_root": str(root)}},
+    )
+    pose = root / "trial_01" / "pose-3d" / "test_sv" / "track.csv"
+    pose.parent.mkdir(parents=True)
+    pose.write_text("x,y,z\n1,2,3\n")
+    expected = {"trial_01": {"track.csv": file_digest(pose)}}
+    files = [{"path": isolated["remote_data_root"] + "/trial_01/SideCam.mp4", "size_bytes": 100}]
+    journal_ids = []
+
+    def cleanup(profile, tag, confirm_delete=False, **kwargs):
+        assert profile["remote_data_root"] == isolated["remote_data_root"]
+        assert tag == "test_sv"
+        if confirm_delete:
+            journal_ids.append(kwargs["journal_id"])
+            assert kwargs["expected_outputs"] == expected
+            return {"ok": len(journal_ids) > 1, "error": "SSH expired" if len(journal_ids) == 1 else None}
+        return {"ok": True, "outputs": expected, "file_details": files, "files": [files[0]["path"]]}
+
+    monkeypatch.setattr(adapters, "cleanup_remote_tracked_videos", cleanup)
+    payload = {"profile_id": "cluster", "session_id": "cluster:batch"}
+    initial = client.post("/api/hpc/cleanup", json=payload).json()
+    failed = client.post("/api/hpc/cleanup", json={**payload, "confirm_delete": True,
+                                                     "audit_id": initial["audit_id"]}).json()
+    assert failed["pending_approval"]
+    restarted = TestClient(create_app(default_config=cfg, db_path=web_env["db_file"]))
+    recovered = restarted.post("/api/hpc/cleanup", json=payload).json()
+    assert recovered["pending_approval"] and recovered["audit_id"] == initial["audit_id"]
+    result = restarted.post("/api/hpc/cleanup", json={**payload, "confirm_delete": True,
+                                                        "audit_id": recovered["audit_id"]}).json()
+    assert result["ok"] and journal_ids == [initial["audit_id"]] * 2

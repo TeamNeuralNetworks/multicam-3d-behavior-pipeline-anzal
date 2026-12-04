@@ -370,6 +370,11 @@ def _calibration_preflight(cfg: dict, calib_root: Path, analysis_root: Path) -> 
         logger.info("[calibrate] Videos OK:\n%s", "\n".join(readable))
 
 
+def _anipose_camera_pattern(cameras) -> str:
+    names = sorted((str(camera) for camera in cameras), key=len, reverse=True)
+    return r"(?<![A-Za-z0-9])(" + "|".join(re.escape(name) for name in names) + r")(?![A-Za-z0-9])"
+
+
 def run_ingest_calibration(
     source_path: Path,
     analysis_root: Path,
@@ -530,9 +535,15 @@ def run_calibrate(cfg, calib_root, analysis_root=None, force=False):
         generated = {workspace / path.name if path.name.endswith("_combined.mp4") else path for path in generated}
 
         settings = _load_toml_file(board_config)
-        settings.update(nesting=0, path=str(workspace))
+        settings.update(nesting=0, path=str(workspace), video_extension="mp4")
         pipeline = settings.setdefault("pipeline", {})
         pipeline.update(calibration_videos="calibration", calibration_results=".")
+        triangulation = settings.setdefault("triangulation", {})
+        names = cfg.get("cameras") or settings.get("cameras", {}).get("names") or [path.stem for path in videos.glob("*.mp4")]
+        triangulation.setdefault("cam_regex", _anipose_camera_pattern(names))
+        for video in videos.glob("*.mp4"):
+            if not re.search(triangulation["cam_regex"], video.stem):
+                video.unlink()
         initial = settings.get("calibration", {}).get("calibration_init")
         if initial and not Path(initial).is_absolute():
             settings["calibration"]["calibration_init"] = str((calib_root / initial).resolve())
@@ -544,8 +555,9 @@ def run_calibrate(cfg, calib_root, analysis_root=None, force=False):
 
         files = {path: calib_root / "calibration" / path.name for path in sorted(generated)}
         used_inputs = [input_identity(board_config)]
+        recorded_videos = [*sorted(videos.glob("*.mp4")), *sorted(workspace.glob("*_combined.mp4"))]
         used_inputs.extend(input_identity(files.get(path, source_videos.get(path.name, path)), snapshot=path)
-                           for path in sorted(videos.glob("*.mp4")))
+                           for path in recorded_videos)
         sidecar = solved.with_suffix(".metadata.json")
         sidecar.write_text(json.dumps({
             "pipeline_step": "calibrate", "environment_role": "anipose",
@@ -631,6 +643,9 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
                 raise RuntimeError(f"Anipose filtering is enabled, but {trial / pose_directory} has no HDF5 inputs.")
     triangulation_cfg = config_data.setdefault("triangulation", {})
     triangulation_cfg.update(_configured_triangulation_overrides(cfg))
+    names = cfg.get("cameras") or config_data.get("cameras", {}).get("names")
+    if names:
+        triangulation_cfg.setdefault("cam_regex", _anipose_camera_pattern(names))
     if "score_threshold" in triangulation_cfg:
         triangulation_cfg["score_threshold"] = _coerce_score_threshold(triangulation_cfg["score_threshold"])
 

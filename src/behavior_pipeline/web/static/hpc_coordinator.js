@@ -411,6 +411,7 @@ function mountStep5Track() {
               <select id="cleanup-session-select"><option value="">Server data root</option></select>
               <button id="btn-cleanup-dryrun" class="btn btn-secondary btn-sm" type="button">1. Run Cleanup Audit</button>
               <button id="btn-cleanup-confirm" class="btn btn-danger-subtle btn-sm" type="button" disabled>2. Confirm Delete Verified Videos</button>
+              <button id="btn-cleanup-discard" class="btn btn-secondary btn-sm hidden" type="button">Discard Approval</button>
             </div>
             <pre id="cleanup-output-box" class="code-block hidden" style="margin-top: 10px; max-height: 180px;"></pre>
           </div>
@@ -1720,12 +1721,14 @@ function bindHpcEvents() {
   document.getElementById("cleanup-session-select").addEventListener("change", () => {
     cleanupAuditId = null;
     document.getElementById("btn-cleanup-confirm").disabled = true;
+    document.getElementById("btn-cleanup-discard").classList.add("hidden");
   });
   document.getElementById("btn-cleanup-dryrun").addEventListener("click", async () => {
     if (!state.activeConfigPath) return;
     const outBox = document.getElementById("cleanup-output-box");
     cleanupAuditId = null;
     document.getElementById("btn-cleanup-confirm").disabled = true;
+    document.getElementById("btn-cleanup-discard").classList.add("hidden");
     outBox.classList.remove("hidden");
     outBox.textContent = "Checking remote trial directories for verified 3D trajectories...";
     try {
@@ -1743,6 +1746,7 @@ function bindHpcEvents() {
       if (res.error) showToast(res.error, "error");
       cleanupAuditId = res.audit_id || null;
       document.getElementById("btn-cleanup-confirm").disabled = !cleanupAuditId;
+      document.getElementById("btn-cleanup-discard").classList.toggle("hidden", !res.pending_approval);
     } catch (err) {
       outBox.textContent = `Cleanup audit failed: ${err.message}`;
     }
@@ -1753,6 +1757,7 @@ function bindHpcEvents() {
     outBox.classList.remove("hidden");
     const auditId = cleanupAuditId;
     cleanupAuditId = null;
+    document.getElementById("btn-cleanup-discard").classList.add("hidden");
     document.getElementById("btn-cleanup-confirm").disabled = true;
     if (!auditId) return;
     try {
@@ -1765,6 +1770,7 @@ function bindHpcEvents() {
       });
       if (!res.ok) {
         cleanupAuditId = res.audit_id || auditId;
+        document.getElementById("btn-cleanup-discard").classList.toggle("hidden", !res.pending_approval);
         document.getElementById("btn-cleanup-confirm").disabled = false;
         const deleted = res.file_details?.filter(file => file.deleted).length || 0;
         const audit = res.log_file ? ` Audit: ${res.log_file}` : "";
@@ -1780,6 +1786,25 @@ function bindHpcEvents() {
       cleanupAuditId ||= auditId;
       document.getElementById("btn-cleanup-confirm").disabled = false;
       outBox.textContent = `Remote deletion failed: ${err.message}`;
+    }
+  });
+
+  document.getElementById("btn-cleanup-discard").addEventListener("click", async () => {
+    if (!cleanupAuditId) return;
+    try {
+      await apiPost("/api/hpc/cleanup", {
+        config_path: state.activeConfigPath,
+        profile_id: document.getElementById("backlog-profile-select").value,
+        session_id: document.getElementById("cleanup-session-select").value || null,
+        audit_id: cleanupAuditId,
+        discard_approval: true,
+      });
+      cleanupAuditId = null;
+      document.getElementById("btn-cleanup-discard").classList.add("hidden");
+      document.getElementById("btn-cleanup-confirm").disabled = true;
+      document.getElementById("cleanup-output-box").textContent = "Approval discarded. Run a fresh audit to continue.";
+    } catch (err) {
+      showToast(err.message, true);
     }
   });
 

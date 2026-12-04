@@ -271,6 +271,7 @@ class RemoteCleanupRequest(BaseModel):
     model_tag: Optional[str] = None
     confirm_delete: bool = False
     audit_id: Optional[str] = None
+    discard_approval: bool = False
 
 
 class MapEnvRequest(BaseModel):
@@ -2458,10 +2459,17 @@ def create_app(
         def pending_cleanup():
             return json.loads(pending_path.read_text(encoding="utf-8")) if pending_path.is_file() else None
 
-        if req.confirm_delete:
+        if req.confirm_delete or req.discard_approval:
             try:
                 with locked_path(pending_path, timeout=0):
                     pending = pending_cleanup()
+                    if req.discard_approval:
+                        if not pending or pending["audit_id"] != req.audit_id:
+                            raise HTTPException(status_code=409, detail="Reload the pending cleanup approval first.")
+                        pending_path.unlink()
+                        with cleanup_lock:
+                            cleanup_audits.pop(req.audit_id, None)
+                        return {"ok": True}
                     if pending is None:
                         with cleanup_lock:
                             audit = cleanup_audits.get(req.audit_id)
@@ -2486,13 +2494,15 @@ def create_app(
                             cleanup_audits.pop(req.audit_id, None)
                     else:
                         result["audit_id"] = pending["audit_id"]
+                        result["pending_approval"] = True
                     return result
             except OSError as exc:
                 raise HTTPException(status_code=409, detail=f"Could not record cleanup approval: {exc}") from exc
 
         pending = pending_cleanup()
         if pending:
-            return {**pending, "message": "Cleanup was interrupted. Confirm to resume the same approved file set."}
+            return {**pending, "pending_approval": True,
+                    "message": "Cleanup was interrupted. Confirm to resume the same approved file set."}
         res = adapters.cleanup_remote_tracked_videos(profile, tag)
         if res.get("ok") and res.get("file_details"):
             expected = res.get("outputs", {})

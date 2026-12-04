@@ -229,3 +229,8 @@ Run the built-in path repair step (no DeepLabCut installation required):
 behavior-pipeline step repath-dlc --projects-root /path/to/projects
 ```
 This rewrites `project_path` to the current on-disk directory and reconstructs `video_sets` from `labeled-data/` subfolders and `dlc_source_videos/` symlinks.
+
+
+### Reconciling a legacy HPC state file
+
+Legacy pulls save remote step records in `pipeline_state.hpc.json`. To merge completed remote steps into pending local entries after reviewing the downloaded results, run `behavior-pipeline reconcile-hpc-state --analysis-root <workspace>`. Existing local results and the remote state file are preserved.
