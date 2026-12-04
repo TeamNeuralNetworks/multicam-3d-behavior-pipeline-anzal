@@ -342,3 +342,40 @@ def test_ledger_writer_survives_io_error(tmp_path, caplog):
         ledger.stop()  # must not raise or hang
 
     assert "LedgerWriter" in caplog.text or True  # thread survived; no exception propagated
+
+
+def test_forced_preflight_retries_only_the_selected_trial(tmp_path, monkeypatch):
+    from behavior_pipeline.pipeline import orchestrator, preflight
+
+    for trial in ("selected", "other"):
+        path = tmp_path / trial
+        path.mkdir()
+        (path / "SideCam.mp4").touch()
+        (path / ".preflight_failed").write_text("previous failure")
+    checked = []
+
+    def verify(trial_dir, config_path):
+        checked.append(trial_dir.name)
+        assert (trial_dir / ".preflight_failed").is_file()
+        preflight._mark_ok(trial_dir)
+
+    monkeypatch.setattr(preflight, "verify_trial_sync", verify)
+    paths = {key: tmp_path for key in ("analysis_root", "projects_root", "raw_root", "calibration_root")}
+    cfg = {"paths": {"selected_trials": ["selected"]}, "sync": {"mode": "video_only"}}
+    assert orchestrator._dispatch("preflight", cfg, paths, tmp_path, force=True)
+    assert checked == ["selected"]
+    assert (tmp_path / "other" / ".preflight_failed").read_text() == "previous failure"
+    assert (tmp_path / "selected" / ".preflight_ok").is_file()
+
+
+def test_concurrent_step_records_keep_both_results(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from behavior_pipeline.core.state import record_steps
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(record_steps, tmp_path, predict="done")
+        second = workers.submit(record_steps, tmp_path, triangulate="done")
+        first.result()
+        second.result()
+    assert load_state(tmp_path)["steps"]["predict"]["status"] == "done"
+    assert load_state(tmp_path)["steps"]["triangulate"]["status"] == "done"

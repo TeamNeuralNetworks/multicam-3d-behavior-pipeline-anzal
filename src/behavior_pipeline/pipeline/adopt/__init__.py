@@ -90,6 +90,15 @@ def run_adopt(
         logger.warning("[adopt] No trial directories with MP4s found under: %s", input_root)
         return stats
 
+    from behavior_pipeline.utils.file_io import probe_publication
+
+    for folder in (input_root, input_root / "outputs" / "hardware_analysis",
+                   *(trial for trial, _ in trials)):
+        try:
+            probe_publication(folder)
+        except OSError as exc:
+            raise PermissionError(f"Adopt needs write access to {folder}: {exc}") from exc
+
     stats["trials_total"] = len(trials)
     logger.info("[adopt] Found %d trial dir(s) under %s", len(trials), input_root)
 

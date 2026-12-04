@@ -352,14 +352,9 @@ def test_charuco_round_trip_and_calibration_import_path(workflow_browser, tmp_pa
               get('calib-dict-num').value === '250', 'ChArUco marker settings did not round-trip');
         get('calib-source-dir').value = input.root;
         get('btn-ingest-calib-videos').click();
-        await wait(() => get('global-toast').textContent.includes('adjacent calibration folder'),
-                   'Unsupported calibration import did not explain its path requirement');
-        check(calls.length === 0, 'Calibration import would target the wrong folder');
-        await app.apiPost('/api/calibration/config', {calibration_root: input.standard});
-        get('btn-ingest-calib-videos').click();
-        await wait(() => calls.length === 1, 'Default calibration import did not submit');
-        check(calls[0].output_dir === input.root && calls[0].config_path === input.config,
-              'Calibration import would resolve a different workspace config');
+        await wait(() => calls.length === 1, 'Custom calibration import did not submit');
+        check(calls[0].calibration_root === input.custom && calls[0].config_path === input.config,
+              'Calibration import would target the wrong workspace');
     """, root=str(tmp_path), custom=str(tmp_path / "custom"), standard=str(tmp_path / "calibration"),
         config=str(tmp_path / "config.yml"))
 

@@ -118,22 +118,9 @@ def run_dlc_setup(cfg, paths, ref_cam, projects_root, analysis_root, ann_cfg, fr
         run_summary.add_custom_metric("Backend", "native")
         return True
 
-    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, get_trial_dirs
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
 
     trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False)
-    if not trial_dirs:
-        # Selectors were configured but matched nothing (e.g. legacy
-        # labeling_date/experiment/trial triplet pointing at a different tree).
-        # Fall back to all trials discovered under analysis_root so dlc-setup
-        # can proceed rather than failing silently.
-        trial_dirs = get_trial_dirs(analysis_root)
-        if trial_dirs:
-            logger.warning(
-                "[dlc-setup] Configured trial selectors did not match any trial under %s "
-                "— falling back to all %d discovered trial(s). "
-                "Set annotation.labeling_trials in config.yml to pin specific trials.",
-                analysis_root, len(trial_dirs),
-            )
     if not trial_dirs:
         raise FileNotFoundError(
             f"[dlc-setup] No trials found under analysis_root: {analysis_root}. "

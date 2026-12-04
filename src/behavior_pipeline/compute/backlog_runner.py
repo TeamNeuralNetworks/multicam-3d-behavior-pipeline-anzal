@@ -5,6 +5,8 @@ quota-aware iterative HPC backlog coordination.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
+import json
 import uuid
 import logging
 import posixpath
@@ -24,6 +26,7 @@ from behavior_pipeline.compute.ssh_sync import (
     _directory_size_bytes,
     cleanup_remote_tracked_videos,
     has_valid_pose3d_csv,
+    verify_cleanup_download,
     new_remote_workspace,
     parse_df_pk_output,
     pull_workspace_results,
@@ -35,6 +38,7 @@ from behavior_pipeline.compute.ssh_sync import (
     validate_remote_data_root,
 )
 from behavior_pipeline.utils.path_utils import robust_resolve
+from behavior_pipeline.utils.file_io import atomic_destination, locked_path
 
 logger = logging.getLogger(__name__)
 
@@ -260,6 +264,26 @@ def parse_slurm_state(
     }
 
 
+def _available_space(report: str) -> int | None:
+    disk, _, quota = report.partition("__BP_QUOTA__")
+    free = parse_df_pk_output(disk)["free_bytes"]
+    if free is None:
+        return None
+    device = disk.strip().splitlines()[-1].split()[0]
+    for line in quota.splitlines():
+        fields = line.split()
+        if len(fields) < 4 or fields[0] != device:
+            continue
+        try:
+            used, soft, hard = (int(value.rstrip("*")) for value in fields[1:4])
+        except ValueError:
+            continue
+        limits = [limit for limit in (soft, hard) if limit > 0]
+        if limits:
+            free = min(free, max(0, min(limits) - used) * 1024)
+    return free
+
+
 def _remote_jobs_dir(profile: ComputeProfile) -> str:
     if profile.remote_data_root:
         return posixpath.join(profile.remote_data_root.rstrip("/"), "slurm_logs")
@@ -275,6 +299,7 @@ def submit_remote_job(
     job_name: str = "bp_job",
     session_mode: str | None = None,
     step_cli_args: list[list[str]] | None = None,
+    submission_key: str | None = None,
     on_log: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """
@@ -300,7 +325,9 @@ def submit_remote_job(
         render_prof = ComputeProfile.from_dict({**prof.to_dict(), "kind": "hpc", "scheduler": "slurm"})
 
     jobs_dir = _remote_jobs_dir(prof)
-    ts = datetime.now(tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:12]
+    if submission_key is not None and not re.fullmatch(r"[a-f0-9]{12}", submission_key):
+        raise ValueError("Invalid submission key.")
+    ts = submission_key or (datetime.now(tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:12])
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", job_name).strip("._-") or "bp_job"
     remote_script_path = posixpath.join(jobs_dir, f"{safe_name}_{ts}.sh")
     receipt = None
@@ -325,6 +352,13 @@ def submit_remote_job(
 
     probe_tmux_during_stage = prof.kind == "ssh" and effective_mode == "auto"
     stage_cmd = f"mkdir -p {quoted_dir} && cat > {quoted_script} && chmod 700 {quoted_script}"
+    if submission_key is not None:
+        stage_cmd = (
+            f"mkdir -p {quoted_dir} && "
+            f"if test -f {quoted_script}; then cat >/dev/null; else "
+            f"cat > {quoted_script}.stage.$$ && chmod 700 {quoted_script}.stage.$$ "
+            f"&& mv {quoted_script}.stage.$$ {quoted_script}; fi"
+        )
     if probe_tmux_during_stage:
         stage_cmd += " && (command -v tmux >/dev/null 2>&1 && echo __BP_TMUX_YES__ || echo __BP_TMUX_NO__)"
 
@@ -347,6 +381,37 @@ def submit_remote_job(
             "stderr": err,
         }
 
+    def submit_once(command: str, scheduler: str) -> dict:
+        if submission_key is None:
+            return ssh_exec(prof, command)
+        receipt_path = shlex.quote(f"{jobs_dir}/{safe_name}_{ts}.submitted")
+        claim = shlex.quote(f"{jobs_dir}/{safe_name}_{ts}.submitting")
+        # A lost SSH response can be replayed using the remote submission receipt.
+        # An unresolved claim blocks a second scheduler submission.
+        guarded = (
+            f"if test -f {receipt_path}; then cat {receipt_path}; "
+            f"elif mkdir {claim} 2>/dev/null; then "
+            f"if ( {command} ) > {receipt_path}.tmp; then "
+            f"mv {receipt_path}.tmp {receipt_path} && cat {receipt_path}; "
+            f'else rc=$?; rmdir {claim}; exit "$rc"; fi; '
+            "else echo 'Submission outcome is pending reconciliation.' >&2; exit 75; fi"
+        )
+        result = ssh_exec(prof, guarded)
+        if not result["ok"] and result.get("stderr", "").strip() == "Submission outcome is pending reconciliation.":
+            if scheduler == "slurm":
+                lookup = ssh_exec(
+                    prof, f"squeue --noheader --name={shlex.quote(safe_name)} --format=%A; "
+                    f"sacct -X -n -P --name={shlex.quote(safe_name)} --format=JobIDRaw",
+                )
+                ids = {line.strip() for line in lookup["stdout"].splitlines() if line.strip().isdigit()}
+                if len(ids) == 1:
+                    return {**lookup, "ok": True, "stdout": f"Submitted batch job {ids.pop()}"}
+            elif scheduler == "tmux":
+                found = ssh_exec(prof, f"tmux has-session -t ={quoted_tmux} || test -f {quoted_exit}")
+                if found["ok"]:
+                    return found
+        return result
+
     use_tmux = effective_mode == "tmux" or (
         probe_tmux_during_stage and "__BP_TMUX_YES__" in (stage_res.get("stdout") or "")
     )
@@ -365,7 +430,7 @@ def submit_remote_job(
         shell_command = f"bash -c {shlex.quote(command)}"
         submit_cmd = f"tmux new-session -d -s {quoted_tmux} {shlex.quote(shell_command)}"
         _emit_log(on_log, f"Submitting remote job via detached tmux: {submit_cmd}")
-        sub_res = ssh_exec(prof, submit_cmd)
+        sub_res = submit_once(submit_cmd, "tmux")
         if not sub_res["ok"]:
             err = sub_res["stderr"].strip() or sub_res["stdout"].strip() or "tmux session launch failed."
             _emit_log(on_log, f"tmux submission error: {err}")
@@ -417,7 +482,7 @@ def submit_remote_job(
             raise ValueError(f"Unsupported scheduler '{scheduler_kind}'.")
 
         _emit_log(on_log, f"Submitting remote job via {scheduler_kind}: {submit_cmd}")
-        sub_res = ssh_exec(prof, submit_cmd)
+        sub_res = submit_once(submit_cmd, scheduler_kind)
         if not sub_res["ok"]:
             err = sub_res["stderr"].strip() or sub_res["stdout"].strip() or "Job submission failed."
             _emit_log(on_log, f"Job submission error: {err}")
@@ -460,7 +525,7 @@ def submit_remote_job(
     submit_cmd = f"nohup setsid bash -c {shlex.quote(command)} > {log_file} 2>&1 < /dev/null & echo $!"
 
     _emit_log(on_log, f"Submitting remote job via ssh: {submit_cmd}")
-    sub_res = ssh_exec(prof, submit_cmd)
+    sub_res = submit_once(submit_cmd, "ssh")
     if not sub_res["ok"]:
         err = sub_res["stderr"].strip() or sub_res["stdout"].strip() or "Job submission failed."
         _emit_log(on_log, f"Job submission error: {err}")
@@ -1065,7 +1130,32 @@ class BacklogCoordinator:
         return snapshot
 
     def run(self) -> dict[str, Any]:
-        """Execute iterative quota-aware HPC batches until backlog completion or stop."""
+        """Resume or execute quota-aware batches for this workspace and profile."""
+        if self.workspace_paths is None or self.dry_run:
+            return self._run(None)
+        identity = (self.profile.id, self.profile.host, self.profile.user,
+                    self.profile.remote_data_root, self.model_tag)
+        key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
+        checkpoint = self.local_data_root / ".bp_runs" / f"backlog-{key}.json"
+        try:
+            with locked_path(checkpoint, timeout=0):
+                return self._run(checkpoint)
+        except BlockingIOError as exc:
+            self._update_progress(phase="failed", running=False, error=str(exc))
+            return {"ok": False, "error": str(exc)}
+
+    def _run(self, checkpoint: Path | None) -> dict[str, Any]:
+        pending = json.loads(checkpoint.read_text(encoding="utf-8")) if checkpoint and checkpoint.exists() else None
+
+        def persist(batch: dict | None) -> None:
+            if checkpoint is None:
+                return
+            if batch is None:
+                checkpoint.unlink(missing_ok=True)
+            else:
+                with atomic_destination(checkpoint) as target:
+                    target.write_text(json.dumps(batch, indent=2, default=str), encoding="utf-8")
+
         batch_history: list[dict[str, Any]] = []
         total_verified = 0
         total_freed_bytes = 0
@@ -1102,13 +1192,21 @@ class BacklogCoordinator:
                 _emit_log(self.on_log, f"Reached max_batches={self.max_batches}; stopping.")
                 break
 
-            selection = select_untracked_trials(
-                self.local_data_root,
-                self.model_tag,
-                budget_gb=self.budget_gb,
-                per_group=self.per_group,
-                cfg=self.cfg,
-            )
+            if pending:
+                _emit_log(self.on_log, f"Resuming {pending['phase']} for {pending['profile']['remote_data_root']}.")
+                selection = {
+                    "selected": [self.local_data_root / item for item in pending["trials"]],
+                    "total_untracked": pending["total_untracked"],
+                    "selected_bytes": pending["selected_bytes"],
+                }
+            else:
+                selection = select_untracked_trials(
+                    self.local_data_root,
+                    self.model_tag,
+                    budget_gb=self.budget_gb,
+                    per_group=self.per_group,
+                    cfg=self.cfg,
+                )
             batch_trials: list[Path] = selection["selected"]
             total_untracked: int = selection["total_untracked"]
 
@@ -1131,7 +1229,7 @@ class BacklogCoordinator:
 
             batch_idx += 1
             self._update_progress(
-                phase="uploading",
+                phase=pending["phase"] if pending else "uploading",
                 batch_index=batch_idx,
                 remaining_untracked=total_untracked,
             )
@@ -1170,29 +1268,63 @@ class BacklogCoordinator:
 
             execution_profile = self.profile
             remote_config_path = self.remote_config_path
-            if self.workspace_paths is not None:
-                execution_profile = new_remote_workspace(self.profile)
+            steps = self.steps
+            workspace_paths = self.workspace_paths
+            if workspace_paths is not None:
+                if pending is None:
+                    execution_profile = new_remote_workspace(self.profile)
+                    pending = {
+                        "profile": execution_profile.to_dict(), "phase": "uploading",
+                        "trials": [trial.relative_to(self.local_data_root).as_posix() for trial in batch_trials],
+                        "total_untracked": total_untracked, "selected_bytes": selection["selected_bytes"],
+                        "steps": self.steps, "extra_cli_args": self.extra_cli_args,
+                        "workspace_paths": {key: str(path) for key, path in workspace_paths.items() if path is not None},
+                        "config": self.cfg or {},
+                        "submission_key": uuid.uuid4().hex[:12],
+                    }
+                    persist(pending)
+                else:
+                    execution_profile = ComputeProfile.from_dict(pending["profile"])
+                steps = pending["steps"]
+                workspace_paths = {key: Path(path) for key, path in pending["workspace_paths"].items()}
                 remote_config_path = f"{execution_profile.remote_data_root}/config.yml"
-                base_root = shlex.quote(validate_remote_data_root(self.profile.remote_data_root))
-                try:
-                    available = ssh_exec(self.profile, f"mkdir -p {base_root} && df -Pk {base_root}")
-                    if not available["ok"]:
-                        raise RuntimeError(available["stderr"].strip() or "Could not check remote free space.")
-                    free = parse_df_pk_output(available["stdout"])["free_bytes"]
-                    input_bytes = (
-                        selection["selected_bytes"]
-                        + _directory_size_bytes(self.workspace_paths["calibration_root"])
-                        + _directory_size_bytes(self.workspace_paths["model_dir"] / self.model_tag)
-                    )
-                    if free is None or input_bytes > free:
-                        raise RuntimeError("The remote filesystem does not have enough free space for this batch's inputs.")
-                    stage_remote_workspace(
-                        execution_profile, self.workspace_paths, self.cfg or {}, batch_trials,
-                        self.steps, self.model_tag, on_log=self.on_log,
-                    )
-                    upload_res = {"ok": True, "errors": []}
-                except (OSError, ValueError, RuntimeError) as exc:
-                    upload_res = {"ok": False, "errors": [str(exc)]}
+                upload_res = {"ok": True, "errors": []}
+                if pending["phase"] == "uploading":
+                    root = shlex.quote(validate_remote_data_root(execution_profile.remote_data_root))
+                    try:
+                        available = ssh_exec(
+                            execution_profile,
+                            f"mkdir -p {root} && df -Pk {root} && "
+                            "printf '\n__BP_QUOTA__\n' && (quota -vw 2>/dev/null || true)",
+                        )
+                        if not available["ok"]:
+                            raise RuntimeError(available["stderr"].strip() or "Could not check remote free space.")
+                        free = _available_space(available["stdout"])
+                        input_bytes = (
+                            selection["selected_bytes"]
+                            + _directory_size_bytes(workspace_paths["calibration_root"])
+                            + _directory_size_bytes(workspace_paths["model_dir"] / self.model_tag)
+                        )
+                        staged = ssh_exec(execution_profile, f"du -sk {root}")
+                        staged_fields = staged["stdout"].split()
+                        staged_bytes = (
+                            int(staged_fields[0]) * 1024
+                            if staged["ok"] and staged_fields and staged_fields[0].isdigit() else 0
+                        )
+                        required = input_bytes - min(input_bytes, staged_bytes) + input_bytes + 64 * 1024**2
+                        if free is None or required > free:
+                            raise RuntimeError(
+                                f"Batch needs {required:,} bytes for remaining inputs, results, and staging. "
+                                f"Available remote space: {free if free is not None else 'unknown'}."
+                            )
+                        stage_remote_workspace(
+                            execution_profile, workspace_paths, pending["config"], batch_trials,
+                            steps, self.model_tag, on_log=self.on_log,
+                        )
+                        pending["phase"] = "submitting"
+                        persist(pending)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        upload_res = {"ok": False, "errors": [str(exc)]}
             else:
                 upload_res = sync_trials_to_remote(
                     self.profile, self.local_data_root, batch_trials,
@@ -1227,14 +1359,22 @@ class BacklogCoordinator:
                     "error": None,
                 }
 
-            submit_res = submit_remote_job(
-                execution_profile,
-                steps=self.steps,
-                remote_config_path=remote_config_path,
-                extra_cli_args=self.extra_cli_args,
-                job_name=f"bp_backlog_b{batch_idx}",
-                on_log=self.on_log,
-            )
+            submit_res = pending.get("submission") if pending else None
+            if submit_res is None:
+                submission_key = pending["submission_key"] if pending else None
+                submit_res = submit_remote_job(
+                    execution_profile,
+                    steps=steps,
+                    remote_config_path=remote_config_path,
+                    extra_cli_args=pending["extra_cli_args"] if pending else self.extra_cli_args,
+                    job_name=f"bp_backlog_{submission_key}" if submission_key else f"bp_backlog_b{batch_idx}",
+                    on_log=self.on_log,
+                    **({"submission_key": submission_key} if submission_key else {}),
+                )
+                if pending and submit_res["ok"] and submit_res["job_id"]:
+                    pending["submission"] = {key: value for key, value in submit_res.items() if key != "script_content"}
+                    pending["phase"] = "polling"
+                    persist(pending)
             if not submit_res["ok"] or not submit_res["job_id"]:
                 err = submit_res.get("stderr") or "Remote job submission failed."
                 self._update_progress(phase="failed", running=False, error=err)
@@ -1261,13 +1401,14 @@ class BacklogCoordinator:
                 remote_job={
                     "profile": execution_profile.to_dict(),
                     "remote_job_id": job_id,
-                    "steps": self.steps,
+                    "steps": steps,
+                    "result_paths": pending["workspace_paths"] if pending else None,
                     **poll_options,
                 },
             )
 
             unknown_polls = 0
-            while True:
+            while not pending or pending["phase"] != "downloading":
                 poll_res = poll_remote_job(execution_profile, job_id, **poll_options)
                 job_state = poll_res.get("state", "UNKNOWN")
                 self._update_progress(
@@ -1278,6 +1419,9 @@ class BacklogCoordinator:
                 )
 
                 if job_state == "COMPLETED":
+                    if pending:
+                        pending["phase"] = "downloading"
+                        persist(pending)
                     _emit_log(self.on_log, f"Batch {batch_idx}: remote job {job_id} completed.")
                     break
 
@@ -1340,6 +1484,8 @@ class BacklogCoordinator:
                         stopped=True,
                         current_job_state="CANCELLED",
                     )
+                    if result.get("ok"):
+                        persist(None)
                     return {
                         "ok": False,
                         "stopped": True,
@@ -1352,10 +1498,10 @@ class BacklogCoordinator:
                         "error": None,
                     }
 
-            self._update_progress(phase="downloading", current_job_id=None)
+            self._update_progress(phase="downloading", current_job_state="COMPLETED")
             if self.workspace_paths is not None:
                 pull_res = pull_workspace_results(
-                    execution_profile, self.workspace_paths, self.model_tag, self.steps, on_log=self.on_log,
+                    execution_profile, workspace_paths, self.model_tag, steps, on_log=self.on_log,
                 )
             else:
                 pull_res = sync_results_from_remote(
@@ -1376,9 +1522,22 @@ class BacklogCoordinator:
                 }
 
             self._update_progress(phase="verifying")
-            verified_trials = [
-                t for t in batch_trials if has_valid_pose3d_csv(t, self.model_tag)
-            ]
+            trial_paths = [trial.relative_to(self.local_data_root).as_posix() for trial in batch_trials]
+            cleanup_preview = None
+            downloaded = {}
+            if self.workspace_paths is not None:
+                cleanup_preview = cleanup_remote_tracked_videos(
+                    execution_profile, self.model_tag, trial_rel_paths=trial_paths,
+                )
+                if cleanup_preview.get("ok"):
+                    downloaded = verify_cleanup_download(
+                        self.local_data_root, self.model_tag, cleanup_preview.get("outputs", {}),
+                    )
+                verified_trials = [
+                    trial for trial, relative in zip(batch_trials, trial_paths) if relative in downloaded
+                ]
+            else:
+                verified_trials = [trial for trial in batch_trials if has_valid_pose3d_csv(trial, self.model_tag)]
             unverified_trials = [
                 t for t in batch_trials if t not in verified_trials
             ]
@@ -1403,18 +1562,23 @@ class BacklogCoordinator:
 
             total_verified += len(verified_trials)
             batch_freed = 0
+            cleanup_error = None
             if self.cleanup_remote_videos and not unverified_trials and not self.stop_event.is_set():
-                self._update_progress(phase="cleaning")
-                cleanup_res = cleanup_remote_tracked_videos(
-                    execution_profile,
-                    self.model_tag,
-                    confirm_delete=True,
-                    on_log=self.on_log,
-                    trial_rel_paths=[trial.relative_to(self.local_data_root).as_posix() for trial in verified_trials],
-                )
-                if cleanup_res.get("ok"):
+                if cleanup_preview is None:
+                    cleanup_error = "Automatic cleanup requires an isolated batch with verified downloads."
+                else:
+                    self._update_progress(phase="cleaning")
+                    cleanup_res = cleanup_remote_tracked_videos(
+                        execution_profile, self.model_tag, confirm_delete=True, on_log=self.on_log,
+                        trial_rel_paths=trial_paths, approved_files=cleanup_preview["file_details"],
+                        expected_outputs=downloaded,
+                    )
                     batch_freed = int(cleanup_res.get("freed_bytes", 0))
                     total_freed_bytes += batch_freed
+                    if not cleanup_res.get("ok"):
+                        cleanup_error = cleanup_res.get("error") or "Remote cleanup did not complete."
+                if cleanup_error:
+                    _emit_log(self.on_log, cleanup_error)
 
             batch_history.append(
                 {
@@ -1424,8 +1588,13 @@ class BacklogCoordinator:
                     "verified_trials": [str(p) for p in verified_trials],
                     "unverified_trials": [str(p) for p in unverified_trials],
                     "freed_remote_bytes": batch_freed,
+                    "cleanup_error": cleanup_error,
                 }
             )
+
+            if not unverified_trials:
+                persist(None)
+                pending = None
 
             self._update_progress(
                 trials_completed=total_verified,

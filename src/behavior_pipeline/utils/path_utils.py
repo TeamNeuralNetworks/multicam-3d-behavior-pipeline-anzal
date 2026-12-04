@@ -25,6 +25,8 @@ RESERVED_DIRECTORIES = {
     "calibration",
     ".snakemake",
     ".bp_runs",
+    ".bp-rsync-partial",
+    "tracking_export",
 }
 
 def get_trial_dirs(analysis_root: Path) -> List[Path]:
@@ -61,7 +63,7 @@ def get_trial_dirs(analysis_root: Path) -> List[Path]:
         dirs[:] = [d for d in dirs if d not in RESERVED_DIRECTORIES]
         
         # Check if the current directory contains any videos natively
-        has_videos = any(f.endswith(".mp4") or f.endswith(".avi") for f in files)
+        has_videos = any(Path(f).suffix.lower() in {".mp4", ".avi", ".mkv", ".mov"} for f in files)
         if has_videos:
             trial_dirs.append(root_path)
             
@@ -100,7 +102,10 @@ def configured_trial_selectors(cfg: dict | None) -> List[str]:
         ann.get("labeling_date") and ann.get("labeling_experiment") and ann.get("labeling_trial")
     )
     selectors.extend(_as_trial_selector_list(ann.get("labeling_trials")))
-    if not has_legacy_triplet:
+    if has_legacy_triplet:
+        selectors.append(Path(str(ann["labeling_date"]), str(ann["labeling_experiment"]),
+                              str(ann["labeling_trial"])).as_posix())
+    else:
         selectors.extend(_as_trial_selector_list(ann.get("labeling_trial")))
 
     for key in ("selected_trials", "trial_names", "active_trials"):
@@ -119,6 +124,8 @@ def get_configured_trial_dirs(
     cfg: dict | None = None,
     *,
     strict: bool = True,
+    include_failed: bool = False,
+    candidates: Iterable[Path] | None = None,
 ) -> List[Path]:
     """
     Return discovered trial directories, restricted by config trial selectors.
@@ -127,19 +134,23 @@ def get_configured_trial_dirs(
     or absolute paths. With no selectors configured this is equivalent to
     ``get_trial_dirs(analysis_root)``.
 
-    Trials marked with a ``.preflight_failed`` sentinel are always excluded.
+    Trials marked with a ``.preflight_failed`` sentinel are excluded unless explicitly requested.
     """
-    all_trials = get_trial_dirs(analysis_root)
+    all_trials = get_trial_dirs(analysis_root) if candidates is None else list(candidates)
 
     # Exclude any trial that preflight has explicitly marked as failed
-    failed_trials = [t for t in all_trials if (t / ".preflight_failed").exists()]
+    failed_trials = [t for t in all_trials if (t / ".preflight_failed").exists()] if not include_failed else []
     if failed_trials:
         for t in failed_trials:
             logger.warning("[preflight] Excluding trial '%s' — preflight validation failed.", t.name)
         all_trials = [t for t in all_trials if t not in failed_trials]
-    selectors = configured_trial_selectors(cfg)
+    runtime_scope = ((cfg or {}).get("paths") or {}).get("trial_scope")
+    selectors = _as_trial_selector_list(runtime_scope) if runtime_scope is not None else configured_trial_selectors(cfg)
+    annotation = (cfg or {}).get("annotation") or {}
+    legacy = [annotation.get(key) for key in ("labeling_date", "labeling_experiment", "labeling_trial")]
+    legacy_path = Path(*(str(part) for part in legacy)).as_posix() if all(legacy) else None
     if not selectors:
-        return all_trials
+        return all_trials if runtime_scope is None else []
 
     root = Path(analysis_root).resolve()
 
@@ -167,6 +178,11 @@ def get_configured_trial_dirs(
             return [by_relative[norm]]
         if selector in by_name:
             return by_name[selector]
+        if runtime_scope is None and selector == legacy_path:
+            # Older projects can use a root already inside the date/experiment tree.
+            suffix = Path(legacy_path).parts
+            return [trial for path, trial in by_absolute.items()
+                    if Path(path).parts[-len(suffix):] == suffix]
         return []
 
     by_name, by_relative, by_absolute = _build_lookup(all_trials)

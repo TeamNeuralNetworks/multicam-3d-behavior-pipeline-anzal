@@ -38,8 +38,12 @@ from behavior_pipeline.core.config import (
     TAG_STEPS,
     init_dynamic_steps,
     resolve_paths,
+    edit_config,
+    load_config_template,
 )
 from behavior_pipeline.core.state import load_state
+from behavior_pipeline.core.provenance import freshness
+from behavior_pipeline.utils.file_io import atomic_destination
 from behavior_pipeline.utils.path_utils import (
     get_configured_trial_dirs,
     get_trial_dirs,
@@ -94,6 +98,8 @@ class IngestRequest(BaseModel):
     dropzones: List[str] = Field(default_factory=list)
     output_dir: Optional[str] = None
     calibration_source: Optional[str] = None
+    calibration_root: Optional[str] = None
+    reset_board_config: bool = False
     workers: int = 3
     crf: int = 15
     gop: int = 1
@@ -285,15 +291,6 @@ def _read_yaml_config(config_path: Path) -> Dict[str, Any]:
     return data
 
 
-def _write_yaml_config(config_path: Path, cfg: Dict[str, Any]) -> None:
-    path = Path(config_path).resolve()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".yml.tmp")
-    with tmp.open("w", encoding="utf-8") as fh:
-        yaml.dump(cfg, fh, default_flow_style=False, sort_keys=False)
-    tmp.replace(path)
-
-
 def _strip_view_suffix(tag: str) -> str:
     for sfx in ("_mv", "_sv"):
         if tag.endswith(sfx):
@@ -338,29 +335,7 @@ def _resolve_cfg_paths_anchored(cfg: Dict[str, Any], config_path: Path) -> Dict[
 
 
 def _default_config_skeleton(analysis_root: Path) -> Dict[str, Any]:
-    tmpl_path = REPO_ROOT / "config_template.yml"
-    if tmpl_path.exists():
-        with tmpl_path.open("r", encoding="utf-8") as fh:
-            cfg = yaml.safe_load(fh) or {}
-    else:
-        cfg = {
-            "cameras": ["FaceCam", "FrontCam", "MirrorSideCam", "SideCam"],
-            "reference_camera": "SideCam",
-            "bodyparts": ["head_bar", "left_paw", "right_paw"],
-            "annotation": {"num_frames": 250, "scorer": "researcher"},
-            "lightning_pose": {
-                "backbone": "resnet50_animal_ap10k",
-                "max_epochs": 300,
-                "train_prob": 0.8,
-                "image_height": 256,
-                "image_width": 256,
-                "multiview": True,
-                "smooth_param": 10.0,
-                "train_n": 1,
-            },
-            "ensemble_size": 5,
-            "anipose": {"triangulation": {}},
-        }
+    cfg = load_config_template(REPO_ROOT)
     cfg.setdefault("paths", {})
     cfg["paths"]["analysis_root"] = str(analysis_root.resolve())
     cfg["paths"]["projects_root"] = str((analysis_root.resolve() / "projects"))
@@ -709,7 +684,8 @@ def create_app(
             analysis_dir = Path(req.analysis_root).expanduser().resolve() if req.analysis_root else cfg_path.parent
             analysis_dir.mkdir(parents=True, exist_ok=True)
             cfg_data = _default_config_skeleton(analysis_dir)
-            _write_yaml_config(cfg_path, cfg_data)
+            with edit_config(cfg_path, initial=cfg_data):
+                pass
 
         snapshot = _build_config_snapshot(cfg_path)
         app_state["active_config"] = cfg_path
@@ -728,11 +704,9 @@ def create_app(
     @app.put("/api/config")
     def save_config(req: SaveConfigRequest) -> Dict[str, Any]:
         cfg_path = _resolve_active_config(req.config_path)
-        existing = _read_yaml_config(cfg_path)
-        merged = dict(existing)
-        merged.update(req.config or {})
-        _validate_config_payload(merged)
-        _write_yaml_config(cfg_path, merged)
+        with edit_config(cfg_path) as config:
+            config.update(req.config or {})
+            _validate_config_payload(config)
         snapshot = _build_config_snapshot(cfg_path)
         db.register_project(
             cfg_path,
@@ -743,22 +717,21 @@ def create_app(
     @app.post("/api/config/active-run")
     def update_active_run(req: ActiveRunRequest) -> Dict[str, Any]:
         cfg_path = _resolve_active_config(req.config_path)
-        cfg = _read_yaml_config(cfg_path)
-        cfg.setdefault("paths", {})
-        if req.active_analysis_root is not None:
-            cfg["paths"]["active_analysis_root"] = req.active_analysis_root
-        if req.active_model_tag is not None:
-            cfg["paths"]["active_model_tag"] = _strip_view_suffix(req.active_model_tag)
-            cfg["paths"].pop("model_tag", None)
-        if req.multiview is not None:
-            cfg.setdefault("lightning_pose", {})["multiview"] = bool(req.multiview)
-            cfg["paths"].pop("model_tag", None)
-        if req.selected_trials is not None:
-            if req.selected_trials:
-                cfg["paths"]["selected_trials"] = list(req.selected_trials)
-            else:
-                cfg["paths"].pop("selected_trials", None)
-        _write_yaml_config(cfg_path, cfg)
+        with edit_config(cfg_path) as cfg:
+            cfg.setdefault("paths", {})
+            if req.active_analysis_root is not None:
+                cfg["paths"]["active_analysis_root"] = req.active_analysis_root
+            if req.active_model_tag is not None:
+                cfg["paths"]["active_model_tag"] = _strip_view_suffix(req.active_model_tag)
+                cfg["paths"].pop("model_tag", None)
+            if req.multiview is not None:
+                cfg.setdefault("lightning_pose", {})["multiview"] = bool(req.multiview)
+                cfg["paths"].pop("model_tag", None)
+            if req.selected_trials is not None:
+                if req.selected_trials:
+                    cfg["paths"]["selected_trials"] = list(req.selected_trials)
+                else:
+                    cfg["paths"].pop("selected_trials", None)
         return _build_config_snapshot(cfg_path)
 
     # -- Rig, Trials, Virtual Cameras, Ingest & Calibration -------------------
@@ -804,8 +777,12 @@ def create_app(
         all_raw = get_trial_dirs(analysis_root) if analysis_root.exists() else []
         configured_set = {t.resolve() for t in configured}
 
+        from behavior_pipeline.pipeline.ingest_adapters import SyncSpec, find_sync_sidecar
+
+        sync = SyncSpec.from_cfg(cfg)
         trial_rows: List[Dict[str, Any]] = []
         pose3d_ready_count = 0
+        checked_freshness = {}
 
         for tdir in all_raw:
             is_selected = tdir.resolve() in configured_set
@@ -830,13 +807,23 @@ def create_app(
             p2d = trial_pose2d_dir(tdir, tag)
             has_p2d = p2d.exists() and any(p2d.glob("*.h5"))
             p3d = trial_pose3d_dir(tdir, tag)
-            has_p3d = p3d.exists() and any(f.is_file() and f.stat().st_size > 0 for f in p3d.glob("*.csv"))
+            pose3d_files = [file for file in sorted(p3d.glob("*.csv")) if file.is_file() and file.stat().st_size > 0]
+            has_p3d = bool(pose3d_files)
             if is_selected and not is_failed and has_p3d:
                 pose3d_ready_count += 1
 
-            sync_mode = adapters.get_sync_spec_dict(cfg).get("mode", "bonsai_tsv")
-            has_ok_sentinel = (tdir / ".preflight_ok").exists()
-            has_sync_tsv = bool(list(tdir.glob("*-relative times.txt"))) or sync_mode == "video_only" or has_ok_sentinel
+            ok_sentinel = tdir / ".preflight_ok"
+            verification = {}
+            if ok_sentinel.is_file():
+                try:
+                    result = json.loads(ok_sentinel.read_text(encoding="utf-8"))
+                    if isinstance(result, dict):
+                        verification = result
+                except (OSError, ValueError):
+                    pass
+            has_sync_tsv = sync.mode == "video_only" or ok_sentinel.is_file() or any(
+                find_sync_sidecar(tdir, camera, sync) for camera in cameras
+            )
 
             trial_rows.append(
                 {
@@ -845,9 +832,12 @@ def create_app(
                     "relative_path": rel_path,
                     "selected": is_selected,
                     "preflight_failed": is_failed,
+                    "preflight_verification": verification,
                     "preflight_error": failed_sentinel.read_text(encoding="utf-8", errors="replace").strip() if is_failed else None,
                     "mp4_files": mp4s,
                     "camera_videos": cam_videos,
+                    "pose_3d_freshness": {file.name: freshness(file, cfg, checked_freshness)
+                                          for file in pose3d_files},
                     "matrix": {
                         "mp4": bool(mp4s),
                         "preflight": "failed" if is_failed else ("ready" if has_sync_tsv else "missing_sync"),
@@ -898,7 +888,7 @@ def create_app(
         if trial_dir:
             tdir = Path(trial_dir).expanduser().resolve()
         else:
-            trials = get_configured_trial_dirs(paths_map["analysis_root"], cfg, strict=False) or get_trial_dirs(paths_map["analysis_root"])
+            trials = get_configured_trial_dirs(paths_map["analysis_root"], cfg, strict=False)
             if not trials:
                 raise HTTPException(status_code=404, detail="No trial directories available for video preview.")
             tdir = trials[0]
@@ -980,60 +970,59 @@ def create_app(
     @app.post("/api/virtual-cameras/save")
     def save_virtual_cameras(req: SaveVirtualCamerasRequest) -> Dict[str, Any]:
         cfg_path = _resolve_active_config(req.config_path)
-        cfg = _read_yaml_config(cfg_path)
+        with edit_config(cfg_path) as cfg:
 
-        cleaned_vc: Dict[str, Dict[str, Any]] = {}
-        for view_name, spec in (req.virtual_cameras or {}).items():
-            vname = str(view_name).strip()
-            if not vname:
-                continue
-            src_cam = str(spec.get("source_camera") or vname).strip()
-            crop_raw = spec.get("crop")
-            crop_clean: Optional[List[int]] = None
-            if crop_raw is not None:
-                if not isinstance(crop_raw, (list, tuple)) or len(crop_raw) != 4:
-                    raise HTTPException(status_code=400, detail=f"Virtual view '{vname}' crop must have 4 integers [x1, y1, x2, y2].")
-                coords = [int(round(float(c))) for c in crop_raw]
-                if coords[0] < 0 or coords[1] < 0 or coords[2] <= coords[0] or coords[3] <= coords[1]:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Virtual view '{vname}' crop {coords} must satisfy 0 <= x1 < x2 and 0 <= y1 < y2.",
-                    )
-                crop_clean = coords
-            cleaned_vc[vname] = {
-                "source_camera": src_cam,
-                "crop": crop_clean,
-                "flip_horizontal": bool(spec.get("flip_horizontal", False)),
-                "flip_vertical": bool(spec.get("flip_vertical", False)),
-            }
+            cleaned_vc: Dict[str, Dict[str, Any]] = {}
+            for view_name, spec in (req.virtual_cameras or {}).items():
+                vname = str(view_name).strip()
+                if not vname:
+                    continue
+                src_cam = str(spec.get("source_camera") or vname).strip()
+                crop_raw = spec.get("crop")
+                crop_clean: Optional[List[int]] = None
+                if crop_raw is not None:
+                    if not isinstance(crop_raw, (list, tuple)) or len(crop_raw) != 4:
+                        raise HTTPException(status_code=400, detail=f"Virtual view '{vname}' crop must have 4 integers [x1, y1, x2, y2].")
+                    coords = [int(round(float(c))) for c in crop_raw]
+                    if coords[0] < 0 or coords[1] < 0 or coords[2] <= coords[0] or coords[3] <= coords[1]:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Virtual view '{vname}' crop {coords} must satisfy 0 <= x1 < x2 and 0 <= y1 < y2.",
+                        )
+                    crop_clean = coords
+                cleaned_vc[vname] = {
+                    "source_camera": src_cam,
+                    "crop": crop_clean,
+                    "flip_horizontal": bool(spec.get("flip_horizontal", False)),
+                    "flip_vertical": bool(spec.get("flip_vertical", False)),
+                }
 
-        cfg["virtual_cameras"] = cleaned_vc
+            cfg["virtual_cameras"] = cleaned_vc
 
-        # Synchronize legacy `preprocess` block when SideCam / MirrorSideCam are configured
-        if "SideCam" in cleaned_vc or "MirrorSideCam" in cleaned_vc:
-            pre = dict(cfg.get("preprocess") or {})
-            if "SideCam" in cleaned_vc and cleaned_vc["SideCam"].get("crop"):
-                pre["direct_crop"] = list(cleaned_vc["SideCam"]["crop"])
-            if "MirrorSideCam" in cleaned_vc:
-                if cleaned_vc["MirrorSideCam"].get("crop"):
-                    pre["mirror_crop"] = list(cleaned_vc["MirrorSideCam"]["crop"])
-                pre["mirror_flip"] = bool(cleaned_vc["MirrorSideCam"].get("flip_horizontal", True))
-            if pre:
-                cfg["preprocess"] = pre
+            # Synchronize legacy `preprocess` block when SideCam / MirrorSideCam are configured
+            if "SideCam" in cleaned_vc or "MirrorSideCam" in cleaned_vc:
+                pre = dict(cfg.get("preprocess") or {})
+                if "SideCam" in cleaned_vc and cleaned_vc["SideCam"].get("crop"):
+                    pre["direct_crop"] = list(cleaned_vc["SideCam"]["crop"])
+                if "MirrorSideCam" in cleaned_vc:
+                    if cleaned_vc["MirrorSideCam"].get("crop"):
+                        pre["mirror_crop"] = list(cleaned_vc["MirrorSideCam"]["crop"])
+                    pre["mirror_flip"] = bool(cleaned_vc["MirrorSideCam"].get("flip_horizontal", True))
+                if pre:
+                    cfg["preprocess"] = pre
 
-        if req.sync_cameras_list:
-            cams = list(cfg.get("cameras") or [])
-            for vname, spec in cleaned_vc.items():
-                if spec["source_camera"] not in cams:
-                    cams.append(spec["source_camera"])
-                if vname not in cams:
-                    cams.append(vname)
-            if cams:
-                cfg["cameras"] = cams
-                if not cfg.get("reference_camera") or cfg["reference_camera"] not in cams:
-                    cfg["reference_camera"] = cams[0]
+            if req.sync_cameras_list:
+                cams = list(cfg.get("cameras") or [])
+                for vname, spec in cleaned_vc.items():
+                    if spec["source_camera"] not in cams:
+                        cams.append(spec["source_camera"])
+                    if vname not in cams:
+                        cams.append(vname)
+                if cams:
+                    cfg["cameras"] = cams
+                    if not cfg.get("reference_camera") or cfg["reference_camera"] not in cams:
+                        cfg["reference_camera"] = cams[0]
 
-        _write_yaml_config(cfg_path, cfg)
         return _build_config_snapshot(cfg_path)
 
     @app.post("/api/ingest")
@@ -1053,10 +1042,15 @@ def create_app(
             raise HTTPException(status_code=400, detail="output_dir is required for ingestion.")
 
         cli_args: List[str] = ["ingest", "--output", str(Path(out_dir).expanduser().resolve())]
-        if cfg_path and not req.convert_only and not req.calibration_source:
+        if cfg_path and not req.convert_only:
             cli_args.extend(["--config", str(cfg_path)])
         if req.calibration_source:
             cli_args.extend(["--calibration-source", str(Path(req.calibration_source).expanduser().resolve())])
+            if req.calibration_root:
+                destination = robust_resolve(req.calibration_root, config_dir=cfg_path.parent if cfg_path else None)
+                cli_args.extend(["--calibration-dir", str(destination)])
+            if req.reset_board_config:
+                cli_args.append("--reset-board-config")
         else:
             if not req.dropzones:
                 raise HTTPException(status_code=400, detail="Specify at least one --dropzone directory or --calibration-source.")
@@ -1113,23 +1107,23 @@ def create_app(
     @app.post("/api/calibration/config")
     def save_calibration_config(req: CalibrationConfigRequest) -> Dict[str, Any]:
         cfg_path = _resolve_active_config(req.config_path)
-        cfg = _read_yaml_config(cfg_path)
-        paths_map = _resolve_cfg_paths_anchored(cfg, cfg_path)
+        with edit_config(cfg_path) as cfg:
+            paths_map = _resolve_cfg_paths_anchored(cfg, cfg_path)
 
-        if req.calibration_root:
-            calib_root = robust_resolve(req.calibration_root, config_dir=cfg_path.parent)
-        else:
-            calib_root = paths_map["analysis_root"] / "calibration"
+            if req.calibration_root:
+                calib_root = robust_resolve(req.calibration_root, config_dir=cfg_path.parent)
+            else:
+                calib_root = paths_map["analysis_root"] / "calibration"
 
-        calib_root.mkdir(parents=True, exist_ok=True)
-        (calib_root / "calibration").mkdir(parents=True, exist_ok=True)
-        cams = list(req.cameras or cfg.get("cameras") or ["FaceCam", "FrontCam", "SideCam"])
-        toml_text = _render_calibration_toml(req, cams)
-        toml_path = calib_root / "config.toml"
-        toml_path.write_text(toml_text, encoding="utf-8")
+            calib_root.mkdir(parents=True, exist_ok=True)
+            (calib_root / "calibration").mkdir(parents=True, exist_ok=True)
+            cams = list(req.cameras or cfg.get("cameras") or ["FaceCam", "FrontCam", "SideCam"])
+            toml_text = _render_calibration_toml(req, cams)
+            toml_path = calib_root / "config.toml"
+            with atomic_destination(toml_path) as staged:
+                staged.write_text(toml_text, encoding="utf-8")
 
-        cfg.setdefault("paths", {})["calibration_root"] = str(calib_root.resolve())
-        _write_yaml_config(cfg_path, cfg)
+            cfg.setdefault("paths", {})["calibration_root"] = str(calib_root.resolve())
         return {
             "calibration_root": str(calib_root.resolve()),
             "config_toml_path": str(toml_path.resolve()),
@@ -2228,7 +2222,7 @@ def create_app(
                         "backlog_run_id": run_id, "workspace_profile": job["profile"],
                         "remote_exit_path": job.get("remote_exit_path"),
                         "status_message": progress.get("current_job_reason") if state in {"UNKNOWN", "PENDING"} else None,
-                        "result_paths": {key: str(paths_map[key]) for key in
+                        "result_paths": job.get("result_paths") or {key: str(paths_map[key]) for key in
                                          ("analysis_root", "projects_root", "calibration_root", "model_dir")},
                     },
                 )
@@ -2381,7 +2375,8 @@ def create_app(
         profile = profiles.get(req.profile_id)
         if not profile:
             raise HTTPException(status_code=404, detail=f"Compute profile '{req.profile_id}' not found.")
-        audit_key = (str(cfg_path), profile, tag)
+        local_root = _resolve_cfg_paths_anchored(cfg, cfg_path)["analysis_root"]
+        audit_key = (str(cfg_path), profile, tag, local_root)
         with cleanup_lock:
             now = time.monotonic()
             for audit_id, (expires_at, _, _) in list(cleanup_audits.items()):
@@ -2391,18 +2386,24 @@ def create_app(
         if req.confirm_delete:
             if not audit or audit[1] != audit_key:
                 raise HTTPException(status_code=409, detail="Run a cleanup audit for this workspace, server, and model tag first.")
-            res = adapters.cleanup_remote_tracked_videos(
-                profile, tag, confirm_delete=True, approved_files=audit[2],
+            preview = audit[2]
+            expected = preview["outputs"]
+            if adapters.verify_cleanup_download(local_root, tag, expected) != expected:
+                raise HTTPException(status_code=409, detail="Local 3D results have changed since the audit.")
+            return adapters.cleanup_remote_tracked_videos(
+                profile, tag, confirm_delete=True, approved_files=preview["file_details"],
+                expected_outputs=expected,
             )
-            if not res["ok"]:
-                raise HTTPException(status_code=409, detail=res.get("error") or "Remote cleanup did not complete.")
-            return res
         res = adapters.cleanup_remote_tracked_videos(profile, tag)
         if res.get("ok") and res.get("file_details"):
-            audit_id = uuid.uuid4().hex
-            with cleanup_lock:
-                cleanup_audits[audit_id] = (time.monotonic() + 600, audit_key, res["file_details"])
-            res["audit_id"] = audit_id
+            expected = res.get("outputs", {})
+            if expected and adapters.verify_cleanup_download(local_root, tag, expected) == expected:
+                audit_id = uuid.uuid4().hex
+                with cleanup_lock:
+                    cleanup_audits[audit_id] = (time.monotonic() + 600, audit_key, res)
+                res["audit_id"] = audit_id
+            else:
+                res["error"] = "Download and validate matching 3D results for every trial before cleanup."
         return res
 
     # -- Telemetry: GPUs & Training Loss Curves --------------------------------
@@ -2603,66 +2604,73 @@ def create_app(
         analysis_root = paths_map["analysis_root"]
         tag = req.model_tag or _effective_prediction_tag(cfg)
 
+        import hashlib
+        import tempfile
+        from collections import Counter
+        from behavior_pipeline.utils.file_io import publish_files
+        from behavior_pipeline.utils.path_utils import configured_trial_selectors
+
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", tag) or tag in {".", ".."}:
+            raise HTTPException(status_code=400, detail="Invalid model tag.")
         export_dir = (analysis_root / "tracking_export").resolve()
-        export_dir.mkdir(parents=True, exist_ok=True)
-
-        trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False) if analysis_root.exists() else []
-        if not trial_dirs and analysis_root.exists():
-            trial_dirs = [t for t in get_trial_dirs(analysis_root) if not (t / ".preflight_failed").exists()]
-
         cameras = list(cfg.get("cameras") or [])
-        exported_items: List[Dict[str, Any]] = []
+        candidates = []
+        trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False)
+        for trial in trial_dirs:
+            tagged = sorted(trial_pose3d_dir(trial, tag).glob("*.csv"))
+            sources = tagged or sorted((trial / "pose-3d").glob("*.csv"))
+            relative = trial.relative_to(analysis_root)
+            slug = "__".join(relative.parts) or trial.name
+            camera_videos = {}
+            for camera in cameras:
+                video = adapters.resolve_camera_video(trial, camera, cfg)
+                if video:
+                    camera_videos[camera] = str(video.resolve())
+            for source in sources:
+                candidates.append((trial, source, tag if tagged else None, slug, camera_videos))
+        if not configured_trial_selectors(cfg) and cfg.get("paths", {}).get("trial_scope") is None:
+            if not (analysis_root / ".preflight_failed").exists():
+                root_sources = {source for _, source, _, _, _ in candidates}
+                for source in sorted((analysis_root / "pose-3d").glob("*.csv")):
+                    if source not in root_sources:
+                        candidates.append((analysis_root, source, None, source.stem, {}))
 
-        for tdir in trial_dirs:
-            p3d_dir = trial_pose3d_dir(tdir, tag)
-            csv_candidates = sorted(p3d_dir.glob("*.csv")) if p3d_dir.exists() else []
-            if not csv_candidates and (tdir / "pose-3d").exists():
-                csv_candidates = sorted((tdir / "pose-3d").glob("*.csv"))
-            for src_csv in csv_candidates:
-                if src_csv.stat().st_size == 0:
-                    continue
-                try:
-                    rel_slug = "__".join(tdir.resolve().relative_to(analysis_root.resolve()).parts)
-                except ValueError:
-                    rel_slug = tdir.name
-                safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", rel_slug).strip("_") or tdir.name
-                dst_name = f"{safe_slug}__{tag}__pose3d.csv"
-                dst_csv = export_dir / dst_name
-                shutil.copy2(src_csv, dst_csv)
+        items = []
+        for trial, source, actual_tag, slug, videos in candidates:
+            if not source.is_file() or source.stat().st_size == 0:
+                continue
+            safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", slug).strip("._") or "trial"
+            suffix = f"__{tag}__pose3d.csv"
+            preferred = safe_slug + suffix
+            items.append((source, preferred, suffix, {
+                "trial_name": trial.name,
+                "trial_dir": str(trial.resolve()),
+                "source_pose3d_csv": str(source.resolve()),
+                "source_model_tag": actual_tag,
+                "freshness": freshness(source, cfg),
+                "camera_videos": videos,
+            }))
 
-                cam_vids = {}
-                for cam in cameras:
-                    vp = adapters.resolve_camera_video(tdir, cam, cfg)
-                    if vp:
-                        cam_vids[cam] = str(vp.resolve())
-
-                exported_items.append(
-                    {
-                        "trial_name": tdir.name,
-                        "trial_dir": str(tdir.resolve()),
-                        "source_pose3d_csv": str(src_csv.resolve()),
-                        "exported_csv": str(dst_csv.resolve()),
-                        "camera_videos": cam_vids,
-                    }
-                )
-
-        # Also check top-level analysis_root/pose-3d/*.csv if present
-        root_p3d = analysis_root / "pose-3d"
-        if root_p3d.is_dir():
-            for src_csv in sorted(root_p3d.glob("*.csv")):
-                if src_csv.stat().st_size == 0:
-                    continue
-                dst_csv = export_dir / f"{src_csv.stem}__{tag}__pose3d.csv"
-                shutil.copy2(src_csv, dst_csv)
-                exported_items.append(
-                    {
-                        "trial_name": src_csv.stem,
-                        "trial_dir": str(analysis_root.resolve()),
-                        "source_pose3d_csv": str(src_csv.resolve()),
-                        "exported_csv": str(dst_csv.resolve()),
-                        "camera_videos": {},
-                    }
-                )
+        counts = Counter(name.casefold() for _, name, _, _ in items)
+        used = {name.casefold() for _, name, _, _ in items if counts[name.casefold()] == 1}
+        exported_items = []
+        files = {}
+        for source, name, suffix, entry in items:
+            if counts[name.casefold()] > 1:
+                slug = name[:-len(suffix)]
+                source_name = re.sub(r"[^A-Za-z0-9._-]+", "_", source.stem).strip("._") or "poses"
+                identity = source.relative_to(analysis_root).as_posix()
+                digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+                name = f"{slug}__{source_name}__{digest[:12]}{suffix}"
+                index = 2
+                while name.casefold() in used:
+                    name = f"{slug}__{source_name}__{digest[:12]}_{index}{suffix}"
+                    index += 1
+                used.add(name.casefold())
+            destination = export_dir / name
+            entry["exported_csv"] = str(destination)
+            files[source] = destination
+            exported_items.append(entry)
 
         calib_toml = paths_map["calibration_root"] / "calibration.toml"
         manifest = {
@@ -2677,7 +2685,14 @@ def create_app(
             "trials": exported_items,
         }
         manifest_path = export_dir / "avialsync_manifest.json"
-        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        try:
+            with tempfile.TemporaryDirectory(prefix="bp-export-") as workdir:
+                staged_manifest = Path(workdir) / manifest_path.name
+                staged_manifest.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+                files[staged_manifest] = manifest_path
+                publish_files(files, export_dir)
+        except OSError as exc:
+            raise HTTPException(status_code=409, detail=f"Could not publish export at {export_dir}: {exc}") from exc
 
         return {
             "tracking_export_dir": str(export_dir),

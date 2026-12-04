@@ -1,6 +1,7 @@
 include LICENSE
 include README.md
 include pyproject.toml
+include src/behavior_pipeline/config_template.yml
 recursive-include src/behavior_pipeline/web/static *
 recursive-include src/behavior_pipeline/utils *.json
 prune scripts

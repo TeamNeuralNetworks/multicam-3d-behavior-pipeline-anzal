@@ -41,6 +41,8 @@ UPPER_CASE (module-level constants).
 
 # ── Standard Library ──────────────────────────────────────────────────────────
 import csv
+import json
+from dataclasses import asdict
 import inspect
 import json
 import logging
@@ -67,6 +69,10 @@ from behavior_pipeline.pipeline.ingest_adapters import (
     find_sync_sidecar,
     match_camera_from_stem,
     parse_sync_table,
+)
+
+from behavior_pipeline.utils.file_io import (
+    atomic_destination, file_digest, locked_path, preserve_access, publish_copy,
 )
 
 logger = logging.getLogger(__name__)
@@ -326,6 +332,8 @@ def convert_avi_to_mp4(
                 while current_idx < target_idx and ret:
                     ret, frame = cap.read()
                     current_idx += 1
+                if not ret:
+                    raise RuntimeError(f"Source ended before mapped frame {target_idx}: {src_avi}")
 
                 if frame is not None and proc.stdin:
                     proc.stdin.write(frame.tobytes())
@@ -436,25 +444,18 @@ def mirror_aux_files(
                 continue
             seen_files.add(aux_file)
             dst_path = trial_dst / aux_file.name
-            if not dst_path.exists():
+            if not dst_path.exists() or (_is_critical_sync_file(aux_file)
+                                         and file_digest(aux_file) != file_digest(dst_path)):
                 try:
-                    shutil.copyfile(aux_file, dst_path)
+                    publish_copy(aux_file, dst_path)
                     logger.info("    [AUX]  Copied %s -> %s", aux_file.name, trial_dst)
                 except OSError as exc:
                     logger.error("    [AUX]  Failed to copy %s: %s", aux_file.name, exc)
                     if _is_critical_sync_file(aux_file):
-                        sentinel = trial_dst / ".preflight_failed"
-                        try:
-                            sentinel.write_text(
-                                f"mirror_aux_files failed to copy {aux_file.name}: {exc}\n"
-                            )
-                        except OSError:
-                            pass
-                        logger.error(
-                            "    [AUX]  Hardware sync sidecar missing in destination -- "
-                            "wrote .preflight_failed to %s",
-                            trial_dst,
-                        )
+                        from behavior_pipeline.pipeline.preflight import _mark_failed
+
+                        _mark_failed(trial_dst)
+                        raise OSError(f"Could not publish required timestamp file {dst_path}: {exc}") from exc
 
 
 def derive_camera_name(
@@ -515,8 +516,10 @@ class LedgerWriter:
     def start(self) -> None:
         """Initialise the ledger file and launch the writer thread."""
         if not self._path.exists():
-            with self._path.open("w", newline="", encoding="utf-8") as fh:
-                csv.DictWriter(fh, fieldnames=LEDGER_COLUMNS).writeheader()
+            with locked_path(self._path):
+                if not self._path.exists():
+                    with self._path.open("w", newline="", encoding="utf-8") as fh:
+                        csv.DictWriter(fh, fieldnames=LEDGER_COLUMNS).writeheader()
             logger.info("Ledger created: %s", self._path)
         else:
             logger.info("Appending to existing ledger: %s", self._path)
@@ -530,7 +533,8 @@ class LedgerWriter:
 
     def submit(self, row: dict) -> None:
         """Enqueue *row* for writing.  Non-blocking; safe to call from any thread."""
-        self._queue.put(row)
+        if self._thread is not None:
+            self._queue.put(row)
 
     def stop(self) -> None:
         """Drain the queue and shut down the writer thread gracefully."""
@@ -551,7 +555,7 @@ class LedgerWriter:
             if item is _LEDGER_POISON:
                 break
             try:
-                with self._path.open("a", newline="", encoding="utf-8") as fh:
+                with locked_path(self._path), self._path.open("a", newline="", encoding="utf-8") as fh:
                     writer = csv.DictWriter(fh, fieldnames=LEDGER_COLUMNS)
                     writer.writerow(item)
                     fh.flush()
@@ -613,7 +617,7 @@ def process_one_avi(
     # --force was requested.  This protects fully-functional videos from being
     # needlessly re-encoded during partial-failure re-runs.
     if dst_mp4.exists() and dst_mp4.stat().st_size > 0:
-        if force:
+        if force or frame_mapping is not None:
             logger.info("  [FORCE] %s — re-encoding unconditionally.", dst_mp4.name)
         else:
             mp4_n    = count_frames(dst_mp4)
@@ -680,25 +684,23 @@ def process_one_avi(
     _tmp_to_clean: Optional[Path] = tmp_path  # set to None when ownership is transferred
     try:
         convert_avi_to_mp4(src_avi, tmp_path, crf, gop, "yuv420p", preset, end_frame, frame_mapping=frame_mapping, target_fps=target_fps)
-        # Cross-filesystem safe move: rename is atomic on same FS; fall back to
-        # a plain content copy (no metadata) for WSL→Windows NTFS mounts where
-        # shutil.copy2/move's metadata ops raise OSError (Errno 22).
+        encoded_frames = count_frames(tmp_path)
+        expected = len(frame_mapping) if frame_mapping is not None else (end_frame or avi_frames)
+        if encoded_frames <= 0 or (expected > 0 and encoded_frames != expected):
+            raise RuntimeError(f"Encode contains {encoded_frames} frames, expected {expected}: {tmp_path}")
         try:
-            tmp_path.rename(dst_mp4)
-            _tmp_to_clean = None  # rename succeeded; nothing left to clean up
-        except OSError:
             try:
-                shutil.copyfile(str(tmp_path), str(dst_mp4))
-                # copyfile succeeded; temp can be cleaned up normally in finally
-            except OSError as copy_exc:
-                # Both rename and copyfile failed (e.g. NTFS CFA lock on destination).
-                # Keep the temp file so the operator can recover the valid encode.
+                preserve_access(tmp_path, dst_mp4)
+                tmp_path.replace(dst_mp4)
                 _tmp_to_clean = None
-                raise RuntimeError(
-                    f"Could not move encode to destination '{dst_mp4}': "
-                    f"rename failed and copyfile also failed ({copy_exc}). "
-                    f"Valid encode preserved at: {tmp_path}"
-                ) from copy_exc
+            except OSError:
+                # A cross-filesystem content copy still publishes from a sibling file.
+                publish_copy(tmp_path, dst_mp4)
+        except OSError as exc:
+            _tmp_to_clean = None
+            raise RuntimeError(
+                f"Could not publish encode to {dst_mp4}: {exc}. Valid encode preserved at: {tmp_path}"
+            ) from exc
         mp4_ok = True
         logger.info("  [CV OK]  %s  done", dst_mp4.name)
     except subprocess.CalledProcessError as exc:
@@ -721,7 +723,7 @@ def process_one_avi(
     elapsed = time.perf_counter() - t_start
 
     # ── Post-conversion auditing ──────────────────────────────────────────────
-    mp4_frames     = count_frames(dst_mp4) if mp4_ok else -1
+    mp4_frames     = encoded_frames if mp4_ok else -1
     frame_mismatch = (avi_frames - mp4_frames) if (mp4_ok and avi_frames >= 0 and mp4_frames >= 0) else -1
     mp4_size       = size_mb(dst_mp4) if mp4_ok else -1.0
 
@@ -867,6 +869,12 @@ def calculate_frame_mapping(
 
         target_times = target_df["system_time"].values
 
+        if (len(target_times) == 0 or len(master_times) == 0
+                or target_times[-1] < master_times[0] or master_times[-1] < target_times[0]
+                or np.any(np.diff(target_times) < 0)):
+            logger.warning("Cannot smart-sync %s: timestamp ranges do not align.", vid.name)
+            continue
+
         indices = np.searchsorted(target_times, master_times)
         indices = np.clip(indices, 0, len(target_times) - 1)
 
@@ -879,6 +887,49 @@ def calculate_frame_mapping(
         mappings[vid] = closest.tolist()
 
     return mappings
+
+
+def verified_smart_sync(
+    trial_dir: Path, cameras: list[str], spec: SyncSpec, reference_camera: str,
+) -> bool:
+    """Check that the marker describes the published MP4s and current timestamp tables."""
+    try:
+        record = json.loads((trial_dir / ".smart_sync_applied").read_text(encoding="utf-8"))
+        if record["spec"] != asdict(spec) or record["reference"] != reference_camera or not cameras:
+            return False
+        for camera in cameras:
+            entry = record["cameras"][camera]
+            if Path(entry["video"]).name != entry["video"]:
+                return False
+            video = trial_dir / entry["video"]
+            sidecar = find_sync_sidecar(trial_dir, camera, spec)
+            if (not sidecar or sidecar.name != entry["sidecar"]
+                    or file_digest(sidecar) != entry["timestamps_sha256"]
+                    or file_digest(video) != entry["video_sha256"]):
+                return False
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+    return True
+
+
+def _record_smart_sync(tasks: list[dict], spec: SyncSpec) -> None:
+    marker = tasks[0]["dst_mp4"].parent / ".smart_sync_applied"
+    record = {"spec": asdict(spec), "reference": tasks[0].get("reference_camera"), "cameras": {}}
+    for task in tasks:
+        if task.get("frame_mapping") is None:
+            continue
+        camera = task["camera_name"]
+        video = task["dst_mp4"]
+        source = find_sync_sidecar(task["src_avi"].parent, camera, spec)
+        copied = find_sync_sidecar(video.parent, camera, spec)
+        if not source or not copied or file_digest(source) != file_digest(copied):
+            raise ValueError(f"Smart-sync timestamp input differs from published table for {video}")
+        record["cameras"][camera] = {
+            "sidecar": copied.name, "timestamps_sha256": file_digest(copied),
+            "video": video.name, "video_sha256": file_digest(video),
+        }
+    with atomic_destination(marker) as staged:
+        staged.write_text(json.dumps(record), encoding="utf-8")
 
 
 def discover_trial_tasks(
@@ -981,7 +1032,6 @@ def discover_trial_tasks(
         )
         if frame_mappings:
             logger.info("  [SMART SYNC] Mapping computed; resampling dropped frames via OpenCV pipe.")
-            (trial_converted / ".smart_sync_applied").touch(exist_ok=True)
             import cv2
             cap = cv2.VideoCapture(str(baseline_file))
             if cap.isOpened():
@@ -1005,6 +1055,7 @@ def discover_trial_tasks(
             "end_frame": min_frames if needs_crop else None,
             "avi_frames": n_frames,
             "frame_mapping": frame_mappings.get(avi),
+            "reference_camera": derive_camera_name(baseline_file.stem, camera_names=camera_names),
             "target_fps": master_fps,
             "trial_name": trial_src.name,
             "camera_name": derive_camera_name(avi.stem, camera_names=camera_names),
@@ -1079,6 +1130,7 @@ def run_batch_ingestion(
     sync_spec: Optional[Union[SyncSpec, dict, str]] = None,
     camera_names: Optional[Sequence[str]] = None,
     cfg: Optional[dict] = None,
+    restrict_trials: bool = False,
 ) -> tuple:
     """
     Walk *source_root* and convert source recordings to H.264 MP4.
@@ -1152,16 +1204,24 @@ def run_batch_ingestion(
 
     analysis_root.mkdir(parents=True, exist_ok=True)
     ledger_dir = analysis_root / "outputs" / "hardware_analysis"
-    ledger_dir.mkdir(parents=True, exist_ok=True)
     ledger_path = ledger_dir / LEDGER_FILENAME
 
     ledger = LedgerWriter(ledger_path)
-    ledger.start()
+    audit_errors = []
+    try:
+        ledger_dir.mkdir(parents=True, exist_ok=True)
+        (ledger_dir / ".ingest_complete").unlink(missing_ok=True)
+        ledger.start()
+    except OSError as exc:
+        audit_errors.append(f"Could not start conversion ledger at {ledger_path}: {exc}")
+        logger.warning("%s", audit_errors[-1])
 
     all_crop_data: List[dict] = []
     per_cam_files: Dict[str, int] = {}
 
     future_to_label: dict = {}
+    trial_futures = []
+    scan_errors = []
     completed = 0
     failed    = 0
     wall_t0   = time.perf_counter()
@@ -1195,7 +1255,7 @@ def run_batch_ingestion(
             ref_cam=ref_cam,
         )
 
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+    with locked_path(analysis_root / ".ingest"), ThreadPoolExecutor(max_workers=max_workers) as pool:
         trial_pairs: List[tuple[Path, Path]] = []
         if use_flexible:
             req_date = (
@@ -1238,13 +1298,21 @@ def run_batch_ingestion(
                     )
                     trial_pairs.append((trial_dir, trial_converted))
 
+        if restrict_trials:
+            from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+
+            eligible = set(get_configured_trial_dirs(
+                analysis_root, cfg, include_failed=force,
+                candidates=[destination for _, destination in trial_pairs],
+            ))
+            trial_pairs = [(source, destination) for source, destination in trial_pairs if destination in eligible]
+
         for trial_dir, trial_converted in trial_pairs:
             try:
                 tasks = _invoke_discover(trial_dir, trial_converted)
             except Exception as exc:
-                logger.error(
-                    "Failed to scan trial %s: %s", trial_dir, exc
-                )
+                scan_errors.append(f"{trial_dir}: {exc}")
+                logger.error("Failed to scan trial %s: %s", trial_dir, exc)
                 continue
 
             for task in tasks:
@@ -1255,6 +1323,7 @@ def run_batch_ingestion(
                         "lost_frames": task["lost_frames"],
                     })
 
+            futures = []
             for task in tasks:
                 cam = task.get("camera_name", "unknown")
                 per_cam_files[cam] = per_cam_files.get(cam, 0) + 1
@@ -1274,6 +1343,9 @@ def run_batch_ingestion(
                     avi_frame_count=task.get("avi_frames", -1),
                 )
                 future_to_label[future] = task["src_avi"].name
+                futures.append(future)
+            if any(task.get("frame_mapping") is not None for task in tasks):
+                trial_futures.append((tasks, futures))
 
         total = len(future_to_label)
         logger.info("All trials scanned. Total conversion tasks: %d", total)
@@ -1281,9 +1353,11 @@ def run_batch_ingestion(
         if total == 0:
             logger.info("Nothing to do. Exiting.")
             ledger.stop()
-            return [], {}
+            return [], {"total": 0, "failed": len(scan_errors), "scan_errors": scan_errors,
+                        "audit_errors": audit_errors}
 
         # ── Phase 2: Collect results ──────────────────────────────────────────
+        succeeded = set()
         for future in as_completed(future_to_label):
             label = future_to_label[future]
             try:
@@ -1296,6 +1370,8 @@ def run_batch_ingestion(
                     failed += 1
                 else:
                     completed += 1
+                    if result_str.startswith("[OK]"):
+                        succeeded.add(future)
             except Exception as exc:
                 logger.error("Unhandled exception for %s: %s", label, exc)
                 failed += 1
@@ -1313,7 +1389,17 @@ def run_batch_ingestion(
                     "CRF":                        crf,
                 })
 
+        for tasks, futures in trial_futures:
+            if all(future in succeeded for future, task in zip(futures, tasks) if task.get("frame_mapping") is not None):
+                try:
+                    _record_smart_sync(tasks, resolved_sync_spec or SyncSpec())
+                except (OSError, ValueError) as exc:
+                    audit_errors.append(f"Could not record smart-sync evidence: {exc}")
+                    logger.warning("%s", audit_errors[-1])
+
     ledger.stop()
+    if getattr(ledger, "_dropped", 0):
+        audit_errors.append(f"Conversion ledger missed {ledger._dropped} row(s) at {ledger_path}.")
 
     wall_elapsed = time.perf_counter() - wall_t0
     hours, rem    = divmod(int(wall_elapsed), 3600)
@@ -1333,20 +1419,23 @@ def run_batch_ingestion(
     # Write a sentinel so the pipeline state check has a reliable, atomic signal
     # that ingest fully completed (ledger CSV alone is ambiguous — it exists even
     # on a partial run that was interrupted mid-conversion).
-    if failed == 0:
+    if not (failed or scan_errors or audit_errors):
         sentinel = ledger_dir / ".ingest_complete"
         try:
-            sentinel.write_text(
-                f"completed={completed} total={total} wall={wall_elapsed:.1f}s\n"
-            )
+            with atomic_destination(sentinel) as staged:
+                staged.write_text(f"completed={completed} total={total} wall={wall_elapsed:.1f}s\n")
             logger.info("Ingest sentinel written: %s", sentinel)
         except OSError as exc:
-            logger.warning("Could not write ingest sentinel: %s", exc)
+            audit_errors.append(f"Could not write ingest completion record: {exc}")
+            logger.warning("%s", audit_errors[-1])
 
     return all_crop_data, {
         "total":         total,
         "completed":     completed,
-        "failed":        failed,
+        "failed":        failed + len(scan_errors),
+        "scan_errors":   scan_errors,
+        "audit_errors":  audit_errors,
         "wall_elapsed":  wall_elapsed,
         "per_cam_files": per_cam_files,
+        "trial_paths": [destination.relative_to(analysis_root).as_posix() for _, destination in trial_pairs],
     }

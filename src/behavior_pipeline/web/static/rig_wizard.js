@@ -633,10 +633,19 @@ function renderIngestTrialsTable(trials) {
   for (const t of trials) {
     const m = t.matrix || {};
     let syncPill = `<span class="hig-pill pill-neutral">Needs Verification</span>`;
-    if (m.preflight === "ready") {
-      syncPill = `<span class="hig-pill pill-neutral">Sync Inputs Available</span>`;
-    } else if (m.preflight === "failed") {
+    if (m.preflight === "failed") {
       syncPill = `<span class="hig-pill pill-failed" title="${escapeHtml(t.preflight_error || "")}">Sync Failed</span>`;
+    } else if (m.preflight === "ready") {
+      const verification = t.preflight_verification || {};
+      const label = {
+        frame_counts_verified: "Frame Counts Verified",
+        timestamps_verified: "Timestamps Verified",
+        timestamps_partial: "Partial Timestamp Check",
+        repair_verified: "Repair Verified",
+        drift_override: "Drift Override",
+      }[verification.status] || "Sync Inputs Available";
+      const missing = (verification.missing_timestamp_cameras || []).join(", ");
+      syncPill = `<span class="hig-pill pill-neutral" title="${escapeHtml(missing ? `Missing timestamps for ${missing}` : "")}">${label}</span>`;
     }
 
     const cbTitle = t.preflight_failed
@@ -1225,15 +1234,10 @@ function bindRigWizardEvents() {
       return;
     }
     try {
-      const { config } = await getWorkspaceConfig(configPath);
-      const configFolder = configPath.replace(/[/\\][^/\\]+$/, "");
-      const exportConfig = configPath.split(/[/\\]/).at(-1);
-      const calibInfo = await apiGet(`/api/calibration/config?config_path=${encodeURIComponent(configPath)}`);
-      const importFolder = `${configFolder}/calibration`;
-      if (exportConfig !== "config.yml" || !sameFolder(calibInfo.calibration_root, importFolder)) {
-        showToast(`Automatic import requires config.yml with its adjacent calibration folder. Place the calibration MP4s in ${calibInfo.calibration_root}/calibration.`, true);
-        return;
-      }
+      const [{ config }, calibration] = await Promise.all([
+        getWorkspaceConfig(configPath),
+        apiGet(`/api/calibration/config?config_path=${encodeURIComponent(configPath)}`),
+      ]);
       if (!config.cameras?.length) {
         showToast("Save the camera rig before importing calibration videos.", true);
         return;
@@ -1241,7 +1245,7 @@ function bindRigWizardEvents() {
       const res = await apiPost("/api/ingest", {
         config_path: configPath,
         calibration_source: calibSrc,
-        output_dir: configFolder,
+        calibration_root: calibration.calibration_root,
         force: document.getElementById("calib-force").checked,
       });
       showToast("Importing calibration videos...");

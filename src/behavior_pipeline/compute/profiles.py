@@ -229,26 +229,6 @@ def _read_yaml_dict(path: Path) -> dict[str, Any]:
         return loaded if isinstance(loaded, dict) else {}
 
 
-def _write_yaml_dict(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".cfg_tmp_", suffix=".yml")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            try:
-                import yaml
-
-                yaml.dump(payload, handle, default_flow_style=False, sort_keys=False)
-            except ImportError:
-                json.dump(payload, handle, indent=2)
-        Path(tmp_name).replace(path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-
 def _atomic_write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".profiles_tmp_", suffix=".json")
@@ -369,15 +349,12 @@ def save_compute_profiles(
 
     resolved_cfg = _resolve_config_path(config_path)
     if resolved_cfg is not None:
-        cfg_data: dict[str, Any] = {}
-        if resolved_cfg.is_file():
-            cfg_data = _read_yaml_dict(resolved_cfg)
-        compute_section = cfg_data.get("compute")
-        if not isinstance(compute_section, dict):
-            compute_section = {}
-            cfg_data["compute"] = compute_section
-        compute_section["profiles"] = serialized
-        _write_yaml_dict(resolved_cfg, cfg_data)
+        from behavior_pipeline.core.config import edit_config
+
+        with edit_config(resolved_cfg, initial={}) as cfg_data:
+            if not isinstance(cfg_data.get("compute"), dict):
+                cfg_data["compute"] = {}
+            cfg_data["compute"]["profiles"] = serialized
 
 
 def get_compute_profile(

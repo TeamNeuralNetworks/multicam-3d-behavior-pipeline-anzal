@@ -131,6 +131,11 @@ def test_pip_packaging_excludes_repo_scripts_and_docs_while_git_clone_keeps_them
     for directive in ("prune scripts", "prune docs", "prune tests"):
         assert directive in manifest_txt
 
+    # The wheel uses the same starter config as a source checkout.
+    packaged_template = REPO_ROOT / "src" / "behavior_pipeline" / "config_template.yml"
+    assert packaged_template.read_text(encoding="utf-8") == (REPO_ROOT / "config_template.yml").read_text(encoding="utf-8")
+    assert "include src/behavior_pipeline/config_template.yml" in manifest_txt
+
     # 3. Git clone workspace retains programmatic screenshot generator and HPC helpers
     assert (REPO_ROOT / "scripts" / "generate_ui_screenshots.py").is_file()
     assert (REPO_ROOT / "scripts" / "patch_dali_wsl2.py").is_file()

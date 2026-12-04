@@ -90,7 +90,7 @@ echo ""
 echo "[6/6] Pipeline state..."
 rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
     "${HPC_USER}@${HPC_HOST}:${HPC_DATA_ROOT}/pipeline_state.json" \
-    "${LOCAL_DATA_ROOT}/pipeline_state.json"
+    "${LOCAL_DATA_ROOT}/pipeline_state.hpc.json"
 
 echo ""
-echo "Sync from HPC complete. Local pipeline state updated."
+echo "Sync from HPC complete. Remote state saved to pipeline_state.hpc.json."

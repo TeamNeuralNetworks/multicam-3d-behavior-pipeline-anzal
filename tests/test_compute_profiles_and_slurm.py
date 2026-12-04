@@ -465,9 +465,10 @@ def test_backlog_coordinator_multi_batch_cycle(
     assert summary["stopped"] is False
     assert summary["batches_completed"] == 3
     assert summary["trials_completed"] == 5
-    assert summary["freed_remote_bytes"] == 2000
+    assert summary["freed_remote_bytes"] == 0
+    assert all(batch["cleanup_error"] for batch in summary["batch_history"])
     assert [len(b) for b in uploaded_batches] == [2, 2, 1]
-    assert cleanup_calls == [True, True, True]
+    assert cleanup_calls == []
     assert coordinator.status["phase"] == "completed"
     assert any(ev["phase"] == "polling" for ev in progress_events)
     assert len(log_lines) > 0
@@ -980,3 +981,56 @@ def test_backlog_budget_block_is_not_completion(tmp_path, monkeypatch):
     result = subject.run()
     assert not result["ok"]
     assert subject.status["remaining_untracked"] == 1
+
+
+def test_isolated_backlog_resumes_interrupted_pull_without_resubmitting(tmp_path, monkeypatch):
+    from behavior_pipeline.compute import backlog_runner as runner
+    from behavior_pipeline.compute.ssh_sync import _result_hashes
+
+    local = tmp_path / "analysis"
+    trial = local / "trial"
+    trial.mkdir(parents=True)
+    (trial / "SideCam.mp4").write_bytes(b"video")
+    profile = _sample_hpc_profile()
+    paths = {key: local for key in ("analysis_root", "calibration_root", "projects_root", "model_dir")}
+    staged, submitted, polled, pulled = [], [], [], []
+
+    def stage(execution, *_args, **_kwargs):
+        staged.append(execution.remote_data_root)
+
+    def submit(execution, **kwargs):
+        submitted.append((execution.remote_data_root, kwargs["submission_key"]))
+        return {"ok": True, "job_id": "45", "mode": "slurm"}
+
+    def poll(_profile, job_id, **_kwargs):
+        polled.append(job_id)
+        return {"ok": True, "state": "COMPLETED"}
+
+    def pull(execution, *_args, **_kwargs):
+        pulled.append(execution.remote_data_root)
+        if len(pulled) == 1:
+            return {"ok": False, "errors": ["SSH expired"]}
+        pose3d = trial / "pose-3d" / "default_sv"
+        pose3d.mkdir(parents=True)
+        (pose3d / "result.csv").write_text("x,y,z\n1,2,3\n", encoding="utf-8")
+        return {"ok": True, "errors": []}
+
+    monkeypatch.setattr(runner, "stage_remote_workspace", stage)
+    monkeypatch.setattr(runner, "submit_remote_job", submit)
+    monkeypatch.setattr(runner, "poll_remote_job", poll)
+    monkeypatch.setattr(runner, "pull_workspace_results", pull)
+    monkeypatch.setattr(runner, "ssh_exec", lambda *_args, **_kwargs: {
+        "ok": True, "stdout": "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+                             "/dev/test 10000000 0 10000000 0% /scratch\n", "stderr": "",
+    })
+    monkeypatch.setattr(runner, "cleanup_remote_tracked_videos", lambda *_args, **_kwargs: {
+        "ok": True, "outputs": {"trial": _result_hashes(trial / "pose-3d" / "default_sv")},
+    })
+
+    def coordinator():
+        return BacklogCoordinator(profile, local, workspace_paths=paths, max_batches=1, poll_interval_sec=0)
+
+    assert coordinator().run()["error"] == "SSH expired"
+    assert coordinator().run()["trials_completed"] == 1
+    assert len(submitted) == len(staged) == len(polled) == 1
+    assert pulled == [submitted[0][0], submitted[0][0]]

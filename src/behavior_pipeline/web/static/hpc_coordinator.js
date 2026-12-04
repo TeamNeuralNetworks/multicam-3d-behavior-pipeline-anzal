@@ -1717,6 +1717,7 @@ function bindHpcEvents() {
       const msg = res.error || res.message || "";
       const list = (res.files || []).join("\n") || "No eligible remote videos found.";
       outBox.textContent = `Audit complete: ${res.files ? res.files.length : 0} video(s) eligible (${mb} MiB)\n${msg ? msg + "\n" : ""}${list}`;
+      if (res.error) showToast(res.error, "error");
       cleanupAuditId = res.audit_id || null;
       document.getElementById("btn-cleanup-confirm").disabled = !cleanupAuditId;
     } catch (err) {
@@ -1738,6 +1739,11 @@ function bindHpcEvents() {
         confirm_delete: true,
         audit_id: auditId,
       });
+      if (!res.ok) {
+        const deleted = res.file_details?.filter(file => file.deleted).length || 0;
+        const audit = res.log_file ? ` Audit: ${res.log_file}` : "";
+        throw new Error(`${res.error || "Cleanup did not complete."} Deleted ${deleted} file(s).${audit}`);
+      }
       const mb = (res.freed_bytes / (1024 ** 2)).toFixed(2);
       outBox.textContent = `Removed ${(res.files || []).length} verified remote video(s), freeing ${mb} MiB.`;
       document.getElementById("btn-cleanup-confirm").disabled = true;

@@ -163,8 +163,7 @@ def test_ffmpeg_smartsync_security_flags(mock_popen, tmp_path, monkeypatch):
     
     mock_cap = MagicMock()
     mock_cap.isOpened.return_value = True
-    # Simulate an immediate EOF from OpenCV
-    mock_cap.read.return_value = (False, None)
+    mock_cap.read.return_value = (True, MagicMock())
     mock_cv2.VideoCapture.return_value = mock_cap
     
     mock_proc = MagicMock()
@@ -178,3 +177,33 @@ def test_ffmpeg_smartsync_security_flags(mock_popen, tmp_path, monkeypatch):
     
     assert "-nostdin" in cmd, "Piped FFmpeg MUST use -nostdin to prevent terminal freezing."
     assert "-loglevel" in cmd and "error" in cmd, "Piped FFmpeg MUST suppress progress bar (-loglevel error) to prevent stderr pipe deadlocks."
+
+
+def test_conversion_keeps_previous_video_and_recoverable_encode_when_publish_is_denied(tmp_path, monkeypatch):
+    from behavior_pipeline.pipeline import batch_convert
+
+    source = tmp_path / "source.avi"
+    destination = tmp_path / "published.mp4"
+    source.write_bytes(b"source")
+    destination.write_bytes(b"previous")
+    monkeypatch.setattr(batch_convert.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(batch_convert, "count_frames", lambda _path: 10)
+
+    def convert(_source, target, *_args, **_kwargs):
+        target.write_bytes(b"new valid encode")
+
+    replace = Path.replace
+
+    def deny(self, target):
+        if target == destination:
+            raise PermissionError("locked destination")
+        return replace(self, target)
+
+    monkeypatch.setattr(batch_convert, "convert_avi_to_mp4", convert)
+    monkeypatch.setattr(Path, "replace", deny)
+    result = batch_convert.process_one_avi(
+        source, destination, 10, MagicMock(), crf=15, gop=1, force=True, avi_frame_count=10,
+    )
+    assert result.startswith("[FAILED]")
+    assert destination.read_bytes() == b"previous"
+    assert [path.read_bytes() for path in tmp_path.glob("bp_conv_*.mp4")] == [b"new valid encode"]

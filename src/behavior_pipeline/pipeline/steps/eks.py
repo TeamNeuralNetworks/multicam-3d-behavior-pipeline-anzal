@@ -43,6 +43,8 @@ def _eks_one_job(args: tuple) -> dict:
     try:
         from behavior_pipeline.pipeline import eks_smoother as _eks
         from behavior_pipeline.core.utils import _write_metadata_sidecar
+        from behavior_pipeline.core.provenance import input_identity
+        from behavior_pipeline.utils.file_io import file_digest
         from behavior_pipeline.core.hardware import _model_slot_label
         import datetime, shutil
 
@@ -104,6 +106,7 @@ def _eks_one_job(args: tuple) -> dict:
         raw_csv = pred_dir / f"{cam}.csv"
         eks_csv = raw_csv.parent / f"{cam}_eks.csv"
 
+        inputs = [input_identity(source) for source in raw_sources if source.resolve() != raw_csv.resolve()]
         _eks.smooth_ensemble_pose_csvs(
             input_csvs=raw_sources,
             ensemble_raw_csv=raw_csv,
@@ -120,6 +123,9 @@ def _eks_one_job(args: tuple) -> dict:
                     "mode": tracking_mode,
                     "ensemble_slots": [r["slot"] for r in source_records],
                     "pipeline_step": "eks",
+                    "environment_role": "lightning-pose",
+                    "inputs": inputs,
+                    "output_sha256": file_digest(csv_output),
                     "smooth_param": smooth_param,
                     "timestamp": now_ts,
                 },
@@ -175,17 +181,8 @@ def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
         if selected_slots is not None else None
     )
 
-    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, get_trial_dirs
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
     trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False)
-    if not trial_dirs:
-        trial_dirs = get_trial_dirs(analysis_root)
-        if trial_dirs:
-            logger.warning(
-                "[eks] Configured trial selectors did not match any trial under %s "
-                "— falling back to all %d discovered trial(s). "
-                "Set annotation.labeling_trials in config.yml to pin specific trials.",
-                analysis_root, len(trial_dirs),
-            )
     trial_dirs = sorted(trial_dirs)
     total_trials = len(trial_dirs)
 

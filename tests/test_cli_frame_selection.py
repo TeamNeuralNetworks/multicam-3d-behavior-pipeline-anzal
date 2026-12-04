@@ -165,6 +165,7 @@ def test_ingest_accepts_multiple_dropzones(monkeypatch, tmp_path: Path):
         [
             "behavior-pipeline",
             "ingest",
+            "--convert-only",
             "--dropzone",
             str(source_a),
             str(source_b),

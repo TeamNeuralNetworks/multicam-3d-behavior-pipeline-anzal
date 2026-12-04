@@ -165,7 +165,10 @@ def test_dispatch_passes_force_to_ingest_and_calibrate(monkeypatch, tmp_path: Pa
 
     def fake_run_batch_ingestion(**kwargs):
         seen["ingest"] = kwargs["force"]
-        return [], {}
+        trial = kwargs["analysis_root"] / "trial_01"
+        trial.mkdir()
+        (trial / "SideCam.mp4").touch()
+        return [], {"total": 1}
 
     def fake_calibrate(cfg, calib_root, analysis_root=None, force=False):
         seen["calibrate"] = force
@@ -173,6 +176,7 @@ def test_dispatch_passes_force_to_ingest_and_calibrate(monkeypatch, tmp_path: Pa
 
     monkeypatch.setattr(batch_convert, "run_batch_ingestion", fake_run_batch_ingestion)
     monkeypatch.setattr(steps, "run_calibrate", fake_calibrate)
+    monkeypatch.setattr("behavior_pipeline.pipeline.preflight.verify_trial_sync", lambda **kwargs: None)
     monkeypatch.setattr(orchestrator, "run_step", lambda *args, **kwargs: True)
 
     cfg = {"cameras": ["SideCam"], "reference_camera": "SideCam", "conversion": {}}
@@ -1346,7 +1350,14 @@ def test_triangulate_patches_config_and_accepts_per_trial_pose3d(monkeypatch, tm
     (trial_dir / "FaceCam.mp4").touch()
     (pose2d_dir / "FaceCam_eks.h5").touch()
 
+    from behavior_pipeline.pipeline.steps import anipose
+
+    staged = {}
+
     def fake_run(cmd, cwd, check):
+        staged.update(anipose._load_toml_file(Path(cwd) / "config.toml"))
+        assert (Path(cwd) / "calibration" / "calibration.toml").exists()
+
         assert cmd[-1] == "triangulate"
         pose3d_dir = Path(cwd) / "trial_01" / "pose-3d" / "default"
         pose3d_dir.mkdir(parents=True)
@@ -1366,15 +1377,15 @@ def test_triangulate_patches_config_and_accepts_per_trial_pose3d(monkeypatch, tm
 
     assert orchestrator._dispatch("triangulate", cfg, paths, tmp_path, force=True) is True
 
-    from behavior_pipeline.pipeline.steps import anipose
-    target_config = anipose._load_toml_file(paths["analysis_root"] / "config.toml")
+    target_config = staged
     assert target_config["nesting"] == 1
     assert target_config["pipeline"]["pose_2d"] == "pose-2d/default"
     assert target_config["pipeline"]["pose_3d"] == "pose-3d/default"
     assert target_config["pipeline"]["calibration_results"] == "calibration"
     assert target_config["pipeline"]["videos_raw"] == "."
     assert target_config["triangulation"]["cam_regex"] == "(FaceCam|FrontCam|SideCam|MirrorSideCam)"
-    assert (paths["analysis_root"] / "calibration" / "calibration.toml").exists()
+    assert not (paths["analysis_root"] / "config.toml").exists()
+    assert (trial_dir / "pose-3d" / "default" / "trial_01.csv").is_file()
 
 
 def test_triangulate_applies_configured_score_threshold(monkeypatch, tmp_path: Path):
@@ -1385,7 +1396,14 @@ def test_triangulate_applies_configured_score_threshold(monkeypatch, tmp_path: P
     (trial_dir / "FaceCam.mp4").touch()
     (pose2d_dir / "FaceCam_eks.h5").touch()
 
+    from behavior_pipeline.pipeline.steps import anipose
+
+    staged = {}
+
     def fake_run(cmd, cwd, check):
+        staged.update(anipose._load_toml_file(Path(cwd) / "config.toml"))
+        assert (Path(cwd) / "calibration" / "calibration.toml").exists()
+
         pose3d_dir = Path(cwd) / "trial_01" / "pose-3d" / "default"
         pose3d_dir.mkdir(parents=True)
         (pose3d_dir / "trial_01.csv").write_text(
@@ -1405,13 +1423,11 @@ def test_triangulate_applies_configured_score_threshold(monkeypatch, tmp_path: P
 
     assert orchestrator._dispatch("triangulate", cfg, paths, tmp_path, force=True) is True
 
-    from behavior_pipeline.pipeline.steps import anipose
-
-    target_config = anipose._load_toml_file(paths["analysis_root"] / "config.toml")
+    target_config = staged
     assert target_config["triangulation"]["score_threshold"] == 0.0001
 
 
-def test_triangulate_force_removes_stale_pose3d_before_anipose(monkeypatch, tmp_path: Path):
+def test_triangulate_force_keeps_previous_results_during_anipose(monkeypatch, tmp_path: Path):
     anipose_project = _make_anipose_project(tmp_path)
     trial_dir = tmp_path / "run" / "trial_01"
     pose2d_dir = trial_dir / "pose-2d" / "default"
@@ -1426,6 +1442,7 @@ def test_triangulate_force_removes_stale_pose3d_before_anipose(monkeypatch, tmp_
 
     def fake_run(cmd, cwd, check):
         fresh_csv = Path(cwd) / "trial_01" / "pose-3d" / "default" / "trial_01.csv"
+        assert stale_csv.exists()
         assert not fresh_csv.exists()
         assert not fresh_csv.with_name("trial_01.metadata.json").exists()
         fresh_csv.parent.mkdir(parents=True, exist_ok=True)
@@ -1446,6 +1463,33 @@ def test_triangulate_force_removes_stale_pose3d_before_anipose(monkeypatch, tmp_
     assert orchestrator._dispatch("triangulate", cfg, paths, tmp_path, force=True) is True
     assert "1,2,3" in stale_csv.read_text(encoding="utf-8")
     assert (pose3d_dir / "trial_01.metadata.json").exists()
+
+
+def test_triangulation_publication_restores_previous_sidecar_when_csv_is_locked(tmp_path, monkeypatch):
+    from behavior_pipeline.utils.file_io import publish_files
+
+    trial = tmp_path / "pose-3d"
+    trial.mkdir()
+    live_csv = trial / "result.csv"
+    live_sidecar = trial / "result.metadata.json"
+    live_csv.write_bytes(b"previous coordinates")
+    live_sidecar.write_bytes(b"previous provenance")
+    new_csv = tmp_path / live_csv.name
+    new_sidecar = tmp_path / live_sidecar.name
+    new_csv.write_bytes(b"new coordinates")
+    new_sidecar.write_bytes(b"new provenance")
+    replace = Path.replace
+
+    def deny_csv_replacement(self, target):
+        if target == live_csv:
+            raise PermissionError("result is locked")
+        return replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", deny_csv_replacement)
+    with pytest.raises(PermissionError, match="result is locked"):
+        publish_files({new_sidecar: live_sidecar, new_csv: live_csv}, trial)
+    assert live_csv.read_bytes() == b"previous coordinates"
+    assert live_sidecar.read_bytes() == b"previous provenance"
 
 
 def test_triangulate_fails_without_per_trial_pose2d(monkeypatch, tmp_path: Path):

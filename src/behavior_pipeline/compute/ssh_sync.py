@@ -622,8 +622,10 @@ def test_compute_profile(
 test_compute_profile.__test__ = False  # type: ignore[attr-defined]
 
 
-def _has_finite_pose3d(pose3d_dir: Path) -> bool:
-    for csv_path in pose3d_dir.glob("*.csv"):
+def _has_finite_pose3d(pose3d_dir: Path, *, require_all: bool = False) -> bool:
+    valid = set()
+    csv_paths = set(pose3d_dir.glob("*.csv"))
+    for csv_path in csv_paths:
         try:
             if not csv_path.is_file() or csv_path.is_symlink():
                 continue
@@ -641,12 +643,17 @@ def _has_finite_pose3d(pose3d_dir: Path) -> bool:
                     for triple in triples:
                         try:
                             if all(math.isfinite(float(row[field])) for field in triple):
-                                return True
+                                valid.add(csv_path)
+                                break
                         except (TypeError, ValueError):
                             continue
+                    if csv_path in valid:
+                        if not require_all:
+                            return True
+                        break
         except (OSError, UnicodeError, csv.Error):
             continue
-    return False
+    return bool(valid) and valid == csv_paths
 
 
 def has_valid_pose3d_csv(trial_dir: Path, model_tag: str) -> bool:
@@ -669,34 +676,8 @@ def _directory_size_bytes(directory: Path) -> int:
 
 
 def _discover_candidate_trials(local_data_root: Path, cfg: dict | None = None) -> list[Path]:
-    """
-    Discover valid trial directories under ``local_data_root`` honoring project rules.
-
-    Delegates primary discovery to ``get_configured_trial_dirs`` so ``selected_trials``
-    and ``.preflight_failed`` sentinels are respected, while extending video detection
-    to ``.mkv`` and ``.mov`` files when no explicit trial selector filter is active.
-    """
-    if not local_data_root.exists() or not local_data_root.is_dir():
-        return []
-
-    configured = get_configured_trial_dirs(local_data_root, cfg, strict=False)
-    by_resolved: dict[Path, Path] = {p.resolve(): p for p in configured}
-
-    if not configured_trial_selectors(cfg):
-        for dirpath, dirnames, filenames in os.walk(local_data_root):
-            dirnames[:] = [d for d in dirnames if d not in RESERVED_DIRECTORIES]
-            current = Path(dirpath)
-            if (current / ".preflight_failed").exists():
-                continue
-            has_video = any(f.lower().endswith(VIDEO_EXTENSIONS) for f in filenames)
-            if has_video:
-                by_resolved.setdefault(current.resolve(), current)
-
-    root_resolved = local_data_root.resolve()
-    if len(by_resolved) > 1 and root_resolved in by_resolved:
-        del by_resolved[root_resolved]
-
-    return sorted(by_resolved.values(), key=lambda p: p.as_posix())
+    """Discover eligible trials using the same scope as local processing."""
+    return get_configured_trial_dirs(local_data_root, cfg, strict=False)
 
 
 def select_untracked_trials(
@@ -817,7 +798,7 @@ def build_rsync_base_args(
         "--progress",
         "--stats",
         "--partial",
-        *(["--append-verify"] if append_verify else []),
+        *(["--append-verify"] if append_verify else ["--partial-dir=.bp-rsync-partial"]),
         "-e",
         ssh_cmd,
     ]
@@ -884,6 +865,7 @@ def sync_trials_to_remote(
     on_log: Callable[[str], None] | None = None,
     *,
     include_metadata: bool = True,
+    exclude_pose3d: bool = False,
 ) -> dict[str, Any]:
     """
     Upload selected trial directories and optional project artifacts to a remote host.
@@ -934,6 +916,7 @@ def sync_trials_to_remote(
                      "--exclude=/pipeline_state.json", "--exclude=/slurm_logs/"]
                     if not include_metadata else []
                 ),
+                *(["--exclude=pose-3d/"] if exclude_pose3d else []),
                 f"--files-from={manifest_arg}",
                 f"{local_root_rsync}/",
                 f"{target}:{remote_root}/",
@@ -1042,6 +1025,7 @@ def stage_remote_workspace(
         calibration_root=f"{root}/calibration",
         model_dir=f"{root}/models",
         selected_trials=relative_trials,
+        trial_scope=relative_trials,
         active_model_tag=tag[:-3] if tag.endswith(("_sv", "_mv")) else tag,
         model_tag=tag,
         portable_workspace=True,
@@ -1089,9 +1073,13 @@ def stage_remote_workspace(
             transfer(Path(relative), relative, exclusions=(
                 "labeled_videos/", "/.bp_runs/", "/projects/", "/calibration/", "/outputs/", "/models/",
                 "/config.yml", "/pipeline_state.json", "/slurm_logs/",
+                *(("pose-3d/",) if "triangulate" in steps else ()),
             ))
     else:
-        uploaded = sync_trials_to_remote(profile, local_root, trial_dirs, on_log=on_log, include_metadata=False)
+        uploaded = sync_trials_to_remote(
+            profile, local_root, trial_dirs, on_log=on_log, include_metadata=False,
+            exclude_pose3d="triangulate" in steps,
+        )
         if not uploaded["ok"]:
             raise RuntimeError("; ".join(uploaded["errors"]) or "Could not upload the selected trials.")
     if includes_projects:
@@ -1145,7 +1133,11 @@ def pull_workspace_results(
     root = validate_remote_data_root(profile.remote_data_root)
     target = remote_target(profile)
     tag = validate_model_tag(model_tag)
-    base = [*build_rsync_base_args(profile, append_verify=False), "--update"]
+    base = [*build_rsync_base_args(profile, append_verify=False), "--delay-updates"]
+    if "triangulate" in steps:
+        base.append("--checksum")
+    else:
+        base.append("--update")
     errors = []
 
     def download(remote: str, local: Path, filters: Sequence[str] = ()) -> None:
@@ -1298,7 +1290,7 @@ def sync_results_from_remote(
     cmd_state = [
         *rsync_base,
         f"{target}:{remote_root}/pipeline_state.json",
-        f"{local_root_rsync}/pipeline_state.json",
+        f"{local_root_rsync}/pipeline_state.hpc.json",
     ]
     commands.append(cmd_state)
     res_state = _run_rsync_command(cmd_state, on_log=on_log, tolerate_missing_source=True)
@@ -1411,89 +1403,137 @@ def scan_tracked_trial_videos(
     }
 
 
-_REMOTE_CLEANUP_PYTHON = """
-import csv, json, math, os, sys
-from datetime import datetime, timezone
-from pathlib import Path
+def _result_hashes(directory: Path) -> dict[str, str]:
+    import hashlib
 
-data_root = Path(sys.argv[1]).resolve()
-model_tag = sys.argv[2]
-do_delete = sys.argv[3] == "DELETE"
-exts = {".mp4", ".avi", ".mkv", ".mov"}
-reserved = {
-    "labeled_videos", "pose-2d", "pose-3d", "predictions",
-    "outputs", "projects", "comparisons", "calibration", ".snakemake",
-}
+    hashes = {}
+    for path in sorted(directory.glob("*.csv")):
+        if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
+            return {}
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        hashes[path.name] = digest.hexdigest()
+    return hashes
 
-if not data_root.is_dir():
-    print(json.dumps({"ok": False, "error": f"Remote data_root does not exist: {data_root}"}))
-    sys.exit(2)
 
-matched_trials = []
-file_details = []
-total_bytes = 0
-
-for dirpath, dirnames, _ in os.walk(data_root):
-    current = Path(dirpath)
-    if current.name == model_tag and current.parent.name == "pose-3d":
-        dirnames[:] = []
-        trial_dir = current.parent.parent
+def verify_cleanup_download(
+    local_root: Path, tag: str, remote_outputs: Mapping[str, Mapping[str, str]],
+) -> dict[str, dict[str, str]]:
+    """Compare every expected remote CSV with the exact contents on disk."""
+    verified = {}
+    for trial, expected in remote_outputs.items():
+        relative = Path(trial)
+        if relative.is_absolute() or ".." in relative.parts or not expected:
+            continue
+        directory = trial_pose3d_dir(local_root / relative, tag)
         try:
-            rel_trial = trial_dir.resolve().relative_to(data_root).as_posix()
-        except ValueError:
+            if (directory.resolve() == directory.absolute()
+                    and _has_finite_pose3d(directory, require_all=True)
+                    and _result_hashes(directory) == expected):
+                verified[trial] = dict(expected)
+        except OSError:
             continue
-        if trial_dir.name in reserved or (trial_scope is not None and rel_trial not in trial_scope):
-            continue
-        if not _has_finite_pose3d(current):
-            continue
-        vids = [
-            e for e in sorted(trial_dir.iterdir(), key=lambda p: p.name)
-            if not e.is_symlink() and e.is_file() and e.suffix.lower() in exts
-        ]
-        if not vids:
-            continue
-        matched_trials.append(str(trial_dir))
-        for v in vids:
-            stat = v.stat()
-            entry = {"path": str(v), "size_bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns,
-                     "inode": stat.st_ino, "device": stat.st_dev}
-            if approved_files is not None and approved_files.get(str(v)) != entry:
+    return verified
+
+
+def _cleanup_audit(data_root, model_tag, trial_scope, approved_files, expected_outputs, do_delete):
+    import os
+    import tempfile
+    from pathlib import Path
+
+    data_root = data_root.resolve()
+    if not data_root.is_dir():
+        return {"ok": False, "error": f"Data root does not exist: {data_root}"}
+
+    reserved = {"labeled_videos", "pose-2d", "pose-3d", "predictions", "outputs",
+                "projects", "comparisons", "calibration", "models", ".snakemake", ".bp_runs"}
+    extensions = {".mp4", ".avi", ".mkv", ".mov"}
+    videos = []
+    outputs = {}
+    freed_bytes = 0
+    error = None
+    log_file = None
+
+    def video_identity(path):
+        status = path.lstat()
+        return {"path": str(path), "size_bytes": status.st_size, "mtime_ns": status.st_mtime_ns,
+                "inode": status.st_ino, "device": status.st_dev}
+
+    try:
+        for folder, dirs, _ in os.walk(data_root):
+            dirs[:] = sorted(d for d in dirs if d not in reserved)
+            trial = Path(folder)
+            relative = trial.relative_to(data_root).as_posix()
+            if trial_scope is not None and relative not in trial_scope:
                 continue
-            total_bytes += stat.st_size
-            file_details.append(entry)
+            if do_delete and relative not in expected_outputs:
+                continue
+            result_dir = trial / "pose-3d" / model_tag
+            if result_dir.resolve() != result_dir or not _has_finite_pose3d(result_dir, require_all=True):
+                continue
+            hashes = _result_hashes(result_dir)
+            if not hashes:
+                continue
+            found = [
+                video_identity(path) for path in sorted(trial.iterdir())
+                if path.suffix.lower() in extensions and not path.is_symlink() and path.is_file()
+            ]
+            videos.extend(found)
+            if found or trial_scope is not None:
+                outputs[relative] = hashes
 
-# Confirm the entire audited set before removing the first file.
-if approved_files is not None and {entry["path"] for entry in file_details} != set(approved_files):
-    print(json.dumps({"ok": False, "error": "Audited files changed. Run the cleanup audit again."}))
-    sys.exit(2)
-for entry in file_details:
-    if do_delete:
-        Path(entry["path"]).unlink()
-    entry["deleted"] = do_delete
+        if do_delete:
+            if outputs != expected_outputs:
+                raise ValueError("Remote 3D results or trial videos changed since download verification.")
+            if {entry["path"]: entry for entry in videos} != approved_files:
+                raise ValueError("Audited files changed. Run the cleanup audit again.")
 
-ts = datetime.now(tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-log_path = data_root / f"cleanup_hpc_videos_{ts}.log"
-log_str = None
-try:
-    lines = [d["path"] for d in file_details]
-    log_path.write_text("\\n".join(lines) + ("\\n" if lines else ""), encoding="utf-8")
-    log_str = str(log_path)
-except OSError:
-    pass
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", prefix="cleanup_hpc_videos_", suffix=".log",
+                dir=data_root, delete=False,
+            ) as audit:
+                log_file = audit.name
 
-print(json.dumps({
-    "ok": True,
-    "dry_run": not do_delete,
-    "confirm_delete": do_delete,
-    "model_tag": model_tag,
-    "trials_matched": len(matched_trials),
-    "files": [d["path"] for d in file_details],
-    "file_details": file_details,
-    "would_free_bytes": total_bytes,
-    "freed_bytes": total_bytes if do_delete else 0,
-    "log_file": log_str,
-}))
-""".strip()
+                def record(event):
+                    audit.write(json.dumps(event) + "\n")
+                    audit.flush()
+                    os.fsync(audit.fileno())
+
+                record({"event": "approved", "model_tag": model_tag, "files": videos, "outputs": outputs})
+                if os.name == "posix":
+                    fd = os.open(data_root, os.O_RDONLY)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                for entry in videos:
+                    path = Path(entry["path"])
+                    record({"event": "attempt", "path": str(path)})
+                    try:
+                        if path.is_symlink() or video_identity(path) != entry:
+                            raise OSError("file changed since approval")
+                        path.unlink()
+                    except OSError as exc:
+                        entry["error"] = str(exc)
+                        record({"event": "failed", "path": str(path), "error": str(exc)})
+                        raise OSError(f"Could not delete {path}: {exc}") from exc
+                    entry["deleted"] = True
+                    freed_bytes += entry["size_bytes"]
+                    record({"event": "deleted", "path": str(path)})
+    except (OSError, ValueError) as exc:
+        error = str(exc)
+
+    for entry in videos:
+        entry.setdefault("deleted", False)
+    return {
+        "ok": error is None, "error": error, "dry_run": not do_delete, "confirm_delete": do_delete,
+        "model_tag": model_tag, "trials_matched": len(outputs), "outputs": outputs,
+        "files": [entry["path"] for entry in videos], "file_details": videos,
+        "would_free_bytes": sum(entry["size_bytes"] for entry in videos),
+        "freed_bytes": freed_bytes, "log_file": log_file,
+    }
 
 
 def cleanup_remote_tracked_videos(
@@ -1504,6 +1544,7 @@ def cleanup_remote_tracked_videos(
     *,
     trial_rel_paths: Sequence[str] | None = None,
     approved_files: Sequence[Mapping[str, Any]] | None = None,
+    expected_outputs: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     """
     Preview or delete raw top-level trial videos on a remote host for tracked trials.
@@ -1521,8 +1562,8 @@ def cleanup_remote_tracked_videos(
     remote_root = validate_remote_data_root(prof.remote_data_root)
     tag = validate_model_tag(model_tag)
     do_delete = bool(confirm_delete)
-    if do_delete and not trial_rel_paths and not approved_files:
-        raise ValueError("Remote deletion requires verified trials or an approved cleanup audit.")
+    if do_delete and (not approved_files or not expected_outputs):
+        raise ValueError("Remote deletion requires approved files and verified downloaded 3D outputs.")
     if trial_rel_paths is not None and any(
         posixpath.isabs(path) or ".." in path.split("/") for path in trial_rel_paths
     ):
@@ -1539,12 +1580,16 @@ def cleanup_remote_tracked_videos(
     )
 
     remote_cmd = f"python3 - {shlex.quote(remote_root)} {shlex.quote(tag)} {mode_flag}"
-    script = (
-        f"trial_scope = {list(trial_rel_paths) if trial_rel_paths is not None else None!r}\n"
-        f"approved_files = {file_manifest!r}\n"
-        + inspect.getsource(_has_finite_pose3d)
-        + "\n" + _REMOTE_CLEANUP_PYTHON
-    )
+    script = "\n".join((
+        "import csv, json, math, sys",
+        "from pathlib import Path",
+        inspect.getsource(_has_finite_pose3d),
+        inspect.getsource(_result_hashes),
+        inspect.getsource(_cleanup_audit),
+        f"print(json.dumps(_cleanup_audit(Path(sys.argv[1]), sys.argv[2], "
+        f"{list(trial_rel_paths) if trial_rel_paths is not None else None!r}, "
+        f"{file_manifest!r}, {dict(expected_outputs or {})!r}, sys.argv[3] == 'DELETE')))",
+    ))
     res = ssh_exec(prof, remote_cmd, stdin_text="from __future__ import annotations\n" + script)
 
     if not res["ok"]:
@@ -1583,7 +1628,7 @@ def cleanup_remote_tracked_videos(
     payload = json.loads(lines[-1])
     summary = (
         f"Remote cleanup {'deleted' if do_delete else 'identified'} "
-        f"{len(payload.get('files', []))} video file(s) across "
+        f"{sum(item['deleted'] for item in payload.get('file_details', [])) if do_delete else len(payload.get('files', []))} video file(s) across "
         f"{payload.get('trials_matched', 0)} tracked trial(s) "
         f"({payload.get('would_free_bytes', 0) / (1024 ** 3):.2f} GiB)."
     )

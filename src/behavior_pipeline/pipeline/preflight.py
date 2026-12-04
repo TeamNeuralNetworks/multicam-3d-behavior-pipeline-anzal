@@ -24,6 +24,7 @@ from an already-validated physical source camera stream.
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from typing import Dict, List, Union
@@ -105,29 +106,31 @@ def _parse_tsv(tsv_path: Path) -> pd.DataFrame:
     return parse_sync_table(tsv_path, SyncSpec(mode="bonsai_tsv"))
 
 
+def _record_result(trial_dir: Path, passed: bool, result: dict | None = None) -> None:
+    marker = trial_dir / (".preflight_ok" if passed else ".preflight_failed")
+    opposite = trial_dir / (".preflight_failed" if passed else ".preflight_ok")
+    try:
+        from behavior_pipeline.utils.file_io import atomic_destination, locked_path
+
+        with locked_path(trial_dir / ".preflight"):
+            with atomic_destination(marker) as staged:
+                staged.write_text(json.dumps(result or {}), encoding="utf-8")
+            opposite.unlink(missing_ok=True)
+    except OSError as exc:
+        raise OSError(f"Could not record preflight result at {marker}: {exc}") from exc
+
+
 def _mark_failed(trial_dir: Path) -> None:
-    try:
-        (trial_dir / ".preflight_failed").touch()
-    except OSError:
-        pass
+    _record_result(trial_dir, False)
 
 
-def _mark_ok(trial_dir: Path) -> None:
-    try:
-        (trial_dir / ".preflight_ok").touch()
-    except OSError:
-        pass
+def _mark_ok(trial_dir: Path, **result) -> None:
+    _record_result(trial_dir, True, result)
 
 
 def verify_trial_sync(trial_dir: Path, config_path: Union[Path, str, dict]) -> None:
     """Validate camera synchronisation and MP4 integrity for a single Trial directory."""
     trial_dir = Path(trial_dir).resolve()
-
-    for _sentinel in (".preflight_ok", ".preflight_failed"):
-        try:
-            (trial_dir / _sentinel).unlink(missing_ok=True)
-        except OSError:
-            pass
 
     logger.info("[PREFLIGHT] Verifying sync for trial: %s", trial_dir.name)
 
@@ -214,7 +217,7 @@ def verify_trial_sync(trial_dir: Path, config_path: Union[Path, str, dict]) -> N
             effective_ref,
             ref_frames,
         )
-        _mark_ok(trial_dir)
+        _mark_ok(trial_dir, status="frame_counts_verified", cameras=active_cameras)
         return
 
     # -- Modes: bonsai_tsv & generic_table -------------------------------------
@@ -389,8 +392,11 @@ def verify_trial_sync(trial_dir: Path, config_path: Union[Path, str, dict]) -> N
         except OSError as e:
             logger.warning("  [REPORT] Could not save drift report (I/O error): %s", e)
 
+    status = "timestamps_partial" if missing else "timestamps_verified"
     if drift_errors:
-        repaired = (trial_dir / ".smart_sync_applied").exists()
+        from behavior_pipeline.pipeline.batch_convert import verified_smart_sync
+
+        repaired = verified_smart_sync(trial_dir, list(data), sync_spec, ref_cam)
 
         if repaired:
             err_msg = (
@@ -398,7 +404,7 @@ def verify_trial_sync(trial_dir: Path, config_path: Union[Path, str, dict]) -> N
                 "but video was realigned by smart-sync:\n" + "\n".join(drift_errors)
             )
             logger.info(err_msg)
-            drift_errors.clear()
+            status = "repair_verified"
         else:
             err_msg = (
                 f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': temporal drift exceeds "
@@ -408,18 +414,12 @@ def verify_trial_sync(trial_dir: Path, config_path: Union[Path, str, dict]) -> N
             if strict_sync:
                 _mark_failed(trial_dir)
                 raise SyncError(err_msg)
+            status = "drift_override"
             logger.warning(
                 "[PREFLIGHT OVERRIDE] 'strict_sync: false' detected. Proceeding despite drift:\n%s",
                 err_msg,
             )
 
-    logger.info(
-        "[PREFLIGHT OK ] Trial '%s': all %d camera(s) synchronised  "
-        "(reference: %s, frame_count: %d, tolerance: %.1f ms).",
-        trial_dir.name,
-        len(data),
-        ref_cam,
-        ref_max_frame,
-        tolerance_s * 1000,
-    )
-    _mark_ok(trial_dir)
+    logger.info("[PREFLIGHT] Trial '%s': %s (%d cameras, reference %s, tolerance %.1f ms).",
+                trial_dir.name, status, len(data), ref_cam, tolerance_s * 1000)
+    _mark_ok(trial_dir, status=status, cameras=list(data), missing_timestamp_cameras=missing)

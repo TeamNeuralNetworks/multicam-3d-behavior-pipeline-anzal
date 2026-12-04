@@ -28,6 +28,7 @@ from behavior_pipeline.pipeline import batch_convert as _bc
 from behavior_pipeline.utils import setup_envs as _se
 from behavior_pipeline.pipeline import orchestrator as _orch
 from behavior_pipeline.utils.log_utils import run_summary
+from behavior_pipeline.core.config import edit_config, load_config_template
 
 logger = logging.getLogger(__name__)
 
@@ -258,6 +259,8 @@ def main():
     ingest_p.add_argument("--crf", type=int, default=15, help="H.264 CRF (default: 15).")
     ingest_p.add_argument("--gop", type=int, default=1, help="H.264 GOP (default: 1).")
     ingest_p.add_argument("--preset", type=str, default="slow", help="H.264 encoder preset.")
+    ingest_p.add_argument("--calibration-dir", type=Path, help="Calibration project destination for --calibration-source.")
+    ingest_p.add_argument("--reset-board-config", action="store_true", help="Replace the calibration board TOML with the starter template.")
     ingest_p.add_argument("--force", action="store_true", help="Force re-encode even if MP4 exists.")
     
     ingest_p.add_argument("--config", type=Path, default=None, help="Optional path to config.yml (defaults to <output>/config.yml when present).")
@@ -565,41 +568,38 @@ def main():
 
         # ── Calibration-source mode ───────────────────────────────────────────
         if getattr(args, "calibration_source", None) is not None:
-            if args.output is None:
-                parser.error("--calibration-source requires --output (the analysis root where calibration/ will be created)")
+            if args.output is None and args.calibration_dir is None:
+                parser.error("--calibration-source requires --output or --calibration-dir")
             calib_source = args.calibration_source.resolve()
             if not calib_source.exists():
                 raise FileNotFoundError(f"--calibration-source path not found: {calib_source}")
-            analysis_root_cs = args.output.resolve()
-            config_path_cs = analysis_root_cs / "config.yml"
-            import yaml as _yaml
-            cfg_cs: dict = {}
-            if config_path_cs.exists():
-                with open(config_path_cs) as _f:
-                    cfg_cs = _yaml.safe_load(_f) or {}
+            analysis_root_cs = args.output.resolve() if args.output else args.calibration_dir.resolve().parent
+            config_path_cs = args.config.resolve() if args.config else analysis_root_cs / "config.yml"
+            cfg_cs = _orch.load_config(config_path_cs) if config_path_cs.is_file() else {}
             cameras_cs = cfg_cs.get("cameras", ["FaceCam", "FrontCam", "SideCam", "MirrorSideCam"])
             from behavior_pipeline.pipeline.steps.anipose import run_ingest_calibration
+            from behavior_pipeline.utils.path_utils import robust_resolve
+
+            destination = args.calibration_dir
+            configured = (cfg_cs.get("paths") or {}).get("calibration_root")
+            if destination is None and configured:
+                destination = robust_resolve(str(configured), config_dir=config_path_cs.parent)
             calib_root_cs = run_ingest_calibration(
-                source_path=calib_source,
-                analysis_root=analysis_root_cs,
-                cameras=cameras_cs,
-                force=bool(args.force),
+                source_path=calib_source, analysis_root=analysis_root_cs, cameras=cameras_cs,
+                force=args.force, cfg=cfg_cs, destination=destination,
+                reset_board_config=args.reset_board_config,
             )
-            # Persist calibration_root into config.yml
             if config_path_cs.exists():
-                cfg_cs.setdefault("paths", {})
-                cfg_cs["paths"]["calibration_root"] = str(calib_root_cs)
-                with open(config_path_cs, "w") as _f:
-                    _yaml.dump(cfg_cs, _f, default_flow_style=False, sort_keys=False)
-                logger.info("[calib-ingest] Saved calibration_root to config.yml: %s", calib_root_cs)
+                try:
+                    with edit_config(config_path_cs) as current:
+                        current.setdefault("paths", {})["calibration_root"] = str(calib_root_cs)
+                except (OSError, ValueError) as exc:
+                    logger.error("Calibration videos saved at %s. Could not update %s: %s",
+                                 calib_root_cs, config_path_cs, exc)
+                    raise SystemExit(1) from exc
             else:
-                logger.warning(
-                    "[calib-ingest] No config.yml found at %s — skipping automatic calibration_root update.\n"
-                    "  Add this to your config.yml manually:\n"
-                    "    paths:\n"
-                    "      calibration_root: %s",
-                    config_path_cs, calib_root_cs,
-                )
+                logger.info("Calibration videos saved at %s. Set paths.calibration_root in %s to use them.",
+                            calib_root_cs, config_path_cs)
             return
 
         # ── Normal ingest mode ────────────────────────────────────────────────
@@ -657,53 +657,61 @@ def main():
 
         if crop_data:
             from behavior_pipeline.analytics.metrics import plot_crop_statistics
-            summary_dir = REPO_ROOT / "outputs" / "summary"
-            summary_dir.mkdir(parents=True, exist_ok=True)
-            plot_crop_statistics(crop_data, summary_dir)
-            logger.info("Frame-loss scatter plot saved to %s", summary_dir)
+            summary_dir = run_output / "outputs" / "hardware_analysis"
+            try:
+                summary_dir.mkdir(parents=True, exist_ok=True)
+                plot_crop_statistics(crop_data, summary_dir)
+            except OSError as exc:
+                logger.warning("Could not write frame-loss diagnostics at %s: %s", summary_dir, exc)
 
         # Print ingest summary box now; preflight will print its own box after.
         run_summary.reset("ingest")
         _orch._add_ingest_metrics(run_summary, ingest_stats, crop_data)
         run_summary.print_summary()
 
+        if ingest_stats.get("failed") or ingest_stats.get("total") == 0:
+            logger.error("Ingest did not publish every video. Inspect available outputs at %s.", run_output)
+            raise SystemExit(1)
+        logger.info("Converted videos saved at %s.", run_output)
+        audit_errors = ingest_stats.get("audit_errors", [])
+        for error in audit_errors:
+            logger.error("%s", error)
         if args.convert_only:
-            logger.info(
-                "[ingest --convert-only] Video conversion complete -> %s (skipped config.yml bootstrap and preflight).",
-                run_output,
-            )
+            if audit_errors:
+                raise SystemExit(1)
             return
 
-        if not config_path.exists():
-            import shutil
-            config_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(REPO_ROOT / "config_template.yml", config_path)
-            logger.info("Bootstrapped new config.yml to -> %s", config_path)
-
-        with open(config_path, "r", encoding="utf-8") as f:
-            cfg_data = yaml.safe_load(f) or {}
-            
-        if "paths" not in cfg_data or cfg_data["paths"] is None:
-            cfg_data["paths"] = {}
-            
-        if "analysis_roots" not in cfg_data["paths"]:
-            cfg_data["paths"]["analysis_roots"] = {}
-            
-        run_name = run_output.name
-        cfg_data["paths"]["analysis_roots"][run_name] = str(run_output.resolve())
-        cfg_data["paths"]["active_analysis_root"] = run_name
-        
-        with open(config_path, "w") as f:
-            yaml.dump(cfg_data, f, default_flow_style=False, sort_keys=False)
-            
-        logger.info("Automatically updated config.yml active_analysis_root to -> %s", run_name)
-        cfg_data["paths"]["config_path"] = str(config_path.resolve())
-
-        logger.info("--- [ingest] complete. Automatically running [preflight] sync validation ---")
+        from copy import deepcopy
         from behavior_pipeline.core.state import load_state
-        state = load_state(run_output)
-        paths_dict = _orch.resolve_paths(cfg_data)
-        _orch.run_step("preflight", cfg_data, paths_dict, state, REPO_ROOT, force=args.force)
+
+        initial = existing_cfg or load_config_template(REPO_ROOT)
+        verify_cfg = deepcopy(initial)
+        verify_paths = verify_cfg.setdefault("paths", {})
+        verify_paths["analysis_root"] = str(run_output.resolve())
+        verify_paths.pop("active_analysis_root", None)
+        if "trial_paths" in ingest_stats:
+            verify_paths["trial_scope"] = ingest_stats["trial_paths"]
+        paths_dict = _orch.resolve_paths(verify_cfg)
+        paths_dict["analysis_root"] = run_output.resolve()
+        paths_dict["config_path"] = config_path.resolve()
+        if not _orch.run_step("preflight", verify_cfg, paths_dict, load_state(run_output), REPO_ROOT,
+                              force=True):
+            logger.error("The run at %s could not be verified and was not activated.", run_output)
+            raise SystemExit(1)
+        if audit_errors:
+            logger.error("The run at %s was verified but has incomplete conversion records.", run_output)
+            raise SystemExit(1)
+
+        try:
+            with edit_config(config_path, initial=initial) as cfg_data:
+                config_paths = cfg_data.setdefault("paths", {})
+                config_paths.setdefault("analysis_roots", {})[run_output.name] = str(run_output.resolve())
+                config_paths["active_analysis_root"] = run_output.name
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            logger.error("Verified run saved at %s. Could not activate it in %s: %s",
+                         run_output, config_path, exc)
+            raise SystemExit(1) from exc
+        logger.info("Activated %s in %s.", run_output, config_path)
 
     elif args.command in ["phase", "step", "status", "render", "evaluate", "visualize-3d"]:
         # --- Auto-Context Resolution ---
@@ -789,13 +797,9 @@ def main():
                 cfg["paths"]["model_tag"] = full_tag
                 # Save the BASE tag (no suffix) so switching multiview re-derives the suffix correctly
                 if hasattr(args, "config") and Path(args.config).exists():
-                    import yaml
-                    with open(args.config, "r") as f:
-                        raw_cfg = yaml.safe_load(f) or {}
-                    if "paths" not in raw_cfg: raw_cfg["paths"] = {}
-                    raw_cfg["paths"]["active_model_tag"] = base_tag
-                    with open(args.config, "w") as f:
-                        yaml.dump(raw_cfg, f, default_flow_style=False, sort_keys=False)
+                    with edit_config(args.config) as raw_cfg:
+                        if "paths" not in raw_cfg: raw_cfg["paths"] = {}
+                        raw_cfg["paths"]["active_model_tag"] = base_tag
                     logger.info("Automatically updated config.yml active_model_tag to -> %s", base_tag)
             elif cfg["paths"].get("portable_workspace") and cfg["paths"].get("model_tag") and provided_multiview is None:
                 logger.info("[Auto-Tag] Using staged model tag: %s", cfg["paths"]["model_tag"])
@@ -811,13 +815,9 @@ def main():
         if provided_model is not None:
             cfg["paths"]["model_dir"] = provided_model
             if hasattr(args, "config") and Path(args.config).exists():
-                import yaml
-                with open(args.config, "r") as f:
-                    raw_cfg = yaml.safe_load(f) or {}
-                if "paths" not in raw_cfg: raw_cfg["paths"] = {}
-                raw_cfg["paths"]["model_dir"] = provided_model
-                with open(args.config, "w") as f:
-                    yaml.dump(raw_cfg, f, default_flow_style=False, sort_keys=False)
+                with edit_config(args.config) as raw_cfg:
+                    if "paths" not in raw_cfg: raw_cfg["paths"] = {}
+                    raw_cfg["paths"]["model_dir"] = provided_model
                 logger.info("Automatically updated config.yml model_dir to -> %s", provided_model)
                 
         provided_calib = getattr(args, "calibration_dir", None)
@@ -825,13 +825,9 @@ def main():
             cfg["paths"]["calibration_root"] = provided_calib
             # Auto-save it to config.yml for downstream steps
             if hasattr(args, "config") and Path(args.config).exists():
-                import yaml
-                with open(args.config, "r") as f:
-                    raw_cfg = yaml.safe_load(f) or {}
-                if "paths" not in raw_cfg: raw_cfg["paths"] = {}
-                raw_cfg["paths"]["calibration_root"] = provided_calib
-                with open(args.config, "w") as f:
-                    yaml.dump(raw_cfg, f, default_flow_style=False, sort_keys=False)
+                with edit_config(args.config) as raw_cfg:
+                    if "paths" not in raw_cfg: raw_cfg["paths"] = {}
+                    raw_cfg["paths"]["calibration_root"] = provided_calib
                 logger.info("Automatically updated config.yml calibration_root to -> %s", provided_calib)
 
         provided_score_threshold = getattr(args, "score_threshold", None)
@@ -840,12 +836,8 @@ def main():
                 raise ValueError("--score-threshold must be between 0 and 1.")
             cfg.setdefault("anipose", {}).setdefault("triangulation", {})["score_threshold"] = float(provided_score_threshold)
             if hasattr(args, "config") and Path(args.config).exists():
-                import yaml
-                with open(args.config, "r") as f:
-                    raw_cfg = yaml.safe_load(f) or {}
-                raw_cfg.setdefault("anipose", {}).setdefault("triangulation", {})["score_threshold"] = float(provided_score_threshold)
-                with open(args.config, "w") as f:
-                    yaml.dump(raw_cfg, f, default_flow_style=False, sort_keys=False)
+                with edit_config(args.config) as raw_cfg:
+                    raw_cfg.setdefault("anipose", {}).setdefault("triangulation", {})["score_threshold"] = float(provided_score_threshold)
                 logger.info(
                     "Automatically updated config.yml anipose.triangulation.score_threshold to -> %s",
                     provided_score_threshold,
@@ -857,13 +849,9 @@ def main():
             cfg["lightning_pose"]["multiview"] = provided_multiview
             # Auto-save it to config.yml for downstream steps
             if hasattr(args, "config") and Path(args.config).exists():
-                import yaml
-                with open(args.config, "r") as f:
-                    raw_cfg = yaml.safe_load(f) or {}
-                if "lightning_pose" not in raw_cfg: raw_cfg["lightning_pose"] = {}
-                raw_cfg["lightning_pose"]["multiview"] = provided_multiview
-                with open(args.config, "w") as f:
-                    yaml.dump(raw_cfg, f, default_flow_style=False, sort_keys=False)
+                with edit_config(args.config) as raw_cfg:
+                    if "lightning_pose" not in raw_cfg: raw_cfg["lightning_pose"] = {}
+                    raw_cfg["lightning_pose"]["multiview"] = provided_multiview
                 mode_str = "multiview (3D PCA)" if provided_multiview else "singleview (2D only)"
                 logger.info("Automatically updated config.yml lightning_pose.multiview to -> %s", mode_str)
                 
@@ -874,14 +862,10 @@ def main():
             cfg["lightning_pose"]["multiview_overrides"]["losses_to_use"] = ["pca_multiview", "temporal"]
             
             if hasattr(args, "config") and Path(args.config).exists():
-                import yaml
-                with open(args.config, "r") as f:
-                    raw_cfg = yaml.safe_load(f) or {}
-                if "lightning_pose" not in raw_cfg: raw_cfg["lightning_pose"] = {}
-                if "multiview_overrides" not in raw_cfg["lightning_pose"]: raw_cfg["lightning_pose"]["multiview_overrides"] = {}
-                raw_cfg["lightning_pose"]["multiview_overrides"]["losses_to_use"] = ["pca_multiview", "temporal"]
-                with open(args.config, "w") as f:
-                    yaml.dump(raw_cfg, f, default_flow_style=False, sort_keys=False)
+                with edit_config(args.config) as raw_cfg:
+                    if "lightning_pose" not in raw_cfg: raw_cfg["lightning_pose"] = {}
+                    if "multiview_overrides" not in raw_cfg["lightning_pose"]: raw_cfg["lightning_pose"]["multiview_overrides"] = {}
+                    raw_cfg["lightning_pose"]["multiview_overrides"]["losses_to_use"] = ["pca_multiview", "temporal"]
                 logger.info("Automatically updated config.yml multiview_overrides to enable temporal loss")
             
         paths = _orch.resolve_paths(cfg)

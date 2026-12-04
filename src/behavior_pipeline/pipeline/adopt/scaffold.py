@@ -71,19 +71,18 @@ def write_ledger(ledger_dir: Path, rows: List[dict], force: bool = False) -> boo
     from behavior_pipeline.pipeline.batch_convert import LEDGER_COLUMNS, LEDGER_FILENAME
     ledger_dir.mkdir(parents=True, exist_ok=True)
     ledger_path = ledger_dir / LEDGER_FILENAME
-    if ledger_path.exists() and not force:
-        logger.info("[adopt] Ledger already exists — skipping (use --force to overwrite).")
-        return False
-    try:
-        with ledger_path.open("w", newline="", encoding="utf-8") as fh:
-            writer = csv.DictWriter(fh, fieldnames=LEDGER_COLUMNS)
-            writer.writeheader()
-            writer.writerows(rows)
-        logger.info("[adopt] Wrote synthetic ledger → %s", ledger_path)
-        return True
-    except OSError as exc:
-        logger.warning("[adopt] Could not write ledger: %s", exc)
-        return False
+    from behavior_pipeline.utils.file_io import atomic_destination, locked_path
+
+    with locked_path(ledger_path):
+        if ledger_path.exists() and not force:
+            return False
+        with atomic_destination(ledger_path) as staged:
+            with staged.open("w", newline="", encoding="utf-8") as fh:
+                writer = csv.DictWriter(fh, fieldnames=LEDGER_COLUMNS)
+                writer.writeheader()
+                writer.writerows(rows)
+    logger.info("[adopt] Wrote synthetic ledger to %s", ledger_path)
+    return True
 
 
 def write_ingest_sentinel(ledger_dir: Path, force: bool = False) -> None:
@@ -92,10 +91,10 @@ def write_ingest_sentinel(ledger_dir: Path, force: bool = False) -> None:
     sentinel = ledger_dir / ".ingest_complete"
     if sentinel.exists() and not force:
         return
-    try:
-        sentinel.write_text("adopted\n", encoding="utf-8")
-    except OSError as exc:
-        logger.warning("[adopt] Could not write .ingest_complete: %s", exc)
+    from behavior_pipeline.utils.file_io import atomic_destination
+
+    with atomic_destination(sentinel) as staged:
+        staged.write_text("adopted\n", encoding="utf-8")
 
 
 def bootstrap_config(
@@ -113,32 +112,18 @@ def bootstrap_config(
 
     Returns True if the file was written.
     """
-    import shutil
-    import yaml
+    from behavior_pipeline.core.config import edit_config, load_config_template
 
     config_path = input_root / "config.yml"
     if config_path.exists() and not force:
-        logger.info("[adopt] config.yml already exists — skipping (use --force to overwrite).")
+        logger.info("[adopt] Preserving existing config.yml at %s.", config_path)
         return False
 
-    template = repo_root / "config_template.yml"
-    if template.exists():
-        shutil.copyfile(template, config_path)
-    else:
-        _write_minimal_config(config_path)
-
-    with config_path.open("r", encoding="utf-8") as fh:
-        cfg_data = yaml.safe_load(fh) or {}
-
-    cfg_data["cameras"] = cameras
-    cfg_data["reference_camera"] = ref_cam
-    if not cfg_data.get("paths"):
-        cfg_data["paths"] = {}
-    cfg_data["paths"]["analysis_root"] = str(input_root)
-    cfg_data["paths"]["config_path"]   = str(config_path)
-
-    with config_path.open("w", encoding="utf-8") as fh:
-        yaml.dump(cfg_data, fh, default_flow_style=False, sort_keys=False)
+    with edit_config(config_path, initial=load_config_template(repo_root)) as cfg_data:
+        cfg_data["cameras"] = cameras
+        cfg_data["reference_camera"] = ref_cam
+        cfg_data.setdefault("paths", {})["analysis_root"] = str(input_root)
+        cfg_data["paths"]["config_path"] = str(config_path)
 
     logger.info("[adopt] Wrote config.yml → %s", config_path)
     return True
@@ -151,24 +136,7 @@ def mark_ingest_done(analysis_root: Path) -> None:
     Marking 'ingest' done means downstream steps that check step_done('ingest')
     will see the analysis root as correctly initialised.
     """
-    from behavior_pipeline.core.state import load_state, mark_step, save_state
-    state = load_state(analysis_root)
-    mark_step(state, "ingest", "done")
-    mark_step(state, "adopt",  "done")
-    save_state(state, analysis_root)
+    from behavior_pipeline.core.state import record_steps
+
+    record_steps(analysis_root, ingest="done", adopt="done")
     logger.info("[adopt] Marked ingest + adopt → done in pipeline_state.json")
-
-
-def _write_minimal_config(config_path: Path) -> None:
-    """Fallback: write a bare-minimum config.yml when the template is absent."""
-    import yaml
-    minimal = {
-        "cameras": [],
-        "reference_camera": "",
-        "paths": {},
-        "annotation": {"num_frames": 250, "scorer": "unknown"},
-        "bodyparts": [],
-        "strict_sync": False,
-    }
-    with config_path.open("w", encoding="utf-8") as fh:
-        yaml.dump(minimal, fh, default_flow_style=False, sort_keys=False)

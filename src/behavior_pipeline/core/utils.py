@@ -21,10 +21,10 @@ def probe_write_access(directory: Path) -> None:
     Windows-mounted path.
     """
     directory = Path(directory)
-    probe = directory / ".bp_write_probe"
+    from behavior_pipeline.utils.file_io import probe_publication
+
     try:
-        probe.write_bytes(b"ok")
-        probe.unlink()
+        probe_publication(directory)
     except OSError as exc:
         logger.critical(
             "\n"
@@ -86,10 +86,12 @@ def _relative_path_slug(path: Path, root: Path) -> str:
 def _write_metadata_sidecar(target_filepath: Path, metadata: dict) -> None:
     """Write sidecar metadata explicitly decoupled from the pipeline state."""
     import json
+    from behavior_pipeline.utils.file_io import atomic_destination
+
     sidecar_path = target_filepath.with_suffix('.metadata.json')
     try:
-        with sidecar_path.open("w", encoding="utf-8") as f:
-            json.dump(metadata, f, indent=4)
+        with atomic_destination(sidecar_path) as staged:
+            staged.write_text(json.dumps(metadata, indent=4, default=str), encoding="utf-8")
         logger.debug("Wrote sidecar metadata to %s", sidecar_path)
     except Exception as e:
         logger.warning("Failed to write sidecar metadata to %s: %s", sidecar_path, e)

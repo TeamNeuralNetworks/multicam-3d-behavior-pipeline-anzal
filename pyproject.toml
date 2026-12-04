@@ -8,9 +8,10 @@ version = "0.1.0"
 description = "Multi-camera 3D animal behavior tracking pipeline"
 readme = "README.md"
 license = { text = "AGPL-3.0-only" }
-requires-python = ">=3.9"
+requires-python = ">=3.10,<3.13"
 dependencies = [
     "pyyaml",
+    "tomli; python_version < '3.11'",
     "fasteners",
     "matplotlib",
     "pandas",
@@ -43,7 +44,7 @@ include-package-data = true
 where = ["src"]
 
 [tool.setuptools.package-data]
-behavior_pipeline = ["web/static/*", "web/static/**/*", "utils/*.json"]
+behavior_pipeline = ["config_template.yml", "web/static/*", "web/static/**/*", "utils/*.json"]
 
 [tool.setuptools.exclude-package-data]
 "*" = ["tests/*", "scripts/*", "docs/*"]

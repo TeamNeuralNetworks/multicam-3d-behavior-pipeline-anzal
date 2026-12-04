@@ -675,8 +675,6 @@ def extract_synchronized_all_cameras(
 
     trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False)
     if not trial_dirs:
-        trial_dirs = get_trial_dirs(analysis_root)
-    if not trial_dirs:
         raise FileNotFoundError(f"No trial directories containing video files found under {analysis_root}")
 
     dlc_source_videos = projects_root / "dlc_source_videos"
@@ -1279,11 +1277,10 @@ def save_compute_profiles(profiles: List[Dict[str, Any]], config_path: Optional[
     gp.write_text(json.dumps(normalized, indent=2), encoding="utf-8")
 
     if config_path and Path(config_path).exists():
-        with Path(config_path).open("r", encoding="utf-8") as fh:
-            cfg = yaml.safe_load(fh) or {}
-        cfg.setdefault("compute", {})["profiles"] = normalized
-        with Path(config_path).open("w", encoding="utf-8") as fh:
-            yaml.dump(cfg, fh, default_flow_style=False, sort_keys=False)
+        from behavior_pipeline.core.config import edit_config
+
+        with edit_config(config_path) as cfg:
+            cfg.setdefault("compute", {})["profiles"] = normalized
 
     return normalized
 
@@ -1518,6 +1515,12 @@ def select_untracked_trials(
     }
 
 
+def verify_cleanup_download(local_root: Path, tag: str, expected: dict) -> dict:
+    from behavior_pipeline.compute.ssh_sync import verify_cleanup_download as verify
+
+    return verify(local_root, tag, expected)
+
+
 def cleanup_remote_tracked_videos(
     profile_dict: Dict[str, Any],
     model_tag: str,
@@ -1525,6 +1528,7 @@ def cleanup_remote_tracked_videos(
     on_log: Optional[Callable[[str], None]] = None,
     *,
     approved_files: Optional[List[Dict[str, Any]]] = None,
+    expected_outputs: Optional[Dict[str, Dict[str, str]]] = None,
 ) -> Dict[str, Any]:
     try:
         from behavior_pipeline.compute import ssh_sync
@@ -1535,6 +1539,7 @@ def cleanup_remote_tracked_videos(
             confirm_delete=confirm_delete,
             on_log=on_log,
             **({"approved_files": approved_files} if approved_files is not None else {}),
+            **({"expected_outputs": expected_outputs} if expected_outputs is not None else {}),
         )
         return {
             **res,

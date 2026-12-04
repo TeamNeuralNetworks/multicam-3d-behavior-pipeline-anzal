@@ -85,8 +85,32 @@ def main() -> int:
     if args.portable_model_root is not None:
         _rebase_project_paths(cfg, args.config_file.resolve().parent, args.portable_model_root.resolve())
 
+    from behavior_pipeline.core.provenance import input_identity
+    from behavior_pipeline.core.utils import _write_metadata_sidecar
+
+    sources = [args.config_file.resolve()]
+    data = cfg.get("data") or {}
+    project = Path(data.get("data_dir") or args.config_file.resolve().parent)
+    csv_paths = data.get("csv_file") or []
+    if isinstance(csv_paths, str):
+        csv_paths = [csv_paths]
+    sources.extend(project / name for name in csv_paths)
+    if data.get("video_dir"):
+        sources.extend(sorted((project / data["video_dir"]).glob("*.mp4")))
+    checkpoint = (cfg.get("model") or {}).get("checkpoint")
+    if checkpoint:
+        sources.append(project / checkpoint)
+    inputs = [input_identity(path) for path in sources if path.is_file()]
+
+    previous = {path: path.stat().st_mtime_ns for path in output_dir.rglob("*.ckpt")}
     os.chdir(output_dir)
     train(cfg, model_dir=output_dir, skip_evaluation=True)
+    for checkpoint in output_dir.rglob("*.ckpt"):
+        if previous.get(checkpoint) == checkpoint.stat().st_mtime_ns:
+            continue
+        _write_metadata_sidecar(checkpoint, {
+            "pipeline_step": "train", "environment_role": "lightning-pose", "inputs": inputs,
+        })
     status_file = output_dir / "train_status.json"
     training_cfg = cfg.get("training", {})
     max_epochs = int(training_cfg.get("max_epochs", 0))

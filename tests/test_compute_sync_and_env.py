@@ -754,14 +754,46 @@ def test_cleanup_requires_finite_points_and_an_unchanged_audit(tmp_path, monkeyp
     audited.write_bytes(b"modified")
     failed = ssh_sync.cleanup_remote_tracked_videos(
         profile, "study_sv", confirm_delete=True, approved_files=preview["file_details"],
+        expected_outputs=preview["outputs"],
     )
     assert not failed["ok"]
     assert audited.exists() and new_trial.exists()
+    refreshed = ssh_sync.cleanup_remote_tracked_videos(profile, "study_sv", trial_rel_paths=["audited"])
     verified = ssh_sync.cleanup_remote_tracked_videos(
         profile, "study_sv", confirm_delete=True, trial_rel_paths=["audited"],
+        approved_files=refreshed["file_details"], expected_outputs=refreshed["outputs"],
     )
+    assert '"event": "approved"' in Path(verified["log_file"]).read_text(encoding="utf-8")
     assert verified["ok"]
     assert not audited.exists() and new_trial.exists() and invalid.exists()
+
+
+def test_cleanup_stops_on_denied_unlink_and_audits_each_outcome(tmp_path, monkeypatch):
+    from behavior_pipeline.compute.ssh_sync import _cleanup_audit
+
+    trial = tmp_path / "trial"
+    pose3d = trial / "pose-3d" / "study_sv"
+    pose3d.mkdir(parents=True)
+    (pose3d / "result.csv").write_text("x,y,z\n1,2,3\n", encoding="utf-8")
+    videos = [trial / f"{camera}.mp4" for camera in ("A", "B", "C")]
+    for video in videos:
+        video.write_bytes(b"video")
+    preview = _cleanup_audit(tmp_path, "study_sv", None, None, {}, False)
+    approved = {row["path"]: {key: value for key, value in row.items() if key != "deleted"}
+                for row in preview["file_details"]}
+    unlink = Path.unlink
+
+    def deny_second(self, *args, **kwargs):
+        if self == videos[1]:
+            raise PermissionError("test denial")
+        return unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", deny_second)
+    result = _cleanup_audit(tmp_path, "study_sv", None, approved, preview["outputs"], True)
+    assert not result["ok"] and result["freed_bytes"] == 5
+    assert [video.exists() for video in videos] == [False, True, True]
+    events = [json.loads(line)["event"] for line in Path(result["log_file"]).read_text().splitlines()]
+    assert events == ["approved", "attempt", "deleted", "attempt", "failed"]
 
 
 def test_wsl_transport_keeps_posix_scripts_as_utf8_bytes(monkeypatch):

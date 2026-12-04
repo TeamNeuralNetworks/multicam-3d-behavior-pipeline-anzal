@@ -544,6 +544,7 @@ def build_lp_from_dlc(
     training_overrides: Optional[dict] = None,
     active_bodyparts: Optional[List[str]] = None,
     force: bool = False,
+    trial_scope_root: Optional[Path] = None,
 ) -> Path:
     """Scaffold a ready-to-train Lightning Pose project from a single DLC project.
 
@@ -800,13 +801,14 @@ def build_lp_from_dlc(
 
         found_vids = []
         for video_root in video_roots:
-            found_vids.extend(sorted(video_root.rglob(f"{cam_name}.mp4")))
+            find = video_root.glob if trial_scope_root is not None else video_root.rglob
+            found_vids.extend(sorted(find(f"{cam_name}.mp4")))
 
         if not found_vids:
             # Fallback: any mp4 whose name contains cam_name
             from behavior_pipeline.utils.path_utils import get_trial_dirs
             for video_root in video_roots:
-                trial_dirs = get_trial_dirs(video_root)
+                trial_dirs = [video_root] if trial_scope_root is not None else get_trial_dirs(video_root)
                 for td in trial_dirs:
                     for p in td.glob("*.mp4"):
                         if cam_name.lower() in p.stem.lower():
@@ -997,6 +999,18 @@ def build_lp_from_dlc(
         lp_config_path, lp_video_dir,
     )
 
+    from behavior_pipeline.core.provenance import input_identity
+    from behavior_pipeline.core.utils import _write_metadata_sidecar
+
+    original_inputs = [dlc_config, *(record[2] for record in frame_dir_records)]
+    if video_dir is not None:
+        original_inputs.extend(found_vids)
+    _write_metadata_sidecar(lp_config_path, {
+        "pipeline_step": "build-lp", "environment_role": "orchestrator",
+        "inputs": [input_identity(path) for path in original_inputs],
+        "trial_scope": {"root": str(trial_scope_root.resolve()), "trials": [str(path) for path in video_roots]}
+        if trial_scope_root is not None and video_dir is not None else None,
+    })
     return lp_config_path
 
 
@@ -1208,4 +1222,12 @@ def scaffold_multiview_from_single_projects(
     logger.info("  Multiview LP project: %s", mv_dir)
     logger.info("  Multiview CSVs      : %s", csv_files)
     logger.info("  Multiview Config    : %s", mv_config_path)
+    from behavior_pipeline.core.provenance import input_identity
+    from behavior_pipeline.core.utils import _write_metadata_sidecar
+
+    _write_metadata_sidecar(mv_config_path, {
+        "pipeline_step": "build-lp", "environment_role": "orchestrator",
+        "inputs": [input_identity(path) for cam in cameras
+                   if (path := projects_root / f"LP_{cam}_{tag}" / "config.yaml").is_file()],
+    })
     return mv_config_path

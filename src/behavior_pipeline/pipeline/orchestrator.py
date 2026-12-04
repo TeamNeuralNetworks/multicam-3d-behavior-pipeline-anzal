@@ -28,7 +28,7 @@ from __future__ import annotations
 
 from behavior_pipeline.core import config
 from behavior_pipeline.core.config import PHASE_STEPS, INTERACTIVE_STEPS, REPEATABLE_STEPS, TAG_STEPS, ALL_STEPS, init_dynamic_steps, load_config, resolve_paths, camera_label_step_names
-from behavior_pipeline.core.state import step_done, mark_step, save_state, _sentinel_exists, load_state, print_state
+from behavior_pipeline.core.state import step_done, mark_step, record_steps, _sentinel_exists, load_state, print_state
 from behavior_pipeline.core.env import _require_env
 from behavior_pipeline.core.hardware import (
     _model_slot_label, _parse_model_slots, _is_training_complete, _model_slot_dir,
@@ -286,24 +286,27 @@ def run_step(
         # Interactive steps call sys.exit(0) after the GUI closes cleanly.
         # Catch it here so we can mark the step done before the process exits.
         if se.code == 0:
-            mark_step(state, state_key, "done")
-            save_state(state, target_root)
+            state.update(record_steps(target_root, **{state_key: "done"}))
             logger.info("[DONE] %s — marked complete.", step)
         sys.exit(se.code)
     except Exception as exc:
         logger.error("[FAIL] %s: %s", step, exc)
-        mark_step(state, state_key, "failed")
-        save_state(state, target_root)
+        try:
+            state.update(record_steps(target_root, **{state_key: "failed"}))
+        except (OSError, ValueError) as audit_error:
+            logger.error("Could not save pipeline state at %s: %s", target_root, audit_error)
         run_summary.print_summary()
         return False
 
     if success:
-        mark_step(state, state_key, "done")
-        logger.info("[PASS] %s — completed successfully.", step)
+        logger.info("[PASS] %s completed successfully.", step)
     else:
-        mark_step(state, state_key, "failed")
-        logger.error("[FAIL] %s — failed to complete.", step)
-    save_state(state, target_root)
+        logger.error("[FAIL] %s failed to complete.", step)
+    try:
+        state.update(record_steps(target_root, **{state_key: "done" if success else "failed"}))
+    except (OSError, ValueError) as exc:
+        logger.error("Could not save the %s result to pipeline state at %s: %s", step, target_root, exc)
+        return False
     run_summary.print_summary()
     return success
 
@@ -438,97 +441,46 @@ def _dispatch(
             smart_sync    = conv.get("smart_sync", True),
             ref_cam       = ref_cam,
             cfg           = cfg,
+            restrict_trials = True,
         )
         # Generate frame-loss diagnostic scatter plot if any crops occurred
         if crop_data:
             summary_dir = analysis_root / "outputs" / "hardware_analysis"
-            summary_dir.mkdir(parents=True, exist_ok=True)
             try:
+                summary_dir.mkdir(parents=True, exist_ok=True)
                 plot_crop_statistics(crop_data, summary_dir)
                 logger.info("Frame-loss scatter plot saved to %s", summary_dir)
             except Exception as _plot_exc:
                 logger.warning("Frame-loss plot failed (non-fatal): %s", _plot_exc)
         _add_ingest_metrics(run_summary, ingest_stats, crop_data)
-        logger.info("--- [ingest] complete. Automatically running [preflight] sync validation ---")
-        return _dispatch("preflight", cfg, paths, repo_root, force=force)
+        if ingest_stats.get("failed") or not ingest_stats.get("total"):
+            raise RuntimeError(f"Ingest did not publish every video. Outputs: {analysis_root}")
+        verified = _dispatch("preflight", cfg, paths, repo_root, force=force)
+        if ingest_stats.get("audit_errors"):
+            raise RuntimeError(f"Videos saved to {analysis_root}, but the ingest audit is incomplete: "
+                               + "; ".join(ingest_stats["audit_errors"]))
+        return verified
 
     # ── preflight ─────────────────────────────────────────────────────────────
     if step == "preflight":
         from behavior_pipeline.pipeline import preflight as _pf
-        from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, get_trial_dirs
-        errors = []
-        skipped = 0
-        if force:
-            for _t in get_trial_dirs(analysis_root):
-                try:
-                    (_t / ".preflight_failed").unlink(missing_ok=True)
-                except OSError:
-                    pass
-        trial_dirs = get_configured_trial_dirs(analysis_root, cfg)
+        from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+
+        trial_dirs = get_configured_trial_dirs(analysis_root, cfg, include_failed=bool(force))
         if not trial_dirs:
-            logger.warning("[preflight] No trial dirs found — nothing was validated.")
-            return True
-        config_path = (
-            paths.get("config_path")
-            or cfg.get("paths", {}).get("config_path")
-            or analysis_root / "config.yml"
-        )
+            logger.warning("[preflight] No eligible trials to verify under %s.", analysis_root)
+            return False
+
+        errors = []
         for trial_dir in trial_dirs:
-            # Check for H7 sentinel — TSV copy failed during ingest
-            failed_sentinel = trial_dir / ".preflight_failed"
-            if failed_sentinel.exists():
-                sentinel_msg = failed_sentinel.read_text(encoding="utf-8", errors="replace").strip()
-                logger.error(
-                    "[preflight] Trial '%s' has .preflight_failed from ingest: %s",
-                    trial_dir.name, sentinel_msg,
-                )
-                errors.append(
-                    f"Trial '{trial_dir.name}': ingest TSV copy failure "
-                    f"(see .preflight_failed — fix the underlying error and re-run ingest)"
-                )
-                skipped += 1
-                continue
-            tsvs = list(trial_dir.glob("*-relative times.txt"))
-            if not tsvs:
-                logger.warning(
-                    "[preflight] Trial '%s' has no sync TSV files — skipping.",
-                    trial_dir.name,
-                )
-                skipped += 1
-                continue
             try:
-                _pf.verify_trial_sync(trial_dir=trial_dir, config_path=config_path)
-            except (_pf.SyncError, _pf.IngestError) as e:
-                logger.error("[preflight] %s", e)
-                errors.append(str(e))
-            except Exception as e:
-                logger.error("[preflight] Unexpected error for trial '%s': %s", trial_dir.name, e)
-                try:
-                    (trial_dir / ".preflight_failed").touch()
-                except OSError:
-                    pass
-                errors.append(f"Trial '{trial_dir.name}': {e}")
-        if skipped:
-            logger.warning(
-                "[preflight] Skipped %d/%d trial(s) with missing or failed TSVs.",
-                skipped, len(trial_dirs),
-            )
-        validated = len(trial_dirs) - skipped - len(errors)
-        run_summary.add_custom_metric(
-            "Trials validated",
-            f"{max(validated, 0)}/{len(trial_dirs)}",
-        )
-        if skipped:
-            run_summary.add_custom_metric("Trials skipped (no TSV)", str(skipped))
+                _pf.verify_trial_sync(trial_dir=trial_dir, config_path=cfg)
+            except (OSError, ValueError, _pf.SyncError, _pf.IngestError) as exc:
+                logger.error("[preflight] %s: %s", trial_dir, exc)
+                errors.append(str(exc))
+        run_summary.add_custom_metric("Trials validated", f"{len(trial_dirs) - len(errors)}/{len(trial_dirs)}")
         if errors:
-            run_summary.add_custom_metric("Trials with sync errors", str(len(errors)))
-            raise RuntimeError(f"Preflight failed for {len(errors)} trial(s).")
-        if skipped == len(trial_dirs):
-            raise RuntimeError(
-                f"Preflight: all {len(trial_dirs)} trial(s) were skipped — no sync TSV files "
-                "found in any trial directory. Run ingest first, or check that the Bonsai/Spinnaker "
-                "timestamp files were copied correctly."
-            )
+            raise RuntimeError(f"Preflight failed for {len(errors)} trial(s): " + "; ".join(errors))
         return True
 
     # ── DLC project setup (ref camera) ───────────────────────────────────────

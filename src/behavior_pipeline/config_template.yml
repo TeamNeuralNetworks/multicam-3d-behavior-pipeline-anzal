@@ -1,0 +1,71 @@
+hardware: {}
+host_routing:
+  wsl:
+    raw_root: /mnt/c/data/raw
+    projects_root: /mnt/c/data/projects
+  hpc:
+    raw_root: /scratch/data/raw
+    projects_root: /scratch/data/projects
+  default:
+    raw_root: /tmp/behavior/raw
+    projects_root: /tmp/behavior/projects
+paths:
+  active_model_tag: default
+datasets: []
+cameras:
+- FaceCam
+- FrontCam
+- MirrorSideCam
+- SideCam
+reference_camera: SideCam
+strict_sync: false
+annotation:
+  num_frames: 250
+  scorer: unknown_scorer
+conversion:
+  archive_crf: 15
+  archive_gop: 1
+  archive_preset: slow
+lightning_pose:
+  backbone: resnet50_animal_ap10k
+  max_epochs: 300
+  train_prob: 0.8
+  image_height: 256             # input frame height fed to LP (must match image_width aspect)
+  image_width: 256              # input frame width
+  multiview: true
+  smooth_param: 10.0            # EKS ensemble smoothing strength (higher = smoother)
+  max_concurrent_predictions: 1 # parallel GPU prediction workers
+  train_n: 1                    # number of model slots to train per camera (ensemble size)
+  max_vram_wait_minutes: 120    # abort if VRAM not freed after this long; set >= LP training time per camera
+  singleview_overrides:
+    train_batch_size: 4
+    sequence_length: 32
+    context_batch_size: 16
+    early_stopping: true
+    early_stop_patience: 3
+  multiview_overrides:
+    train_batch_size: 1
+    sequence_length: 16
+    context_batch_size: 4
+    early_stopping: true
+    early_stop_patience: 3
+
+ensemble_size: 5                # number of model slots used for predict/eks ensembling
+anipose:
+  triangulation: {}
+bodyparts:
+- head_bar
+- left_paw
+- right_paw
+preprocess:
+  direct_crop:
+  - 0
+  - 0
+  - 720
+  - 1080
+  mirror_crop:
+  - 720
+  - 0
+  - 1440
+  - 1080
+  mirror_flip: true

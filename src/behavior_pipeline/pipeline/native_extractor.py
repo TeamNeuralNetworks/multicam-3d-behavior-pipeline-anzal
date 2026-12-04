@@ -620,26 +620,6 @@ def _frame_indices_in_dir(frame_dir: Path) -> Set[int]:
     return indices
 
 
-def _discover_trials_with_fallback(
-    analysis_root: Path,
-    cfg: dict,
-    caller_tag: str,
-) -> List[Path]:
-    """Discover configured trials under *analysis_root*, falling back to all trials."""
-    trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False)
-    if not trial_dirs:
-        trial_dirs = get_trial_dirs(analysis_root)
-        if trial_dirs:
-            logger.warning(
-                "[%s] Configured trial selectors did not match any trial under %s "
-                "-- falling back to all %d discovered trial(s). "
-                "Set annotation.labeling_trials in config.yml to pin specific trials.",
-                caller_tag,
-                analysis_root,
-                len(trial_dirs),
-            )
-    return trial_dirs
-
 
 def scaffold_and_extract_reference(
     analysis_root: Path,
@@ -682,7 +662,7 @@ def scaffold_and_extract_reference(
     analysis_root = robust_resolve(str(analysis_root)) if not isinstance(analysis_root, Path) else analysis_root.resolve()
     projects_root = robust_resolve(str(projects_root)) if not isinstance(projects_root, Path) else projects_root.resolve()
 
-    trial_dirs = _discover_trials_with_fallback(analysis_root, cfg, "dlc-setup")
+    trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False)
     if not trial_dirs:
         raise FileNotFoundError(
             f"[dlc-setup] No trials found under analysis_root: {analysis_root}. "
@@ -1020,11 +1000,13 @@ def scaffold_and_extract_secondary(
             f"Reference labeled-data directory does not exist: {ref_labeled_root}"
         )
 
-    all_trial_dirs = _discover_trials_with_fallback(analysis_root, cfg, "build-secondary")
-    if not all_trial_dirs:
+    eligible_trials = set(get_configured_trial_dirs(analysis_root, cfg, strict=False))
+    if not eligible_trials:
         raise FileNotFoundError(
             f"[build-secondary] No trial directories found under {analysis_root}."
         )
+
+    all_trial_dirs = get_trial_dirs(analysis_root)
 
     # Collect (ref_dir, trial_dir, is_outlier, sorted_frame_indices) across all ref subfolders.
     ref_batches: List[Tuple[Path, Path, bool, List[int]]] = []
@@ -1040,6 +1022,8 @@ def scaffold_and_extract_secondary(
             all_trial_dirs,
             ref_dlc_cfg,
         )
+        if matched_trial not in eligible_trials:
+            continue
         # Ensure any CSV-only reference frames are also restored as PNGs if video exists.
         ref_video, _ = resolve_camera_video_path(matched_trial, ref_cam, cfg)
         if ref_video is not None and ref_video.exists():

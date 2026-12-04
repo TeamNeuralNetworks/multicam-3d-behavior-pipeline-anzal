@@ -1,15 +1,20 @@
 from behavior_pipeline.pipeline import orchestrator
+import datetime
+import json
 import logging
 import re
 from pathlib import Path
 from typing import Optional, List, Dict
 import shutil
 import subprocess
+import tempfile
 import numpy as np
 import pandas as pd
 from behavior_pipeline.core.env import _require_env
+from behavior_pipeline.core.provenance import input_identity
 from behavior_pipeline.core.utils import _write_metadata_sidecar, _prediction_dir_name_from_cfg
 from behavior_pipeline.utils.log_utils import run_summary
+from behavior_pipeline.utils.file_io import atomic_destination, file_digest, publish_copy, publish_files
 from behavior_pipeline.utils.path_utils import (
     trial_pose2d_dir,
     trial_pose3d_dir,
@@ -128,20 +133,11 @@ def _eks2anipose_one_job(args: tuple) -> dict:
 
 
 def run_eks2anipose(cfg, analysis_root):
-    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, get_trial_dirs
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
     from behavior_pipeline.utils.log_utils import run_summary
     import concurrent.futures, datetime, os
 
     trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False)
-    if not trial_dirs:
-        trial_dirs = get_trial_dirs(analysis_root)
-        if trial_dirs:
-            logger.warning(
-                "[eks2anipose] Configured trial selectors did not match any trial under %s "
-                "— falling back to all %d discovered trial(s). "
-                "Set annotation.labeling_trials in config.yml to pin specific trials.",
-                analysis_root, len(trial_dirs),
-            )
     trial_dirs = sorted(trial_dirs)
     total_trials = len(trial_dirs)
     if total_trials == 0:
@@ -380,6 +376,8 @@ def run_ingest_calibration(
     cameras: list,
     force: bool = False,
     cfg: Optional[dict] = None,
+    destination: Optional[Path] = None,
+    reset_board_config: bool = False,
 ) -> Path:
     """Convert calibration source videos to H.264 MP4 and scaffold the anipose project.
 
@@ -396,7 +394,7 @@ def run_ingest_calibration(
         is_derived_virtual_camera,
     )
 
-    calib_root = analysis_root / "calibration"
+    calib_root = (destination or (analysis_root / "calibration")).resolve()
     calib_vid_dir = calib_root / "calibration"
     calib_vid_dir.mkdir(parents=True, exist_ok=True)
 
@@ -455,24 +453,23 @@ def run_ingest_calibration(
     converted: List[str] = []
     skipped: List[str] = []
     for cam, src in source_files.items():
-        dst = calib_vid_dir / f"{cam}.mp4"
+        combined = calib_vid_dir / f"{cam}_combined.mp4"
+        dst = combined if combined.exists() else calib_vid_dir / f"{cam}.mp4"
         if dst.exists() and not force:
             logger.info("[calib-ingest] %s already exists — skip (use --force to re-encode)", dst.name)
             skipped.append(cam)
             continue
         logger.info("[calib-ingest] Converting %s -> %s", src.name, dst.name)
-        result = subprocess.run(
-            ["ffmpeg", "-y", "-i", str(src),
-             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "15",
-             "-an",  # strip audio — calibration videos don't need it
-             str(dst)],
-            capture_output=True, text=True,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"ffmpeg failed converting {src.name} -> {dst.name}:\n"
-                + result.stderr[-2000:]
+        with tempfile.TemporaryDirectory(prefix="bp-calibration-") as workdir:
+            encoded = Path(workdir) / dst.name
+            result = subprocess.run(
+                ["ffmpeg", "-y", "-i", str(src), "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                 "-crf", "15", "-an", str(encoded)],
+                capture_output=True, text=True,
             )
+            if result.returncode != 0:
+                raise RuntimeError(f"ffmpeg failed converting {src.name} -> {dst.name}:\n" + result.stderr[-2000:])
+            publish_copy(encoded, dst)
         converted.append(cam)
         info = _probe_video_format(dst)
         if info:
@@ -481,44 +478,50 @@ def run_ingest_calibration(
                 cam, info.get("codec"), info.get("pix_fmt"), info.get("width"), info.get("height"), info.get("fps"),
             )
 
-    # Generate config.toml template (only if not already present, unless --force)
+    # Board settings are replaced only when explicitly requested.
     config_toml = calib_root / "config.toml"
-    if not config_toml.exists() or force:
+    if not config_toml.exists() or reset_board_config:
         cam_list_toml = ", ".join(f'"{c}"' for c in cameras)
-        config_toml.write_text(
-            "# ─────────────────────────────────────────────────────────────────────\n"
-            "# EDIT REQUIRED: fill in board_size and board_square_side_length below\n"
-            "# before running: behavior-pipeline step calibrate\n"
-            "# ─────────────────────────────────────────────────────────────────────\n\n"
-            "nesting = 0\n\n"
-            "[calibration]\n"
-            'board_type = "checkerboard"\n'
-            "\n"
-            "# board_size: [inner_rows, inner_cols] — count INNER corners, not squares\n"
-            "# Example: a 9-column × 7-row checkerboard has [6, 8] inner corners\n"
-            "board_size = [6, 9]  # <-- REPLACE with your checkerboard inner corner count\n"
-            "\n"
-            "# Physical size of one square in millimetres\n"
-            "board_square_side_length = 20  # <-- REPLACE with actual square size in mm\n\n"
-            "[cameras]\n"
-            f"names = [{cam_list_toml}]\n",
-            encoding="utf-8",
-        )
-        logger.warning(
-            "[calib-ingest] Generated config.toml template at:\n  %s\n\n"
-            "  *** ACTION REQUIRED before running 'calibrate' ***\n\n"
-            "  Edit these two fields to match YOUR checkerboard:\n\n"
-            "    board_size = [inner_rows, inner_cols]\n"
-            "        Count the INNER corners (intersections), not the squares.\n"
-            "        A 9×7 checker = 8×6 inner corners → board_size = [6, 8]\n\n"
-            "    board_square_side_length = <mm>\n"
-            "        Physical size of one square in millimetres.\n\n"
-            "  Then run:\n"
-            "    behavior-pipeline step calibrate",
-            config_toml,
-        )
+        with atomic_destination(config_toml) as staged:
+            staged.write_text(
+                "# ─────────────────────────────────────────────────────────────────────\n"
+                "# EDIT REQUIRED: fill in board_size and board_square_side_length below\n"
+                "# before running: behavior-pipeline step calibrate\n"
+                "# ─────────────────────────────────────────────────────────────────────\n\n"
+                "nesting = 0\n\n"
+                "[calibration]\n"
+                'board_type = "checkerboard"\n'
+                "\n"
+                "# board_size: [inner_rows, inner_cols] — count INNER corners, not squares\n"
+                "# Example: a 9-column × 7-row checkerboard has [6, 8] inner corners\n"
+                "board_size = [6, 9]  # <-- REPLACE with your checkerboard inner corner count\n"
+                "\n"
+                "# Physical size of one square in millimetres\n"
+                "board_square_side_length = 20  # <-- REPLACE with actual square size in mm\n\n"
+                "[cameras]\n"
+                f"names = [{cam_list_toml}]\n",
+                encoding="utf-8",
+            )
+            logger.warning(
+                "[calib-ingest] Generated config.toml template at:\n  %s\n\n"
+                "  *** ACTION REQUIRED before running 'calibrate' ***\n\n"
+                "  Edit these two fields to match YOUR checkerboard:\n\n"
+                "    board_size = [inner_rows, inner_cols]\n"
+                "        Count the INNER corners (intersections), not the squares.\n"
+                "        A 9×7 checker = 8×6 inner corners → board_size = [6, 8]\n\n"
+                "    board_square_side_length = <mm>\n"
+                "        Physical size of one square in millimetres.\n\n"
+                "  Then run:\n"
+                "    behavior-pipeline step calibrate",
+                config_toml,
+            )
     else:
         logger.info("[calib-ingest] config.toml already exists — not overwriting: %s", config_toml)
+
+    if converted:
+        from behavior_pipeline.core.virtual_cameras import split_virtual_calibration_videos
+
+        split_virtual_calibration_videos(calib_root, effective_cfg, force=force)
 
     logger.info(
         "[calib-ingest] Done. %d video(s) converted, %d skipped.\n"
@@ -544,7 +547,7 @@ def run_calibrate(cfg, calib_root, analysis_root=None, force=False):
     from behavior_pipeline.core.virtual_cameras import split_virtual_calibration_videos
 
     try:
-        split_virtual_calibration_videos(calib_root, cfg)
+        split_virtual_calibration_videos(calib_root, cfg, force=force)
     except Exception as e:
         logger.warning("Failed to auto-split calibration video(s): %s", e)
 
@@ -565,12 +568,18 @@ def run_calibrate(cfg, calib_root, analysis_root=None, force=False):
         )
     run_summary.add_custom_metric("Calibration root", str(calib_root))
     run_summary.add_custom_metric("Calibration file", str(calib_toml))
+    board_files = [calib_root / "config.toml", *sorted((calib_root / "calibration").glob("*.mp4"))]
+    _write_metadata_sidecar(calib_toml, {
+        "pipeline_step": "calibrate", "environment_role": "anipose",
+        "inputs": [input_identity(path) for path in board_files if path.is_file()],
+        "config_inputs": {"virtual_cameras": cfg.get("virtual_cameras"), "preprocess": cfg.get("preprocess")},
+    })
     return True
 
 
 def run_triangulate(cfg, analysis_root, calib_root, force=False):
     _require_env("anipose", "triangulate", "anipose")
-    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, get_trial_dirs
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
 
     # Auto-resolve calibration paths whether user points to AniposeProject or AniposeProject/calibration
     if (calib_root / "calibration.toml").exists():
@@ -605,154 +614,134 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
 
     pred_dir_name = _prediction_dir_name_from_cfg(cfg)
 
-    trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False)
+    trial_dirs = sorted(get_configured_trial_dirs(analysis_root, cfg))
     if not trial_dirs:
-        trial_dirs = get_trial_dirs(analysis_root)
-        if trial_dirs:
-            logger.warning(
-                "[triangulate] Configured trial selectors did not match any trial under %s "
-                "— falling back to all %d discovered trial(s). "
-                "Set annotation.labeling_trials in config.yml to pin specific trials.",
-                analysis_root, len(trial_dirs),
-            )
-    trial_dirs = sorted(trial_dirs)
-    pose2d_dirs = [trial_pose2d_dir(trial_dir, pred_dir_name) for trial_dir in trial_dirs]
-    pose2d_inputs = [
-        pose_file
-        for pose_dir in pose2d_dirs
-        for pose_file in pose_dir.glob("*.h5")
-    ]
-    if not pose2d_inputs:
-        expected = "\n".join(f"  - {pose_dir}" for pose_dir in pose2d_dirs) or f"  - {analysis_root}/<trial>/pose-2d/{pred_dir_name}"
-        raise RuntimeError(
-            f"No per-trial Anipose pose-2d HDF5 files were found for model tag '{pred_dir_name}'. "
-            "Run `behavior-pipeline step eks2anipose` before `triangulate`.\n"
-            f"Expected pose-2d folders:\n{expected}"
-        )
-    pose3d_before = {
-        csv_file.resolve(): csv_file.stat().st_mtime_ns
-        for trial_dir in trial_dirs
-        for csv_file in trial_pose3d_dir(trial_dir, pred_dir_name).glob("*.csv")
+        raise RuntimeError(f"No eligible trials for triangulation under {analysis_root}.")
+    inputs = {
+        trial: sorted(trial_pose2d_dir(trial, pred_dir_name).glob("*.h5"))
+        for trial in trial_dirs
     }
-    if force:
-        removed = 0
-        for trial_dir in trial_dirs:
-            pose3d_dir = trial_pose3d_dir(trial_dir, pred_dir_name)
-            for csv_file in pose3d_dir.glob("*.csv"):
-                csv_file.unlink()
-                removed += 1
-                sidecar = csv_file.with_name(f"{csv_file.stem}.metadata.json")
-                if sidecar.exists():
-                    sidecar.unlink()
-        if removed:
-            logger.info(
-                "Force enabled: removed %d existing pose-3d CSV file(s) before rerunning Anipose.",
-                removed,
-            )
-        pose3d_before = {}
-
-    # Synchronize Anipose project skeleton into the active analysis root
-    target_config = analysis_root / "config.toml"
-    target_calib_dir = analysis_root / "calibration"
-    target_calib_toml = target_calib_dir / "calibration.toml"
-
-    anipose_config_data = _load_toml_file(anipose_config)
-    # Compute nesting depth dynamically from how deep trial dirs are relative to analysis_root.
-    # e.g. run_XXXXXX/YYYY-MM-DD/experiment_N/HH-MM-SS → depth 4
-    nesting = len(trial_dirs[0].relative_to(analysis_root).parts) if trial_dirs else 1
-    anipose_config_data["nesting"] = nesting
-    logger.info("[triangulate] Setting anipose nesting=%d (trial depth from analysis_root).", nesting)
-    pipeline_cfg = anipose_config_data.setdefault("pipeline", {})
-    pipeline_cfg["pose_2d"] = f"pose-2d/{pred_dir_name}"
-    pipeline_cfg["pose_3d"] = f"pose-3d/{pred_dir_name}"
-    pipeline_cfg["calibration_results"] = "calibration"
-    pipeline_cfg["videos_raw"] = "."
-    triangulation_cfg = anipose_config_data.setdefault("triangulation", {})
-    tri_overrides = _configured_triangulation_overrides(cfg)
-    if "score_threshold" in tri_overrides:
-        triangulation_cfg["score_threshold"] = _coerce_score_threshold(
-            tri_overrides["score_threshold"]
+    missing = [trial for trial, files in inputs.items() if not files]
+    if missing:
+        expected = ", ".join(str(trial_pose2d_dir(trial, pred_dir_name)) for trial in missing)
+        raise RuntimeError(
+            "No per-trial Anipose pose-2d HDF5 files were found. "
+            f"Run `behavior-pipeline step eks2anipose` first. Expected inputs at {expected}"
         )
-        logger.info(
-            "Using Anipose triangulation score_threshold from config.yml: %s",
-            triangulation_cfg["score_threshold"],
-        )
-    _write_toml_file(anipose_config_data, target_config)
-        
-    target_calib_dir.mkdir(exist_ok=True)
-    if target_calib_toml.resolve() != calib_toml.resolve():
-        shutil.copyfile(calib_toml, target_calib_toml)
 
-    # Validate target TOMLs just in case user edited them manually and broke them
-    for t_file in [target_config, target_calib_toml]:
-        if t_file.exists():
-            try:
-                _load_toml_file(t_file)
-            except Exception as e:
-                raise ValueError(f"Syntax error in target TOML file {t_file}: {e}")
+    config_data = _load_toml_file(anipose_config)
+    pipeline_cfg = config_data.setdefault("pipeline", {})
+    pipeline_cfg.update(
+        pose_2d=f"pose-2d/{pred_dir_name}", pose_3d=f"pose-3d/{pred_dir_name}",
+        calibration_videos="calibration", calibration_results="calibration", videos_raw=".",
+    )
+    filtered = (config_data.get("filter") or {}).get("enabled", False)
+    pose_directory = Path(pipeline_cfg.get("pose_2d_filter", "pose-2d-filtered") if filtered
+                          else pipeline_cfg["pose_2d"])
+    if pose_directory.is_absolute() or ".." in pose_directory.parts:
+        raise ValueError(f"Anipose pose input must be relative to each trial: {pose_directory}")
+    if filtered:
+        pipeline_cfg["pose_2d_filter"] = pose_directory.as_posix()
+        inputs = {trial: sorted((trial / pose_directory).glob("*.h5")) for trial in trial_dirs}
+        for trial, files in inputs.items():
+            if not files:
+                raise RuntimeError(f"Anipose filtering is enabled, but {trial / pose_directory} has no HDF5 inputs.")
+    triangulation_cfg = config_data.setdefault("triangulation", {})
+    triangulation_cfg.update(_configured_triangulation_overrides(cfg))
+    if "score_threshold" in triangulation_cfg:
+        triangulation_cfg["score_threshold"] = _coerce_score_threshold(triangulation_cfg["score_threshold"])
 
     anipose_bin = shutil.which("anipose") or shutil.which("anipose.exe")
     if not anipose_bin:
-        raise RuntimeError(
-            "The 'anipose' binary was not found on PATH. "
-            "Activate the anipose conda environment before running triangulate."
-        )
-    subprocess.run([anipose_bin, "triangulate"], cwd=str(analysis_root), check=True)
-    pose3d_outputs = [
-        csv_file
-        for trial_dir in trial_dirs
-        for csv_file in trial_pose3d_dir(trial_dir, pred_dir_name).glob("*.csv")
-    ]
-    if not pose3d_outputs:
-        expected = "\n".join(f"  - {trial_pose3d_dir(trial_dir, pred_dir_name)}" for trial_dir in trial_dirs)
-        raise RuntimeError(
-            f"Anipose triangulate exited successfully but produced no per-trial "
-            f"pose-3d CSV files for model tag '{pred_dir_name}'. Check the active "
-            "Anipose config.toml and camera names, then rerun "
-            "`behavior-pipeline step triangulate --force`.\n"
-            f"Expected pose-3d folders:\n{expected}"
-        )
-    total_complete_3d, pose3d_report = _pose3d_finite_summary(pose3d_outputs)
-    if total_complete_3d == 0:
-        score_threshold = triangulation_cfg.get("score_threshold", "Anipose default")
-        threshold_for_audit = _coerce_score_threshold(score_threshold) if isinstance(score_threshold, (int, float, str)) and score_threshold != "Anipose default" else 0.5
-        pose2d_report = _pose2d_likelihood_summary(pose2d_inputs, threshold_for_audit)
-        raise RuntimeError(
-            "Anipose triangulate produced pose-3d CSV files, but none contain "
-            "complete finite bodypart x/y/z coordinates. This usually means the "
-            "pose-2d likelihoods are below Anipose's score_threshold, so all 2D "
-            "points were rejected before triangulation.\n"
-            f"score_threshold: {score_threshold}\n"
-            "Pose-3d finite-row audit:\n"
-            f"{pose3d_report or '  - no pose-3d bodypart rows found'}\n"
-            "Pose-2d likelihood audit:\n"
-            f"{pose2d_report or '  - no pose-2d likelihood rows found'}\n"
-            "Fix the upstream prediction quality or lower the Anipose "
-            "triangulation score_threshold deliberately, then rerun "
-            "`behavior-pipeline step triangulate --force`."
-        )
-    changed_outputs = [
-        csv_file
-        for csv_file in pose3d_outputs
-        if pose3d_before.get(csv_file.resolve()) != csv_file.stat().st_mtime_ns
-    ]
-    logger.info(
-        "Triangulation found %d pose-3d CSV file(s); %d new or updated in this run.",
-        len(pose3d_outputs),
-        len(changed_outputs),
-    )
-    import datetime
-    for csv_file in changed_outputs:
-        _write_metadata_sidecar(
-            target_filepath=csv_file,
-            metadata={
-                "model_tag": pred_dir_name,
-                "pipeline_step": "triangulate",
-                "timestamp": datetime.datetime.now().isoformat() + "Z"
-            }
-        )
+        raise RuntimeError("The Anipose executable was not found on PATH.")
+
+    by_depth = {}
+    total_complete_3d = 0
+    for trial in trial_dirs:
+        existing = sorted(trial_pose3d_dir(trial, pred_dir_name).glob("*.csv"))
+        if existing and not force:
+            count, _ = _pose3d_finite_summary(existing)
+            if count:
+                total_complete_3d += count
+                continue
+        by_depth.setdefault(len(trial.relative_to(analysis_root).parts), []).append(trial)
+
+    published = 0
+    for depth, selected in by_depth.items():
+        with tempfile.TemporaryDirectory(prefix="bp-triangulate-") as workdir:
+            workspace = Path(workdir)
+            config_data["nesting"] = depth
+            config_data["path"] = str(workspace)
+            _write_toml_file(config_data, workspace / "config.toml")
+            calibration = workspace / "calibration"
+            calibration.mkdir()
+            staged_calibration = calibration / "calibration.toml"
+            shutil.copyfile(calib_toml, staged_calibration)
+            calibration_inputs = [
+                input_identity(anipose_config),
+                input_identity(calib_toml, snapshot=staged_calibration),
+            ]
+            staged_trials = {}
+            provenance = {}
+            for trial in selected:
+                staged_trial = workspace / trial.relative_to(analysis_root)
+                staged_trials[trial] = staged_trial
+                pose2d_dir = staged_trial / pose_directory
+                pose2d_dir.mkdir(parents=True)
+                provenance[trial] = list(calibration_inputs)
+                for source in inputs[trial]:
+                    staged_input = pose2d_dir / source.name
+                    shutil.copyfile(source, staged_input)
+                    provenance[trial].append(input_identity(source, snapshot=staged_input))
+
+            subprocess.run([anipose_bin, "triangulate"], cwd=str(workspace), check=True)
+            validated = {}
+            for trial, staged_trial in staged_trials.items():
+                outputs = sorted(trial_pose3d_dir(staged_trial, pred_dir_name).glob("*.csv"))
+                if not outputs:
+                    raise RuntimeError(f"Anipose produced no per-trial pose-3d CSV files for {trial}.")
+                cam_regex = triangulation_cfg.get("cam_regex")
+                if cam_regex:
+                    expected_groups = {re.sub(cam_regex, "", path.stem).strip() for path in inputs[trial]}
+                    if len(outputs) < len(expected_groups):
+                        raise RuntimeError(f"Anipose produced {len(outputs)} of {len(expected_groups)} expected results for {trial}.")
+                for csv_file in outputs:
+                    count, report = _pose3d_finite_summary([csv_file])
+                    if not count:
+                        threshold = triangulation_cfg.get("score_threshold", 0.5)
+                        audit = _pose2d_likelihood_summary(inputs[trial], threshold)
+                        raise RuntimeError(
+                            "Anipose produced pose-3d files, but none contain complete finite bodypart "
+                            f"x/y/z coordinates in {csv_file.name}. score_threshold: {threshold}\n{report}\n{audit}"
+                        )
+                    total_complete_3d += count
+                validated[trial] = outputs
+
+            for trial, outputs in validated.items():
+                destination = trial_pose3d_dir(trial, pred_dir_name)
+                files = {}
+                for csv_file in outputs:
+                    sidecar = csv_file.with_suffix(".metadata.json")
+                    sidecar.write_text(json.dumps({
+                        "model_tag": pred_dir_name,
+                        "pipeline_step": "triangulate",
+                        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                        "environment_role": "anipose",
+                        "inputs": provenance[trial],
+                        "triangulation": triangulation_cfg,
+                        "config_inputs": {
+                            "triangulation": cfg.get("triangulation"),
+                            "anipose.triangulation": (cfg.get("anipose") or {}).get("triangulation"),
+                        },
+                        "output_sha256": file_digest(csv_file),
+                    }, indent=2, default=str), encoding="utf-8")
+                    files[sidecar] = destination / sidecar.name
+                    files[csv_file] = destination / csv_file.name
+                publish_files(files, destination)
+                published += len(outputs)
+
     run_summary.add_custom_metric("Trials triangulated", str(len(trial_dirs)))
-    run_summary.add_custom_metric("Pose-3d CSVs new/updated", str(len(changed_outputs)))
+    run_summary.add_custom_metric("Pose-3d CSVs new/updated", str(published))
     run_summary.add_custom_metric("Complete finite 3D rows", str(total_complete_3d))
     return True
 
@@ -852,7 +841,7 @@ def _visualize_3d_one_job(args: tuple) -> dict:
 
 
 def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
-    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, get_trial_dirs
+    from behavior_pipeline.utils.path_utils import configured_trial_selectors, get_configured_trial_dirs
     import concurrent.futures, os
 
     pred_dir_name = _prediction_dir_name_from_cfg(cfg)
@@ -861,11 +850,11 @@ def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
     video_dir = trajectory_root / "videos"
 
     root_pose3d_dir = analysis_root / "pose-3d"
-    csv_jobs = [
-        csv_path
-        for csv_path in sorted(root_pose3d_dir.glob("*.csv"))
-    ]
-    _vis_trials = get_configured_trial_dirs(analysis_root, cfg, strict=False) or get_trial_dirs(analysis_root)
+    csv_jobs = []
+    if not configured_trial_selectors(cfg) and cfg.get("paths", {}).get("trial_scope") is None:
+        if not (analysis_root / ".preflight_failed").exists():
+            csv_jobs.extend(sorted(root_pose3d_dir.glob("*.csv")))
+    _vis_trials = get_configured_trial_dirs(analysis_root, cfg, strict=False)
     for trial_dir in sorted(_vis_trials):
         csv_jobs.extend(
             csv_path

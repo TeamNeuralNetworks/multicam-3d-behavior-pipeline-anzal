@@ -248,10 +248,16 @@ export async function refreshTriangulateStep() {
     const ready3d = (status && status.pose3d_ready_trials) || 0;
     const trials = (status && status.trials) || [];
     const ready2d = trials.filter((t) => t.selected && !t.preflight_failed && t.matrix && t.matrix.pose_2d).length;
+    const readiness = trials.filter(trial => trial.selected && !trial.preflight_failed)
+      .flatMap(trial => Object.values(trial.pose_3d_freshness || {}));
+    const stale = readiness.filter(value => value === "stale").length;
+    const unknown = readiness.filter(value => value === "unknown").length;
     const pct = total > 0 ? Math.round((ready3d / total) * 100) : 0;
 
     document.getElementById("triangulate-readiness-metric").textContent =
-      `${ready3d} of ${total} selected trials reconstructed (${ready2d} have 2D poses)`;
+      `${ready3d} of ${total} selected trials reconstructed (${ready2d} have 2D poses)` +
+      (stale ? ` ? ${stale} result(s) with changed inputs` : "") +
+      (unknown ? ` ? ${unknown} with unknown freshness` : "");
     document.getElementById("triangulate-readiness-bar").style.width = `${pct}%`;
     document.getElementById("triangulate-subcaption").textContent =
       `Active model tag: ${(status && status.model_tag) || "default"}`;

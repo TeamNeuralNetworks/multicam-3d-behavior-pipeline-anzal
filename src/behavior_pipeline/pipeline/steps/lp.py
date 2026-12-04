@@ -110,7 +110,9 @@ def _configured_bodyparts(cfg: dict) -> List[str]:
 def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=False):
     from behavior_pipeline.pipeline import lp_builder as _lp
     from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
-    trial_dirs = paths.get("selected_trial_dirs") or get_configured_trial_dirs(paths["analysis_root"], cfg)
+    trial_dirs = get_configured_trial_dirs(paths["analysis_root"], cfg)
+    if not trial_dirs:
+        raise RuntimeError("No eligible trials for building LP projects.")
     # Always pass the full list so build_lp_from_dlc handles single- and multi-trial setups uniformly.
     dlc_root = paths.get("dlc_projects_root", projects_root)
     active_root = cfg.get("paths", {}).get("active_analysis_root", "")
@@ -184,6 +186,7 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
             dlc_config    = dlc_cfg_path,
             output_lp_dir = lp_out,
             video_dir     = trial_dirs,
+            trial_scope_root = paths["analysis_root"],
             max_epochs    = lp_cfg.get("max_epochs",   750),
             backbone      = lp_cfg.get("backbone",     "resnet50_animal_ap10k"),
             image_resize  = image_resize,
@@ -731,17 +734,8 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
     model_root = outputs_base / tag / model_kind
     logger.info("Prediction mode resolved to %s for tag '%s'.", tracking_mode, tag)
 
-    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, get_trial_dirs
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
     trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False)
-    if not trial_dirs:
-        trial_dirs = get_trial_dirs(analysis_root)
-        if trial_dirs:
-            logger.warning(
-                "[predict] Configured trial selectors did not match any trial under %s "
-                "— falling back to all %d discovered trial(s). "
-                "Set annotation.labeling_trials in config.yml to pin specific trials.",
-                analysis_root, len(trial_dirs),
-            )
 
     if not model_root.exists():
         opposite_kind = "single" if model_kind == "multiview" else "multiview"
@@ -860,6 +854,8 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
     import uuid
     from itertools import groupby
 
+    from behavior_pipeline.utils.file_io import file_digest
+
     def _finish_prediction_group(
         cam: str,
         proc_slot: int,
@@ -909,6 +905,8 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                     f"Prediction for {cam} {slot_label} in {trial_dir.name} exited OK "
                     f"but CSV not found: {raw_csv}. Log: {log_path}"
                 )
+            observed_inputs = v_preds / "prediction_inputs.json"
+            inputs = json.loads(observed_inputs.read_text(encoding="utf-8")) if observed_inputs.exists() else []
             pred_dir = trial_slot_pred_dir(trial_dir, pred_dir_name, slot_label)
             pred_dir.mkdir(parents=True, exist_ok=True)
             dest_csv = pred_dir / f"{cam}.csv"
@@ -921,6 +919,14 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                     "mode": tracking_mode,
                     "ensemble_slots": [slot_label],
                     "pipeline_step": "predict",
+                    "environment_role": "lightning-pose",
+                    "inputs": inputs,
+                    "output_sha256": file_digest(dest_csv),
+                    "config_inputs": {
+                        f"virtual_cameras.{cam}": cfg["virtual_cameras"].get(cam),
+                    } if isinstance(cfg.get("virtual_cameras"), dict) else {
+                        "virtual_cameras": cfg.get("virtual_cameras"), "preprocess": cfg.get("preprocess"),
+                    },
                     "timestamp": datetime.datetime.now().isoformat() + "Z",
                 },
             )

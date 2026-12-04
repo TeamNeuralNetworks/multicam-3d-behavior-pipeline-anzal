@@ -92,20 +92,10 @@ def validate_trial(
             )
 
     # ── Write / clear .preflight_failed ──────────────────────────────────────
-    sentinel = trial_dir / ".preflight_failed"
+    from behavior_pipeline.pipeline.preflight import _record_result
+
     if issues:
-        if force:
-            sentinel.unlink(missing_ok=True)
-        if not sentinel.exists():
-            msg = (
-                f"[adopt] Trial '{trial_dir.name}' flagged during adoption:\n"
-                + "\n".join(f"  • {i}" for i in issues)
-            )
-            try:
-                sentinel.write_text(msg, encoding="utf-8")
-            except OSError as exc:
-                logger.warning("  Could not write .preflight_failed for %s: %s", trial_dir.name, exc)
+        _record_result(trial_dir, False, {"status": "adopt_failed", "issues": issues})
         return False, issues
-    else:
-        sentinel.unlink(missing_ok=True)
-        return True, []
+    _record_result(trial_dir, True, {"status": "frame_counts_verified"})
+    return True, []

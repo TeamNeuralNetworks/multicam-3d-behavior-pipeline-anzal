@@ -679,6 +679,16 @@ def test_diagnostics_metrics_avialsync_export_and_env_dali(web_env):
     assert manifest["application"] == "avialsync"
     assert Path(manifest["trials"][0]["exported_csv"]).exists()
 
+    (pose3d_dir / "another.csv").write_text("x,y,z\n7,8,9\n", encoding="utf-8")
+    untagged = workspace / "pose-3d" / "historical.csv"
+    untagged.parent.mkdir()
+    untagged.write_text("x,y,z\n0,1,2\n", encoding="utf-8")
+    export = client.post("/api/reports/export-avialsync", json={}).json()
+    rows = export["trials"]
+    assert len({item["exported_csv"] for item in rows}) == len(rows) == 3
+    assert {item["source_model_tag"] for item in rows} == {"default_mv", None}
+    assert all(item["freshness"] == "unknown" for item in rows)
+
     # Environment mapping & WSL2 DALI patch state machine on isolated fake env
     fake_env_root = tmp_path / "fake_lp_env"
     fake_py = fake_env_root / "bin" / "python"
@@ -1399,12 +1409,19 @@ def test_cleanup_confirmation_requires_a_current_matching_audit(web_env, monkeyp
                "remote_data_root": "/scratch/lab/dataset"}
     assert client.post("/api/compute/profiles", json={"profile": profile}).status_code == 200
     files = [{"path": "/scratch/lab/dataset/trial/SideCam.mp4", "size_bytes": 100}]
+    from behavior_pipeline.utils.file_io import file_digest
+
+    pose3d = web_env["workspace"] / "trial" / "pose-3d" / "study_sv" / "result.csv"
+    pose3d.parent.mkdir(parents=True)
+    pose3d.write_text("x,y,z\n1,2,3\n", encoding="utf-8")
+    outputs = {"trial": {pose3d.name: file_digest(pose3d)}}
     confirmations = []
 
-    def fake_cleanup(profile, tag, confirm_delete=False, *, approved_files=None):
+    def fake_cleanup(profile, tag, confirm_delete=False, *, approved_files=None, expected_outputs=None):
         if confirm_delete:
+            assert expected_outputs == outputs
             confirmations.append(approved_files)
-        return {"ok": True, "files": [item["path"] for item in files], "file_details": files}
+        return {"ok": True, "files": [item["path"] for item in files], "file_details": files, "outputs": outputs}
 
     monkeypatch.setattr(adapters, "cleanup_remote_tracked_videos", fake_cleanup)
     endpoint = "/api/hpc/cleanup"

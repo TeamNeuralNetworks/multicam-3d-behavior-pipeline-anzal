@@ -1,18 +1,11 @@
 import json
 import logging
-import os
-import tempfile
-from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict
 
-try:
-    import fasteners
-except ImportError:  # pragma: no cover
-    fasteners = None
-
 from .config import ALL_STEPS, PHASE_STEPS
+from behavior_pipeline.utils.file_io import atomic_destination, locked_path
 
 logger = logging.getLogger(__name__)
 
@@ -44,34 +37,32 @@ def _blank_state() -> dict:
         "steps": {step: {"status": "pending", "ts": None} for step in ALL_STEPS},
     }
 
+def _publish_state(path: Path, state: dict) -> None:
+    with atomic_destination(path) as staged:
+        staged.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
 def save_state(state: dict, repo_root: Path) -> None:
-    path = _state_path(repo_root)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        logger.warning("Could not create state directory %s (%s) — state not saved.", path.parent, exc)
-        return
-    lock_ctx = (
-        fasteners.InterProcessLock(f"{path}.lock")
-        if fasteners is not None
-        else nullcontext()
-    )
-    with lock_ctx:
-        # Write atomically: serialise to a sibling temp file then rename over the
-        # real path.  A plain open("w") truncates before writing, so a kill/crash
-        # mid-write leaves a zero-byte (invalid JSON) state file.  rename() is
-        # atomic on POSIX; on Windows it replaces atomically from Python 3.3+.
-        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".state_tmp_", suffix=".json")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(state, fh, indent=2)
-            Path(tmp).replace(path)
-        except Exception:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+    path = _state_path(repo_root).resolve()
+    with locked_path(path):
+        _publish_state(path, state)
+
+
+def record_steps(repo_root: Path, **statuses: str) -> dict:
+    """Commit only the supplied results to the latest shared state."""
+    path = _state_path(repo_root).resolve()
+    with locked_path(path):
+        if path.exists():
+            state = json.loads(path.read_text(encoding="utf-8"))
+            if state.get("version") != STATE_VERSION or not isinstance(state.get("steps"), dict):
+                raise ValueError(f"Unrecognized pipeline state format at {path}")
+        else:
+            state = _blank_state()
+        for step, status in statuses.items():
+            mark_step(state, step, status)
+        _publish_state(path, state)
+    return state
+
 
 def mark_step(state: dict, step: str, status: str) -> None:
     state["steps"].setdefault(step, {})["status"] = status

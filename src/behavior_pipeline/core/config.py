@@ -1,4 +1,6 @@
 import os
+from contextlib import contextmanager
+from copy import deepcopy
 import yaml
 import logging
 from pathlib import Path
@@ -88,16 +90,41 @@ init_dynamic_steps()
 
 def load_config(config_path: Optional[Path] = None) -> dict:
     """Return the parsed config.yml as a plain dict."""
-    if "PYTEST_CURRENT_TEST" in os.environ:
-        return {}
     if config_path is None:
         # Resolve from core module back up to src root
         config_path = Path(__file__).resolve().parents[2] / "config.yml"
     config_path = Path(config_path).resolve()
     if not config_path.exists():
+        if "PYTEST_CURRENT_TEST" in os.environ:
+            return {}
         raise FileNotFoundError(f"config.yml not found: {config_path}")
     with config_path.open(encoding="utf-8") as fh:
         return yaml.safe_load(fh) or {}
+
+def load_config_template(repo_root: Optional[Path] = None) -> dict:
+    from importlib.resources import files
+
+    if repo_root is not None and (repo_root / "config_template.yml").is_file():
+        return load_config(repo_root / "config_template.yml")
+    return yaml.safe_load(
+        files("behavior_pipeline").joinpath("config_template.yml").read_text(encoding="utf-8")
+    ) or {}
+
+
+@contextmanager
+def edit_config(config_path: Path, *, initial: Optional[dict] = None):
+    """Lock the read, edit and publication of a workspace configuration."""
+    from behavior_pipeline.utils.file_io import atomic_destination, locked_path
+
+    path = Path(config_path).resolve()
+    with locked_path(path):
+        cfg = load_config(path) if path.exists() or initial is None else deepcopy(initial)
+        if not isinstance(cfg, dict):
+            raise ValueError(f"Expected a YAML mapping in {path}.")
+        yield cfg
+        with atomic_destination(path) as staged:
+            staged.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
 
 def _resolve_calib_root(raw: Path) -> Path:
     """Normalize any user-supplied calibration path to the anipose project root.
@@ -191,32 +218,10 @@ def resolve_paths(cfg: dict) -> dict:
     else:
         model_dir = projects_root.parent / "outputs"
 
-    ann      = cfg.get("annotation", {})
-    date     = ann.get("labeling_date",        "")
-    exp      = ann.get("labeling_experiment",  "")
-    trial    = ann.get("labeling_trial",       "")
-
-    from behavior_pipeline.utils.path_utils import (
-        configured_trial_selectors,
-        get_configured_trial_dirs,
-    )
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
 
     selected_trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False)
     labeling_trial_dir = selected_trial_dirs[0] if selected_trial_dirs else None
-
-    # Fallback to the old legacy date/experiment/trial path if a single
-    # labeling_trial was configured but did not match the discovered tree.
-    if labeling_trial_dir is None and isinstance(trial, str) and all([date, exp, trial]):
-        labeling_trial_dir = analysis_root / date / exp / str(trial)
-        selected_trial_dirs = [labeling_trial_dir]
-
-    if labeling_trial_dir is None and not configured_trial_selectors(cfg):
-        if analysis_root.is_dir() and any(analysis_root.glob("*.mp4")):
-            labeling_trial_dir = analysis_root
-            selected_trial_dirs = [analysis_root]
-        elif analysis_root.is_dir() and any(analysis_root.glob("*.avi")):
-            labeling_trial_dir = analysis_root
-            selected_trial_dirs = [analysis_root]
 
     dlc_projects_root = Path(p.get("dlc_projects_root", projects_root)).resolve()
 

@@ -390,6 +390,8 @@ def extract_preview_frame_jpeg(
 
 def _reencode_or_move_mp4(tmp_mp4v: Path, dst_mp4: Path, width: int, height: int) -> None:
     """Re-encode *tmp_mp4v* to H.264 MP4 when ffmpeg is available, else move directly."""
+    from behavior_pipeline.utils.file_io import publish_copy
+
     dst_mp4.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin:
@@ -429,7 +431,7 @@ def _reencode_or_move_mp4(tmp_mp4v: Path, dst_mp4: Path, width: int, height: int
                 try:
                     tmp_h264.replace(dst_mp4)
                 except OSError:
-                    shutil.copyfile(tmp_h264, dst_mp4)
+                    publish_copy(tmp_h264, dst_mp4)
                     tmp_h264.unlink(missing_ok=True)
                 tmp_mp4v.unlink(missing_ok=True)
                 return
@@ -444,11 +446,11 @@ def _reencode_or_move_mp4(tmp_mp4v: Path, dst_mp4: Path, width: int, height: int
     try:
         tmp_mp4v.replace(dst_mp4)
     except OSError:
-        shutil.copyfile(tmp_mp4v, dst_mp4)
+        publish_copy(tmp_mp4v, dst_mp4)
         tmp_mp4v.unlink(missing_ok=True)
 
 
-def split_virtual_calibration_videos(calib_root: Path, cfg: dict) -> list[Path]:
+def split_virtual_calibration_videos(calib_root: Path, cfg: dict, *, force: bool = False) -> list[Path]:
     """Split combined calibration videos for all configured virtual and direct-crop views.
 
     Scans *calib_root* at the top level and one subdirectory level deep (matching
@@ -467,6 +469,8 @@ def split_virtual_calibration_videos(calib_root: Path, cfg: dict) -> list[Path]:
     list[Path]
         Paths to all newly generated or updated calibration video files.
     """
+    from behavior_pipeline.utils.file_io import publish_copy
+
     calib_path = Path(calib_root).resolve()
     if not calib_path.exists() or not calib_path.is_dir():
         return []
@@ -500,9 +504,9 @@ def split_virtual_calibration_videos(calib_root: Path, cfg: dict) -> list[Path]:
                 continue
 
             missing_derived = [
-                s for s in derived_specs if not (vid_dir / f"{s.name}.mp4").exists()
+                s for s in derived_specs if force or not (vid_dir / f"{s.name}.mp4").exists()
             ]
-            needs_direct = direct_spec is not None and not combined_backup.exists()
+            needs_direct = direct_spec is not None and (force or not combined_backup.exists() or not source_vid.exists())
 
             if not missing_derived and not needs_direct:
                 continue
@@ -598,12 +602,12 @@ def split_virtual_calibration_videos(calib_root: Path, cfg: dict) -> list[Path]:
 
             if needs_direct and direct_staged_out.exists():
                 if not combined_backup.exists() and source_vid.exists():
-                    source_vid.replace(combined_backup)
+                    publish_copy(source_vid, combined_backup)
                     logger.info("Preserved uncropped calibration source as %s", combined_backup.name)
                 direct_staged_out.replace(source_vid)
                 written_outputs.append(source_vid)
             elif not combined_backup.exists() and source_vid.exists():
-                shutil.copyfile(source_vid, combined_backup)
+                publish_copy(source_vid, combined_backup)
                 logger.info("Preserved calibration source backup as %s", combined_backup.name)
 
             for d_spec in missing_derived:

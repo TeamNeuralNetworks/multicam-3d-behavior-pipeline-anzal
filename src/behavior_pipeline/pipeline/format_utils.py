@@ -576,33 +576,31 @@ def process_trial_eks2anipose(trial_dir: Path, scorer: str = "EKS", cfg: Optiona
     pose2d_dir.mkdir(parents=True, exist_ok=True)
     logger.info("Output directory: %s", pose2d_dir)
 
-    # Align dimensions (requires ≥ 2 files)
-    if len(csv_files) >= 2:
-        align_csv_dimensions(csv_files)
-    else:
-        logger.info(
-            "Only 1 CSV found — skipping alignment step (requires ≥ 2 files)."
-        )
+    import shutil
+    import tempfile
+    from behavior_pipeline.core.provenance import input_identity
+    from behavior_pipeline.core.utils import _write_metadata_sidecar
 
-    # Convert each CSV → HDF5
     output_paths: List[Path] = []
-    for csv_path in csv_files:
-        out_h5 = pose2d_dir / f"{csv_path.stem}.h5"
-        try:
-            result = eks_to_anipose_h5(
-                input_csv=csv_path,
-                output_h5=out_h5,
-                scorer=scorer,
-                cfg=cfg,
-            )
-            output_paths.append(result)
-            logger.info("  Converted: %s  →  %s", csv_path.name, result.name)
-        except Exception as exc:
-            logger.error(
-                "Failed to convert '%s' to Anipose H5. The file may be corrupted or empty: %s", 
-                csv_path.name, exc
-            )
-            run_summary.add_corrupted_file(csv_path.name, f"EKS parsing failed: {exc}", trial_dir.name)
+    with tempfile.TemporaryDirectory(prefix="bp-pose2d-") as workdir:
+        staged_csvs = [Path(workdir) / source.name for source in csv_files]
+        for source, staged in zip(csv_files, staged_csvs):
+            shutil.copyfile(source, staged)
+        if len(staged_csvs) >= 2:
+            align_csv_dimensions(staged_csvs)
+        for source, staged in zip(csv_files, staged_csvs):
+            out_h5 = pose2d_dir / f"{source.stem}.h5"
+            try:
+                result = eks_to_anipose_h5(input_csv=staged, output_h5=out_h5, scorer=scorer, cfg=cfg)
+                _write_metadata_sidecar(result, {
+                    "pipeline_step": "eks2anipose", "environment_role": "orchestrator",
+                    "inputs": [input_identity(path) for path in csv_files],
+                })
+                output_paths.append(result)
+                logger.info("  Converted: %s to %s", source.name, result.name)
+            except Exception as exc:
+                logger.error("Failed to convert %s to Anipose H5: %s", source.name, exc)
+                run_summary.add_corrupted_file(source.name, f"EKS parsing failed: {exc}", trial_dir.name)
 
     logger.info(
         "[TRIAL eks2anipose] Complete.  %d / %d files converted.",
