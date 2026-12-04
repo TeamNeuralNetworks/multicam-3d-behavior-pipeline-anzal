@@ -27,7 +27,7 @@
 
           <span class="utility-divider" aria-hidden="true"></span>
 
-          <button id="btn-open-project-modal" class="utility-pill project-pill" type="button" title="Switch or create workspace">
+          <button id="btn-open-project-modal" class="utility-pill project-pill" type="button" title="Open an existing experiment workspace or create a new configuration folder">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
             </svg>
@@ -41,7 +41,7 @@
         <div class="utility-right">
           <!-- Active Run / Model Tag Pill + Clean Popover -->
           <div class="popover-anchor">
-            <button id="btn-run-tag-pill" class="utility-pill" type="button" aria-expanded="false" title="Configure active model tag and tracking mode">
+            <button id="btn-run-tag-pill" class="utility-pill" type="button" aria-expanded="false" title="Switch the active recording dataset, model tag namespace, or multi-view/single-view mode">
               <span id="header-tag-summary">Tag: default (Multi-View)</span>
               <svg class="chevron-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polyline points="6 9 12 15 18 9"></polyline>
@@ -52,37 +52,38 @@
               <div class="popover-title">Active Model &amp; Dataset</div>
               <div id="popover-run-root-row" class="form-field hidden">
                 <label for="active-run-select">Recording Dataset</label>
-                <select id="active-run-select"></select>
+                <select id="active-run-select" title="Select which imported run_YYYYMMDD_HHMMSS dataset batch is active for downstream pipeline steps"></select>
               </div>
               <div class="form-field">
                 <label for="header-model-tag">Model Tag</label>
-                <input id="header-model-tag" type="text" placeholder="default" />
+                <input id="header-model-tag" type="text" placeholder="default" title="Base identifier that namespaces trained models, 2D predictions, and 3D trajectories (_mv or _sv is appended automatically)" />
+                <p class="field-hint">Namespaces models, predictions, and 3D outputs (<code>_mv</code> or <code>_sv</code> appended automatically).</p>
               </div>
               <div class="form-field">
                 <label for="header-view-mode">Tracking Mode</label>
-                <select id="header-view-mode">
+                <select id="header-view-mode" title="Multi-View applies cross-camera geometric constraints; Single-View trains an independent model per camera">
                   <option value="multiview">Multi-View</option>
                   <option value="singleview">Single-View</option>
                 </select>
               </div>
               <div class="popover-actions">
-                <button id="btn-apply-run-context" class="btn btn-primary btn-sm" type="button">Apply</button>
+                <button id="btn-apply-run-context" class="btn btn-primary btn-sm" type="button" title="Save active dataset, model tag, and tracking mode to config.yml">Apply</button>
               </div>
             </div>
           </div>
 
           <!-- Console Drawer Trigger -->
-          <button id="btn-open-console" class="utility-btn" type="button" title="Open background job console">
+          <button id="btn-open-console" class="utility-btn" type="button" title="Toggle the live background process log drawer">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="4 17 10 11 4 5"></polyline>
               <line x1="12" y1="19" x2="20" y2="19"></line>
             </svg>
             <span>Console</span>
-            <span id="header-console-badge" class="live-run-pill hidden">Running</span>
+            <span id="header-console-badge" class="live-run-pill hidden" title="A background job is currently active">Running</span>
           </button>
 
           <!-- System & Environments Sheet Trigger -->
-          <button id="btn-open-system" class="utility-btn" type="button" title="System health, GPUs, and Conda environments">
+          <button id="btn-open-system" class="utility-btn" type="button" title="Inspect Conda environments, FFmpeg, NVIDIA GPUs, and WSL2 DALI settings">
             <span id="system-status-dot" class="health-dot dot-ok" aria-hidden="true"></span>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <line x1="4" y1="21" x2="4" y2="14"></line>
@@ -103,41 +104,41 @@
       <!-- Row 2: Chronological 8-Step Pipeline Stepper & Progress -->
       <div class="hig-stepper-row">
         <nav id="pipeline-stepper" class="stepper-track" aria-label="Pipeline steps">
-          <button class="step-tab active" data-view="step-setup" data-step-num="1" type="button">
+          <button class="step-tab active" data-view="step-setup" data-step-num="1" type="button" title="Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions">
             <span class="step-badge" data-badge-for="step-setup">1</span>
             <span class="step-tab-label"><span class="step-num-inline">1.</span> Rig</span>
           </button>
-          <button class="step-tab" data-view="step-ingest" data-step-num="2" type="button">
+          <button class="step-tab" data-view="step-ingest" data-step-num="2" type="button" title="Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization">
             <span class="step-badge" data-badge-for="step-ingest">2</span>
             <span class="step-tab-label"><span class="step-num-inline">2.</span> Ingest</span>
           </button>
-          <button class="step-tab" data-view="step-label" data-step-num="3" type="button">
+          <button class="step-tab" data-view="step-label" data-step-num="3" type="button" title="Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset">
             <span class="step-badge" data-badge-for="step-label">3</span>
             <span class="step-tab-label"><span class="step-num-inline">3.</span> Label</span>
           </button>
-          <button class="step-tab" data-view="step-train" data-step-num="4" type="button">
+          <button class="step-tab" data-view="step-train" data-step-num="4" type="button" title="Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job">
             <span class="step-badge" data-badge-for="step-train">4</span>
             <span class="step-tab-label"><span class="step-num-inline">4.</span> Train</span>
           </button>
-          <button class="step-tab" data-view="step-track" data-step-num="5" type="button">
+          <button class="step-tab" data-view="step-track" data-step-num="5" type="button" title="Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses">
             <span class="step-badge" data-badge-for="step-track">5</span>
             <span class="step-tab-label"><span class="step-num-inline">5.</span> Track</span>
           </button>
-          <button class="step-tab" data-view="step-calibrate" data-step-num="6" type="button">
+          <button class="step-tab" data-view="step-calibrate" data-step-num="6" type="button" title="Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration">
             <span class="step-badge" data-badge-for="step-calibrate">6</span>
             <span class="step-tab-label"><span class="step-num-inline">6.</span> Calibrate</span>
           </button>
-          <button class="step-tab" data-view="step-triangulate" data-step-num="7" type="button">
+          <button class="step-tab" data-view="step-triangulate" data-step-num="7" type="button" title="Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots">
             <span class="step-badge" data-badge-for="step-triangulate">7</span>
             <span class="step-tab-label"><span class="step-num-inline">7.</span> Triangulate</span>
           </button>
-          <button class="step-tab" data-view="step-export" data-step-num="8" type="button">
+          <button class="step-tab" data-view="step-export" data-step-num="8" type="button" title="Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics">
             <span class="step-badge" data-badge-for="step-export">8</span>
             <span class="step-tab-label"><span class="step-num-inline">8.</span> Export</span>
           </button>
         </nav>
 
-        <div id="stepper-progress-label" class="stepper-counter" aria-live="polite">0 of 8 Complete</div>
+        <div id="stepper-progress-label" class="stepper-counter" aria-live="polite" title="Number of pipeline stages completed in the active workspace">0 of 8 Complete</div>
       </div>
 
       <!-- Continuous Top Progress Bar (3px) -->
@@ -162,8 +163,8 @@
             </div>
           </div>
           <div class="job-banner-actions">
-            <button id="btn-banner-view-logs" class="btn btn-secondary btn-sm" type="button">View Logs</button>
-            <button id="btn-banner-stop-job" class="btn btn-danger-subtle btn-sm" type="button">Stop</button>
+            <button id="btn-banner-view-logs" class="btn btn-secondary btn-sm" type="button" title="Open the Console drawer to view full live log output">View Logs</button>
+            <button id="btn-banner-stop-job" class="btn btn-danger-subtle btn-sm" type="button" title="Terminate the currently running background process">Stop</button>
           </div>
         </div>
 
@@ -214,17 +215,17 @@
       <div class="console-header">
         <div class="console-title-group">
           <span class="console-title">Console</span>
-          <select id="job-select" title="Recent background jobs"></select>
-          <span id="active-job-badge" class="hig-pill pill-neutral">Idle</span>
+          <select id="job-select" title="Select a current or recent background job to inspect its output"></select>
+          <span id="active-job-badge" class="hig-pill pill-neutral" title="Current execution state of the selected job">Idle</span>
         </div>
         <div class="console-actions">
-          <label class="checkbox-row console-autoscroll">
-            <input type="checkbox" id="log-autoscroll" checked />
+          <label class="checkbox-row console-autoscroll" title="Automatically scroll to the newest line as output arrives">
+            <input type="checkbox" id="log-autoscroll" checked title="Toggle automatic log scrolling" />
             <span>Auto-scroll</span>
           </label>
-          <button id="btn-clear-log" class="btn-console" type="button">Clear</button>
-          <button id="btn-cancel-job" class="btn-console btn-console-danger" type="button" disabled>Stop Job</button>
-          <button id="btn-close-console" class="btn-console" type="button">Close</button>
+          <button id="btn-clear-log" class="btn-console" type="button" title="Clear visible console text without deleting stored job logs">Clear</button>
+          <button id="btn-cancel-job" class="btn-console btn-console-danger" type="button" disabled title="Terminate the selected running or queued background job">Stop Job</button>
+          <button id="btn-close-console" class="btn-console" type="button" title="Hide the Console drawer while background jobs continue running">Close</button>
         </div>
       </div>
       <pre id="terminal-output" class="console-body">No background output yet.</pre>
@@ -236,35 +237,36 @@
     <div class="hig-sheet">
       <div class="sheet-header">
         <h3 id="modal-project-title">Workspace Project</h3>
-        <button class="sheet-close" data-close-modal="modal-project" type="button" aria-label="Close">&times;</button>
+        <button class="sheet-close" data-close-modal="modal-project" type="button" aria-label="Close" title="Close modal (Esc)">&times;</button>
       </div>
       <div class="sheet-body">
         <div id="recent-projects-block" class="form-field hidden">
           <label for="project-select">Recent Workspaces</label>
-          <select id="project-select"></select>
+          <select id="project-select" title="Switch immediately to a previously opened experiment workspace"></select>
         </div>
 
         <div class="form-field">
           <label for="modal-config-path">Workspace Folder or Configuration File</label>
           <div class="input-action-row">
-            <input id="modal-config-path" type="text" placeholder="/path/to/experiment_workspace" />
-            <button id="btn-browse-for-project" class="btn btn-secondary" type="button">Browse</button>
+            <input id="modal-config-path" type="text" placeholder="/path/to/experiment_workspace" title="Path to an experiment workspace directory or an existing config.yml file" />
+            <button id="btn-browse-for-project" class="btn btn-secondary" type="button" title="Browse local directories and config.yml files">Browse</button>
           </div>
+          <p class="field-hint">Choose an experiment folder to open or create <code>config.yml</code>, or select an existing <code>config.yml</code> file.</p>
         </div>
 
         <div class="form-field">
           <label for="modal-project-name">Project Name (Optional)</label>
-          <input id="modal-project-name" type="text" placeholder="Reaching Cohort A" />
+          <input id="modal-project-name" type="text" placeholder="Reaching Cohort A" title="Optional human-readable label displayed in the top workspace selector" />
         </div>
 
-        <label class="checkbox-row">
-          <input type="checkbox" id="modal-create-missing" checked />
+        <label class="checkbox-row" title="Automatically generate a starter config.yml if the chosen folder does not contain one">
+          <input type="checkbox" id="modal-create-missing" checked title="Create config.yml automatically when missing" />
           <span>Create a new project configuration automatically if this folder is empty</span>
         </label>
       </div>
       <div class="sheet-footer">
-        <button class="btn btn-secondary" data-close-modal="modal-project" type="button">Cancel</button>
-        <button id="btn-confirm-open-project" class="btn btn-primary" type="button">Open Workspace</button>
+        <button class="btn btn-secondary" data-close-modal="modal-project" type="button" title="Close without changing the active workspace">Cancel</button>
+        <button id="btn-confirm-open-project" class="btn btn-primary" type="button" title="Open the specified workspace and load its configuration">Open Workspace</button>
       </div>
     </div>
   </div>
@@ -275,8 +277,8 @@
       <div class="sheet-header">
         <h3 id="modal-system-title">System &amp; Environments</h3>
         <div class="inline-row">
-          <button id="btn-refresh-envs" class="btn btn-secondary btn-sm" type="button">Refresh Status</button>
-          <button class="sheet-close" data-close-modal="modal-system-envs" type="button" aria-label="Close">&times;</button>
+          <button id="btn-refresh-envs" class="btn btn-secondary btn-sm" type="button" title="Re-scan Conda installations, FFmpeg tools, and visible GPUs">Refresh Status</button>
+          <button class="sheet-close" data-close-modal="modal-system-envs" type="button" aria-label="Close" title="Close modal (Esc)">&times;</button>
         </div>
       </div>
       <div id="envs-sheet-mount" class="sheet-body"></div>
@@ -288,7 +290,7 @@
     <div class="hig-sheet sheet-lg">
       <div class="sheet-header">
         <h3 id="modal-servers-title">Compute Server Profiles</h3>
-        <button class="sheet-close" data-close-modal="modal-compute-profiles" type="button" aria-label="Close">&times;</button>
+        <button class="sheet-close" data-close-modal="modal-compute-profiles" type="button" aria-label="Close" title="Close modal (Esc)">&times;</button>
       </div>
       <div id="compute-profiles-sheet-mount" class="sheet-body"></div>
     </div>
@@ -299,21 +301,21 @@
     <div class="hig-sheet sheet-lg">
       <div class="sheet-header">
         <h3 id="modal-fs-title">Choose Folder</h3>
-        <button class="sheet-close" data-close-modal="modal-fs-browser" type="button" aria-label="Close">&times;</button>
+        <button class="sheet-close" data-close-modal="modal-fs-browser" type="button" aria-label="Close" title="Close modal (Esc)">&times;</button>
       </div>
       <div class="sheet-body">
-        <div id="fs-roots-bar" class="roots-bar"></div>
+        <div id="fs-roots-bar" class="roots-bar" title="Quick-jump shortcuts to mounted drives and home directories"></div>
         <div class="input-action-row">
-          <input id="fs-current-input" type="text" />
-          <button id="btn-fs-go" class="btn btn-secondary btn-sm" type="button">Open</button>
-          <button id="btn-fs-up" class="btn btn-secondary btn-sm" type="button">Up</button>
+          <input id="fs-current-input" type="text" title="Enter a directory or file path and press Enter to open it" />
+          <button id="btn-fs-go" class="btn btn-secondary btn-sm" type="button" title="Open the path typed in the address box">Open</button>
+          <button id="btn-fs-up" class="btn btn-secondary btn-sm" type="button" title="Navigate up to the parent folder">Up</button>
         </div>
         <div id="fs-meta-bar" class="subtle-caption"></div>
         <div id="fs-entries-list" class="fs-entries"></div>
       </div>
       <div class="sheet-footer">
-        <button class="btn btn-secondary" data-close-modal="modal-fs-browser" type="button">Cancel</button>
-        <button id="btn-fs-select-current" class="btn btn-primary" type="button">Select Folder</button>
+        <button class="btn btn-secondary" data-close-modal="modal-fs-browser" type="button" title="Cancel folder or file selection">Cancel</button>
+        <button id="btn-fs-select-current" class="btn btn-primary" type="button" title="Confirm and use the currently displayed folder or selected file">Select Folder</button>
       </div>
     </div>
   </div>
@@ -323,7 +325,7 @@
     <div class="hig-sheet sheet-xl">
       <div class="sheet-header">
         <h3 id="lightbox-title">Figure Preview</h3>
-        <button class="sheet-close" data-close-modal="modal-lightbox" type="button" aria-label="Close">&times;</button>
+        <button class="sheet-close" data-close-modal="modal-lightbox" type="button" aria-label="Close" title="Close figure preview (Esc)">&times;</button>
       </div>
       <div class="sheet-body lightbox-body">
         <img id="lightbox-img" alt="Diagnostic figure" />
@@ -338,19 +340,19 @@
       <div class="sheet-header">
         <div class="inline-row">
           <h3 id="remote-logs-title">Remote Session Logs</h3>
-          <span id="remote-logs-mode-pill" class="hig-pill pill-neutral">Slurm</span>
-          <span id="remote-logs-status-pill" class="hig-pill pill-running">RUNNING</span>
+          <span id="remote-logs-mode-pill" class="hig-pill pill-neutral" title="Remote scheduler or terminal multiplexer running this session">Slurm</span>
+          <span id="remote-logs-status-pill" class="hig-pill pill-running" title="Current remote job status">RUNNING</span>
         </div>
         <div class="inline-row">
-          <button id="btn-refresh-remote-logs" class="btn btn-secondary btn-sm" type="button">Refresh Output</button>
-          <button class="sheet-close" data-close-modal="modal-remote-logs" type="button" aria-label="Close">&times;</button>
+          <button id="btn-refresh-remote-logs" class="btn btn-secondary btn-sm" type="button" title="Poll remote job status and fetch the latest log lines over SSH">Refresh Output</button>
+          <button class="sheet-close" data-close-modal="modal-remote-logs" type="button" aria-label="Close" title="Close modal (Esc)">&times;</button>
         </div>
       </div>
       <div class="sheet-body">
         <div id="remote-logs-attach-bar" class="hpc-login-box hidden" style="margin-bottom: 14px;">
           <div class="inline-row" style="justify-content: space-between; margin-bottom: 6px;">
             <strong style="font-size: 13px;">Interactive Terminal Attachment (tmux)</strong>
-            <button id="btn-copy-tmux-attach" class="btn btn-secondary btn-sm" type="button">Copy Attach Command</button>
+            <button id="btn-copy-tmux-attach" class="btn btn-secondary btn-sm" type="button" title="Copy SSH command to attach interactively to this remote tmux session">Copy Attach Command</button>
           </div>
           <code id="remote-logs-attach-cmd" class="cmd-copy-line"></code>
         </div>

@@ -6,13 +6,16 @@ import {
   escapeHtml,
   focusJobInTerminal,
   getStepStatus,
+  getWorkspaceConfig,
   openComputeProfilesModal,
   refreshPipelineStatus,
   reloadWorkspace,
   renderStepFooter,
+  selectedTrials,
   showToast,
   state,
   statusPillClass,
+  waitForJob,
 } from "./app.js";
 import { drawLossChart } from "./reports_envs.js";
 
@@ -20,6 +23,7 @@ let hpcProfiles = [];
 let selectedProfileId = "local";
 let trainRunOn = "local"; // "local" | "remote"
 let trainViewMode = "multiview"; // "multiview" | "singleview"
+let trainDraftContext = null;
 let trackMode = "local"; // "local" | "remote_session" | "hpc"
 let remoteSessions = [];
 let sessionStatusByProfile = {};
@@ -147,6 +151,7 @@ function mountStep4Train() {
             </div>
             <button id="btn-train-rebuild-lp" class="btn btn-secondary btn-sm" type="button">Rebuild LP Dataset</button>
           </div>
+          <p class="field-hint">Selecting model slots reruns those slots. With no slots selected, re-training uses the requested ensemble size.</p>
         </div>
       </details>
 
@@ -234,7 +239,7 @@ function mountStep5Track() {
             <div class="form-grid-2">
               <div class="form-field">
                 <label for="cfg-lp-smooth">Kalman Smoothness Parameter</label>
-                <input id="cfg-lp-smooth" type="number" step="0.5" value="10.0" />
+                <input id="cfg-lp-smooth" type="number" step="any" value="10.0" />
               </div>
               <div class="form-field" style="justify-content: flex-end;">
                 <label class="checkbox-row">
@@ -252,6 +257,7 @@ function mountStep5Track() {
               <label class="checkbox-row"><input type="checkbox" class="track-slot-cb" value="3" /> 3</label>
               <label class="checkbox-row"><input type="checkbox" class="track-slot-cb" value="4" /> 4</label>
             </div>
+            <p class="field-hint">Selecting model slots reruns prediction or smoothing for those slots.</p>
 
             <div class="inline-row">
               <button type="button" class="btn btn-secondary btn-sm" data-track-substep="predict">Predict</button>
@@ -440,23 +446,23 @@ function mountComputeProfilesSheet() {
     <div class="card-header-row">
       <div class="inline-row">
         <label for="hpc-profile-select" class="field-title">Saved Server</label>
-        <select id="hpc-profile-select" style="min-width: 230px;"></select>
+        <select id="hpc-profile-select" style="min-width: 230px;" title="Select a saved server or cluster profile to inspect or edit"></select>
       </div>
-      <button id="btn-hpc-new-profile" class="btn btn-secondary btn-sm" type="button">New Server Profile</button>
+      <button id="btn-hpc-new-profile" class="btn btn-secondary btn-sm" type="button" title="Initialize a new SSH GPU server or HPC cluster profile">New Server Profile</button>
     </div>
 
     <div class="form-grid-3">
       <div class="form-field">
         <label for="prof-name">Display Name</label>
-        <input id="prof-name" type="text" placeholder="University Slurm A100" />
+        <input id="prof-name" type="text" placeholder="University Slurm A100" title="Human-readable server name shown across Training, Tracking, and System menus" />
       </div>
       <div class="form-field">
         <label for="prof-id">Profile Identifier</label>
-        <input id="prof-id" type="text" placeholder="cluster-a100" />
+        <input id="prof-id" type="text" placeholder="cluster-a100" title="Unique short identifier used in compute_profiles.json and remote session records" />
       </div>
       <div class="form-field">
         <label for="prof-kind">Server Type</label>
-        <select id="prof-kind">
+        <select id="prof-kind" title="Local Workstation runs locally; SSH GPU Server targets a standalone Linux host; HPC Cluster uses Slurm, SGE, or PBS">
           <option value="local">Local Workstation</option>
           <option value="ssh">SSH GPU Server</option>
           <option value="hpc">HPC Cluster (Slurm / SGE / PBS)</option>
@@ -469,25 +475,25 @@ function mountComputeProfilesSheet() {
       <div class="form-grid-3">
         <div class="form-field">
           <label for="prof-host">Host</label>
-          <input id="prof-host" type="text" placeholder="login.hpc.university.edu" />
+          <input id="prof-host" type="text" placeholder="login.hpc.university.edu" title="Hostname or IP address of the remote SSH server or HPC login node" />
         </div>
         <div class="form-field">
           <label for="prof-user">Username &amp; Port</label>
           <div class="input-action-row">
-            <input id="prof-user" type="text" placeholder="researcher" />
-            <input id="prof-port" type="number" class="input-xs" value="22" aria-label="SSH port" />
+            <input id="prof-user" type="text" placeholder="researcher" title="SSH username on the remote host" />
+            <input id="prof-port" type="number" class="input-xs" value="22" aria-label="SSH port" title="SSH TCP port (default 22)" />
           </div>
         </div>
         <div class="form-field">
           <label for="prof-key">SSH Key Path</label>
-          <input id="prof-key" type="text" placeholder="~/.ssh/id_ed25519 (optional)" />
+          <input id="prof-key" type="text" placeholder="~/.ssh/id_ed25519 (optional)" title="Optional path to a private SSH key; leave empty to use SSH agent or default keys" />
         </div>
       </div>
 
       <div class="form-grid-2">
         <div class="form-field">
           <label for="prof-session-mode">Session Persistence Mode</label>
-          <select id="prof-session-mode">
+          <select id="prof-session-mode" title="Execution wrapper used so remote jobs survive closing the browser or stopping the local Web UI">
             <option value="auto">Auto (Slurm / Detached tmux)</option>
             <option value="slurm">Slurm Batch (sbatch)</option>
             <option value="tmux">Detached tmux Session</option>
@@ -502,12 +508,12 @@ function mountComputeProfilesSheet() {
       <!-- Interactive HPC Session Bar -->
       <div class="hpc-session-bar">
         <div class="inline-row">
-          <span id="prof-session-pill" class="hig-pill pill-neutral">Not Connected</span>
+          <span id="prof-session-pill" class="hig-pill pill-neutral" title="Current SSH connectivity and ControlMaster socket status">Not Connected</span>
           <span id="prof-session-detail" class="subtle-caption">Check or establish a multiplexed SSH session.</span>
         </div>
         <div class="inline-row">
-          <button id="btn-prof-connect" class="btn btn-primary btn-sm" type="button">Connect SSH Session</button>
-          <button id="btn-prof-disconnect" class="btn btn-secondary btn-sm" type="button">Disconnect</button>
+          <button id="btn-prof-connect" class="btn btn-primary btn-sm" type="button" title="Save profile and open a 12-hour multiplexed SSH session (or display a 2FA terminal login command)">Connect SSH Session</button>
+          <button id="btn-prof-disconnect" class="btn btn-secondary btn-sm" type="button" title="Close the active multiplexed SSH ControlMaster socket">Disconnect</button>
         </div>
       </div>
 
@@ -517,7 +523,7 @@ function mountComputeProfilesSheet() {
           <span class="subtle-caption" style="color: var(--text-primary); font-weight: 500;">
             Authenticate once in your terminal; this Web UI reuses the multiplexed SSH socket for 12 hours.
           </span>
-          <button id="btn-copy-login-cmd" class="btn btn-secondary btn-sm" type="button">Copy Login Command</button>
+          <button id="btn-copy-login-cmd" class="btn btn-secondary btn-sm" type="button" title="Copy the one-line SSH ControlMaster command to complete interactive 2FA or Duo login in a terminal">Copy Login Command</button>
         </div>
         <code id="prof-login-cmd" class="cmd-copy-line"></code>
       </div>
@@ -526,26 +532,28 @@ function mountComputeProfilesSheet() {
       <div class="form-grid-2">
         <div class="form-field">
           <label for="prof-remote-data">Remote Data Folder</label>
-          <input id="prof-remote-data" type="text" placeholder="/scratch/user/behavior_data" />
+          <input id="prof-remote-data" type="text" placeholder="/scratch/user/behavior_data" title="Remote scratch or project directory where staged workspaces, trial recordings, and outputs are stored" />
+          <p class="field-hint">Scratch or project path on the server where staged runs and trial files are stored.</p>
         </div>
         <div class="form-field">
           <label for="prof-remote-repo">Remote Pipeline Folder</label>
-          <input id="prof-remote-repo" type="text" placeholder="/home/user/behavior_pipeline" />
+          <input id="prof-remote-repo" type="text" placeholder="/home/user/behavior_pipeline" title="Path to the cloned behavior-pipeline repository on the remote host" />
+          <p class="field-hint">Directory containing the cloned <code>behavior-pipeline</code> codebase on the remote host.</p>
         </div>
       </div>
 
       <div class="form-grid-2">
         <div class="form-field">
           <label for="prof-env-act">Environment Activation</label>
-          <input id="prof-env-act" type="text" placeholder="conda activate behavior-pipeline" />
+          <input id="prof-env-act" type="text" placeholder="conda activate behavior-pipeline" title="Shell command run inside batch or tmux scripts to activate the base behavior-pipeline Conda environment" />
         </div>
         <div class="form-field">
           <label for="prof-remote-env-picker">Remote Conda Environments</label>
           <div class="input-action-row">
-            <select id="prof-remote-env-picker">
+            <select id="prof-remote-env-picker" title="Pick a discovered remote Conda environment to fill Environment Activation automatically">
               <option value="">Click Scan HPC Envs to list...</option>
             </select>
-            <button id="btn-prof-scan-envs" class="btn btn-secondary btn-sm" type="button">Scan HPC Envs</button>
+            <button id="btn-prof-scan-envs" class="btn btn-secondary btn-sm" type="button" title="Scan Conda environments installed on the remote server over SSH">Scan HPC Envs</button>
           </div>
         </div>
       </div>
@@ -556,7 +564,7 @@ function mountComputeProfilesSheet() {
       <div class="form-grid-3">
         <div class="form-field">
           <label for="prof-scheduler">Scheduler</label>
-          <select id="prof-scheduler">
+          <select id="prof-scheduler" title="Cluster batch workload manager used to generate job directives">
             <option value="slurm">Slurm</option>
             <option value="sge">SGE</option>
             <option value="pbs">PBS</option>
@@ -565,11 +573,11 @@ function mountComputeProfilesSheet() {
         </div>
         <div class="form-field">
           <label for="prof-partition">Partition</label>
-          <input id="prof-partition" type="text" placeholder="gpu" />
+          <input id="prof-partition" type="text" placeholder="gpu" title="Cluster queue or partition name (for example, gpu or a100)" />
         </div>
         <div class="form-field">
           <label for="prof-account">Account</label>
-          <input id="prof-account" type="text" placeholder="neuro_lab" />
+          <input id="prof-account" type="text" placeholder="neuro_lab" title="Optional institutional allocation or billing account (--account)" />
         </div>
       </div>
 
@@ -577,46 +585,46 @@ function mountComputeProfilesSheet() {
         <div class="form-field">
           <label for="prof-gpus">GPUs &amp; GPU Type</label>
           <div class="input-action-row">
-            <input id="prof-gpus" type="number" class="input-xs" min="0" value="1" aria-label="GPUs" />
-            <input id="prof-gpu-type" type="text" placeholder="a100 (optional)" aria-label="GPU Type" />
+            <input id="prof-gpus" type="number" class="input-xs" min="0" value="1" aria-label="GPUs" title="Number of GPUs requested per job" />
+            <input id="prof-gpu-type" type="text" placeholder="a100 (optional)" aria-label="GPU Type" title="Optional GPU hardware constraint (for example, a100, v100, or l40s)" />
           </div>
         </div>
         <div class="form-field">
           <label for="prof-cpus">CPUs &amp; Memory (GB)</label>
           <div class="input-action-row">
-            <input id="prof-cpus" type="number" class="input-xs" min="1" value="8" aria-label="CPUs" />
-            <input id="prof-mem" type="number" class="input-xs" min="4" value="32" aria-label="Memory GB" />
+            <input id="prof-cpus" type="number" class="input-xs" min="1" value="8" aria-label="CPUs" title="CPU cores requested per task" />
+            <input id="prof-mem" type="number" class="input-xs" min="4" value="32" aria-label="Memory GB" title="System RAM in gigabytes requested per job" />
           </div>
         </div>
         <div class="form-field">
           <label for="prof-walltime">Walltime</label>
-          <input id="prof-walltime" type="text" value="24:00:00" />
+          <input id="prof-walltime" type="text" value="24:00:00" title="Maximum batch job duration formatted as HH:MM:SS" />
         </div>
       </div>
     </div>
 
     <details class="hig-disclosure" id="prof-script-disclosure">
-      <summary>Preview Generated Batch Script &amp; Module Loads</summary>
+      <summary title="Expand to specify module loads, custom scheduler flags, and preview the generated batch script">Preview Generated Batch Script &amp; Module Loads</summary>
       <div class="disclosure-body">
         <div class="form-grid-2" style="margin-bottom: 12px;">
           <div class="form-field">
             <label for="prof-modules">Environment Modules (one per line)</label>
-            <textarea id="prof-modules" rows="2" placeholder="cuda/12.1"></textarea>
+            <textarea id="prof-modules" rows="2" placeholder="cuda/12.1" title="Environment module names passed to 'module load' prior to Conda activation (one per line)"></textarea>
           </div>
           <div class="form-field">
             <label for="prof-directives">Extra Scheduler Directives</label>
-            <textarea id="prof-directives" rows="2" placeholder="#SBATCH --mail-type=END"></textarea>
+            <textarea id="prof-directives" rows="2" placeholder="#SBATCH --mail-type=END" title="Additional raw scheduler header lines inserted verbatim into the generated batch script"></textarea>
           </div>
         </div>
         <div class="inline-row" style="margin-bottom: 10px; justify-content: space-between;">
           <div class="inline-row">
-            <label class="checkbox-row"><input type="checkbox" class="preview-step-cb" value="train" checked /> Train</label>
-            <label class="checkbox-row"><input type="checkbox" class="preview-step-cb" value="predict" checked /> Predict</label>
-            <label class="checkbox-row"><input type="checkbox" class="preview-step-cb" value="eks" checked /> Smooth (EKS)</label>
-            <label class="checkbox-row"><input type="checkbox" class="preview-step-cb" value="eks2anipose" checked /> Format 2D</label>
-            <label class="checkbox-row"><input type="checkbox" class="preview-step-cb" value="triangulate" /> Triangulate</label>
+            <label class="checkbox-row" title="Include step train in the previewed batch script"><input type="checkbox" class="preview-step-cb" value="train" checked title="Toggle train in script preview" /> Train</label>
+            <label class="checkbox-row" title="Include step predict in the previewed batch script"><input type="checkbox" class="preview-step-cb" value="predict" checked title="Toggle predict in script preview" /> Predict</label>
+            <label class="checkbox-row" title="Include step eks in the previewed batch script"><input type="checkbox" class="preview-step-cb" value="eks" checked title="Toggle eks in script preview" /> Smooth (EKS)</label>
+            <label class="checkbox-row" title="Include step eks2anipose in the previewed batch script"><input type="checkbox" class="preview-step-cb" value="eks2anipose" checked title="Toggle eks2anipose in script preview" /> Format 2D</label>
+            <label class="checkbox-row" title="Include step triangulate in the previewed batch script"><input type="checkbox" class="preview-step-cb" value="triangulate" title="Toggle triangulate in script preview" /> Triangulate</label>
           </div>
-          <button id="btn-prof-preview-script" class="btn btn-secondary btn-sm" type="button">Update Script Preview</button>
+          <button id="btn-prof-preview-script" class="btn btn-secondary btn-sm" type="button" title="Regenerate the scheduler batch script preview from the current profile fields">Update Script Preview</button>
         </div>
         <pre id="hpc-script-preview" class="code-block">Select a server profile to preview its generated scheduler script.</pre>
       </div>
@@ -624,10 +632,10 @@ function mountComputeProfilesSheet() {
 
     <div class="inline-row" style="margin-top: 16px; justify-content: space-between;">
       <div class="inline-row">
-        <button id="btn-prof-save" class="btn btn-primary btn-sm" type="button">Save Profile</button>
-        <button id="btn-prof-test" class="btn btn-secondary btn-sm" type="button">Test SSH &amp; Cluster</button>
+        <button id="btn-prof-save" class="btn btn-primary btn-sm" type="button" title="Save this server profile to ~/.behavior_pipeline/compute_profiles.json">Save Profile</button>
+        <button id="btn-prof-test" class="btn btn-secondary btn-sm" type="button" title="Verify non-interactive SSH connectivity and scheduler availability on the remote host">Test SSH &amp; Cluster</button>
       </div>
-      <button id="btn-prof-delete" class="btn btn-danger-subtle btn-sm" type="button">Delete</button>
+      <button id="btn-prof-delete" class="btn btn-danger-subtle btn-sm" type="button" title="Delete this remote server profile">Delete</button>
     </div>
 
     <div id="prof-test-output" class="field-hint" style="margin-top: 8px;"></div>
@@ -637,9 +645,10 @@ function mountComputeProfilesSheet() {
 // -- Step & Modal Refreshers --------------------------------------------------
 
 export async function refreshTrainStep() {
-  if (!state.activeConfigPath) return;
+  const configPath = state.activeConfigPath;
+  if (!configPath) return;
   try {
-    const q = `?config_path=${encodeURIComponent(state.activeConfigPath)}`;
+    const q = `?config_path=${encodeURIComponent(configPath)}`;
     const [snap, profResp, metrics, sessResp] = await Promise.all([
       apiGet(`/api/config${q}`),
       apiGet(`/api/compute/profiles${q}`),
@@ -647,20 +656,24 @@ export async function refreshTrainStep() {
       apiGet(`/api/compute/sessions${q}`).catch(() => ({ sessions: [] })),
       refreshPipelineStatus(),
     ]);
+    if (configPath !== state.activeConfigPath) return;
     state.configSnapshot = snap;
     hpcProfiles = profResp.profiles || [];
     remoteSessions = sessResp.sessions || [];
     renderAllProfileDropdowns();
     renderRemoteSessionsCards();
 
-    const cfg = snap.config || {};
-    const lp = cfg.lightning_pose || {};
-    setTrainViewMode(lp.multiview ? "multiview" : "singleview");
-    document.getElementById("train-ensemble-n").value = cfg.ensemble_size ?? lp.train_n ?? 3;
-    document.getElementById("cfg-lp-epochs").value = lp.max_epochs ?? 300;
-    document.getElementById("cfg-lp-backbone").value = lp.backbone || "resnet50_animal_ap10k";
-    document.getElementById("cfg-lp-h").value = lp.image_height ?? 256;
-    document.getElementById("cfg-lp-w").value = lp.image_width ?? 256;
+    if (trainDraftContext !== trainingContext(snap)) {
+      trainDraftContext = null;
+      const cfg = snap.config || {};
+      const lp = cfg.lightning_pose || {};
+      setTrainViewMode(lp.multiview ? "multiview" : "singleview");
+      document.getElementById("train-ensemble-n").value = cfg.ensemble_size ?? lp.train_n ?? 3;
+      document.getElementById("cfg-lp-epochs").value = lp.max_epochs ?? 300;
+      document.getElementById("cfg-lp-backbone").value = lp.backbone || "resnet50_animal_ap10k";
+      document.getElementById("cfg-lp-h").value = lp.image_resize?.[0] ?? lp.image_height ?? 256;
+      document.getElementById("cfg-lp-w").value = lp.image_resize?.[1] ?? lp.image_width ?? 256;
+    }
 
     const curves = (metrics && metrics.curves) || [];
     const lossCard = document.getElementById("train-loss-card");
@@ -697,18 +710,14 @@ export async function refreshTrackStep() {
     const lp = (snap.config && snap.config.lightning_pose) || {};
     document.getElementById("cfg-lp-smooth").value = lp.smooth_param ?? 10.0;
 
-    const trials = (status && status.trials) || [];
-    const hasPred = getStepStatus("predict") === "done" || trials.some((t) => t.matrix && t.matrix.predictions);
-    const hasEks = getStepStatus("eks") === "done" || trials.some((t) => t.matrix && t.matrix.eks);
-    const has2d = getStepStatus("eks2anipose") === "done" || trials.some((t) => t.matrix && t.matrix.pose_2d);
-
-    setSubstagePill("track-pill-predict", hasPred);
-    setSubstagePill("track-pill-eks", hasEks);
-    setSubstagePill("track-pill-format2d", has2d);
+    const trials = selectedTrials(status);
+    setSubstagePill("track-pill-predict", trials.length > 0 && trials.every((trial) => trial.matrix?.predictions));
+    setSubstagePill("track-pill-eks", trials.length > 0 && trials.every((trial) => trial.matrix?.eks));
+    setSubstagePill("track-pill-format2d", trials.length > 0 && trials.every((trial) => trial.matrix?.pose_2d));
 
     const configuredCount = (status && status.configured_trials) || 0;
     document.getElementById("track-ready-caption").textContent =
-      `${configuredCount} verified trial(s) selected for tracking`;
+      `${configuredCount} trial(s) selected for tracking`;
 
     renderBacklogRuns(runsResp.runs || []);
 
@@ -1046,8 +1055,10 @@ function toggleProfileKindSections() {
 }
 
 function readProfileForm() {
+  const id = document.getElementById("prof-id").value.trim();
   return {
-    id: document.getElementById("prof-id").value.trim(),
+    ...hpcProfiles.find((profile) => profile.id === id),
+    id,
     name: document.getElementById("prof-name").value.trim() || "Compute Profile",
     kind: document.getElementById("prof-kind").value,
     host: document.getElementById("prof-host").value.trim(),
@@ -1348,6 +1359,40 @@ function getBacklogBudgetParams() {
   return { budget_gb: null, per_group: null };
 }
 
+function readTrainingForm() {
+  const [ensemble, epochs, height, width] = ["train-ensemble-n", "cfg-lp-epochs", "cfg-lp-h", "cfg-lp-w"]
+    .map((id) => document.getElementById(id));
+  if (![ensemble, epochs, height, width].every((field) => field.reportValidity())) return null;
+  return {
+    ensemble_size: ensemble.valueAsNumber || 3,
+    max_epochs: epochs.valueAsNumber || 300,
+    multiview: trainViewMode === "multiview",
+    backbone: document.getElementById("cfg-lp-backbone").value.trim() || "resnet50_animal_ap10k",
+    image_height: height.valueAsNumber || 256,
+    image_width: width.valueAsNumber || 256,
+  };
+}
+
+function trainingContext(snapshot) {
+  return JSON.stringify([snapshot?.config_path, snapshot?.resolved_paths?.analysis_root, snapshot?.effective_model_tag]);
+}
+
+async function saveTrainingForm(configPath, form, existing) {
+  const { ensemble_size, ...options } = form;
+  const lightning_pose = { ...existing, ...options };
+  delete lightning_pose.image_resize;
+  await apiPut("/api/config", { config_path: configPath, config: { ensemble_size, lightning_pose } });
+}
+
+async function saveTrackingSmoothness(configPath, smoothParam) {
+  const { config } = await getWorkspaceConfig(configPath);
+  if (config.lightning_pose?.smooth_param === smoothParam) return;
+  await apiPut("/api/config", {
+    config_path: configPath,
+    config: { lightning_pose: { ...config.lightning_pose, smooth_param: smoothParam } },
+  });
+}
+
 function bindHpcEvents() {
   // Step 4: Train segmented controls & server strip
   document.querySelectorAll("[data-train-runon]").forEach((btn) => {
@@ -1355,8 +1400,16 @@ function bindHpcEvents() {
   });
 
   document.querySelectorAll("[data-train-viewmode]").forEach((btn) => {
-    btn.addEventListener("click", () => setTrainViewMode(btn.dataset.trainViewmode));
+    btn.addEventListener("click", () => {
+      trainDraftContext = trainingContext(state.configSnapshot);
+      setTrainViewMode(btn.dataset.trainViewmode);
+    });
   });
+  for (const id of ["train-ensemble-n", "cfg-lp-epochs", "cfg-lp-backbone", "cfg-lp-h", "cfg-lp-w"]) {
+    document.getElementById(id).addEventListener("input", () => {
+      trainDraftContext = trainingContext(state.configSnapshot);
+    });
+  }
 
   document.getElementById("train-profile-select").addEventListener("change", () => {
     refreshStripConnectionBadge("train-profile-select", "train-conn-pill");
@@ -1372,54 +1425,71 @@ function bindHpcEvents() {
   });
 
   document.getElementById("btn-train-rebuild-lp").addEventListener("click", async () => {
-    if (!state.activeConfigPath) return;
+    const configPath = state.activeConfigPath;
+    if (!configPath) return;
+    const form = readTrainingForm();
+    if (!form) return;
+    const rebuild = document.getElementById("btn-train-rebuild-lp");
+    const train = document.getElementById("btn-run-train");
+    rebuild.disabled = true;
+    train.disabled = true;
     try {
+      const { config } = await getWorkspaceConfig(configPath);
+      await saveTrainingForm(configPath, form, config.lightning_pose);
       const res = await apiPost("/api/annotator/build-lp", {
-        config_path: state.activeConfigPath,
+        config_path: configPath,
         force: true,
       });
       showToast("Rebuilding Lightning Pose dataset...");
       await focusJobInTerminal(res.job);
+      const job = await waitForJob(res.job);
+      if (state.activeConfigPath === configPath) await refreshTrainStep();
+      if (job.status !== "completed") showToast(`Dataset rebuild ${job.status}. Check the console before training.`, true);
     } catch (err) {
       showToast(err.message, true);
+    } finally {
+      rebuild.disabled = false;
+      train.disabled = false;
     }
   });
 
   document.getElementById("btn-run-train").addEventListener("click", async () => {
-    if (!state.activeConfigPath) {
+    const configPath = state.activeConfigPath;
+    if (!configPath) {
       showToast("Open a workspace first.", true);
       return;
     }
-    const existing = (state.configSnapshot && state.configSnapshot.config) || {};
-    const nModels = Math.max(1, Math.min(5, Number(document.getElementById("train-ensemble-n").value) || 3));
-    const maxEpochs = Number(document.getElementById("cfg-lp-epochs").value) || 300;
-    const isMv = trainViewMode === "multiview";
+    const form = readTrainingForm();
+    if (!form) return;
+    const { ensemble_size: nModels, max_epochs: maxEpochs, multiview: isMv } = form;
+    const remote = trainRunOn === "remote";
+    const profileId = remote ? document.getElementById("train-profile-select").value || "local" : "local";
+    if (remote && profileId === "local") {
+      showToast("Add or select a remote server profile first.", true);
+      openComputeProfilesModal();
+      return;
+    }
+    const selected = Array.from(document.querySelectorAll(".train-slot-cb:checked"), (cb) => Number(cb.value));
+    if (selected.some((slot) => slot >= nModels)) {
+      showToast("Increase Ensemble Size to include the highest selected model slot.", true);
+      return;
+    }
+    const force = document.getElementById("train-force").checked;
+    const slots = selected.length ? selected : force ? Array.from({ length: nModels }, (_, index) => index) : [];
 
     try {
-      await apiPut("/api/config", {
-        config_path: state.activeConfigPath,
-        config: {
-          ensemble_size: nModels,
-          lightning_pose: Object.assign({}, existing.lightning_pose || {}, {
-            multiview: isMv,
-            max_epochs: maxEpochs,
-            backbone: document.getElementById("cfg-lp-backbone").value.trim() || "resnet50_animal_ap10k",
-            image_height: Number(document.getElementById("cfg-lp-h").value) || 256,
-            image_width: Number(document.getElementById("cfg-lp-w").value) || 256,
-          }),
-        },
-      });
+      const { config } = await getWorkspaceConfig(configPath);
+      const lp = config.lightning_pose || {};
+      if (isMv !== Boolean(lp.multiview) || form.backbone !== (lp.backbone || "resnet50_animal_ap10k") ||
+          form.image_height !== (lp.image_resize?.[0] ?? lp.image_height ?? 256) ||
+          form.image_width !== (lp.image_resize?.[1] ?? lp.image_width ?? 256) ||
+          getStepStatus("build-lp") === "failed") {
+        showToast("Use Rebuild LP Dataset to apply the selected view mode, backbone, and image size before training.", true);
+        return;
+      }
+      await saveTrainingForm(configPath, form, lp);
 
-      const slots = Array.from(document.querySelectorAll(".train-slot-cb:checked")).map((cb) => Number(cb.value));
-      const force = document.getElementById("train-force").checked;
-
-      if (trainRunOn === "remote") {
-        const profileId = document.getElementById("train-profile-select").value || "local";
-        if (profileId === "local") {
-          showToast("Add or select a remote server profile first.", true);
-          openComputeProfilesModal();
-          return;
-        }
+      if (remote) {
         const extraArgs = [isMv ? "--multiview" : "--singleview", "--n", String(nModels), "--max-epochs", String(maxEpochs)];
         if (force || slots.length > 0) {
           extraArgs.push("--force");
@@ -1431,7 +1501,7 @@ function bindHpcEvents() {
         const res = await apiPost("/api/compute/sessions/launch", {
           profile_id: profileId,
           steps: ["train"],
-          config_path: state.activeConfigPath,
+          config_path: configPath,
           session_mode: sessionMode,
           sync_before_submit: syncBefore,
           extra_cli_args: extraArgs,
@@ -1443,7 +1513,7 @@ function bindHpcEvents() {
       }
 
       const res = await apiPost("/api/pipeline/run", {
-        config_path: state.activeConfigPath,
+        config_path: configPath,
         target_type: "step",
         target_name: "train",
         profile_id: "local",
@@ -1535,22 +1605,17 @@ function bindHpcEvents() {
       showToast("Open a workspace first.", true);
       return;
     }
-    const existing = (state.configSnapshot && state.configSnapshot.config) || {};
-    const smoothVal = Number(document.getElementById("cfg-lp-smooth").value) || 10.0;
+    const configPath = state.activeConfigPath;
+    const smooth = document.getElementById("cfg-lp-smooth");
+    if (!smooth.reportValidity()) return;
+    const smoothVal = smooth.value === "" ? 10.0 : smooth.valueAsNumber;
     const slots = Array.from(document.querySelectorAll(".track-slot-cb:checked")).map((cb) => Number(cb.value));
 
     try {
-      await apiPut("/api/config", {
-        config_path: state.activeConfigPath,
-        config: {
-          lightning_pose: Object.assign({}, existing.lightning_pose || {}, {
-            smooth_param: smoothVal,
-          }),
-        },
-      });
+      await saveTrackingSmoothness(configPath, smoothVal);
 
       const res = await apiPost("/api/pipeline/run-sequence", {
-        config_path: state.activeConfigPath,
+        config_path: configPath,
         steps: ["predict", "eks", "eks2anipose"],
         profile_id: "local",
         force: document.getElementById("track-force").checked,
@@ -1568,14 +1633,21 @@ function bindHpcEvents() {
       if (!state.activeConfigPath) return;
       const stepName = btn.dataset.trackSubstep;
       const slots = Array.from(document.querySelectorAll(".track-slot-cb:checked")).map((cb) => Number(cb.value));
+      const configPath = state.activeConfigPath;
+      const useSlots = ["predict", "eks"].includes(stepName) && slots.length > 0;
       try {
+        if (stepName === "eks") {
+          const smooth = document.getElementById("cfg-lp-smooth");
+          if (!smooth.reportValidity()) return;
+          await saveTrackingSmoothness(configPath, smooth.value === "" ? 10.0 : smooth.valueAsNumber);
+        }
         const res = await apiPost("/api/pipeline/run", {
-          config_path: state.activeConfigPath,
+          config_path: configPath,
           target_type: "step",
           target_name: stepName,
           profile_id: "local",
           force: document.getElementById("track-force").checked,
-          slots: slots.length > 0 ? slots : null,
+          slots: useSlots ? slots : null,
         });
         showToast(`Started ${stepName}...`);
         await focusJobInTerminal(res.job);

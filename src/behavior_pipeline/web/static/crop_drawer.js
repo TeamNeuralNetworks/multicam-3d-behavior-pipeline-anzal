@@ -35,28 +35,28 @@ export function mountCropDrawer(container) {
           <h3>Virtual &amp; Mirror Camera Regions</h3>
           <p class="field-hint">Load a sample frame and drag crop regions for split or mirror camera views.</p>
         </div>
-        <button id="btn-save-virtual-cams" class="btn btn-primary btn-sm" type="button">Save Virtual Views</button>
+        <button id="btn-save-virtual-cams" class="btn btn-primary btn-sm" type="button" title="Save all configured virtual view bounding boxes and mirror flips to config.yml">Save Virtual Views</button>
       </div>
 
       <div class="inline-row" style="margin-bottom: 16px;">
         <div class="inline-row">
           <label for="crop-trial-select" class="field-title">Sample Trial</label>
-          <select id="crop-trial-select" style="min-width: 190px;"></select>
+          <select id="crop-trial-select" style="min-width: 190px;" title="Select an imported workspace trial from which to decode a sample frame"></select>
         </div>
         <div class="inline-row">
           <label for="crop-source-cam-select" class="field-title">Source Camera</label>
-          <select id="crop-source-cam-select"></select>
+          <select id="crop-source-cam-select" title="Select the physical camera recording that contains the direct and/or mirror views"></select>
         </div>
         <div class="inline-row">
           <label for="crop-frame-index" class="field-title">Frame</label>
-          <input id="crop-frame-index" type="number" class="input-xs" min="0" value="0" />
+          <input id="crop-frame-index" type="number" class="input-xs" min="0" value="0" title="Zero-based frame index to decode and preview" />
         </div>
-        <button id="btn-crop-load-frame" class="btn btn-secondary btn-sm" type="button">Load Frame</button>
+        <button id="btn-crop-load-frame" class="btn btn-secondary btn-sm" type="button" title="Decode the selected frame in memory and render it on the crop canvas">Load Frame</button>
       </div>
 
       <div class="crop-workspace">
         <div class="canvas-stage">
-          <canvas id="crop-canvas" width="760" height="420"></canvas>
+          <canvas id="crop-canvas" width="760" height="420" title="Click and drag on the frame to draw the [x1, y1, x2, y2] crop box for the active virtual view"></canvas>
           <div id="crop-canvas-caption" class="mono-caption" style="margin-top: 8px; color: #aeaeb2;">Select a camera and click Load Frame to draw crop bounds.</div>
         </div>
 
@@ -64,54 +64,55 @@ export function mountCropDrawer(container) {
           <div class="form-field">
             <label for="crop-view-select">Virtual View</label>
             <div class="input-action-row">
-              <select id="crop-view-select"></select>
-              <button id="btn-crop-delete-view" class="btn btn-danger-subtle btn-sm" type="button">Remove</button>
+              <select id="crop-view-select" title="Select an existing virtual or cropped view to inspect or adjust"></select>
+              <button id="btn-crop-delete-view" class="btn btn-danger-subtle btn-sm" type="button" title="Remove the selected virtual view from the current list">Remove</button>
             </div>
           </div>
 
           <div class="form-field">
             <label for="crop-new-view-name">Add New View</label>
             <div class="input-action-row">
-              <input id="crop-new-view-name" type="text" placeholder="MirrorSideCam" />
-              <button id="btn-crop-add-view" class="btn btn-secondary btn-sm" type="button">Add</button>
+              <input id="crop-new-view-name" type="text" placeholder="MirrorSideCam" title="Enter a derived view identifier (for example, MirrorSideCam)" />
+              <button id="btn-crop-add-view" class="btn btn-secondary btn-sm" type="button" title="Create a new virtual view derived from the selected source camera">Add</button>
             </div>
           </div>
 
           <div class="form-field">
             <label for="crop-view-source">Physical Source Camera</label>
-            <input id="crop-view-source" type="text" placeholder="SideCam" />
+            <input id="crop-view-source" type="text" placeholder="SideCam" title="Physical camera stream from which this virtual view is cropped" />
           </div>
 
           <div class="form-grid-2">
             <div class="form-field">
               <label for="crop-x1">Left (x1)</label>
-              <input id="crop-x1" type="number" min="0" value="0" />
+              <input id="crop-x1" type="number" min="0" value="0" title="Left crop boundary in pixels (inclusive)" />
             </div>
             <div class="form-field">
               <label for="crop-y1">Top (y1)</label>
-              <input id="crop-y1" type="number" min="0" value="0" />
+              <input id="crop-y1" type="number" min="0" value="0" title="Top crop boundary in pixels (inclusive)" />
             </div>
             <div class="form-field">
               <label for="crop-x2">Right (x2)</label>
-              <input id="crop-x2" type="number" min="1" value="720" />
+              <input id="crop-x2" type="number" min="1" value="720" title="Right crop boundary in pixels (exclusive)" />
             </div>
             <div class="form-field">
               <label for="crop-y2">Bottom (y2)</label>
-              <input id="crop-y2" type="number" min="1" value="1080" />
+              <input id="crop-y2" type="number" min="1" value="1080" title="Bottom crop boundary in pixels (exclusive)" />
             </div>
           </div>
 
-          <div class="inline-row" style="margin: 12px 0;">
-            <label class="checkbox-row">
-              <input type="checkbox" id="crop-flip-h" />
+          <div class="inline-row" style="margin: 12px 0 4px;">
+            <label class="checkbox-row" title="Mirror the cropped region horizontally so reflected left/right chirality matches direct camera views">
+              <input type="checkbox" id="crop-flip-h" title="Toggle horizontal mirror reflection" />
               <span>Flip Horizontally</span>
             </label>
-            <label class="checkbox-row">
-              <input type="checkbox" id="crop-flip-v" />
+            <label class="checkbox-row" title="Mirror the cropped region vertically for overhead or periscope mirror geometry">
+              <input type="checkbox" id="crop-flip-v" title="Toggle vertical mirror reflection" />
               <span>Flip Vertically</span>
             </label>
-            <button id="btn-crop-preview-split" class="btn btn-secondary btn-sm" type="button">Preview</button>
+            <button id="btn-crop-preview-split" class="btn btn-secondary btn-sm" type="button" title="Preview the cropped and reflected view in memory without writing files to disk">Preview</button>
           </div>
+          <p class="field-hint" style="margin-bottom: 12px;">Enable Flip Horizontally on mirror views so anatomical chirality matches direct views.</p>
 
           <div class="form-field">
             <label>Cropped View Preview</label>
@@ -122,12 +123,13 @@ export function mountCropDrawer(container) {
           </div>
 
           <details id="crop-custom-video-details" class="hig-disclosure" open>
-            <summary>Load Custom Video File</summary>
+            <summary title="Expand to load a sample recording directly from disk before saving Step 1 or importing trials">Load Custom Video File</summary>
             <div class="disclosure-body">
               <div class="input-action-row">
-                <input id="crop-video-path" type="text" placeholder="/path/to/sample_video.mp4" />
-                <button id="btn-crop-browse-video" class="btn btn-secondary btn-sm" type="button">Browse</button>
+                <input id="crop-video-path" type="text" placeholder="/path/to/sample_video.mp4" title="Path to any .mp4, .avi, .mkv, or .mov file (or trial directory) for stateless frame previewing" />
+                <button id="btn-crop-browse-video" class="btn btn-secondary btn-sm" type="button" title="Browse local directories and video files to load a sample frame">Browse</button>
               </div>
+              <p class="field-hint">Preview any <code>.mp4</code>, <code>.avi</code>, <code>.mkv</code>, or <code>.mov</code> file in memory before importing trials.</p>
             </div>
           </details>
         </div>

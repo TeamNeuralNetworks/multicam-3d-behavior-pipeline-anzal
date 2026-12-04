@@ -34,6 +34,9 @@ const annState = {
   activeBpIndex: 0,
   activeCamera: "",
   dirty: false,
+  configPath: null,
+  saving: null,
+  navigating: false,
   brightness: 100,
   contrast: 100,
   showSkeleton: true,
@@ -221,13 +224,19 @@ export async function refreshAnnotator() {
     setStudioMode(false);
     return;
   }
+  if (annState.dirty || annState.saving || annState.navigating) return;
+  const configPath = state.activeConfigPath;
   try {
-    const data = await apiGet(`/api/annotator/sessions?config_path=${encodeURIComponent(state.activeConfigPath)}`);
+    const data = await apiGet(`/api/annotator/sessions?config_path=${encodeURIComponent(configPath)}`);
+    if (configPath !== state.activeConfigPath || annState.dirty || annState.navigating) return;
+    const sameWorkspace = annState.configPath === configPath;
+    if (!sameWorkspace) annState.activeSessionId = "";
+    annState.configPath = configPath;
     annState.sessions = data.sessions || [];
     annState.bodyparts = data.bodyparts || [];
     setStudioMode(annState.sessions.length > 0);
     if (annState.sessions.length > 0) {
-      await applySessionFilter();
+      await navigateAnnotation(() => applySessionFilter(sameWorkspace ? annState.frameIndex : 0));
     }
     await refreshPipelineStatus();
   } catch (err) {
@@ -242,7 +251,7 @@ function setStudioMode(hasSessions) {
   setWideStudio("label", isStudio);
 }
 
-async function applySessionFilter() {
+async function applySessionFilter(frameIndex = 0) {
   const mode = document.getElementById("ann-session-filter").value;
   annState.filteredSessions = annState.sessions.filter((s) => (mode === "outliers" ? Boolean(s.is_outlier) : true));
 
@@ -255,6 +264,7 @@ async function applySessionFilter() {
     sel.appendChild(opt);
     annState.activeSessionId = "";
     annState.frames = [];
+    annState.camerasData = {};
     document.getElementById("ann-multicam-grid").innerHTML = `
       <div class="hig-card compact-card"><p class="subtle-caption">No sessions match the selected filter.</p></div>
     `;
@@ -273,18 +283,24 @@ async function applySessionFilter() {
     sel.appendChild(opt);
   }
 
-  if (!annState.activeSessionId || !annState.filteredSessions.some((s) => s.session_id === annState.activeSessionId)) {
-    annState.activeSessionId = annState.filteredSessions[0].session_id;
-  }
-  sel.value = annState.activeSessionId;
-  await selectSession(annState.activeSessionId, 0);
+  const active = annState.filteredSessions.find((session) => session.session_id === annState.activeSessionId);
+  const sessionId = active?.session_id || annState.filteredSessions[0].session_id;
+  sel.value = sessionId;
+  return selectSession(sessionId, active ? frameIndex : 0);
 }
 
 async function selectSession(sessionId, frameIdx = 0) {
   const sess = annState.filteredSessions.find((s) => s.session_id === sessionId);
+  const frames = sess?.frames || [];
+  const index = Math.max(0, Math.min(frameIdx, frames.length - 1));
+  if (frames.length && !await loadSynchronizedFrame(sessionId, frames[index])) {
+    document.getElementById("ann-session-select").value = annState.activeSessionId;
+    document.getElementById("ann-frame-select").value = String(annState.frameIndex);
+    return false;
+  }
   annState.activeSessionId = sessionId;
-  annState.frames = (sess && sess.frames) || [];
-  annState.frameIndex = Math.max(0, Math.min(frameIdx, Math.max(0, annState.frames.length - 1)));
+  annState.frames = frames;
+  annState.frameIndex = index;
 
   const frameSel = document.getElementById("ann-frame-select");
   frameSel.innerHTML = "";
@@ -296,8 +312,9 @@ async function selectSession(sessionId, frameIdx = 0) {
   });
   if (annState.frames.length > 0) {
     frameSel.value = String(annState.frameIndex);
-    await loadSynchronizedFrame();
+    document.getElementById("ann-frame-counter").textContent = `${index + 1} / ${frames.length}`;
   }
+  return true;
 }
 
 function setDirty(flag) {
@@ -308,19 +325,16 @@ function setDirty(flag) {
   badge.textContent = annState.dirty ? "Unsaved" : "Saved";
 }
 
-async function loadSynchronizedFrame() {
-  if (!annState.activeSessionId || annState.frames.length === 0) return;
-  const frameName = annState.frames[annState.frameIndex];
-  document.getElementById("ann-frame-select").value = String(annState.frameIndex);
-  document.getElementById("ann-frame-counter").textContent = `${annState.frameIndex + 1} / ${annState.frames.length}`;
-
+async function loadSynchronizedFrame(sessionId, frameName) {
+  const configPath = state.activeConfigPath;
   try {
     const params = new URLSearchParams({
-      config_path: state.activeConfigPath,
-      session_id: annState.activeSessionId,
+      config_path: configPath,
+      session_id: sessionId,
       frame_name: frameName,
     });
     const payload = await apiGet(`/api/annotator/frame?${params.toString()}`);
+    if (configPath !== state.activeConfigPath || annState.dirty) return false;
     annState.bodyparts = payload.bodyparts || annState.bodyparts;
     annState.skeleton = payload.skeleton || [];
     if (annState.activeBpIndex >= annState.bodyparts.length) {
@@ -338,8 +352,10 @@ async function loadSynchronizedFrame() {
     buildMulticamCanvases(camNames, camsObj, prevViews);
     renderBodypartPalette();
     setDirty(false);
+    return true;
   } catch (err) {
     showToast(`Could not load frame ${frameName}: ${err.message}`, true);
+    return false;
   }
 }
 
@@ -514,6 +530,7 @@ function attachCanvasInteractions(canvas, viewEntry) {
   };
 
   canvas.addEventListener("mousedown", (ev) => {
+    if (annState.navigating || annState.saving) return;
     annState.activeCamera = viewEntry.camera;
     if (ev.button === 1 || (ev.button === 0 && (ev.shiftKey || ev.altKey))) {
       viewEntry.panning = true;
@@ -609,39 +626,53 @@ function renderBodypartPalette() {
 }
 
 export async function saveCurrentFrameAnnotations(silent = false) {
-  if (!state.activeConfigPath || !annState.activeSessionId || annState.frames.length === 0) return;
+  if (annState.saving) return annState.saving;
+  if (!annState.dirty) return true;
+  if (!annState.configPath || !annState.activeSessionId || annState.frames.length === 0) return false;
   const frameName = annState.frames[annState.frameIndex];
   const annotationsByCam = {};
   for (const [cam, v] of Object.entries(annState.camerasData)) {
     annotationsByCam[cam] = v.keypoints;
   }
-  try {
-    await apiPost("/api/annotator/frame", {
-      config_path: state.activeConfigPath,
-      session_id: annState.activeSessionId,
-      frame_name: frameName,
-      annotations_by_camera: annotationsByCam,
-    });
+  annState.saving = apiPost("/api/annotator/frame", {
+    config_path: annState.configPath,
+    session_id: annState.activeSessionId,
+    frame_name: frameName,
+    annotations_by_camera: annotationsByCam,
+  }).then(() => {
     setDirty(false);
     if (!silent) showToast(`Saved annotations for ${frameName}.`);
-  } catch (err) {
+    return true;
+  }).catch((err) => {
     showToast(`Could not save annotations: ${err.message}`, true);
+    return false;
+  }).finally(() => {
+    annState.saving = null;
+  });
+  return annState.saving;
+}
+
+async function navigateAnnotation(action) {
+  if (annState.navigating) return false;
+  annState.navigating = true;
+  try {
+    if (!await saveCurrentFrameAnnotations(true)) return false;
+    return await action() !== false;
+  } finally {
+    annState.navigating = false;
   }
 }
 
 async function stepFrame(delta) {
   if (annState.frames.length === 0) return;
-  if (annState.dirty) {
-    await saveCurrentFrameAnnotations(true);
-  }
   const next = Math.max(0, Math.min(annState.frames.length - 1, annState.frameIndex + delta));
   if (next !== annState.frameIndex) {
-    annState.frameIndex = next;
-    await loadSynchronizedFrame();
+    await navigateAnnotation(() => selectSession(annState.activeSessionId, next));
   }
 }
 
 function occludeActiveKeypoint(allCameras = false) {
+  if (annState.navigating || annState.saving) return;
   const activeBp = annState.bodyparts[annState.activeBpIndex];
   if (!activeBp) return;
   const targets = allCameras
@@ -685,17 +716,22 @@ function bindAnnotatorEvents() {
 
   // Studio controls
   document.getElementById("btn-ann-save").addEventListener("click", () => saveCurrentFrameAnnotations(false));
-  document.getElementById("ann-session-filter").addEventListener("change", applySessionFilter);
+  document.getElementById("ann-session-filter").addEventListener("change", async (ev) => {
+    const previous = ev.target.dataset.applied || "all";
+    if (await navigateAnnotation(() => applySessionFilter())) ev.target.dataset.applied = ev.target.value;
+    else ev.target.value = previous;
+  });
 
   document.getElementById("ann-session-select").addEventListener("change", async (ev) => {
-    if (annState.dirty) await saveCurrentFrameAnnotations(true);
-    await selectSession(ev.target.value, 0);
+    const sessionId = ev.target.value;
+    if (!await navigateAnnotation(() => selectSession(sessionId))) ev.target.value = annState.activeSessionId;
   });
 
   document.getElementById("ann-frame-select").addEventListener("change", async (ev) => {
-    if (annState.dirty) await saveCurrentFrameAnnotations(true);
-    annState.frameIndex = Number(ev.target.value) || 0;
-    await loadSynchronizedFrame();
+    const index = Number(ev.target.value);
+    if (!await navigateAnnotation(() => selectSession(annState.activeSessionId, index))) {
+      ev.target.value = String(annState.frameIndex);
+    }
   });
 
   document.getElementById("btn-ann-prev").addEventListener("click", () => stepFrame(-1));
@@ -732,6 +768,7 @@ function bindAnnotatorEvents() {
 
   document.getElementById("btn-ann-extract").addEventListener("click", async () => {
     if (!state.activeConfigPath) return;
+    if (!await saveCurrentFrameAnnotations(true)) return;
     try {
       showToast("Sampling additional synchronized frames...");
       const res = await apiPost("/api/annotator/extract", {
@@ -741,7 +778,7 @@ function bindAnnotatorEvents() {
         force: false,
       });
       annState.sessions = res.sessions || [];
-      applySessionFilter();
+      await navigateAnnotation(() => applySessionFilter());
       await refreshPipelineStatus();
       showToast("Added synchronized frames.");
     } catch (err) {
@@ -767,7 +804,7 @@ function bindAnnotatorEvents() {
 
   document.getElementById("btn-ann-build-lp").addEventListener("click", async () => {
     if (!state.activeConfigPath) return;
-    if (annState.dirty) await saveCurrentFrameAnnotations(true);
+    if (!await saveCurrentFrameAnnotations(true)) return;
     try {
       const res = await apiPost("/api/annotator/build-lp", {
         config_path: state.activeConfigPath,
@@ -813,5 +850,9 @@ function bindAnnotatorEvents() {
     if (state.activeView === "step-label" && annState.sessions.length > 0) {
       redrawAllCanvases();
     }
+  });
+
+  window.addEventListener("beforeunload", (event) => {
+    if (annState.dirty) event.preventDefault();
   });
 }

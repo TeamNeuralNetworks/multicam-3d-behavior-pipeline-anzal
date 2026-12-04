@@ -4,7 +4,7 @@ import {
   refreshIngestStep,
   refreshCalibrateStep,
 } from "./rig_wizard.js";
-import { initAnnotator, refreshAnnotator } from "./annotator.js";
+import { initAnnotator, refreshAnnotator, saveCurrentFrameAnnotations } from "./annotator.js";
 import {
   initHpcCoordinator,
   refreshTrainStep,
@@ -75,6 +75,28 @@ export const apiPost = (path, body) => apiRequest(path, { method: "POST", body: 
 export const apiPut = (path, body) => apiRequest(path, { method: "PUT", body: JSON.stringify(body || {}) });
 export const apiDelete = (path) => apiRequest(path, { method: "DELETE" });
 
+export async function getWorkspaceConfig(configPath = state.activeConfigPath) {
+  return apiGet(`/api/config?config_path=${encodeURIComponent(configPath)}`);
+}
+
+export async function waitForJob(job) {
+  while (["running", "queued", "cancelling"].includes(job.status)) {
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    ({ job } = await apiGet(`/api/jobs/${encodeURIComponent(job.id)}`));
+  }
+  return job;
+}
+
+export function selectedTrials(status = state.pipelineStatus) {
+  return (status?.trials || []).filter((trial) => trial.selected && !trial.preflight_failed);
+}
+
+function activeWorkspaceJob() {
+  return state.jobs.find((job) =>
+    (job.config_path || null) === state.activeConfigPath &&
+    ["running", "queued", "cancelling"].includes(job.status));
+}
+
 let toastTimer = null;
 export function showToast(message, isError = false) {
   const el = document.getElementById("global-toast");
@@ -120,14 +142,14 @@ function updateViewportWidth() {
 
 export function renderStepFooter(prevView, prevLabel, nextView, nextLabel) {
   const left = prevView
-    ? `<button type="button" class="step-nav-link" data-goto-step="${escapeHtml(prevView)}">
+    ? `<button type="button" class="step-nav-link" data-goto-step="${escapeHtml(prevView)}" title="Return to ${escapeHtml(prevLabel)}">
          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"></polyline></svg>
          <span>Previous: ${escapeHtml(prevLabel)}</span>
        </button>`
     : `<span></span>`;
 
   const right = nextView
-    ? `<button type="button" class="step-nav-link" data-goto-step="${escapeHtml(nextView)}">
+    ? `<button type="button" class="step-nav-link" data-goto-step="${escapeHtml(nextView)}" title="Proceed to ${escapeHtml(nextLabel)}">
          <span>Continue to ${escapeHtml(nextLabel)}</span>
          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
        </button>`
@@ -191,38 +213,39 @@ export function updateStepperAndProgress() {
   const snap = state.configSnapshot;
   const cfg = (snap && snap.config) || {};
   const status = state.pipelineStatus || {};
-  const trials = status.trials || [];
+  const trials = selectedTrials(status);
   const camsCount = status.cameras_count ?? (Array.isArray(cfg.cameras) ? cfg.cameras.length : 0);
   const bpsCount = status.bodyparts_count ?? (Array.isArray(cfg.bodyparts) ? cfg.bodyparts.length : 0);
 
-  const runningJob = state.jobs.find((j) => ["running", "queued", "cancelling"].includes(j.status)) || null;
+  const runningJob = activeWorkspaceJob();
   const runningStepId = mapRunningJobToStepId(runningJob);
 
-  const readyTrials = trials.filter((t) => t.matrix && t.matrix.preflight === "ready").length;
-  const pendingTrials = trials.filter(
-    (t) => t.matrix && (t.matrix.preflight === "pending" || t.matrix.preflight === "missing_sync")
-  ).length;
-  const hasPose2d = trials.some((t) => t.matrix && t.matrix.pose_2d);
-  const exportedCount =
-    status.exported_csvs_count ??
-    ((state.reportsSummary && Array.isArray(state.reportsSummary.exported_csvs) && state.reportsSummary.exported_csvs.length) || 0);
+  const readyTrials = trials.filter((t) => t.matrix?.preflight === "ready").length;
+  const pose2dCount = trials.filter((t) => t.matrix?.pose_2d).length;
+  const pose3dCount = status.pose3d_ready_trials || 0;
+  const report = state.reportsSummary;
+  const exportedCount = report && report.model_tag === status.model_tag && report.analysis_root === status.analysis_root
+    ? (report.exported_csvs || []).filter((path) => path.endsWith(`__${status.model_tag}__pose3d.csv`)).length
+    : 0;
 
   const completionMap = {
     "step-setup": Boolean(state.activeConfigPath) && camsCount >= 1 && bpsCount >= 1,
-    "step-ingest":
-      getStepStatus("preflight") === "done" ||
-      (trials.length > 0 && readyTrials >= 1 && pendingTrials === 0),
+    "step-ingest": getStepStatus("preflight") === "done" && trials.length > 0 && readyTrials === trials.length,
     "step-label": getStepStatus("build-lp") === "done",
-    "step-train": getStepStatus("train") === "done" || Boolean(status.has_trained_model),
-    "step-track": getStepStatus("eks2anipose") === "done" || hasPose2d,
-    "step-calibrate": getStepStatus("calibrate") === "done" || Boolean(status.calibrated),
-    "step-triangulate": getStepStatus("triangulate") === "done" || (status.pose3d_ready_trials || 0) > 0,
-    "step-export": exportedCount > 0,
+    "step-train": getStepStatus("train") === "done" && Boolean(status.has_trained_model),
+    "step-track": trials.length > 0 && pose2dCount === trials.length,
+    "step-calibrate": Boolean(status.calibrated),
+    "step-triangulate": trials.length > 0 && pose3dCount === trials.length,
+    "step-export": trials.length > 0 && exportedCount === trials.length && pose3dCount === trials.length,
   };
 
   const partialMap = {
     "step-ingest": !completionMap["step-ingest"] && readyTrials >= 1,
     "step-label": !completionMap["step-label"] && (status.annotation_sessions_count || 0) > 0,
+    "step-train": !completionMap["step-train"] && Boolean(status.has_trained_model),
+    "step-track": !completionMap["step-track"] && pose2dCount > 0,
+    "step-triangulate": !completionMap["step-triangulate"] && pose3dCount > 0,
+    "step-export": !completionMap["step-export"] && exportedCount > 0,
   };
 
   let completedCount = 0;
@@ -321,6 +344,9 @@ function setFolderBrowserSelection(path, isFile = false) {
   const select = document.getElementById("btn-fs-select-current");
   select.disabled = !path;
   select.textContent = isFile ? "Select File" : "Select Folder";
+  select.title = isFile
+    ? "Confirm and use the selected file path"
+    : "Confirm and use the currently open folder path";
 }
 
 async function navigateFolderBrowser(targetPath, { fallback = false } = {}) {
@@ -352,6 +378,7 @@ async function navigateFolderBrowser(targetPath, { fallback = false } = {}) {
       btn.type = "button";
       btn.className = "btn btn-secondary btn-sm";
       btn.textContent = r.label;
+      btn.title = `Open ${r.path}`;
       btn.addEventListener("click", () => navigateFolderBrowser(r.path));
       rootsBar.appendChild(btn);
     }
@@ -372,6 +399,9 @@ async function navigateFolderBrowser(targetPath, { fallback = false } = {}) {
       const tag = entry.kind === "dir"
         ? (entry.has_config_yml ? "Project Folder" : "Folder")
         : (entry.file_type === "video" ? "Video File" : "File");
+      row.title = entry.kind === "dir"
+        ? `Open folder ${entry.path}`
+        : `Select file ${entry.path}`;
       row.innerHTML = `<span>${escapeHtml(entry.name)}</span><span class="hig-pill pill-neutral">${escapeHtml(tag)}</span>`;
       row.addEventListener("click", () => {
         if (entry.kind === "dir") {
@@ -465,7 +495,7 @@ function updateActiveJobBadge(job) {
 function updateInlineJobBanner() {
   const banner = document.getElementById("inline-job-banner");
   const consoleBadge = document.getElementById("header-console-badge");
-  const runningJob = state.jobs.find((j) => ["running", "queued", "cancelling"].includes(j.status)) || null;
+  const runningJob = activeWorkspaceJob();
 
   if (consoleBadge) {
     consoleBadge.classList.toggle("hidden", !runningJob);
@@ -498,9 +528,11 @@ function appendTerminalLine(line) {
 }
 
 async function fetchSelectedJobLogs() {
-  if (!state.selectedJobId) return;
+  const jobId = state.selectedJobId;
+  if (!jobId) return;
   try {
-    const data = await apiGet(`/api/jobs/${encodeURIComponent(state.selectedJobId)}/logs?after_seq=${state.lastLogSeq}`);
+    const data = await apiGet(`/api/jobs/${encodeURIComponent(jobId)}/logs?after_seq=${state.lastLogSeq}`);
+    if (jobId !== state.selectedJobId) return;
     if (data.job) {
       const idx = state.jobs.findIndex((j) => j.id === data.job.id);
       if (idx >= 0) state.jobs[idx] = data.job;
@@ -520,7 +552,7 @@ async function fetchSelectedJobLogs() {
 
 // -- WebSocket Event Stream ---------------------------------------------------
 
-function connectWebSocket() {
+function connectWebSocket(reconnecting = false) {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const wsUrl = `${proto}//${window.location.host}/ws/events`;
   const ws = new WebSocket(wsUrl);
@@ -536,7 +568,8 @@ function connectWebSocket() {
         renderJobSelector();
         updateInlineJobBanner();
         updateStepperAndProgress();
-        if (["completed", "failed", "cancelled"].includes(msg.job.status)) {
+        if (["completed", "failed", "cancelled", "interrupted"].includes(msg.job.status) &&
+            (msg.job.config_path || null) === state.activeConfigPath) {
           refreshPipelineStatus();
           refreshActiveView();
           if (msg.job.status === "failed") {
@@ -561,22 +594,39 @@ function connectWebSocket() {
       // ignore malformed message
     }
   });
-  ws.addEventListener("open", fetchSelectedJobLogs);
+  ws.addEventListener("open", async () => {
+    if (reconnecting) {
+      try {
+        const { jobs } = await apiGet("/api/jobs?limit=25");
+        const byId = new Map((jobs || []).map((job) => [job.id, job]));
+        state.jobs = [...byId.values(), ...state.jobs.filter((job) => !byId.has(job.id))];
+        renderJobSelector();
+        updateInlineJobBanner();
+        await refreshPipelineStatus();
+        await refreshActiveView();
+      } catch (err) {
+        showToast(`Could not refresh job status: ${err.message}`, true);
+      }
+    }
+    await fetchSelectedJobLogs();
+  });
 
   ws.addEventListener("close", () => {
-    setTimeout(connectWebSocket, 2500);
+    setTimeout(() => connectWebSocket(true), 2500);
   });
 }
 
 // -- Workspace & Status Loading -----------------------------------------------
 
 export async function refreshPipelineStatus() {
-  if (!state.activeConfigPath) {
+  const configPath = state.activeConfigPath;
+  if (!configPath) {
     updateStepperAndProgress();
     return null;
   }
   try {
-    const status = await apiGet(`/api/pipeline/status?config_path=${encodeURIComponent(state.activeConfigPath)}`);
+    const status = await apiGet(`/api/pipeline/status?config_path=${encodeURIComponent(configPath)}`);
+    if (configPath !== state.activeConfigPath) return null;
     state.pipelineStatus = status;
     updateStepperAndProgress();
     return status;
@@ -605,7 +655,12 @@ export async function reloadWorkspace() {
       recentBlock.classList.add("hidden");
     }
 
-    state.activeConfigPath = projResp.active_config || (projects[0] && projects[0].config_path) || null;
+    const configPath = projResp.active_config || (projects[0] && projects[0].config_path) || null;
+    if (configPath !== state.activeConfigPath) {
+      state.pipelineStatus = null;
+      state.reportsSummary = null;
+    }
+    state.activeConfigPath = configPath;
     if (!state.activeConfigPath) {
       document.getElementById("header-project-name").textContent = "Open Workspace";
       updateStepperAndProgress();
@@ -651,6 +706,10 @@ function populateHeaderRunControls(snap) {
 
   if (keys.length > 0) {
     rootRow.classList.remove("hidden");
+    const base = document.createElement("option");
+    base.value = "";
+    base.textContent = "Base working folder";
+    runSel.appendChild(base);
     for (const k of keys) {
       const opt = document.createElement("option");
       opt.value = k;
@@ -678,6 +737,7 @@ function populateHeaderRunControls(snap) {
 
 export async function switchView(viewId) {
   if (!STEP_ORDER.some((s) => s.id === viewId)) return;
+  if (state.activeView === "step-label" && viewId !== "step-label" && !await saveCurrentFrameAnnotations(true)) return;
   state.activeView = viewId;
   document.querySelectorAll(".step-tab").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.view === viewId);
@@ -706,11 +766,17 @@ async function refreshActiveView() {
 
 async function pollSystemHealthDot() {
   const dot = document.getElementById("system-status-dot");
+  const sysBtn = document.getElementById("btn-open-system");
   if (!dot) return;
   try {
     const info = await apiGet("/api/environments");
     const ok = Boolean(info.conda_available && info.ffmpeg_available);
     dot.className = `health-dot ${ok ? "dot-ok" : "dot-warn"}`;
+    if (sysBtn) {
+      sysBtn.title = ok
+        ? "System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs"
+        : "System attention needed (check Conda or FFmpeg) — click to inspect System & Environments";
+    }
   } catch (_e) {
     dot.className = "health-dot dot-warn";
   }
@@ -786,8 +852,13 @@ window.addEventListener("DOMContentLoaded", async () => {
 
   document.getElementById("project-select").addEventListener("change", async (ev) => {
     if (!ev.target.value) return;
+    const configPath = ev.target.value;
+    if (!await saveCurrentFrameAnnotations(true)) {
+      ev.target.value = state.activeConfigPath;
+      return;
+    }
     try {
-      await apiPost("/api/projects/open", { config_path: ev.target.value, create_if_missing: false });
+      await apiPost("/api/projects/open", { config_path: configPath, create_if_missing: false });
       document.getElementById("modal-project").classList.add("hidden");
       await reloadWorkspace();
     } catch (err) {
@@ -796,6 +867,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   });
 
   document.getElementById("btn-confirm-open-project").addEventListener("click", async () => {
+    if (!await saveCurrentFrameAnnotations(true)) return;
     const cfgPath = document.getElementById("modal-config-path").value.trim();
     if (!cfgPath) {
       showToast("Choose a workspace folder first.", true);
@@ -818,16 +890,34 @@ window.addEventListener("DOMContentLoaded", async () => {
   // Apply Active Model Tag & Tracking Mode
   document.getElementById("btn-apply-run-context").addEventListener("click", async () => {
     if (!state.activeConfigPath) return;
+    if (!await saveCurrentFrameAnnotations(true)) return;
+    const configPath = state.activeConfigPath;
     try {
       const runSel = document.getElementById("active-run-select");
-      await apiPost("/api/config/active-run", {
-        config_path: state.activeConfigPath,
-        active_analysis_root: !runSel.disabled && runSel.value ? runSel.value : null,
-        active_model_tag: document.getElementById("header-model-tag").value.trim() || "default",
-        multiview: document.getElementById("header-view-mode").value === "multiview",
+      const { config } = await getWorkspaceConfig(configPath);
+      const paths = { ...config.paths };
+      if (!runSel.disabled) {
+        if ((paths.active_analysis_root || "") !== runSel.value) {
+          if (runSel.value) paths.active_analysis_root = runSel.value;
+          else delete paths.active_analysis_root;
+          delete paths.selected_trials;
+        }
+      }
+      paths.active_model_tag = (document.getElementById("header-model-tag").value.trim() || "default")
+        .replace(/_(mv|sv)$/, "");
+      delete paths.model_tag;
+      await apiPut("/api/config", {
+        config_path: configPath,
+        config: {
+          paths,
+          lightning_pose: {
+            ...config.lightning_pose,
+            multiview: document.getElementById("header-view-mode").value === "multiview",
+          },
+        },
       });
       tagPopover.classList.add("hidden");
-      showToast("Updated active model tag.");
+      showToast("Updated the active run and model settings.");
       await reloadWorkspace();
     } catch (err) {
       showToast(err.message, true);
@@ -845,7 +935,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   // Inline job banner buttons
   document.getElementById("btn-banner-view-logs").addEventListener("click", openConsoleDrawer);
   document.getElementById("btn-banner-stop-job").addEventListener("click", async () => {
-    const runningJob = state.jobs.find((j) => ["running", "queued", "cancelling"].includes(j.status));
+    const runningJob = activeWorkspaceJob();
     if (!runningJob) return;
     try {
       await apiPost(`/api/jobs/${encodeURIComponent(runningJob.id)}/cancel`, {});

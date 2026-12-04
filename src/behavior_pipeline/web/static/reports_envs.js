@@ -1,10 +1,8 @@
 import {
   apiGet,
   apiPost,
-  apiPut,
   escapeHtml,
   focusJobInTerminal,
-  getStepStatus,
   openComputeProfilesModal,
   openLightbox,
   refreshPipelineStatus,
@@ -64,7 +62,7 @@ function mountStep7Triangulate() {
           <div class="inline-row" style="justify-content: space-between;">
             <div class="inline-row">
               <label for="triangulate-score-threshold" class="field-title">Confidence Threshold</label>
-              <input id="triangulate-score-threshold" type="number" class="input-sm" min="0" max="1" step="0.05" placeholder="0.50" />
+              <input id="triangulate-score-threshold" type="number" class="input-sm" min="0" max="1" step="any" placeholder="0.50" />
               <label class="checkbox-row" style="margin-left: 8px;">
                 <input type="checkbox" id="triangulate-force" />
                 <span>Re-run completed trials</span>
@@ -159,10 +157,10 @@ function mountEnvsSheet() {
   mount.innerHTML = `
     <div class="inline-row" style="justify-content: space-between; margin-bottom: 16px;">
       <div class="segmented-control" role="tablist" aria-label="Environment execution host">
-        <button type="button" class="seg-btn active" data-env-scope="local">This Machine (Local / WSL)</button>
-        <button type="button" class="seg-btn" data-env-scope="remote">Remote Server / HPC</button>
+        <button type="button" class="seg-btn active" data-env-scope="local" title="Inspect Conda environments, FFmpeg, NVIDIA GPUs, and WSL2 DALI settings on this machine">This Machine (Local / WSL)</button>
+        <button type="button" class="seg-btn" data-env-scope="remote" title="Inspect and map Conda environments on a remote SSH GPU server or HPC cluster">Remote Server / HPC</button>
       </div>
-      <span id="env-host-badge" class="hig-pill pill-neutral">Local</span>
+      <span id="env-host-badge" class="hig-pill pill-neutral" title="Active execution host being inspected">Local</span>
     </div>
 
     <div id="env-local-pane">
@@ -171,6 +169,7 @@ function mountEnvsSheet() {
 
       <div class="form-field" style="margin-bottom: 12px;">
         <span class="field-title">Isolated Conda Environments</span>
+        <p class="field-hint">Select an existing Conda environment and click Save Mapping, or click Provision to create and install one in the background.</p>
         <div id="env-roles-container" style="display: flex; flex-direction: column; gap: 8px; margin-top: 6px;"></div>
       </div>
 
@@ -180,19 +179,19 @@ function mountEnvsSheet() {
             <div class="switch-row-title">WSL2 NVIDIA DALI CPU Video Reader Patch</div>
             <div class="switch-row-desc">Enable on Windows WSL2 hosts lacking hardware NVDEC video decoding; keep native GPU reader on Linux and HPC nodes.</div>
           </div>
-          <span id="dali-status-pill" class="hig-pill pill-neutral">Checking</span>
+          <span id="dali-status-pill" class="hig-pill pill-neutral" title="Current NVIDIA DALI video reader configuration in bp_lightning-pose-eks">Checking</span>
         </div>
         <div class="inline-row" style="width: 100%; justify-content: space-between;">
           <span id="dali-status-detail" class="mono-caption" style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;"></span>
           <div class="inline-row">
-            <button id="btn-dali-apply" class="btn btn-primary btn-sm" type="button">Apply WSL2 CPU Patch</button>
-            <button id="btn-dali-revert" class="btn btn-secondary btn-sm" type="button">Use Native GPU Reader</button>
+            <button id="btn-dali-apply" class="btn btn-primary btn-sm" type="button" title="Patch NVIDIA DALI in bp_lightning-pose-eks to decode frames on CPU before GPU transfer (required on WSL2)">Apply WSL2 CPU Patch</button>
+            <button id="btn-dali-revert" class="btn btn-secondary btn-sm" type="button" title="Restore native GPU NVDEC frame decoding in NVIDIA DALI (use on Linux workstations and HPC clusters)">Use Native GPU Reader</button>
           </div>
         </div>
       </div>
 
       <details class="hig-disclosure" style="margin-top: 10px; padding-top: 10px;">
-        <summary>Detected NVIDIA GPUs</summary>
+        <summary title="Expand to view detected NVIDIA GPUs, VRAM usage, and temperature">Detected NVIDIA GPUs</summary>
         <div id="env-gpus-wrap" class="disclosure-body"></div>
       </details>
     </div>
@@ -201,9 +200,9 @@ function mountEnvsSheet() {
       <div class="form-field" style="margin-bottom: 14px;">
         <label for="remote-env-profile-select">Target Server</label>
         <div class="input-action-row">
-          <select id="remote-env-profile-select"></select>
-          <button id="btn-scan-remote-envs" class="btn btn-primary btn-sm" type="button">Scan Remote Environments</button>
-          <button id="btn-remote-env-manage-servers" class="btn btn-secondary btn-sm" type="button">Manage Servers...</button>
+          <select id="remote-env-profile-select" title="Select the configured SSH server or HPC cluster profile to inspect"></select>
+          <button id="btn-scan-remote-envs" class="btn btn-primary btn-sm" type="button" title="Query remote Conda environments, tmux availability, and GPUs over SSH">Scan Remote Environments</button>
+          <button id="btn-remote-env-manage-servers" class="btn btn-secondary btn-sm" type="button" title="Open Compute Server Profiles to configure hosts or authenticate SSH / 2FA">Manage Servers...</button>
         </div>
       </div>
 
@@ -213,11 +212,12 @@ function mountEnvsSheet() {
 
       <div class="form-field" style="margin-bottom: 12px;">
         <span class="field-title">Remote HPC Conda Role Mappings (~/.behavior_pipeline_envs.json)</span>
+        <p class="field-hint">Select each sub-environment on the remote host and click Save Remote Mapping to update <code>~/.behavior_pipeline_envs.json</code> over SSH.</p>
         <div id="remote-env-roles-container" style="display: flex; flex-direction: column; gap: 8px; margin-top: 6px;"></div>
       </div>
 
       <details class="hig-disclosure" style="margin-top: 10px; padding-top: 10px;">
-        <summary>Remote Login / Compute Node GPUs</summary>
+        <summary title="Expand to inspect GPUs visible on the remote login or compute node">Remote Login / Compute Node GPUs</summary>
         <div id="remote-env-gpus-wrap" class="disclosure-body">
           <p class="subtle-caption" style="margin: 0;">Scan a remote server to inspect visible GPUs.</p>
         </div>
@@ -237,8 +237,11 @@ export async function refreshTriangulateStep() {
     ]);
     state.configSnapshot = snap;
     const triCfg = ((snap.config || {}).anipose || {}).triangulation || {};
-    if (triCfg.score_threshold != null && document.getElementById("triangulate-score-threshold").value === "") {
-      document.getElementById("triangulate-score-threshold").value = triCfg.score_threshold;
+    const threshold = document.getElementById("triangulate-score-threshold");
+    const context = JSON.stringify([snap.config_path, status?.analysis_root, status?.model_tag]);
+    if (threshold.dataset.context !== context) {
+      threshold.value = triCfg.score_threshold ?? "";
+      threshold.dataset.context = context;
     }
 
     const total = (status && status.configured_trials) || 0;
@@ -248,12 +251,12 @@ export async function refreshTriangulateStep() {
     const pct = total > 0 ? Math.round((ready3d / total) * 100) : 0;
 
     document.getElementById("triangulate-readiness-metric").textContent =
-      `${ready3d} of ${total} verified trials reconstructed (${ready2d} have 2D poses)`;
+      `${ready3d} of ${total} selected trials reconstructed (${ready2d} have 2D poses)`;
     document.getElementById("triangulate-readiness-bar").style.width = `${pct}%`;
     document.getElementById("triangulate-subcaption").textContent =
       `Active model tag: ${(status && status.model_tag) || "default"}`;
 
-    const isCalib = Boolean(status && status.calibrated) || getStepStatus("calibrate") === "done";
+    const isCalib = Boolean(status && status.calibrated);
     const calibPill = document.getElementById("triangulate-calib-pill");
     calibPill.className = `hig-pill ${isCalib ? "pill-done" : "pill-pending"}`;
     calibPill.textContent = isCalib ? "Calibration Ready" : "Calibration Needed";
@@ -272,7 +275,8 @@ export async function refreshExportStep() {
     state.reportsSummary = summary;
     updateStepperAndProgress();
 
-    const exportedCount = (summary.exported_csvs || []).length;
+    const exportedCount = (summary.exported_csvs || [])
+      .filter((path) => path.endsWith(`__${summary.model_tag}__pose3d.csv`)).length;
     const badge = document.getElementById("export-status-badge");
     const resultEl = document.getElementById("avialsync-export-result");
 
@@ -542,7 +546,7 @@ function renderEmptyRemoteEnvState(message) {
   banner.innerHTML = `
     <div class="inline-row" style="justify-content: space-between;">
       <span class="subtle-caption">${escapeHtml(message)}</span>
-      <button type="button" class="btn btn-secondary btn-sm" id="btn-banner-open-servers">Manage Servers &amp; SSH Login...</button>
+      <button type="button" class="btn btn-secondary btn-sm" id="btn-banner-open-servers" title="Open Compute Server Profiles to add a remote SSH or HPC server">Manage Servers &amp; SSH Login...</button>
     </div>
   `;
   const btn = document.getElementById("btn-banner-open-servers");
@@ -628,7 +632,7 @@ export async function scanRemoteEnvironments() {
       banner.innerHTML = `
         <div class="inline-row" style="justify-content: space-between;">
           <span class="subtle-caption">${escapeHtml(remInfo.error || sessInfo.message || "SSH authentication is required before scanning remote Conda environments.")}</span>
-          <button type="button" class="btn btn-primary btn-sm" id="btn-banner-login-ssh">Open SSH / 2FA Login</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-banner-login-ssh" title="Open Compute Server Profiles to establish a multiplexed SSH or 2FA session">Open SSH / 2FA Login</button>
         </div>
       `;
       document.getElementById("btn-banner-login-ssh").addEventListener("click", () => {
@@ -684,11 +688,11 @@ export async function scanRemoteEnvironments() {
             </div>
             <div class="subtle-caption">${escapeHtml(def.hint)}</div>
           </div>
-          <button type="button" class="btn btn-primary btn-sm btn-save-remote-map">Save Remote Mapping</button>
+          <button type="button" class="btn btn-primary btn-sm btn-save-remote-map" title="Write this Python interpreter path into ~/.behavior_pipeline_envs.json on the remote host">Save Remote Mapping</button>
         </div>
         <div class="form-grid-2" style="gap: 10px;">
-          <select class="rem-env-sel" aria-label="Discovered remote Conda environment">${opts}</select>
-          <input type="text" class="rem-py-input" value="${escapeHtml(curPy)}" placeholder="/home/user/miniconda3/envs/bp_.../bin/python" aria-label="Remote Python interpreter path" />
+          <select class="rem-env-sel" aria-label="Discovered remote Conda environment" title="Select a discovered remote Conda environment to populate its Python path">${opts}</select>
+          <input type="text" class="rem-py-input" value="${escapeHtml(curPy)}" placeholder="/home/user/miniconda3/envs/bp_.../bin/python" aria-label="Remote Python interpreter path" title="Explicit path to the Python binary for ${escapeHtml(label)} on the remote host" />
         </div>
       `;
 
@@ -799,13 +803,13 @@ export async function refreshEnvsView() {
             <span class="hig-pill ${role.exists ? "pill-done" : "pill-neutral"}">${role.exists ? "Mapped" : (role.required ? "Unmapped" : "Optional")}</span>
           </div>
           <div class="inline-row">
-            <button type="button" class="btn btn-primary btn-sm btn-map-env">Save Mapping</button>
-            <button type="button" class="btn btn-secondary btn-sm btn-prov-env">Provision</button>
+            <button type="button" class="btn btn-primary btn-sm btn-map-env" title="Save the selected Python interpreter path to ~/.behavior_pipeline_envs.json">Save Mapping</button>
+            <button type="button" class="btn btn-secondary btn-sm btn-prov-env" title="Create and install this Conda sub-environment automatically in a background job">Provision</button>
           </div>
         </div>
         <div class="form-grid-2" style="gap: 10px;">
-          <select class="env-discovered-sel" aria-label="Discovered Conda environment">${opts}</select>
-          <input type="text" class="env-py-input" value="${escapeHtml(role.python_path || "")}" placeholder="/path/to/conda/envs/bp_.../bin/python" aria-label="Python executable path" />
+          <select class="env-discovered-sel" aria-label="Discovered Conda environment" title="Choose a discovered local Conda environment to populate its Python binary path">${opts}</select>
+          <input type="text" class="env-py-input" value="${escapeHtml(role.python_path || "")}" placeholder="/path/to/conda/envs/bp_.../bin/python" aria-label="Python executable path" title="Full path to the Python interpreter for ${escapeHtml(role.label)}" />
         </div>
       `;
 
@@ -893,19 +897,13 @@ function bindReportsAndEnvsEvents() {
       showToast("Open a workspace first.", true);
       return;
     }
-    const rawThresh = document.getElementById("triangulate-score-threshold").value;
-    const scoreThreshold = rawThresh !== "" ? Number(rawThresh) : null;
+    const threshold = document.getElementById("triangulate-score-threshold");
+    if (!threshold.reportValidity()) return;
+    const scoreThreshold = threshold.value === "" ? null : threshold.valueAsNumber;
     const withPlots = document.getElementById("triangulate-with-plots").checked;
     const force = document.getElementById("triangulate-force").checked;
 
     try {
-      if (scoreThreshold !== null) {
-        await apiPut("/api/config", {
-          config_path: state.activeConfigPath,
-          config: { anipose: { triangulation: { score_threshold: scoreThreshold } } },
-        });
-      }
-
       if (withPlots) {
         const res = await apiPost("/api/pipeline/run-sequence", {
           config_path: state.activeConfigPath,

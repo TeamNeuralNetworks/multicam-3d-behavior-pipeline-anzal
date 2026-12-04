@@ -1,0 +1,426 @@
+import asyncio
+import json
+import shutil
+import threading
+import time
+from urllib.request import urlopen
+
+import cv2
+import numpy as np
+import pytest
+import uvicorn
+import yaml
+
+from behavior_pipeline.web.app import create_app
+from scripts.generate_ui_screenshots import CdpBrowserSession, _find_free_port, discover_browser_executable
+
+
+@pytest.fixture
+def workflow_browser(tmp_path, monkeypatch):
+    browser_bin = discover_browser_executable()
+    if not browser_bin:
+        pytest.skip("Chromium, Chrome or Edge is required for these browser tests.")
+    monkeypatch.setenv("BEHAVIOR_COMPUTE_PROFILES", str(tmp_path / "profiles.json"))
+    config = tmp_path / "config.yml"
+    config.write_text(yaml.safe_dump({
+        "paths": {"analysis_root": str(tmp_path), "projects_root": str(tmp_path / "projects")},
+        "cameras": ["Left", "Right"],
+        "reference_camera": "Right",
+        "bodyparts": ["nose"],
+        "sync": {"mode": "bonsai_tsv"},
+        "lightning_pose": {"multiview": False, "smooth_param": 3},
+        "anipose": {"triangulation": {"score_threshold": 0.4, "optim": False}},
+    }), encoding="utf-8")
+    port = _find_free_port()
+    server = uvicorn.Server(uvicorn.Config(
+        create_app(default_config=config, db_path=tmp_path / "ui.db"),
+        host="127.0.0.1", port=port, log_level="warning",
+    ))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{port}"
+
+    def exercise(script, *, record_socket=False, **args):
+        async def run():
+            async with CdpBrowserSession(browser_bin, 1360, 900, 1) as browser:
+                if record_socket:
+                    await browser.call("Page.addScriptToEvaluateOnNewDocument", {"source": """
+                        const NativeWebSocket = window.WebSocket;
+                        window.WebSocket = class extends NativeWebSocket {
+                            constructor(...args) {
+                                super(...args);
+                                window.workflowSocket = this;
+                            }
+                        };
+                    """})
+                await browser.goto(url)
+                await browser.evaluate("""
+                    (async (input) => {
+                        const app = await import('/static/app.js');
+                        const get = id => document.getElementById(id);
+                        const check = (condition, message) => { if (!condition) throw Error(message); };
+                        const wait = async (condition, message) => {
+                            const deadline = Date.now() + 12000;
+                            while (!(await condition())) {
+                                if (Date.now() >= deadline) throw Error(message);
+                                await new Promise(resolve => setTimeout(resolve, 25));
+                            }
+                        };
+                        const jsonResponse = (body, status = 200) => new Response(JSON.stringify(body), {
+                            status, headers: {'Content-Type': 'application/json'}
+                        });
+                        const fetchActual = window.fetch;
+                        const pathOf = url => new URL(url, location.origin).pathname;
+                        const stubJob = () => ({job: {id: 'captured', status: 'completed',
+                            config_path: app.state.activeConfigPath}});
+                        await wait(() => app.state.configSnapshot, 'Workspace configuration did not load');
+                        __SCRIPT__
+                    })(__INPUT__)
+                """.replace("__SCRIPT__", script).replace("__INPUT__", json.dumps(args)))
+
+        asyncio.run(run())
+
+    try:
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                with urlopen(f"{url}/api/health", timeout=1):
+                    break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+        yield exercise, config
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+
+
+def write_trial(trial, timestamps=False):
+    trial.mkdir(parents=True)
+    for camera in ("Left", "Right"):
+        writer = cv2.VideoWriter(str(trial / f"{camera}.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 30, (32, 32))
+        assert writer.isOpened()
+        try:
+            for index in range(8):
+                writer.write(np.full((32, 32, 3), index * 10, dtype=np.uint8))
+        finally:
+            writer.release()
+        if timestamps:
+            (trial / f"{camera}-relative times.txt").write_text(
+                "".join(f"{i} {i / 30:.9f} {100 + i / 30:.9f}\n" for i in range(8)),
+                encoding="utf-8",
+            )
+
+
+def test_ingest_passes_zero_crf_and_rejects_empty_trial_selection(workflow_browser, tmp_path):
+    exercise, _ = workflow_browser
+    write_trial(tmp_path / "trial")
+    exercise("""
+        const calls = [];
+        window.fetch = (url, opts) => {
+            const path = pathOf(url);
+            if (opts?.method === 'POST' && ['/api/ingest', '/api/config/active-run'].includes(path)) {
+                calls.push({path, body: JSON.parse(opts.body)});
+                return Promise.resolve(jsonResponse(stubJob()));
+            }
+            if (path === '/api/jobs/captured/logs') {
+                return Promise.resolve(jsonResponse({...stubJob(), logs: []}));
+            }
+            return fetchActual(url, opts);
+        };
+        await app.switchView('step-ingest');
+        get('ingest-source-dir').value = input.root;
+        get('ingest-crf').value = '0';
+        get('btn-launch-ingest').click();
+        await wait(() => calls.length === 1, 'Import did not submit');
+        check(calls[0].body.crf === 0, 'Lossless CRF was replaced');
+        const trial = document.querySelector('.trial-scope-cb');
+        check(trial && trial.checked, 'Trial missing from Ingest');
+        trial.checked = false;
+        get('btn-save-trial-selection').click();
+        check(calls.length === 1, 'An unchecked selection would have enabled every trial');
+        check(document.getElementById('trials-matrix-table').textContent.includes('Needs Verification'),
+              'No timestamps should be marked as needing verification');
+    """, root=str(tmp_path))
+
+
+def test_adopt_activates_verified_folder_and_rig_can_return_to_base(workflow_browser, tmp_path):
+    if not shutil.which("ffprobe"):
+        pytest.skip("ffprobe is required for trial adoption.")
+    exercise, _ = workflow_browser
+    # Use a reserved subdirectory so the base workspace does not discover this trial.
+    adopted = tmp_path / "outputs" / "existing videos"
+    write_trial(adopted / "trial", timestamps=True)
+    new_base = tmp_path / "different workspace data"
+    new_base.mkdir()
+    exercise("""
+        await app.switchView('step-ingest');
+        document.querySelector('[data-ingest-mode="adopt"]').click();
+        get('adopt-source-dir').value = input.adopted;
+        get('btn-launch-ingest').click();
+        await wait(() => app.state.pipelineStatus?.analysis_root === input.adopted,
+                   'Successful adoption did not activate its trial folder');
+        check(app.state.pipelineStatus.configured_trials === 1, 'Adopted trial missing');
+        check(app.state.activeConfigPath === input.config, 'Adoption opened a different rig configuration');
+        await app.switchView('step-setup');
+        get('cfg-analysis-root').value = input.new_base;
+        get('btn-save-full-config').click();
+        await wait(() => app.state.pipelineStatus?.analysis_root === input.new_base,
+                   'A changed Working Folder left the previous run active');
+        const snap = await app.getWorkspaceConfig();
+        check(Object.values(snap.config.paths.analysis_roots).includes(input.adopted),
+              'Switching to the base erased the saved run');
+        check(get('active-run-select').value === '', 'Run selector did not show the base folder');
+    """, adopted=str(adopted), new_base=str(new_base), config=str(tmp_path / "config.yml"))
+
+
+def test_failed_adoption_keeps_current_run(workflow_browser, tmp_path):
+    exercise, _ = workflow_browser
+    adopted = tmp_path / "outputs" / "existing videos"
+    write_trial(adopted / "trial")
+    exercise("""
+        await app.switchView('step-ingest');
+        document.querySelector('[data-ingest-mode="adopt"]').click();
+        get('adopt-source-dir').value = input.adopted;
+        window.fetch = (url, opts) => {
+            const path = pathOf(url);
+            if (path === '/api/pipeline/run-sequence') {
+                return Promise.resolve(jsonResponse({job: {...stubJob().job, status: 'failed'}}));
+            }
+            if (path === '/api/jobs/captured/logs') {
+                return Promise.resolve(jsonResponse({logs: []}));
+            }
+            return fetchActual(url, opts);
+        };
+        get('btn-launch-ingest').click();
+        await wait(() => get('global-toast').textContent.includes('Adoption failed'), 'Failure was not reported');
+        const snapshot = await app.getWorkspaceConfig();
+        check(snapshot.resolved_paths.analysis_root === input.root && !snapshot.config.paths.analysis_roots,
+              'A failed adoption changed the active workspace');
+    """, root=str(tmp_path), adopted=str(adopted))
+
+
+def test_failed_annotation_save_keeps_frame_and_blocks_dataset_build(workflow_browser, tmp_path):
+    exercise, _ = workflow_browser
+    write_trial(tmp_path / "trial")
+    exercise("""
+        await app.apiPost('/api/annotator/extract', {frame_selection: 'uniform', num_frames: 3});
+        await app.switchView('step-label');
+        await wait(() => get('ann-multicam-grid').querySelector('canvas'), 'Labeling canvas did not load');
+        let fail = true;
+        let saveCount = 0;
+        let buildCount = 0;
+        window.fetch = (url, opts) => {
+            const path = pathOf(url);
+            if (opts?.method === 'POST' && path === '/api/annotator/frame') {
+                saveCount++;
+                if (fail) return Promise.resolve(jsonResponse({detail: 'Simulated disk write failure'}, 500));
+            }
+            if (opts?.method === 'POST' && path === '/api/annotator/build-lp') {
+                buildCount++;
+                return Promise.resolve(jsonResponse(stubJob()));
+            }
+            return fetchActual(url, opts);
+        };
+        const canvas = get('ann-multicam-grid').querySelector('canvas');
+        const rect = canvas.getBoundingClientRect();
+        canvas.dispatchEvent(new MouseEvent('mousedown', {
+            clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2
+        }));
+        const original = get('ann-frame-counter').textContent;
+        check(get('ann-dirty-badge').textContent === 'Unsaved', 'Click did not edit a point');
+        get('btn-ann-next').click();
+        await wait(() => saveCount === 1 && get('global-toast').textContent.includes('disk write failure'), 'Save failure not surfaced');
+        check(get('ann-frame-counter').textContent === original, 'Failed save advanced the frame');
+        check(get('ann-dirty-badge').textContent === 'Unsaved', 'Failed save cleared the draft');
+        get('btn-ann-build-lp').click();
+        await wait(() => saveCount === 2, 'Dataset build did not try to save');
+        await app.switchView('step-train');
+        check(app.state.activeView === 'step-label' && buildCount === 0, 'A failed save allowed a destructive transition');
+        fail = false;
+        get('btn-ann-next').click();
+        await wait(() => get('ann-frame-counter').textContent !== original, 'Retry did not advance');
+        get('btn-ann-prev').click();
+        await wait(() => get('ann-frame-counter').textContent === original, 'Could not return to saved frame');
+        const frame = await app.apiGet('/api/annotator/frame?' + new URLSearchParams({
+            session_id: get('ann-session-select').value,
+            frame_name: get('ann-frame-select').selectedOptions[0].textContent,
+        }));
+        check(Number.isFinite(frame.cameras.Left.keypoints.nose.x), 'Retry did not persist the original edit');
+    """)
+
+
+def test_training_rebuild_saves_form_and_force_targets_ensemble(workflow_browser):
+    exercise, _ = workflow_browser
+    exercise("""
+        const calls = [];
+        window.fetch = (url, opts) => {
+            const path = pathOf(url);
+            if (opts?.method === 'POST' && ['/api/annotator/build-lp', '/api/pipeline/run'].includes(path)) {
+                calls.push({path, body: JSON.parse(opts.body)});
+                return Promise.resolve(jsonResponse(stubJob()));
+            }
+            if (path === '/api/jobs/captured/logs') {
+                return Promise.resolve(jsonResponse({...stubJob(), logs: []}));
+            }
+            return fetchActual(url, opts);
+        };
+        await app.switchView('step-train');
+        document.querySelector('[data-train-viewmode="multiview"]').click();
+        get('cfg-lp-backbone').value = 'resnet50';
+        get('cfg-lp-h').value = '320';
+        get('cfg-lp-w').value = '384';
+        get('train-ensemble-n').value = '3';
+        get('cfg-lp-w').dispatchEvent(new Event('input'));
+        await app.switchView('step-ingest');
+        await app.switchView('step-train');
+        check(get('cfg-lp-w').value === '384', 'Refreshing training discarded an edited option');
+        get('btn-run-train').click();
+        await wait(() => get('global-toast').textContent.includes('Rebuild LP Dataset'), 'Train allowed a stale scaffold');
+        check(calls.length === 0, 'Training submitted before its dataset matched the form');
+        get('btn-train-rebuild-lp').click();
+        await wait(() => calls.length === 1 && !get('btn-run-train').disabled, 'Rebuild did not finish');
+        const options = (await app.getWorkspaceConfig()).config.lightning_pose;
+        check(options.multiview && options.backbone === 'resnet50' &&
+              options.image_height === 320 && options.image_width === 384, 'Rebuild used stale settings: ' + JSON.stringify(options));
+        get('train-force').checked = true;
+        get('btn-run-train').click();
+        await wait(() => calls.length === 2, 'Training did not submit');
+        check(JSON.stringify(calls[1].body.slots) === '[0,1,2]', 'Forced training targeted an incomplete ensemble');
+    """)
+
+
+def test_eks_and_triangulation_use_current_controls_without_dropping_config(workflow_browser):
+    exercise, _ = workflow_browser
+    exercise("""
+        const calls = [];
+        window.fetch = (url, opts) => {
+            const path = pathOf(url);
+            if (opts?.method === 'POST' && ['/api/pipeline/run', '/api/pipeline/run-sequence'].includes(path)) {
+                calls.push({path, body: JSON.parse(opts.body)});
+                return Promise.resolve(jsonResponse(stubJob()));
+            }
+            if (path === '/api/jobs/captured/logs') {
+                return Promise.resolve(jsonResponse({...stubJob(), logs: []}));
+            }
+            return fetchActual(url, opts);
+        };
+        await app.switchView('step-track');
+        get('cfg-lp-smooth').value = '7.5';
+        document.querySelector('[data-track-substep="eks"]').click();
+        await wait(() => calls.length === 1, 'EKS did not submit');
+        check((await app.getWorkspaceConfig()).config.lightning_pose.smooth_param === 7.5,
+              'Individual EKS ignored the smoothness field');
+        document.querySelector('.track-slot-cb').checked = true;
+        document.querySelector('[data-track-substep="eks2anipose"]').click();
+        await wait(() => calls.length === 2, '2D formatting did not submit');
+        check(!calls[1].body.slots && !calls[1].body.force, 'A prediction slot forced 2D formatting');
+        await app.switchView('step-triangulate');
+        get('triangulate-score-threshold').value = '0.55';
+        get('btn-run-triangulate').click();
+        await wait(() => calls.length === 3, 'Triangulation did not submit');
+        check(calls[2].body.score_threshold === 0.55, 'Triangulation ignored the threshold');
+        const tri = (await app.getWorkspaceConfig()).config.anipose.triangulation;
+        check(tri.optim === false && tri.score_threshold === 0.4,
+              'Editing a job option rewrote the saved Anipose section');
+    """)
+
+
+def test_charuco_round_trip_and_calibration_import_path(workflow_browser, tmp_path):
+    exercise, _ = workflow_browser
+    exercise("""
+        const calls = [];
+        window.fetch = (url, opts) => {
+            const path = pathOf(url);
+            if (opts?.method === 'POST' && path === '/api/ingest') {
+                calls.push(JSON.parse(opts.body));
+                return Promise.resolve(jsonResponse(stubJob()));
+            }
+            if (path === '/api/jobs/captured/logs') {
+                return Promise.resolve(jsonResponse({...stubJob(), logs: []}));
+            }
+            return fetchActual(url, opts);
+        };
+        await app.apiPost('/api/calibration/config', {
+            calibration_root: input.custom, board_type: 'charuco', board_size: [7, 9],
+            board_square_side_length: 25, board_marker_length: 18.5, board_marker_bits: 5, board_dict_number: 250
+        });
+        await app.switchView('step-calibrate');
+        check(get('calib-rows').value === '7' && get('calib-cols').value === '9', 'Board dimensions did not round-trip');
+        check(get('calib-marker-mm').value === '18.5' && get('calib-marker-bits').value === '5' &&
+              get('calib-dict-num').value === '250', 'ChArUco marker settings did not round-trip');
+        get('calib-source-dir').value = input.root;
+        get('btn-ingest-calib-videos').click();
+        await wait(() => get('global-toast').textContent.includes('adjacent calibration folder'),
+                   'Unsupported calibration import did not explain its path requirement');
+        check(calls.length === 0, 'Calibration import would target the wrong folder');
+        await app.apiPost('/api/calibration/config', {calibration_root: input.standard});
+        get('btn-ingest-calib-videos').click();
+        await wait(() => calls.length === 1, 'Default calibration import did not submit');
+        check(calls[0].output_dir === input.root && calls[0].config_path === input.config,
+              'Calibration import would resolve a different workspace config');
+    """, root=str(tmp_path), custom=str(tmp_path / "custom"), standard=str(tmp_path / "calibration"),
+        config=str(tmp_path / "config.yml"))
+
+
+def test_profile_editor_preserves_advanced_settings(workflow_browser):
+    exercise, _ = workflow_browser
+    exercise("""
+        window.fetch = (url, opts) => pathOf(url).endsWith('/session-status')
+            ? Promise.resolve(jsonResponse({ok: true, connected: false}))
+            : fetchActual(url, opts);
+        await app.apiPost('/api/compute/profiles', {profile: {
+            id: 'cluster', name: 'Cluster', kind: 'hpc', host: 'cluster.invalid',
+            qos: 'lab', use_control_master: false, custom_status_cmd: 'queue-status'
+        }});
+        await app.openComputeProfilesModal();
+        get('hpc-profile-select').value = 'cluster';
+        get('hpc-profile-select').dispatchEvent(new Event('change'));
+        check(get('prof-id').value === 'cluster', 'Selected profile did not load');
+        get('prof-name').value = 'Renamed cluster';
+        get('btn-prof-save').click();
+        await wait(async () => (await app.apiGet('/api/compute/profiles')).profiles
+            .some(profile => profile.id === 'cluster' && profile.name === 'Renamed cluster'), 'Profile was not saved');
+        const profile = (await app.apiGet('/api/compute/profiles')).profiles.find(profile => profile.id === 'cluster');
+        check(profile.qos === 'lab' && !profile.use_control_master && profile.custom_status_cmd === 'queue-status',
+              'Profile save dropped settings absent from the form');
+    """)
+
+
+def test_progress_is_partial_and_reconnect_resynchronizes_jobs(workflow_browser, tmp_path):
+    exercise, _ = workflow_browser
+    for name in ("trial1", "trial2"):
+        write_trial(tmp_path / name, timestamps=True)
+    for stage, name in (("pose-2d", "Left.h5"), ("pose-3d", "trial1.csv")):
+        output = tmp_path / "trial1" / stage / "default_sv" / name
+        output.parent.mkdir(parents=True)
+        output.write_text("frame,nose_x,nose_y,nose_z\n0,1,2,3\n", encoding="utf-8")
+    exercise("""
+        await app.switchView('step-track');
+        const track = document.querySelector('[data-view="step-track"]');
+        const tri = document.querySelector('[data-view="step-triangulate"]');
+        const ingest = document.querySelector('[data-view="step-ingest"]');
+        check(track.classList.contains('is-partial') && !track.classList.contains('is-complete'),
+              'One 2D output completed all selected trials');
+        check(tri.classList.contains('is-partial') && !tri.classList.contains('is-complete'),
+              'One 3D output completed all selected trials');
+        check(!ingest.classList.contains('is-complete'), 'Timestamp file presence marked sync verified');
+        const job = {id: 'background', kind: 'step:predict', profile_id: 'local',
+            config_path: app.state.activeConfigPath, status: 'running'};
+        app.state.jobs = [job];
+        app.state.selectedJobId = null;
+        let jobListRequests = 0;
+        window.fetch = (url, opts) => {
+            if (pathOf(url) === '/api/jobs') {
+                jobListRequests++;
+                return Promise.resolve(jsonResponse({jobs: [{...job, status: 'completed'}]}));
+            }
+            return fetchActual(url, opts);
+        };
+        await wait(() => window.workflowSocket?.readyState === WebSocket.OPEN, 'Initial socket did not connect');
+        window.workflowSocket.close();
+        await wait(() => app.state.jobs[0]?.status === 'completed', 'Reconnect left the job in running status');
+        check(jobListRequests > 0, 'Reconnect only retrieved selected-job logs');
+    """, record_socket=True)
+
