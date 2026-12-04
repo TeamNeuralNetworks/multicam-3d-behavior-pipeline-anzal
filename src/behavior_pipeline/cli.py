@@ -744,6 +744,8 @@ def main():
         finally:
             if os.environ.get("BEHAVIOR_JOB_EVENTS"):
                 import json
+                outcome = {name: "not run" if status == "pending" else status
+                           for name, status in outcome.items()}
                 print("[INGEST_RESULT] " + json.dumps(outcome), flush=True)
 
     elif args.command in ["phase", "step", "status", "render", "evaluate", "visualize-3d"]:

@@ -477,7 +477,7 @@ function renderJobSelector() {
 }
 
 function formatIngestResult(result) {
-  return `Conversion ${result.conversion} ? Verification ${result.verification} ? Audit ${result.audit} ? Activation ${result.activation}. ${result.output_dir}`;
+  return `Conversion ${result.conversion} ? Verification ${result.verification} ? Conversion audit ${result.audit} ? Activation ${result.activation}. ${result.output_dir}`;
 }
 
 function updateActiveJobBadge(job) {

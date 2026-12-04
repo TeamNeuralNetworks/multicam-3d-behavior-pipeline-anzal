@@ -790,6 +790,7 @@ async function saveSyncSettingsToConfig() {
   const { config: existing } = await getWorkspaceConfig(configPath);
   const tsColRaw = document.getElementById("cfg-sync-tscol").value.trim();
   const tsCol = /^\d+$/.test(tsColRaw) ? Number(tsColRaw) : tsColRaw;
+  const tolerance = document.getElementById("cfg-sync-tolerance").valueAsNumber;
   const paths = Object.assign({}, existing.paths || {});
   const rawDir = document.getElementById("ingest-source-dir").value.trim();
   if (rawDir && ingestMode === "ingest") {
@@ -802,7 +803,7 @@ async function saveSyncSettingsToConfig() {
       paths,
       sync: Object.assign({}, existing.sync || {}, {
         mode: document.getElementById("cfg-sync-mode").value,
-        tolerance_ms: Number(document.getElementById("cfg-sync-tolerance").value) || 2.0,
+        tolerance_ms: Number.isFinite(tolerance) ? tolerance : 2.0,
         pattern: document.getElementById("cfg-sync-pattern").value.trim() || null,
         delimiter: document.getElementById("cfg-sync-delimiter").value || null,
         timestamp_col: tsCol,

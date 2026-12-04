@@ -295,3 +295,47 @@ def test_quota_reporting_distinguishes_filesystem_and_account_limits():
     assert backlog_runner._space_limits(report) == (500000 * 1024, None)
     assert backlog_runner._space_limits(report + "/dev/test 180 200 400 0\n") == (500000 * 1024, 20 * 1024)
     assert backlog_runner._space_limits(report + "/scratch 205* 200 400 0\n") == (500000 * 1024, 0)
+
+
+def test_august_style_trial_selection_keeps_legacy_paths_and_empty_lists(tmp_path):
+    trial = _trial(tmp_path, "2026-08-25/animal/09-00-00")
+    second = _trial(tmp_path, "2026-08-25/animal/10-00-00")
+    cfg = {"annotation": {"labeling_date": "2026-08-25", "labeling_experiment": "animal",
+                          "labeling_trial": "09-00-00"}}
+    assert get_configured_trial_dirs(tmp_path, cfg) == [trial]
+    assert get_configured_trial_dirs(trial.parent, cfg) == [trial]
+    assert get_configured_trial_dirs(tmp_path, {"paths": {"selected_trials": []}}) == [trial, second]
+    assert get_configured_trial_dirs(tmp_path, {"paths": {"trial_scope": []}}) == []
+
+
+@pytest.mark.parametrize(("scheduler", "search", "job_id"), [
+    ("pbs", "qselect", "123.cluster"),
+    ("sge", "qstat -xml", "124"),
+    ("custom", "job-lookup", "125"),
+])
+def test_ambiguous_submission_reconciles_scheduler_without_resubmitting(monkeypatch, scheduler, search, job_id):
+    from behavior_pipeline.compute.profiles import ComputeProfile
+
+    profile = ComputeProfile(
+        id="check", name="Check", kind="hpc", scheduler=scheduler, host="compute.example",
+        remote_data_root="/scratch/lab/dataset",
+        custom_submit_cmd="submit {script}", custom_find_job_cmd="job-lookup {job_name}",
+    )
+    commands = []
+
+    def remote(_profile, command, **kwargs):
+        commands.append(command)
+        if kwargs.get("stdin_text"):
+            return {"ok": True, "stdout": "", "stderr": ""}
+        if ".submitting" in command:
+            return {"ok": False, "stdout": "", "stderr": "Submission outcome is pending reconciliation."}
+        assert search in command
+        return {"ok": True, "stdout": job_id + "\n", "stderr": ""}
+
+    monkeypatch.setattr(backlog_runner, "ssh_exec", remote)
+    result = backlog_runner.submit_remote_job(
+        profile, ["triangulate"], "/scratch/lab/dataset/config.yml",
+        job_name="batch-a", submission_key="abc123abc123",
+    )
+    assert result["job_id"] == job_id
+    assert sum(".submitting" in command for command in commands) == 1
