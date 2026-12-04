@@ -53,8 +53,14 @@ def main() -> int:
             ckpt = Path(checkpoint)
             model_inputs = [input_identity(ckpt), input_identity(model_dir / "config.yaml")]
             if ckpt.parent.name == "checkpoints" and ckpt.parent.parent.name.startswith("version_"):
-                selection = {"model_logs": str(ckpt.parent.parent.parent.absolute()),
-                             "checkpoint": str(ckpt.absolute())}
+                logs = ckpt.parent.parent.parent
+                versions = {}
+                for candidate in logs.glob("version_*/checkpoints/*.ckpt"):
+                    version = candidate.parent.parent.name.removeprefix("version_")
+                    if version.isdecimal():
+                        versions.setdefault(int(version), []).append(str(candidate.absolute()))
+                selection = {"model_logs": str(logs.absolute()), "checkpoint": str(ckpt.absolute()),
+                             "latest_at_prediction": sorted(versions[max(versions)]) if versions else []}
 
     for video_file, output_dir in zip(args.video_files, args.output_dirs):
         inputs = [input_identity(video_file), *model_inputs] if model_inputs else []

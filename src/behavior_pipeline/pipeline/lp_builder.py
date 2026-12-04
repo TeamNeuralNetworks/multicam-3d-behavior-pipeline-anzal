@@ -532,7 +532,7 @@ def auto_build_lp(
 # ══════════════════════════════════════════════════════════════════════════════
 
 def dlc_label_folders(dlc_config: Path, trials: Sequence[Path] | None = None,
-                      analysis_root: Path | None = None) -> list[Path]:
+                      analysis_root: Path | None = None, *, explicit: bool = False) -> list[Path]:
     """Collect DLC labeled sessions that belong to the requested trials."""
     labeled_root = dlc_config.parent / "labeled-data"
     if not labeled_root.is_dir():
@@ -546,7 +546,7 @@ def dlc_label_folders(dlc_config: Path, trials: Sequence[Path] | None = None,
 
     candidates = get_trial_dirs(analysis_root)
     eligible = {trial.resolve() for trial in trials}
-    if eligible == {trial.resolve() for trial in candidates}:
+    if not explicit and eligible == {trial.resolve() for trial in candidates}:
         return folders
     with dlc_config.open(encoding="utf-8") as handle:
         cfg = yaml.safe_load(handle) or {}
@@ -578,6 +578,7 @@ def build_lp_from_dlc(
     force: bool = False,
     trial_scope_root: Optional[Path] = None,
     label_folders: Optional[Sequence[Path]] = None,
+    explicit_label_scope: bool = False,
 ) -> Path:
     """Scaffold a ready-to-train Lightning Pose project from a single DLC project.
 
@@ -1037,7 +1038,7 @@ def build_lp_from_dlc(
     _write_metadata_sidecar(lp_config_path, {
         "pipeline_step": "build-lp", "environment_role": "orchestrator",
         "inputs": [input_identity(path) for path in original_inputs],
-        "dlc_labels": {"config": str(dlc_config.absolute()),
+        "dlc_labels": {"config": str(dlc_config.absolute()), "explicit": explicit_label_scope,
                        "files": [record[2].relative_to(dlc_project_dir).as_posix()
                                  for record in frame_dir_records]},
         "trial_scope": {"root": str(trial_scope_root.resolve()), "trials": [str(path) for path in video_roots]}

@@ -98,7 +98,7 @@ def _merge_config_edits(current: dict, baseline: dict, edited: dict) -> None:
     missing = object()
 
     def update(target: dict, before: dict, after: dict, prefix: str = "") -> None:
-        for key in before.keys() | after.keys():
+        for key in dict.fromkeys((*after, *before)):
             old = before.get(key, missing)
             new = after.get(key, missing)
             if old == new:
@@ -1360,7 +1360,7 @@ def create_app(
                 scoped_key = f"{step}:{tag}" if step in TAG_STEPS else step
                 entry = steps_dict.get(scoped_key) or steps_dict.get(step) or {"status": "pending", "ts": None}
                 state_status = entry.get("status", "pending")
-                if "trial_scope" in entry and entry["trial_scope"] != selected_scope:
+                if state_status == "done" and "trial_scope" in entry and entry["trial_scope"] != selected_scope:
                     state_status = "pending"
                 cards.append(
                     {

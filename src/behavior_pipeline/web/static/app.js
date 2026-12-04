@@ -476,6 +476,10 @@ function renderJobSelector() {
   updateActiveJobBadge(activeJob);
 }
 
+function formatIngestResult(result) {
+  return `Conversion ${result.conversion} ? Verification ${result.verification} ? Audit ${result.audit} ? Activation ${result.activation}. ${result.output_dir}`;
+}
+
 function updateActiveJobBadge(job) {
   const badge = document.getElementById("active-job-badge");
   const cancelBtn = document.getElementById("btn-cancel-job");
@@ -483,12 +487,14 @@ function updateActiveJobBadge(job) {
   if (!job) {
     badge.className = "hig-pill pill-neutral";
     badge.textContent = "Idle";
+    badge.title = "";
     cancelBtn.disabled = true;
     return;
   }
   badge.className = `hig-pill ${statusPillClass(job.status)}`;
   const label = String(job.status || "idle");
   badge.textContent = label.charAt(0).toUpperCase() + label.slice(1);
+  badge.title = job.summary?.ingest_result ? formatIngestResult(job.summary.ingest_result) : "";
   cancelBtn.disabled = !["running", "queued", "cancelling"].includes(job.status);
 }
 
@@ -574,7 +580,7 @@ function connectWebSocket(reconnecting = false) {
           refreshActiveView();
           const result = msg.job.summary?.ingest_result;
           if (result) {
-            showToast(`Conversion ${result.conversion} ? Verification ${result.verification} ? Audit ${result.audit} ? Activation ${result.activation}. ${result.output_dir}`,
+            showToast(formatIngestResult(result),
               msg.job.status === "failed");
           } else if (msg.job.status === "failed") {
             showToast(`${humanizeJobKind(msg.job.kind)} failed. Open Console for details.`, true);

@@ -261,3 +261,37 @@ def test_reconcile_fills_only_pending_local_remote_steps(tmp_path):
     assert state["predict"]["status"] == "failed"
     assert state["preflight"]["status"] == "done"
     assert state["ingest"]["status"] == "pending"
+
+
+def test_backlog_terminal_failure_releases_checkpoint_for_next_start(tmp_path, monkeypatch):
+    from behavior_pipeline.compute.profiles import ComputeProfile
+
+    _trial(tmp_path, "trial")
+    profile = ComputeProfile(id="check", name="Check", kind="hpc", scheduler="slurm",
+                             host="compute.example", remote_data_root="/scratch/lab/dataset")
+    paths = {key: tmp_path for key in ("analysis_root", "calibration_root", "model_dir", "projects_root")}
+    submissions = []
+
+    def submit(profile, **kwargs):
+        submissions.append((profile.remote_data_root, kwargs["submission_key"]))
+        return {"ok": True, "job_id": str(len(submissions)), "mode": "slurm"}
+
+    monkeypatch.setattr(backlog_runner, "ssh_exec", lambda *args, **kwargs: {
+        "ok": True, "stdout": "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+                             "/dev/test 10000000 0 10000000 0% /scratch\n", "stderr": "",
+    })
+    monkeypatch.setattr(backlog_runner, "submit_remote_job", submit)
+    monkeypatch.setattr(backlog_runner, "stage_remote_workspace", lambda *args, **kwargs: None)
+    monkeypatch.setattr(backlog_runner, "poll_remote_job", lambda *args, **kwargs: {"state": "FAILED"})
+    for job_id in (1, 2):
+        result = backlog_runner.BacklogCoordinator(profile, tmp_path, workspace_paths=paths).run()
+        assert f"Remote job {job_id} terminated" in result["error"]
+    assert len(set(submissions)) == 2
+
+
+def test_quota_reporting_distinguishes_filesystem_and_account_limits():
+    report = ("Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+              "/dev/test 500000 0 500000 0% /scratch\n__BP_QUOTA__\n")
+    assert backlog_runner._space_limits(report) == (500000 * 1024, None)
+    assert backlog_runner._space_limits(report + "/dev/test 180 200 400 0\n") == (500000 * 1024, 20 * 1024)
+    assert backlog_runner._space_limits(report + "/scratch 205* 200 400 0\n") == (500000 * 1024, 0)

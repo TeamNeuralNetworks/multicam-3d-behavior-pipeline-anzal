@@ -109,7 +109,7 @@ def _configured_bodyparts(cfg: dict) -> List[str]:
 
 def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=False):
     from behavior_pipeline.pipeline import lp_builder as _lp
-    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+    from behavior_pipeline.utils.path_utils import configured_trial_selectors, get_configured_trial_dirs
     trial_dirs = get_configured_trial_dirs(paths["analysis_root"], cfg)
     if not trial_dirs:
         raise RuntimeError("No eligible trials for building LP projects.")
@@ -123,10 +123,11 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
     # ── Resolve active bodyparts once for all generated LP projects ──────────
     canonical_bodyparts = _configured_bodyparts(cfg)
     camera_labels = {}
+    explicit = bool(configured_trial_selectors(cfg)) or (cfg.get("paths") or {}).get("trial_scope") is not None
     for cam in cameras:
         dlc_cfg_path = next(dlc_root.glob(f"{cam}*/config.yaml"), None)
         if dlc_cfg_path:
-            folders = _lp.dlc_label_folders(dlc_cfg_path, trial_dirs, paths["analysis_root"])
+            folders = _lp.dlc_label_folders(dlc_cfg_path, trial_dirs, paths["analysis_root"], explicit=explicit)
             camera_labels[cam] = (dlc_cfg_path, folders)
     all_label_csvs = [next(iter(sorted(folder.glob("CollectedData_*.csv"))))
                      for _, folders in camera_labels.values() for folder in folders]
@@ -188,6 +189,7 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
             video_dir     = trial_dirs,
             trial_scope_root = paths["analysis_root"],
             label_folders = folders,
+            explicit_label_scope = explicit,
             max_epochs    = lp_cfg.get("max_epochs",   750),
             backbone      = lp_cfg.get("backbone",     "resnet50_animal_ap10k"),
             image_resize  = image_resize,

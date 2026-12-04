@@ -99,7 +99,7 @@ def freshness(artifact: Path, cfg: dict, checked: dict | None = None, *,
             if config.is_file():
                 root = _relocated(scope["root"], locations) if scope else None
                 trials = [_relocated(path, locations) for path in scope["trials"]] if scope else None
-                folders = dlc_label_folders(config, trials, root)
+                folders = dlc_label_folders(config, trials, root, explicit=labels.get("explicit", False))
                 listed = {next(iter(sorted(folder.glob("CollectedData_*.csv")))).relative_to(config.parent).as_posix()
                           for folder in folders}
                 if listed != set(labels["files"]):
@@ -113,7 +113,9 @@ def freshness(artifact: Path, cfg: dict, checked: dict | None = None, *,
                 version = candidate.parent.parent.name.removeprefix("version_")
                 if version.isdecimal():
                     versions.setdefault(int(version), set()).add(candidate.resolve())
-            if versions and versions[max(versions)] != {chosen}:
+            recorded_latest = {_relocated(path, locations).resolve()
+                               for path in checkpoint.get("latest_at_prediction", [])}
+            if versions and versions[max(versions)] != (recorded_latest or {chosen}):
                 result = "stale"
         for key, expected in record.get("config_inputs", {}).items():
             value = cfg

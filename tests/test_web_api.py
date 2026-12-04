@@ -1510,3 +1510,20 @@ def test_stateless_sample_frame_preview_and_standalone_ingest_without_config(tmp
         assert not (out_dir / "config.yml").exists()
 
 
+
+
+def test_config_edits_merge_independent_fields_and_reject_same_field_conflict(web_env):
+    client = web_env["client"]
+    baseline = client.get("/api/config").json()["config"]
+    first = {**baseline.get("lightning_pose", {}), "smooth_param": 17}
+    second = {**baseline.get("lightning_pose", {}), "max_epochs": 123}
+    assert client.put("/api/config", json={"baseline": baseline, "config": {"lightning_pose": first}}).status_code == 200
+    updated = client.put("/api/config", json={"baseline": baseline, "config": {"lightning_pose": second}})
+    assert updated.status_code == 200
+    assert updated.json()["config"]["lightning_pose"]["smooth_param"] == 17
+    assert updated.json()["config"]["lightning_pose"]["max_epochs"] == 123
+    conflict = client.put("/api/config", json={"baseline": baseline, "config": {
+        "lightning_pose": {**first, "smooth_param": 22},
+    }})
+    assert conflict.status_code == 409
+    assert "lightning_pose.smooth_param" in conflict.json()["detail"]

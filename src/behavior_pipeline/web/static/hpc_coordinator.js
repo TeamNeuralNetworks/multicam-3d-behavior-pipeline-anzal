@@ -535,6 +535,8 @@ function mountComputeProfilesSheet() {
         <div class="form-field">
           <label for="prof-remote-data">Remote Data Folder</label>
           <input id="prof-remote-data" type="text" placeholder="/scratch/user/behavior_data" title="Remote scratch or project directory where staged workspaces, trial recordings, and outputs are stored" />
+          <label for="prof-quota-command">Quota Command</label>
+          <input id="prof-quota-command" type="text" title="Optional command that prints available bytes. {path} is the batch directory." />
           <p class="field-hint">Scratch or project path on the server where staged runs and trial files are stored.</p>
         </div>
         <div class="form-field">
@@ -1027,6 +1029,7 @@ function populateProfileForm(profileId) {
   document.getElementById("prof-key").value = p.ssh_key_path || "";
   document.getElementById("prof-session-mode").value = p.session_mode || "auto";
   document.getElementById("prof-remote-data").value = p.remote_data_root || "";
+  document.getElementById("prof-quota-command").value = p.quota_bytes_cmd || "";
   document.getElementById("prof-remote-repo").value = p.remote_pipeline_root || "";
   document.getElementById("prof-env-act").value = p.env_activate || "";
   document.getElementById("prof-scheduler").value = p.scheduler || "slurm";
@@ -1069,6 +1072,7 @@ function readProfileForm() {
     ssh_key_path: document.getElementById("prof-key").value.trim(),
     session_mode: document.getElementById("prof-session-mode").value || "auto",
     remote_data_root: document.getElementById("prof-remote-data").value.trim(),
+    quota_bytes_cmd: document.getElementById("prof-quota-command").value.trim(),
     remote_pipeline_root: document.getElementById("prof-remote-repo").value.trim(),
     env_activate: document.getElementById("prof-env-act").value.trim(),
     scheduler: document.getElementById("prof-scheduler").value,
@@ -1559,6 +1563,7 @@ function bindHpcEvents() {
   document.getElementById("backlog-profile-select").addEventListener("change", () => {
     cleanupAuditId = null;
     document.getElementById("btn-cleanup-confirm").disabled = true;
+    renderRemoteSessionsCards();
     refreshStripConnectionBadge("backlog-profile-select", "backlog-conn-pill");
   });
   document.getElementById("btn-backlog-connect").addEventListener("click", () => {
@@ -1766,7 +1771,10 @@ function bindHpcEvents() {
         throw new Error(`${res.error || "Cleanup did not complete."} Deleted ${deleted} file(s).${audit}`);
       }
       const mb = (res.freed_bytes / (1024 ** 2)).toFixed(2);
-      outBox.textContent = `Removed ${(res.files || []).length} verified remote video(s), freeing ${mb} MiB.`;
+      const deleted = res.file_details?.filter(file => file.deleted).length || 0;
+      const absent = res.absent_after_attempt?.length || 0;
+      outBox.textContent = `Removed ${deleted} verified remote video(s), freeing ${mb} MiB.` +
+        (absent ? ` ${absent} already absent after an earlier deletion attempt.` : "");
       document.getElementById("btn-cleanup-confirm").disabled = true;
     } catch (err) {
       cleanupAuditId ||= auditId;

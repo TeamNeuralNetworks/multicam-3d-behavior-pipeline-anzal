@@ -415,7 +415,7 @@ def submit_remote_job(
             else:
                 job_name_arg = shlex.quote(safe_name)
                 if scheduler == "pbs":
-                    lookup_cmd = f"qselect -N {job_name_arg}"
+                    lookup_cmd = f"qselect -x -N {job_name_arg} 2>/dev/null || qselect -N {job_name_arg}"
                 elif scheduler == "sge":
                     script = (
                         "import sys, xml.etree.ElementTree as ET; "
@@ -423,7 +423,9 @@ def submit_remote_job(
                         "[print(job.findtext('JB_job_number')) for job in tree.iter('job_list') "
                         "if job.findtext('JB_name') == sys.argv[1]]"
                     )
-                    lookup_cmd = f"qstat -xml | python3 -c {shlex.quote(script)} {job_name_arg}"
+                    listing = f"qstat -xml | python3 -c {shlex.quote(script)} {job_name_arg}"
+                    accounting = f"qacct -j {job_name_arg} 2>/dev/null | awk -v key=jobnumber '$1 == key {{print $2}}'"
+                    lookup_cmd = f'ids=$({listing}); if test -n "$ids"; then printf "%s\n" "$ids"; else {accounting}; fi'
                 elif scheduler == "custom" and prof.custom_find_job_cmd:
                     lookup_cmd = prof.custom_find_job_cmd.replace("{job_name}", job_name_arg)
                 elif scheduler == "ssh":
@@ -1530,8 +1532,7 @@ class BacklogCoordinator:
                         stopped=True,
                         current_job_state="CANCELLED",
                     )
-                    if result.get("ok"):
-                        persist(None)
+                    # Cancellation may still be in progress. A later poll must confirm it.
                     return {
                         "ok": False,
                         "stopped": True,
