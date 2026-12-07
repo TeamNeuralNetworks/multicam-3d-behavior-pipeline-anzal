@@ -87,21 +87,25 @@ def test_all_markdown_links_and_images_work_locally_and_on_github() -> None:
     assert not broken, "Broken or non-portable Markdown links:\n" + "\n".join(broken)
 
 
-def test_screenshot_guide_and_action_key_cover_every_capture() -> None:
+def test_numbered_controls_are_below_their_screenshot_in_the_guide() -> None:
     mod = _load_screenshot_module()
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    guide = (REPO_ROOT / "docs" / "07_web_ui_and_hpc_sessions.md").read_text(encoding="utf-8")
-    key = (REPO_ROOT / "docs" / "images" / mod.ACTION_INDEX).read_text(encoding="utf-8")
-    assert "Choose this action in the current view." not in key
-    sections = dict(re.findall(r"^## (ui_\w+)\n([\s\S]*?)(?=^## |\Z)", key, re.MULTILINE))
-    assert set(sections) == {Path(name).stem for name in mod.EXPECTED_SCREENSHOTS}
+    guide = mod.UI_GUIDE.read_text(encoding="utf-8")
+    placeholders = (
+        "Choose this action in the current view.",
+        "Choose a value for this setting.",
+        "Set this value or toggle this option.",
+    )
+    assert not any(placeholder in guide for placeholder in placeholders)
     readme_screenshots = re.findall(r"!\[[^\]]*\]\((?:\./)?docs/images/(ui_\w+\.png)\)", readme)
     assert set(readme_screenshots) == set(mod.README_PREVIEWS.values())
-    for name in mod.EXPECTED_SCREENSHOTS:
-        assert f"(images/{name})" in guide
-        section = sections[Path(name).stem]
-        assert f"(./{name})" in section
-        rows = re.findall(r"^\| (\d+) \| (.+?) \| (.+?) \|$", section, re.MULTILINE)
+    guide_screenshots = re.findall(r"!\[[^\]]*\]\(images/(ui_\w+\.png)\)", guide)
+    sections = list(mod.GUIDE_SCREENSHOT.finditer(guide))
+    assert [section["name"] for section in sections] == guide_screenshots
+    assert sorted(guide_screenshots) == sorted(mod.EXPECTED_SCREENSHOTS)
+    for section in sections:
+        name = section["name"]
+        rows = re.findall(r"^\| (\d+) \| (.+?) \| (.+?) \|$", section["controls"], re.MULTILINE)
         assert rows, name
         assert [int(number) for number, _, _ in rows] == list(range(1, len(rows) + 1)), name
 

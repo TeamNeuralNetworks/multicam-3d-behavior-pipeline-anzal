@@ -399,7 +399,7 @@ The helper scripts below are included when cloning the Git repository and are in
 
 | Script | Execution Host | Purpose and Usage |
 |---|---|---|
-| [`scripts/generate_ui_screenshots.py`](scripts/generate_ui_screenshots.py) | Developer Workstation / WSL | Programmatically seeds a synthetic 4-camera workspace, launches `behavior-pipeline ui` on an ephemeral port, renders annotated browser screenshots and the numbered action key into `docs/images/` via headless Chromium/CDP, and verifies PNG CRCs (`--verify-only` supported). |
+| [`scripts/generate_ui_screenshots.py`](scripts/generate_ui_screenshots.py) | Developer Workstation / WSL | Uses a synthetic four-camera workspace to capture clean README previews and numbered screenshots. Updates the control explanations beside each screenshot in the browser guide. Run with `--verify-only` to check PNG integrity. |
 | [`scripts/sync_to_hpc.sh`](scripts/sync_to_hpc.sh) | Local WSL | Initial rsync transfer of DLC-extracted trial videos, `projects/`, pipeline source code, `calibration/`, `config.yml`, and `pipeline_state.json` to HPC over a multiplexed SSH `ControlMaster` socket (`--dry-run` supported). |
 | [`scripts/sync_new_trials_to_hpc.sh`](scripts/sync_new_trials_to_hpc.sh) | Local WSL | Incremental upload of trials lacking local `pose-3d/<tag>/*.csv`. Supports `--tag <tag>`, `--dry-run`, `--budget-gb <N>` (sequential disk cap), or `--per-group <N>` (stratified sampling of first `N` trials per experiment folder). |
 | [`scripts/cleanup_hpc_videos.sh`](scripts/cleanup_hpc_videos.sh) | HPC Cluster | Frees HPC scratch quota by deleting top-level raw video files ONLY inside trial directories that already possess non-empty `pose-3d/<tag>/*.csv`. Defaults to dry-run preview; pass `--yes` to execute deletion. |

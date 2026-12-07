@@ -2,7 +2,7 @@
 
 This guide outlines the standard operational procedure for processing newly acquired experimental recordings from raw video capture (`.avi`, `.mp4`, `.mkv`, `.mov`) through calibrated 3D kinematic coordinates, covering both the browser control plane (`behavior-pipeline ui`) and command-line execution across local workstations and HPC clusters.
 
-Open the browser with `behavior-pipeline ui --config /data/experiment_root/config.yml --open-browser`. Choose **Track new recordings**, **Train a new model**, or **Convert videos only** from **Start**. The [browser UI guide](07_web_ui_and_hpc_sessions.md) explains every stage, outputs, and recovery steps. The [screenshot action key](images/ui_actions.md) identifies the numbered controls. Use the exported `tracking_export/` bundle for playback in [avialsync](https://avialsync.readthedocs.io/en/stable/index.html).
+Open the browser with `behavior-pipeline ui --config /data/experiment_root/config.yml --open-browser`. Choose **Track new recordings**, **Train a new model**, or **Convert videos only** from **Start**. The [browser UI guide](07_web_ui_and_hpc_sessions.md) explains every stage, outputs, and recovery steps. Open **What the numbers mean** below each screenshot to look up its controls. Use the exported `tracking_export/` bundle for playback in [avialsync](https://avialsync.readthedocs.io/en/stable/index.html).
 
 ---
 

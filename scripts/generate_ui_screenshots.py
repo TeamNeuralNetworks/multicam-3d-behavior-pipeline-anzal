@@ -20,7 +20,7 @@ Underlying Mechanics
    live cluster hardware.
 3. Drives a headless Chromium-family browser over the Chrome DevTools Protocol,
    captures clean README previews and outlined examples for the detailed guide,
-   and writes the PNGs and numbered Markdown key into ``docs/images/``.
+   and keeps each numbered action table beside its screenshot.
 
 Usage (from a git clone of the repository)
 ------------------------------------------
@@ -38,6 +38,7 @@ import csv
 import json
 import math
 import os
+import re
 import shutil
 import socket
 import struct
@@ -96,7 +97,12 @@ README_PREVIEWS = {
     "ui_step3_label.png": "ui_preview_label.png",
 }
 SCREENSHOT_FILES = (*EXPECTED_SCREENSHOTS, *README_PREVIEWS.values())
-ACTION_INDEX = "ui_actions.md"
+UI_GUIDE = REPO_ROOT / "docs" / "07_web_ui_and_hpc_sessions.md"
+GUIDE_SCREENSHOT = re.compile(
+    r"^(?P<image>!\[[^\n]*\]\(images/(?P<name>ui_\w+\.png)\))\n\n"
+    r"(?P<controls><details>\n<summary>What the numbers mean</summary>\n\n.*?\n</details>)$",
+    re.MULTILINE | re.DOTALL,
+)
 DISPLAY_WORKSPACE_ROOT = "/data/reaching_cohort_01"
 DISPLAY_RAW_ROOT = "/data/raw_recordings/2026-11-15"
 
@@ -1233,37 +1239,101 @@ ACTION_HELP = {
     "Export 3D Trajectories": "Write trajectory CSVs and the avialsync manifest into the export folder.",
     "Run Evaluation Plots": "Generate evaluation diagnostics from available data.",
     "Run SSIM Quality Audit": "Compare source and converted image quality where both videos are available.",
+    "Enter a directory or file path and press Enter to open it": "Enter a path on the machine hosting the UI.",
+    "Kalman Smoothness Parameter": "Set the smoothing strength passed to EKS.",
+    "Re-run completed sub-steps": "Run the selected tracking steps again even if their outputs already exist.",
+    **{str(slot): f"Target model slot {slot} when running the selected training or tracking action." for slot in range(5)},
+    "Check to include this trial in downstream extraction, prediction, and 3D reconstruction":
+        "Include this trial when you save the selection.",
+    "Excluded automatically because synchronization verification failed": "Fix the sync issue and verify the trial again before selecting it.",
+    "Number of Frames": "Set how many synchronized frames to extract from the selected trials.",
+    "Sampling Strategy": "Choose how the extractor distributes samples across time and appearance.",
+    "Re-extract existing frames": "Allow extraction to replace previously sampled frames.",
+    "Session": "Open another extracted trial or outlier session.",
+    "Active frame": "Open a synchronized frame across all camera views.",
+    "Brightness": "Adjust the display brightness of the camera views.",
+    "Contrast": "Adjust the display contrast of the camera views.",
+    "Session Filter": "Show all sessions or only sessions with extracted outliers.",
+    "Show skeleton lines": "Display the saved connections between visible keypoints.",
+    "Auto-advance keypoint": "Select the next keypoint after placing the current one.",
+    "Add Frames per Trial": "Set how many additional synchronized frames to sample per trial.",
+    "Sampling": "Choose how to sample the additional frames.",
+    "Confidence <": "Flag predictions below this confidence when extracting outliers.",
+    "Jump (px) >": "Flag predictions that move more than this threshold when extracting outliers.",
+    "Ensemble Size (Models)": "Set the number of Lightning Pose models in the ensemble.",
+    "Maximum Epochs": "Set the training epoch limit for each model.",
+    "Backbone Network": "Choose the feature extractor used by Lightning Pose.",
+    "Image Size (Height x Width)": "Set the training input image height in pixels.",
+    "cfg-lp-w": "Set the training input image width in pixels.",
+    "Re-train completed models": "Train the selected models again even if checkpoints already exist.",
+    "Training target server": "Choose the compute profile that will run training.",
+    "Session persistence mode": "Choose how the remote training process stays active after disconnecting.",
+    "Upload local training inputs": "Stage training projects and dependencies before submitting the remote job.",
+    "Remote tracking server": "Choose the compute profile that will run tracking.",
+    "Tracking session persistence mode": "Choose how the remote tracking process stays active after disconnecting.",
+    "Upload local trials and dependencies": "Stage the selected trials and their dependencies before starting tracking.",
+    "Triangulate 3D": "Include 3D reconstruction in the remote job after the selected 2D steps.",
+    "Force re-run": "Rerun the selected remote steps even if earlier results exist.",
+    "Backlog target server": "Choose the cluster profile and scratch location for batch processing.",
+    "Batch Policy": "Limit each batch by upload size, trials per experiment, or the remaining backlog.",
+    "Maximum Trial Upload per Batch (GiB)": "Cap the recording data selected for upload in one batch.",
+    "Preview the first batch without connecting": "Run the backlog in preview mode using the local trial selection.",
+    "Cleanup workspace": "Choose the remote workspace whose eligible videos will be audited.",
+    "Allow this backlog to remove remote videos after local 3D verification":
+        "Allow automatic cleanup for this backlog after verifying the batch’s downloaded 3D results.",
+    "Number of distinct markers in the ArUco dictionary (e.g., 50, 100, 250, 1000)":
+        "Choose the dictionary size that matches the printed ChArUco board.",
+    "Also generate static 3D trajectory plots": "Queue the plots after reconstructing the selected trials.",
+    "Confidence Threshold": "Set the minimum 2D prediction confidence used for 3D reconstruction.",
+    "Re-run completed trials": "Regenerate 3D results for selected trials that already have reconstruction output.",
 }
 
-def write_action_index(output_dir: Path, scenes: Dict[str, List[Dict[str, str]]]) -> None:
-    """Keep the numbers in the guide in sync with the browser layout."""
+def render_numbered_controls(actions: List[Dict[str, str]]) -> str:
     def cell(text: str) -> str:
         return text.replace("|", "&#124;").replace("[", "&#91;").replace("]", "&#93;").replace("<", "&lt;")
 
     lines = [
-        "# Screenshot action key", "",
-        "Match each blue numbered outline to its row below. Numbers restart in each image.",
-        "The [browser guide](../07_web_ui_and_hpc_sessions.md) explains the workflow, APIs, outputs, and follow-up steps.", "",
+        "<details>", "<summary>What the numbers mean</summary>", "",
+        "| No. | Control | Detail |", "| --- | --- | --- |",
     ]
-    for filename, actions in scenes.items():
-        stem = Path(filename).stem
-        lines += [f"## {stem}", "", f"[View screenshot](./{filename})", "",
-                  "| No. | Control | Detail |", "| --- | --- | --- |"]
-        for action in actions:
-            hint = action["hint"]
-            if not hint or hint.casefold() == action["label"].casefold():
-                hint = ACTION_HELP.get(action["label"]) or {
-                    "summary": "Show or hide these options.",
-                    "select": "Choose a value for this setting.",
-                    "input": "Set this value or toggle this option.",
-                }.get(action["kind"], "Choose this action in the current view.")
-            if action["label"].startswith(("Track new recordings ", "Train a new model ", "Convert videos only ")):
-                hint = "Open this workflow and show its relevant steps."
-            if action["disabled"]:
-                hint = f"{hint} Unavailable in this example.".strip()
-            lines.append(f"| {action['number']} | {cell(action['label'])} | {cell(hint)} |")
-        lines.append("")
-    (output_dir / ACTION_INDEX).write_text("\n".join(lines), encoding="utf-8")
+    for action in actions:
+        hint = action["hint"]
+        if not hint or hint.casefold() == action["label"].casefold():
+            hint = ACTION_HELP.get(action["label"]) or {
+                "summary": "Show or hide these options.",
+                "select": "Choose a value for this setting.",
+                "input": "Set this value or toggle this option.",
+            }.get(action["kind"], "Choose this action in the current view.")
+        if action["label"].startswith(("Track new recordings ", "Train a new model ", "Convert videos only ")):
+            hint = "Open this workflow and show its relevant steps."
+        if action["disabled"]:
+            hint = f"{hint} Unavailable in this example.".strip()
+        lines.append(f"| {action['number']} | {cell(action['label'])} | {cell(hint)} |")
+    lines += ["", "</details>"]
+    return "\n".join(lines)
+
+
+def write_screenshot_controls(output_dir: Path, scenes: Dict[str, List[Dict[str, str]]]) -> None:
+    """Keep each action table attached to the screenshot whose numbers it explains."""
+    tables = {filename: render_numbered_controls(actions) for filename, actions in scenes.items()}
+    if output_dir.resolve() == (UI_GUIDE.parent / "images").resolve():
+        guide = UI_GUIDE.read_text(encoding="utf-8")
+        names = [match["name"] for match in GUIDE_SCREENSHOT.finditer(guide)]
+        if sorted(names) != sorted(EXPECTED_SCREENSHOTS):
+            raise ValueError(f"Every numbered screenshot needs one adjacent action table in {UI_GUIDE}")
+
+        updated = GUIDE_SCREENSHOT.sub(
+            lambda match: f"{match['image']}\n\n{tables.get(match['name'], match['controls'])}", guide
+        )
+        if updated != guide:
+            UI_GUIDE.write_text(updated, encoding="utf-8")
+        return
+
+    lines = ["# Browser UI screenshots", "", "Numbers restart in each screenshot.", ""]
+    for filename, table in tables.items():
+        title = Path(filename).stem.removeprefix("ui_").replace("_", " ").capitalize()
+        lines += [f"## {title}", "", f"![{title}](./{filename})", "", table, ""]
+    (output_dir / "ui_screenshots.md").write_text("\n".join(lines), encoding="utf-8")
 
 
 async def capture_all_scenes(
@@ -1808,8 +1878,8 @@ async def capture_all_scenes(
     await session.evaluate("document.getElementById('btn-edit-run-context').click()")
     await _save("ui_run_context.png", min_height=850)
 
-    if not only_names:
-        write_action_index(output_dir, scenes)
+    if scenes:
+        write_screenshot_controls(output_dir, scenes)
 
     return written
 
