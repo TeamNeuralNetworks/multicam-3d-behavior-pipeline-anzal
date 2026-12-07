@@ -49,8 +49,6 @@ behavior-pipeline ui --host 127.0.0.1 --port 8765 --open-browser
 
 Pass `--config /path/to/experiment/config.yml` to open an existing workspace. The UI runs in the browser without Node.js or Docker. On Windows, start it inside WSL if local jobs should use your WSL Conda environments.
 
-![Start screen with numbered workflow buttons](docs/images/ui_start.png)
-
 | Choose from Start | What happens next |
 | --- | --- |
 | **Track new recordings** | Import raw recordings or use existing MP4s, review the active dataset and model, then track the selected trials. Use saved calibration or calibrate cameras before reconstructing and exporting 3D results. |
@@ -59,12 +57,7 @@ Pass `--config /path/to/experiment/config.yml` to open an existing workspace. Th
 
 **Open Workspace** switches configs. **Change Dataset or Model** controls what downstream steps use. **Review Trials** opens the current selection. **Console** shows local job logs. **Cluster Jobs**, shared by Train and Track, shows remote logs, results, download retries, and backlog history. Open **System** to check FFmpeg, Conda roles, and GPU readiness.
 
-![Import and trial selection with numbered actions](docs/images/ui_step2_ingest.png)
-
-![Cluster Jobs and download actions](docs/images/ui_cluster_jobs.png)
-
-Read the [browser UI guide](docs/07_web_ui_and_hpc_sessions.md) for all screens, what each action does under the hood, where it writes output, and what to do next. Use the [screenshot action key](docs/images/ui_actions.md) to look up a numbered control. The screenshots use example workspaces and simulated cluster sessions.
-
+The [browser UI guide](docs/07_web_ui_and_hpc_sessions.md) has the labeled screenshots and explains what each action does, where outputs are saved, and what to do next.
 
 ### Workflow A: Initial Model Development (End-to-End from Raw Footage)
 
