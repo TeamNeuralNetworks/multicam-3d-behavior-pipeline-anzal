@@ -33,7 +33,8 @@ def main() -> int:
 
     os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
 
-    from lightning_pose.api.model import Model
+    from behavior_pipeline.pipeline.lp_checkpoint import load_prediction_model
+    from behavior_pipeline.core.provenance import input_identity
 
     model_dir = args.model_dir.resolve()
     print(f"Model directory: {model_dir}")
@@ -41,28 +42,8 @@ def main() -> int:
         print(f"Overrides: {args.overrides}")
     print(f"Videos to predict: {len(args.video_files)}")
 
-    model = Model.from_dir2(model_dir, hydra_overrides=args.overrides or None)
-
-    from behavior_pipeline.core.provenance import input_identity
-
-    model_inputs = []
-    selection = None
-    if getattr(model, "cfg", None) is not None:
-        from lightning_pose.utils.io import ckpt_path_from_base_path
-
-        checkpoint = ckpt_path_from_base_path(str(model_dir), model_name=model.cfg.model.model_name)
-        if checkpoint:
-            ckpt = Path(checkpoint)
-            model_inputs = [input_identity(ckpt), input_identity(model_dir / "config.yaml")]
-            if ckpt.parent.name == "checkpoints" and ckpt.parent.parent.name.startswith("version_"):
-                logs = ckpt.parent.parent.parent
-                versions = {}
-                for candidate in logs.glob("version_*/checkpoints/*.ckpt"):
-                    version = candidate.parent.parent.name.removeprefix("version_")
-                    if version.isdecimal():
-                        versions.setdefault(int(version), []).append(str(candidate.absolute()))
-                selection = {"model_logs": str(logs.absolute()), "checkpoint": str(ckpt.absolute()),
-                             "latest_at_prediction": sorted(versions[max(versions)]) if versions else []}
+    model, checkpoint, selection = load_prediction_model(model_dir, args.overrides or None)
+    model_inputs = [input_identity(checkpoint), input_identity(model_dir / "config.yaml")]
 
     if args.views and list(model.cfg.data.view_names) != args.views:
         raise ValueError(f"Model view order {list(model.cfg.data.view_names)} differs from requested views {args.views}.")
@@ -93,9 +74,8 @@ def main() -> int:
                 video_file=video_file, output_dir=output_dir, compute_metrics=False,
                 generate_labeled_video=not args.skip_viz,
             )
-        if model_inputs:
-            (output_dir / "prediction_inputs.json").write_text(
-                json.dumps({"inputs": inputs, "checkpoint_selection": selection}), encoding="utf-8")
+        (output_dir / "prediction_inputs.json").write_text(
+            json.dumps({"inputs": inputs, "checkpoint_selection": selection}), encoding="utf-8")
     return 0
 
 

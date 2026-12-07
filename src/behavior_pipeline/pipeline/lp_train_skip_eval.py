@@ -161,9 +161,9 @@ def main() -> int:
             "pipeline_step": "train", "environment_role": "lightning-pose", "inputs": inputs,
         })
     if holdout_csvs:
-        from lightning_pose.api.model import Model
+        from behavior_pipeline.pipeline.lp_checkpoint import load_prediction_model
 
-        model = Model.from_dir2(output_dir)
+        model, _, _ = load_prediction_model(output_dir)
         if isinstance(cfg.data.csv_file, str):
             model.predict_on_label_csv(holdout_csvs[0], data_dir=project, compute_metrics=True)
         else:

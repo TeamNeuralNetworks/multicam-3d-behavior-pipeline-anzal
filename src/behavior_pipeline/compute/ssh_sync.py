@@ -29,7 +29,10 @@ import yaml
 
 from behavior_pipeline.compute.env_manager import ROLE_SPECS, normalize_role_key
 from behavior_pipeline.compute.profiles import ComputeProfile
-from behavior_pipeline.core.pose_quality import pose3d_quality
+from behavior_pipeline.core.pose_quality import (
+    DEFAULT_MAX_REPROJECTION_ERROR_PX, pose3d_quality, supported_observation, verified_pose3d_record,
+)
+from behavior_pipeline.utils.file_io import file_digest
 from behavior_pipeline.utils.path_utils import (
     RESERVED_DIRECTORIES,
     configured_trial_selectors,
@@ -623,34 +626,21 @@ def test_compute_profile(
 test_compute_profile.__test__ = False  # type: ignore[attr-defined]
 
 
-def _has_finite_pose3d(pose3d_dir: Path, *, require_all: bool = True) -> bool:
-    checks = [
-        path.is_file() and not path.is_symlink() and bool(pose3d_quality(path)[0])
-        for path in pose3d_dir.glob("*.csv")
-    ]
-    return bool(checks) and (all(checks) if require_all else any(checks))
-
-
 def has_valid_pose3d_csv(trial_dir: Path, model_tag: str, *, cfg=None, locations=None, workspace_paths=None) -> bool:
     """Check that the requested model tag has complete, current trajectories."""
     from behavior_pipeline.core.provenance import freshness
 
     directory = trial_pose3d_dir(Path(trial_dir), model_tag)
-    coverage = float(((cfg or {}).get("quality_control") or {}).get("min_pose3d_coverage", 0.5))
+    if (Path(trial_dir) / ".preflight_failed").exists():
+        return False
+    quality = None if cfg is None else cfg.get("quality_control") or {}
     files = sorted(directory.glob("*.csv"))
     for path in files:
-        if path.is_symlink():
-            return False
         try:
-            metadata = json.loads(path.with_suffix(".metadata.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            verified_pose3d_record(path, model_tag, quality=quality)
+        except (OSError, ValueError, TypeError):
             return False
-        if (metadata.get("model_tag") != model_tag or metadata.get("pipeline_step") != "triangulate"
-                or not metadata.get("output_sha256")
-                or not pose3d_quality(path, expected_frames=metadata.get("frames"),
-                                      bodyparts=metadata.get("bodyparts") or (),
-                                      minimum_coverage=coverage)[0]
-                or freshness(path, cfg or {}, locations=locations, workspace_paths=workspace_paths) != "current"):
+        if freshness(path, cfg or {}, locations=locations, workspace_paths=workspace_paths) != "current":
             return False
     return bool(files)
 
@@ -1352,14 +1342,10 @@ def scan_tracked_trial_videos(
                 trial_dir.resolve().relative_to(resolved_root)
             except ValueError:
                 continue
-            if trial_dir.name in RESERVED_DIRECTORIES:
+            if trial_dir.name in RESERVED_DIRECTORIES or (trial_dir / ".preflight_failed").exists():
                 continue
 
-            has_nonempty_csv = any(
-                f.is_file() and not f.is_symlink() and f.stat().st_size > 0
-                for f in current.glob("*.csv")
-            )
-            if not has_nonempty_csv:
+            if not _result_hashes(current, tag):
                 continue
 
             trial_videos: list[Path] = []
@@ -1411,25 +1397,27 @@ def scan_tracked_trial_videos(
     }
 
 
-def _result_hashes(directory: Path) -> dict[str, str]:
-    import hashlib
-
+def _result_hashes(directory: Path, tag: str) -> dict[str, str]:
     hashes = {}
     for path in sorted(directory.glob("*.csv")):
-        if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
+        try:
+            metadata = verified_pose3d_record(path, tag)
+            sidecar = path.with_suffix(".metadata.json")
+            hashes[path.name] = metadata["output_sha256"]
+            hashes[sidecar.name] = file_digest(sidecar)
+        except (OSError, ValueError, TypeError):
             return {}
-        digest = hashlib.sha256()
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-        hashes[path.name] = digest.hexdigest()
     return hashes
 
 
 def verify_cleanup_download(
     local_root: Path, tag: str, remote_outputs: Mapping[str, Mapping[str, str]],
+    *, cfg: dict | None = None, workspace_paths: dict | None = None,
 ) -> dict[str, dict[str, str]]:
-    """Compare every expected remote CSV with the exact contents on disk."""
+    """Validate local provenance and match the downloaded CSVs and sidecars."""
+    from behavior_pipeline.core.provenance import load_workspace_locations
+
+    locations = load_workspace_locations(local_root)
     verified = {}
     for trial, expected in remote_outputs.items():
         relative = Path(trial)
@@ -1438,8 +1426,9 @@ def verify_cleanup_download(
         directory = trial_pose3d_dir(local_root / relative, tag)
         try:
             if (directory.resolve() == directory.absolute()
-                    and _has_finite_pose3d(directory, require_all=True)
-                    and _result_hashes(directory) == expected):
+                    and _result_hashes(directory, tag) == expected
+                    and has_valid_pose3d_csv(local_root / relative, tag, cfg=cfg,
+                                             locations=locations, workspace_paths=workspace_paths)):
                 verified[trial] = dict(expected)
         except OSError:
             continue
@@ -1481,9 +1470,9 @@ def _cleanup_audit(data_root, model_tag, trial_scope, approved_files, expected_o
             if do_delete and relative not in expected_outputs:
                 continue
             result_dir = trial / "pose-3d" / model_tag
-            if result_dir.resolve() != result_dir or not _has_finite_pose3d(result_dir, require_all=True):
+            if result_dir.resolve() != result_dir or (trial / ".preflight_failed").exists():
                 continue
-            hashes = _result_hashes(result_dir)
+            hashes = _result_hashes(result_dir, model_tag)
             if not hashes:
                 continue
             found = [
@@ -1619,10 +1608,13 @@ def cleanup_remote_tracked_videos(
 
     remote_cmd = f"python3 - {shlex.quote(remote_root)} {shlex.quote(tag)} {mode_flag}"
     script = "\n".join((
-        "import csv, json, math, sys",
+        "import csv, hashlib, json, math, sys",
         "from pathlib import Path",
+        f"DEFAULT_MAX_REPROJECTION_ERROR_PX = {DEFAULT_MAX_REPROJECTION_ERROR_PX!r}",
+        inspect.getsource(file_digest),
+        inspect.getsource(supported_observation),
         inspect.getsource(pose3d_quality),
-        inspect.getsource(_has_finite_pose3d),
+        inspect.getsource(verified_pose3d_record),
         inspect.getsource(_result_hashes),
         inspect.getsource(_cleanup_audit),
         f"print(json.dumps(_cleanup_audit(Path(sys.argv[1]), sys.argv[2], "

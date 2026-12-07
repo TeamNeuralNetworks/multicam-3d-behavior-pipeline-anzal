@@ -66,17 +66,39 @@ def compute_ssim(avi_path: Path, mp4_path: Path) -> Tuple[float, str]:
     Returns
     -------
     (ssim_value, status)
-        ssim_value is the 0–1 ``All:`` score, or -1.0 on failure.
-        status is one of ``"OK"``, ``"ERROR"``, ``"TIMEOUT"``.
+        ssim_value is the 0-1 ``All:`` score, or -1.0 on failure.
+        status is one of ``"OK"``, ``"FRAME_COUNT_MISMATCH"``,
+        ``"REMAPPED_FRAMES"``, ``"PRESENTATION_TIMING_MISMATCH"``,
+        ``"ERROR"``, or ``"TIMEOUT"``.
     """
+    import json
+    import numpy as np
+    from behavior_pipeline.pipeline.batch_convert import probe_video_timeline
+
     cmd = [
         _ffmpeg(), "-y",
         "-i", str(avi_path),
         "-i", str(mp4_path),
-        "-lavfi", "[0:v]format=gray[ref];[1:v]format=gray[dist];[ref][dist]ssim",
+        "-lavfi", "[0:v]format=gray,setpts=PTS-STARTPTS[ref];"
+                  "[1:v]format=gray,setpts=PTS-STARTPTS[dist];"
+                  "[ref][dist]ssim=shortest=1:repeatlast=0",
         "-f", "null", "-",
     ]
     try:
+        raw_times, _ = probe_video_timeline(avi_path)
+        converted_times, _ = probe_video_timeline(mp4_path)
+        if len(raw_times) == 0 or len(converted_times) == 0:
+            return -1.0, "ERROR"
+        if len(raw_times) != len(converted_times):
+            return -1.0, "FRAME_COUNT_MISMATCH"
+        marker = mp4_path.parent / ".smart_sync_applied"
+        if marker.is_file():
+            record = json.loads(marker.read_text(encoding="utf-8"))
+            for entry in record["cameras"].values():
+                if entry["video"] == mp4_path.name and entry["frame_mapping"] != list(range(len(raw_times))):
+                    return -1.0, "REMAPPED_FRAMES"
+        if not np.allclose(raw_times - raw_times[0], converted_times - converted_times[0], rtol=0, atol=0.002):
+            return -1.0, "PRESENTATION_TIMING_MISMATCH"
         result = subprocess.run(
             cmd,
             capture_output=True,
@@ -87,7 +109,7 @@ def compute_ssim(avi_path: Path, mp4_path: Path) -> Tuple[float, str]:
             **_popen_flags(),
         )
         match = re.search(r"All:([0-9.]+)", result.stderr)
-        if match:
+        if result.returncode == 0 and match:
             return float(match.group(1)), "OK"
         logger.warning("[SSIM] No 'All:' value in FFmpeg output for %s", avi_path.name)
         return -1.0, "ERROR"
@@ -99,7 +121,7 @@ def compute_ssim(avi_path: Path, mp4_path: Path) -> Tuple[float, str]:
         return -1.0, "ERROR"
 
 
-def _find_pairs(raw_root: Path, analysis_root: Path) -> List[Tuple[Path, Path]]:
+def _find_pairs(raw_root: Path, analysis_root: Path):
     """
     Walk *raw_root* for .avi files and match each to a .mp4 in *analysis_root*
     at the same relative path with the extension swapped.
@@ -107,27 +129,28 @@ def _find_pairs(raw_root: Path, analysis_root: Path) -> List[Tuple[Path, Path]]:
     Unmatched AVIs are warned about but do not abort the audit.
     """
     pairs: List[Tuple[Path, Path]] = []
-    unmatched = 0
+    missing = []
+    roots = [analysis_root, *sorted(path for path in analysis_root.glob("run_*") if path.is_dir())]
 
     for avi in sorted(raw_root.rglob("*.avi")):
         try:
             rel = avi.relative_to(raw_root)
         except ValueError:
             continue
-        mp4 = analysis_root / rel.with_suffix(".mp4")
-        if mp4.exists():
-            pairs.append((avi, mp4))
+        relative = rel.with_suffix(".mp4")
+        candidates = [root / relative for root in roots]
+        if len(roots) > 1:
+            candidates.extend(root / raw_root.name / relative for root in roots[1:])
+        matches = [path for path in dict.fromkeys(candidates) if path.is_file()]
+        if len(matches) == 1:
+            pairs.append((avi, matches[0]))
         else:
-            logger.warning(
-                "[SSIM] No converted MP4 found for %s (expected %s)", avi.name, mp4
-            )
-            unmatched += 1
+            trial, camera = _trial_and_camera(avi, raw_root)
+            missing.append({"Source_AVI": str(avi), "Converted_MP4": "", "Trial": trial,
+                            "Camera": camera, "SSIM": "",
+                            "Status": "AMBIGUOUS_CONVERSION" if matches else "MISSING_CONVERSION"})
 
-    logger.info(
-        "[SSIM] Paired %d AVI↔MP4 file(s); %d AVI(s) have no matching MP4.",
-        len(pairs), unmatched,
-    )
-    return pairs
+    return pairs, missing
 
 
 def _trial_and_camera(avi_path: Path, raw_root: Path) -> Tuple[str, str]:
@@ -187,19 +210,19 @@ def run_ssim_audit(
     analysis_root = Path(analysis_root).resolve()
     output_csv    = Path(output_csv)
 
-    pairs = _find_pairs(raw_root, analysis_root)
+    from behavior_pipeline.utils.file_io import atomic_destination
+
+    pairs, rows = _find_pairs(raw_root, analysis_root)
     if not pairs:
         logger.error(
             "[SSIM] No AVI↔MP4 pairs found. "
             "Verify --raw (%s) and --converted (%s) point to matching directory trees.",
             raw_root, analysis_root,
         )
-        return output_csv
 
     output_csv.parent.mkdir(parents=True, exist_ok=True)
     logger.info("[SSIM] Starting audit: %d pair(s), %d worker(s).", len(pairs), max_workers)
 
-    rows: list[dict] = []
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = {
             pool.submit(_audit_one, avi, mp4, raw_root): (avi, mp4)
@@ -224,10 +247,11 @@ def run_ssim_audit(
             rows.append(row)
             logger.info("[SSIM] Progress: %d / %d", done, total)
 
-    with output_csv.open("w", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=SSIM_REPORT_COLUMNS)
-        writer.writeheader()
-        writer.writerows(rows)
+    with atomic_destination(output_csv) as staged:
+        with staged.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=SSIM_REPORT_COLUMNS)
+            writer.writeheader()
+            writer.writerows(sorted(rows, key=lambda row: row["Source_AVI"]))
 
     ok     = [r for r in rows if r["Status"] == "OK"]
     failed = [r for r in rows if r["Status"] != "OK"]

@@ -1580,7 +1580,11 @@ class BacklogCoordinator:
                 )
                 if cleanup_preview.get("ok"):
                     downloaded = verify_cleanup_download(
-                        self.local_data_root, self.model_tag, cleanup_preview.get("outputs", {}),
+                        self.local_data_root,
+                        self.model_tag,
+                        cleanup_preview.get("outputs", {}),
+                        cfg=(pending["config"] if pending and "config" in pending else self.cfg),
+                        workspace_paths=workspace_paths,
                     )
                 verified_trials = [
                     trial for trial, relative in zip(batch_trials, trial_paths) if relative in downloaded

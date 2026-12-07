@@ -67,89 +67,64 @@ SSH_SOCKET="/tmp/hpc_ctl_${HPC_USER}_$$"
 SSH_OPTS=(-i "${SSH_KEY}" -o ControlMaster=auto -o ControlPath="${SSH_SOCKET}" -o ControlPersist=10m -o StrictHostKeyChecking=accept-new)
 RSYNC_BASE=(-avz --progress --stats --partial --append-verify -e "ssh ${SSH_OPTS[*]}")
 
+TRIAL_LIST=$(mktemp /tmp/hpc_untracked_trials.XXXXXX)
+cleanup() {
+    rm -f "$TRIAL_LIST"
+    ssh -S "${SSH_SOCKET}" -O exit "${HPC_USER}@${HPC_HOST}" 2>/dev/null || true
+}
+trap cleanup EXIT
+
 echo "==> Opening SSH connection to ${HPC_HOST}..."
 ssh "${SSH_OPTS[@]}" -nNf "${HPC_USER}@${HPC_HOST}"
-trap 'ssh -S "${SSH_SOCKET}" -O exit "${HPC_USER}@${HPC_HOST}" 2>/dev/null || true' EXIT
 
-# ── 1. Find trial dirs with videos but no local pose-3d output for MODEL_TAG ──
-TRIAL_LIST=$(mktemp /tmp/hpc_untracked_trials.XXXXXX)
-trap 'rm -f "$TRIAL_LIST"' EXIT
-
-python3 - "$LOCAL_DATA_ROOT" "$MODEL_TAG" "$BUDGET_GB" "$PER_GROUP" <<'PYEOF' > "$TRIAL_LIST"
-import sys, os
+# ── 1. Find trial dirs with videos lacking verified local pose-3d output ──────
+REPO_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+PYTHONPATH="$REPO_DIR/src${PYTHONPATH:+:$PYTHONPATH}" python3 - "$LOCAL_DATA_ROOT" "$MODEL_TAG" "$BUDGET_GB" "$PER_GROUP" <<'PYEOF' > "$TRIAL_LIST"
+import sys
 from pathlib import Path
-from collections import defaultdict
 
-local_data_root = Path(sys.argv[1])
+from behavior_pipeline.compute.ssh_sync import select_untracked_trials
+from behavior_pipeline.core.config import load_config
+
+local_data_root = Path(sys.argv[1]).resolve()
 model_tag = sys.argv[2]
-budget_gb = sys.argv[3]
-per_group = sys.argv[4]
-budget_bytes = float(budget_gb) * 1e9 if budget_gb else None
-per_group_n = int(per_group) if per_group else None
+budget_gb = float(sys.argv[3]) if sys.argv[3] else None
+per_group = int(sys.argv[4]) if sys.argv[4] else None
 
-RESERVED = {"pose-2d", "pose-3d", "predictions", "outputs",
-            "labeled_videos", "projects", "comparisons", "calibration"}
+cfg = None
+for candidate in (local_data_root / "config.yml", local_data_root.parent / "config.yml"):
+    if candidate.is_file():
+        cfg = load_config(candidate)
+        break
 
-def dir_size(p):
-    total = 0
-    for dirpath, _, filenames in os.walk(p):
-        for f in filenames:
-            try:
-                total += (Path(dirpath) / f).stat().st_size
-            except OSError:
-                pass
-    return total
+result = select_untracked_trials(
+    local_data_root,
+    model_tag,
+    budget_gb=budget_gb,
+    per_group=per_group,
+    cfg=cfg,
+)
+selected = result["selected"]
+total_untracked = result["total_untracked"]
+selected_bytes = result["selected_bytes"]
+remaining = result["remaining"]
 
-candidates = []
-for run_dir in sorted(local_data_root.glob("run_*")):
-    if not run_dir.is_dir():
-        continue
-    for dirpath, dirnames, filenames in os.walk(run_dir):
-        dirnames[:] = [d for d in dirnames if d not in RESERVED]
-        p = Path(dirpath)
-        has_video = any(f.lower().endswith((".mp4", ".avi", ".mkv")) for f in filenames)
-        if not has_video:
-            continue
-        pose3d_dir = p / "pose-3d" / model_tag
-        already_tracked = pose3d_dir.exists() and any(pose3d_dir.glob("*.csv"))
-        if already_tracked:
-            continue
-        candidates.append(p)
+for p in selected:
+    print(Path(p).resolve().relative_to(local_data_root).as_posix())
 
-if per_group_n is not None:
-    # Group by immediate parent dir (the experiment_* folder), take the first
-    # N chronologically-sorted trials from EVERY group so all days/experiments
-    # are represented instead of exhausting later ones on the earliest days.
-    groups = defaultdict(list)
-    for p in candidates:
-        groups[p.parent].append(p)
-    selected = []
-    for parent in sorted(groups):
-        selected.extend(sorted(groups[parent])[:per_group_n])
-    selected.sort()
-    total_bytes = sum(dir_size(p) for p in selected)
-    for p in selected:
-        print(str(p.relative_to(local_data_root)))
-    print(f"==> Per-group {per_group_n}: selected {len(selected)}/{len(candidates)} trials "
-          f"across {len(groups)} experiment group(s) ({total_bytes/1e9:.1f} GB).",
-          file=sys.stderr)
-elif budget_bytes is None:
-    for p in candidates:
-        print(str(p.relative_to(local_data_root)))
-else:
-    cum = 0
-    selected = 0
-    for p in candidates:
-        sz = dir_size(p)
-        if cum + sz > budget_bytes:
-            break
-        cum += sz
-        selected += 1
-        print(str(p.relative_to(local_data_root)))
-    remaining = len(candidates) - selected
-    print(f"==> Budget {budget_gb} GB: selected {selected}/{len(candidates)} trials "
-          f"({cum/1e9:.1f} GB). {remaining} trial(s) left for a later run.",
-          file=sys.stderr)
+if per_group is not None:
+    groups = {Path(p).parent for p in selected}
+    print(
+        f"==> Per-group {per_group}: selected {len(selected)}/{total_untracked} trials "
+        f"across {len(groups)} experiment group(s) ({selected_bytes/1e9:.1f} GB).",
+        file=sys.stderr,
+    )
+elif budget_gb is not None:
+    print(
+        f"==> Budget {sys.argv[3]} GB: selected {len(selected)}/{total_untracked} trials "
+        f"({selected_bytes/1e9:.1f} GB). {remaining} trial(s) left for a later run.",
+        file=sys.stderr,
+    )
 PYEOF
 
 COUNT=$(wc -l < "$TRIAL_LIST")

@@ -128,6 +128,72 @@ def _mark_ok(trial_dir: Path, **result) -> None:
     _record_result(trial_dir, True, result)
 
 
+def _sync_configuration(cfg: dict) -> dict:
+    return {key: cfg.get(key) for key in ("cameras", "reference_camera", "strict_sync", "sync",
+                                         "virtual_cameras", "preprocess")} | {
+        "conversion_sync": (cfg.get("conversion") or {}).get("sync")}
+
+
+def _timing_files(trial_dir: Path, cfg: dict) -> tuple[dict, str, dict]:
+    cameras, ref_cam, _ = _validate_camera_cfg(cfg)
+    spec = SyncSpec.from_cfg(cfg)
+    virtual = get_virtual_cameras(cfg)
+    physical = {
+        camera: (virtual[camera].source_camera
+                 if camera in virtual and resolve_physical_camera_mp4(trial_dir, camera, cameras) is None
+                 else camera)
+        for camera in cameras
+    }
+    active = list(dict.fromkeys(physical.values()))
+    names = list(dict.fromkeys([*cameras, *active]))
+    videos = {camera: resolve_physical_camera_mp4(trial_dir, camera, names) for camera in active}
+    missing = [camera for camera, video in videos.items() if video is None]
+    if missing:
+        raise IngestError(f"MP4 missing for {missing}; re-run ingest.")
+    tables = {}
+    if spec.mode != "video_only":
+        for camera in active:
+            table = find_sync_sidecar(trial_dir, camera, spec, names)
+            if table is None:
+                raise SyncError(f"Missing timestamp sidecar for {camera}. Use video_only for externally synchronized MP4s.")
+            if table.resolve() in {path.resolve() for path in tables.values()}:
+                raise SyncError(f"Physical cameras share timestamp sidecar {table.name}. Assign one sidecar per camera.")
+            tables[camera] = table
+    return videos, physical[ref_cam], tables
+
+
+def externally_synchronized(cfg: dict) -> bool:
+    sync = cfg.get("sync")
+    if sync is None:
+        sync = (cfg.get("conversion") or {}).get("sync")
+    return isinstance(sync, dict) and sync.get("externally_synchronized") is True
+
+
+def _timing_inputs(trial_dir: Path, videos: dict, tables: dict) -> list:
+    marker = trial_dir / ".smart_sync_applied"
+    files = [*videos.values(), *tables.values()]
+    if tables and marker.is_file():
+        files.append(marker)
+    return files
+
+
+def current_preflight(trial_dir: Path, cfg: dict) -> dict:
+    """Return saved verification only while its timing evidence and settings match."""
+    from behavior_pipeline.core.provenance import input_identity
+
+    try:
+        trial_dir = trial_dir.resolve()
+        record = json.loads((trial_dir / ".preflight_ok").read_text(encoding="utf-8"))
+        if record.get("sync_configuration") != _sync_configuration(cfg):
+            return {}
+        videos, _, tables = _timing_files(trial_dir, cfg)
+        if record.get("timing_inputs") == [input_identity(path) for path in _timing_inputs(trial_dir, videos, tables)]:
+            return record
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, SyncError, IngestError):
+        pass
+    return {}
+
+
 def verify_trial_sync(trial_dir: Path, config_path: Union[Path, str, dict]) -> tuple[dict, np.ndarray]:
     """Check all physical views and return the reference frame timeline in seconds."""
     import subprocess
@@ -141,25 +207,14 @@ def verify_trial_sync(trial_dir: Path, config_path: Union[Path, str, dict]) -> t
 
     trial_dir = Path(trial_dir).resolve()
     cfg = _load_config_dict(config_path)
-    cameras, ref_cam, strict_sync = _validate_camera_cfg(cfg)
-    spec = SyncSpec.from_cfg(cfg)
     from behavior_pipeline.core.provenance import input_identity
 
-    specs = get_virtual_cameras(cfg)
-    timing_sources = []
     try:
-        # A standalone view carries its own timing. Only views resolved through a
-        # shared physical video may inherit the source camera's timing evidence.
-        physical = {}
-        for camera in cameras:
-            video = resolve_physical_camera_mp4(trial_dir, camera, cameras)
-            physical[camera] = specs[camera].source_camera if video is None and camera in specs else camera
-        active = list(dict.fromkeys(physical.values()))
-        ref_cam = physical[ref_cam]
-        videos = {camera: resolve_physical_camera_mp4(trial_dir, camera, active) for camera in active}
-        missing = [camera for camera, video in videos.items() if video is None]
-        if missing:
-            raise IngestError(f"MP4 missing for {missing}; re-run ingest.")
+        _, _, strict_sync = _validate_camera_cfg(cfg)
+        spec = SyncSpec.from_cfg(cfg)
+        videos, ref_cam, tables = _timing_files(trial_dir, cfg)
+        active = list(videos)
+        timing_inputs = [input_identity(path) for path in _timing_inputs(trial_dir, videos, tables)]
         count = probe_frames_fast if spec.mode == "video_only" else count_frames
         counts = {camera: count(video) for camera, video in videos.items()}
         if any(frames <= 0 for frames in counts.values()):
@@ -173,22 +228,17 @@ def verify_trial_sync(trial_dir: Path, config_path: Union[Path, str, dict]) -> t
             for camera, (times, fps) in timelines.items():
                 if (len(times) != frame_count or len(ref_times) != frame_count
                         or not np.isclose(fps, ref_fps, rtol=0.001)
-                        or np.any(np.abs((times - times[0]) - (ref_times - ref_times[0])) > spec.tolerance_s)):
+                        or np.any(np.abs(times - ref_times) > spec.tolerance_s)):
                     raise SyncError(f"{camera} has a different presentation timeline or frame rate from {ref_cam}.")
             result = {"status": "presentation_timing_verified", "cameras": active,
-                      "frames": frame_count, "fps": ref_fps}
+                      "frames": frame_count, "fps": ref_fps,
+                      "acquisition_sync": "externally_confirmed" if externally_synchronized(cfg) else "unverified"}
         else:
-            data = {}
-            for camera in active:
-                sidecar = find_sync_sidecar(trial_dir, camera, spec)
-                if sidecar is None:
-                    raise SyncError(f"Missing timestamp sidecar for {camera}. Use video_only for externally synchronized MP4s.")
-                timing_sources.append(sidecar)
-                data[camera] = ordered_timestamp_values(parse_sync_table(sidecar, spec), sidecar)
+            data = {camera: ordered_timestamp_values(parse_sync_table(sidecar, spec), sidecar)
+                    for camera, sidecar in tables.items()}
 
             marker = trial_dir / ".smart_sync_applied"
             if marker.is_file():
-                timing_sources.append(marker)
                 if not verified_smart_sync(trial_dir, active, spec, ref_cam):
                     raise SyncError("Smart-sync evidence does not match the current timestamps and MP4s. Re-run ingest.")
                 record = json.loads(marker.read_text(encoding="utf-8"))
@@ -230,9 +280,12 @@ def verify_trial_sync(trial_dir: Path, config_path: Union[Path, str, dict]) -> t
             fps = float(1 / np.median(periods)) if len(periods) else None
             result = {"status": status, "cameras": active, "frames": frame_count,
                       "max_drift_ms": max_drift, "fps": fps}
+        if timing_inputs != [input_identity(path) for path in _timing_inputs(trial_dir, videos, tables)]:
+            raise SyncError("Timing inputs changed during preflight. Re-run verification.")
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError, SyncError, IngestError, subprocess.SubprocessError) as exc:
         _record_result(trial_dir, False, {"status": "failed", "error": str(exc)})
         raise
-    result["timing_inputs"] = [input_identity(path) for path in [*videos.values(), *timing_sources]]
+    result["timing_inputs"] = timing_inputs
+    result["sync_configuration"] = _sync_configuration(cfg)
     _mark_ok(trial_dir, **result)
     return result, ref_times - ref_times[0]

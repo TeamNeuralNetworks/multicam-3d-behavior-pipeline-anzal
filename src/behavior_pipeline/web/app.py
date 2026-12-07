@@ -81,6 +81,8 @@ class SaveConfigRequest(BaseModel):
 
 
 def _current_export_files(directory: Path, tag: str) -> list[str]:
+    from behavior_pipeline.utils.file_io import file_digest
+
     path = directory / "avialsync_manifest.json"
     try:
         manifest = json.loads(path.read_text(encoding="utf-8"))
@@ -88,9 +90,25 @@ def _current_export_files(directory: Path, tag: str) -> list[str]:
             return []
         return sorted({str(candidate) for entry in manifest["trials"]
                        if (candidate := Path(entry["exported_csv"]).resolve()).parent == directory.resolve()
-                       and candidate.is_file()})
+                       and candidate.is_file() and entry.get("sha256") == file_digest(candidate)})
     except (OSError, KeyError, TypeError, ValueError):
         return []
+
+
+def _calibration_is_ready(calib_root: Path, analysis_root: Path, cfg: dict) -> bool:
+    from behavior_pipeline.pipeline.steps.anipose import _check_calibration_solution
+
+    calibration = next((path for path in (calib_root / "calibration.toml",
+                                         calib_root / "calibration" / "calibration.toml") if path.is_file()), None)
+    if calibration is None:
+        return False
+    try:
+        quality = cfg.get("quality_control") or {}
+        cameras = cfg.get("cameras") or []
+        _check_calibration_solution(calibration, cameras, float(quality.get("max_calibration_error_px", 2.0)))
+        return freshness(calibration, cfg, locations=load_workspace_locations(analysis_root)) != "stale"
+    except (OSError, TypeError, ValueError, KeyError, AttributeError):
+        return False
 
 
 def _merge_config_edits(current: dict, baseline: dict, edited: dict) -> None:
@@ -826,9 +844,7 @@ def create_app(
         all_raw = get_trial_dirs(analysis_root) if analysis_root.exists() else []
         configured_set = {t.resolve() for t in configured}
 
-        from behavior_pipeline.pipeline.ingest_adapters import SyncSpec, find_sync_sidecar
-
-        sync = SyncSpec.from_cfg(cfg)
+        from behavior_pipeline.pipeline.preflight import current_preflight
         trial_rows: List[Dict[str, Any]] = []
         pose3d_ready_count = 0
         checked_freshness = {}
@@ -867,18 +883,9 @@ def create_app(
             if is_selected and not is_failed and has_p3d:
                 pose3d_ready_count += 1
 
-            ok_sentinel = tdir / ".preflight_ok"
-            verification = {}
-            if ok_sentinel.is_file():
-                try:
-                    result = json.loads(ok_sentinel.read_text(encoding="utf-8"))
-                    if isinstance(result, dict):
-                        verification = result
-                except (OSError, ValueError):
-                    pass
-            has_sync_tsv = sync.mode == "video_only" or ok_sentinel.is_file() or any(
-                find_sync_sidecar(tdir, camera, sync) for camera in cameras
-            )
+            verification = {} if is_failed else current_preflight(tdir, cfg)
+            sync_ready = (verification.get("status") in {"timestamps_verified", "repair_verified"}
+                          or verification.get("acquisition_sync") == "externally_confirmed")
 
             trial_rows.append(
                 {
@@ -896,7 +903,7 @@ def create_app(
                                           for file in pose3d_files},
                     "matrix": {
                         "mp4": bool(mp4s),
-                        "preflight": "failed" if is_failed else ("ready" if has_sync_tsv else "missing_sync"),
+                        "preflight": "failed" if is_failed else ("ready" if sync_ready else "unverified"),
                         "predictions": bool(has_preds),
                         "eks": bool(has_eks),
                         "pose_2d": bool(has_p2d),
@@ -1149,13 +1156,12 @@ def create_app(
         if calib_root == cfg_path.parent and not (calib_root / "config.toml").exists():
             calib_root = paths_map["analysis_root"] / "calibration"
         toml_path = calib_root / "config.toml"
-        calib_toml = calib_root / "calibration.toml"
         content = toml_path.read_text(encoding="utf-8") if toml_path.exists() else ""
         return {
             "calibration_root": str(calib_root),
             "config_toml_path": str(toml_path),
             "exists": toml_path.exists(),
-            "calibrated": calib_toml.exists(),
+            "calibrated": _calibration_is_ready(calib_root, paths_map["analysis_root"], cfg),
             "content": content,
             "cameras": list(cfg.get("cameras") or []),
         }
@@ -1382,7 +1388,7 @@ def create_app(
         calib_root = paths_map["calibration_root"]
         if calib_root == cfg_path.parent and not (calib_root / "config.toml").exists():
             calib_root = analysis_root / "calibration"
-        is_calibrated = (calib_root / "calibration.toml").exists() or (analysis_root / "calibration" / "calibration.toml").exists()
+        is_calibrated = _calibration_is_ready(calib_root, analysis_root, cfg)
 
         sessions_count = 0
         if paths_map["projects_root"].exists():
@@ -2436,7 +2442,9 @@ def create_app(
         profile = profiles.get(req.profile_id)
         if not profile:
             raise HTTPException(status_code=404, detail=f"Compute profile '{req.profile_id}' not found.")
-        local_root = _resolve_cfg_paths_anchored(cfg, cfg_path)["analysis_root"]
+        resolved_paths = _resolve_cfg_paths_anchored(cfg, cfg_path)
+        local_root = resolved_paths["analysis_root"]
+        cleanup_paths: Dict[str, Any] = dict(resolved_paths)
         if req.session_id:
             session = db.get_remote_session(req.session_id)
             if (not session or session.get("config_path") != str(cfg_path)
@@ -2450,6 +2458,7 @@ def create_app(
                 raise HTTPException(status_code=409, detail="Cleanup needs a completed isolated 3D batch.")
             tag = session["model_tag"]
             local_root = Path(result_paths["analysis_root"])
+            cleanup_paths = {k: Path(v) for k, v in result_paths.items() if v}
 
         from hashlib import sha256
         from behavior_pipeline.utils.file_io import locked_path
@@ -2481,7 +2490,12 @@ def create_app(
                     elif pending["audit_id"] != req.audit_id:
                         raise HTTPException(status_code=409, detail="Reload the pending cleanup audit before confirming.")
                     expected = pending["outputs"]
-                    if adapters.verify_cleanup_download(local_root, tag, expected) != expected:
+                    if (
+                        adapters.verify_cleanup_download(
+                            local_root, tag, expected, cfg=cfg, workspace_paths=cleanup_paths
+                        )
+                        != expected
+                    ):
                         raise HTTPException(status_code=409, detail="Local 3D results have changed since the audit.")
                     if not pending_path.exists():
                         with atomic_destination(pending_path) as staged:
@@ -2508,7 +2522,13 @@ def create_app(
         res = adapters.cleanup_remote_tracked_videos(profile, tag)
         if res.get("ok") and res.get("file_details"):
             expected = res.get("outputs", {})
-            if expected and adapters.verify_cleanup_download(local_root, tag, expected) == expected:
+            if (
+                expected
+                and adapters.verify_cleanup_download(
+                    local_root, tag, expected, cfg=cfg, workspace_paths=cleanup_paths
+                )
+                == expected
+            ):
                 audit_id = uuid.uuid4().hex
                 with cleanup_lock:
                     now = time.monotonic()

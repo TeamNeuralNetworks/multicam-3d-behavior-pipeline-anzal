@@ -1,12 +1,16 @@
+import json
 import logging
 import os
+import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from behavior_pipeline.core.utils import _prediction_dir_name_from_cfg, _filename_token, _tracking_mode_from_cfg
+from behavior_pipeline.core.provenance import freshness, input_identity, load_workspace_locations, metadata_path
 from behavior_pipeline.utils.path_utils import trial_pred_dir
 from behavior_pipeline.pipeline.steps.eks import _eks_ensemble_count, _eks_used_slot_labels
 from behavior_pipeline.utils.log_utils import run_summary
+from behavior_pipeline.utils.file_io import file_digest, publish_files
 
 logger = logging.getLogger(__name__)
 
@@ -41,14 +45,20 @@ def _render_worker(job: dict) -> dict:
         for lyr in job["layers"]
     ]
     try:
-        _post.overlay_label_layers(
-            video_path=Path(job["video_src"]),
-            layers=layers,
-            output_path=Path(job["out_path"]),
-            likelihood_threshold=job.get("likelihood_threshold", 0.6),
-            dot_radius=job.get("dot_radius", 6),
-            show_labels=job.get("show_labels", True),
-        )
+        video, destination = Path(job["video_src"]), Path(job["out_path"])
+        settings = {key: job[key] for key in ("likelihood_threshold", "dot_radius", "show_labels")}
+        with tempfile.TemporaryDirectory(prefix="bp-overlay-") as directory:
+            output = Path(directory) / destination.name
+            _post.overlay_label_layers(video_path=video, layers=layers, output_path=output, **settings)
+            paths = [video, *(layer["csv_path"] for layer in layers)]
+            if [input_identity(path) for path in paths] != job["inputs"]:
+                raise ValueError(f"Overlay inputs changed while rendering {destination.name}.")
+            receipt = metadata_path(output)
+            receipt.write_text(json.dumps({
+                "inputs": job["inputs"], "render_options": job["render_options"],
+                "output_sha256": file_digest(output),
+            }, indent=2), encoding="utf-8")
+            publish_files({output: destination, receipt: metadata_path(destination)}, destination.parent)
         return {"success": True, "trial": job["trial"], "cam": job["cam"]}
     except Exception as exc:
         return {
@@ -71,6 +81,7 @@ def _build_render_jobs(
     model_type_token: str,
     force: bool,
     cfg: dict | None = None,
+    locations: dict | None = None,
 ) -> tuple:
     """Return (jobs, skipped_no_video, skipped_no_eks, skipped_existing, trials_with_existing).
 
@@ -110,25 +121,8 @@ def _build_render_jobs(
                     video_src.name,
                 )
 
-            # ── Raw CSV (best-effort fallback to trial root) ─────────────────
             raw_csv = pred_dir / f"{cam}.csv"
-            if not raw_csv.exists() and (trial_dir / f"{cam}.csv").exists():
-                logger.warning(
-                    "[label-videos] Raw CSV for '%s' not in predictions dir "
-                    "— falling back to trial root (may be from a different run).",
-                    cam,
-                )
-                raw_csv = trial_dir / f"{cam}.csv"
-
-            # ── EKS CSV ──────────────────────────────────────────────────────
             eks_csv = pred_dir / f"{cam}_eks.csv"
-            if not eks_csv.exists() and (trial_dir / f"{cam}_eks.csv").exists():
-                logger.warning(
-                    "[label-videos] EKS CSV for '%s' not in predictions dir "
-                    "— falling back to trial root.",
-                    cam,
-                )
-                eks_csv = trial_dir / f"{cam}_eks.csv"
             if not eks_csv.exists():
                 logger.warning(
                     "[label-videos] No EKS CSV for camera '%s' in '%s' — skipping.",
@@ -158,11 +152,22 @@ def _build_render_jobs(
             )
 
             # ── Skip-if-exists ───────────────────────────────────────────────
-            if out_path.exists() and not force:
-                logger.debug("[label-videos] Already rendered, skipping: %s", out_path.name)
-                skipped_existing += 1
-                trials_with_existing.add(trial_dir.name)
-                continue
+            sources = [Path(layer["csv_path"]) for layer in layers]
+            if any(freshness(path, effective_cfg, locations=locations) == "stale" for path in sources):
+                raise ValueError(f"Stale pose predictions for {trial_dir}/{cam}. Re-run tracking first.")
+            inputs = [input_identity(path) for path in [video_src, *sources]]
+            settings = {"likelihood_threshold": 0.6, "dot_radius": 6, "show_labels": True}
+            render_options = {"layers": layers, **settings}
+            if out_path.is_file() and not force:
+                try:
+                    prior = json.loads(metadata_path(out_path).read_text(encoding="utf-8"))
+                    if (prior.get("inputs") == inputs and prior.get("render_options") == render_options
+                            and prior.get("output_sha256") == file_digest(out_path)):
+                        skipped_existing += 1
+                        trials_with_existing.add(trial_dir.name)
+                        continue
+                except (OSError, ValueError, AttributeError):
+                    pass
 
             jobs.append(
                 {
@@ -171,9 +176,9 @@ def _build_render_jobs(
                     "out_path": str(out_path),
                     "trial": trial_dir.name,
                     "cam": cam,
-                    "likelihood_threshold": 0.6,
-                    "dot_radius": 6,
-                    "show_labels": True,
+                    "inputs": inputs,
+                    "render_options": render_options,
+                    **settings,
                 }
             )
 
@@ -204,6 +209,7 @@ def run_label_videos(cfg, analysis_root, cameras, force: bool = False, n_workers
             model_type_token,
             force,
             cfg=cfg,
+            locations=load_workspace_locations(analysis_root),
         )
     )
 
@@ -229,7 +235,7 @@ def run_label_videos(cfg, analysis_root, cameras, force: bool = False, n_workers
             total_input_skips=total_input_skips,
             failure_count=0,
         )
-        return True
+        return bool(skipped_existing) and not total_input_skips
 
     # ── Phase 2: parallel render ─────────────────────────────────────────────
     max_workers = n_workers or min(4, os.cpu_count() or 1)
@@ -293,7 +299,7 @@ def run_label_videos(cfg, analysis_root, cameras, force: bool = False, n_workers
         failure_count=len(failures),
     )
 
-    return len(failures) == 0
+    return not failures and not total_input_skips
 
 
 def _write_summary(

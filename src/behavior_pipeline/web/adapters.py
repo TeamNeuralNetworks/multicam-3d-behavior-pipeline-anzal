@@ -337,7 +337,9 @@ def get_sync_spec_dict(cfg: dict) -> Dict[str, Any]:
 
         spec = _ia.SyncSpec.from_cfg(cfg or {})
         if dataclasses.is_dataclass(spec):
-            return dataclasses.asdict(spec)
+            from behavior_pipeline.pipeline.preflight import externally_synchronized
+
+            return {**dataclasses.asdict(spec), "externally_synchronized": externally_synchronized(cfg)}
     except (ImportError, AttributeError):
         pass
 
@@ -1469,12 +1471,17 @@ def select_untracked_trials(
         all_trials = get_configured_trial_dirs(root, cfg, strict=False)
     else:
         all_trials = [t for t in get_trial_dirs(root) if not (t / ".preflight_failed").exists()]
+    from behavior_pipeline.compute.ssh_sync import has_valid_pose3d_csv
+    from behavior_pipeline.core.config import resolve_paths
+    from behavior_pipeline.core.provenance import load_workspace_locations
+
+    locations = load_workspace_locations(root)
+    workspace_paths = resolve_paths(cfg) if cfg else None
     untracked: List[Tuple[Path, int]] = []
     for tdir in all_trials:
-        pose3d_dir = trial_pose3d_dir(tdir, model_tag)
-        has_valid_3d = any(
-            c.is_file() and c.stat().st_size > 0 for c in pose3d_dir.glob("*.csv")
-        ) if pose3d_dir.exists() else False
+        has_valid_3d = has_valid_pose3d_csv(
+            tdir, model_tag, cfg=cfg, locations=locations, workspace_paths=workspace_paths
+        )
         if not has_valid_3d:
             vid_bytes = sum(
                 f.stat().st_size
@@ -1515,10 +1522,17 @@ def select_untracked_trials(
     }
 
 
-def verify_cleanup_download(local_root: Path, tag: str, expected: dict) -> dict:
+def verify_cleanup_download(
+    local_root: Path,
+    tag: str,
+    expected: dict,
+    *,
+    cfg: dict | None = None,
+    workspace_paths: dict | None = None,
+) -> dict:
     from behavior_pipeline.compute.ssh_sync import verify_cleanup_download as verify
 
-    return verify(local_root, tag, expected)
+    return verify(local_root, tag, expected, cfg=cfg, workspace_paths=workspace_paths)
 
 
 def cleanup_remote_tracked_videos(

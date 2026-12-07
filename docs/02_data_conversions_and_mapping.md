@@ -136,7 +136,7 @@ This means `SideCam_trial01.avi`, `FaceCam.avi`, and `MirrorSideCam_2024-01-15.a
 
 **Missing or incompatible timing evidence**
 
-Timestamp modes require every participating physical camera to have a sidecar. A virtual view inherits the shared source recording's timing when it uses that recording. Preflight fails for mismatched video lengths, missing cameras or timing residuals above tolerance. Explicit `strict_sync: false` records a drift override for inspection. Triangulation rejects these overrides.
+Timestamp modes require every participating physical camera to have a distinct sidecar file; token-boundary matching prevents substring collisions (for example, `Cam` never reuses `Cam_B_timestamps.csv`), and shared sidecar paths across two physical cameras are rejected during both smart-sync mapping and preflight verification. A virtual view inherits the shared source recording's timing when it uses that recording. Preflight fails for mismatched video lengths, missing cameras, or timing residuals above tolerance. Explicit `strict_sync: false` records a drift override for inspection. Triangulation always invokes `verify_trial_sync` (requiring `reference_camera`) and rejects drift overrides.
 
 ### Write-Access Pre-Flight Probe
 
@@ -214,6 +214,7 @@ sync:
   frame_col: 0                       # 0-based column index, header name, or null (sequential 0..N-1)
   time_unit: s                       # "s" | "ms" | "us" | "ns"
   tolerance_ms: 2.0                  # Maximum permitted inter-camera drift in milliseconds
+  externally_synchronized: false     # Required (true) before 3D triangulation in video_only mode
 ```
 
 ### Supported Synchronization Modes
@@ -224,7 +225,7 @@ sync:
 2. **`generic_table`**:
    - Reads CSV or TSV sidecars located via `pattern`. It converts `timestamp_col` to seconds using `time_unit` and checks frame IDs in acquisition order.
 3. **`video_only`**:
-   - Accepts externally synchronized recordings with matching frame counts, average frame rates and relative presentation timestamps. Unequal counts fail this check. Matching container timelines cannot establish a shared hardware start time.
+   - Validates container frame counts, frame rates, and relative presentation timestamps across cameras. Because matching MP4 playback timelines cannot prove that cameras started simultaneously at acquisition, `verify_trial_sync` records `acquisition_sync: "unverified"` unless `sync.externally_synchronized: true` is configured, and `step triangulate` refuses to reconstruct 3D coordinates until either acquisition timestamp sidecars or `sync.externally_synchronized: true` is provided.
 
 
 ---

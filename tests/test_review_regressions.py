@@ -127,15 +127,19 @@ def test_locked_config_reports_saved_run_and_failed_activation(tmp_path, monkeyp
 
 
 def _cleanup_fixture(root):
+    from tests.pose_fixtures import record_pose3d
+
     trial = _trial(root, "trial")
     sibling = trial / "TopCam.mp4"
     sibling.write_bytes(b"second")
     output = trial / "pose-3d" / "test"
     output.mkdir(parents=True)
     (output / "track.csv").write_text("x,y,z\n1,2,3\n2,3,4\n")
+    record_pose3d(output / "track.csv", trial / "SideCam.mp4", tag="test")
     preview = ssh_sync._cleanup_audit(root, "test", None, None, {}, False)
     approved = {entry["path"]: {k: v for k, v in entry.items() if k != "deleted"}
                 for entry in preview["file_details"]}
+    assert len(approved) == 2
     return approved, preview["outputs"], trial / "SideCam.mp4", sibling
 
 

@@ -206,7 +206,7 @@ def test_pipeline_run_sequence_and_step_status_summary(web_env):
     client: TestClient = web_env["client"]
     trial_1: Path = web_env["trial_1"]
 
-    # Verify .preflight_ok sentinel recognition even without a TSV sidecar
+    # Tampered .preflight_ok without backing TSV sidecar must report "unverified", not "ready"
     for tsv in trial_1.glob("*-relative times.txt"):
         tsv.unlink()
     (trial_1 / ".preflight_ok").write_text("ok\n", encoding="utf-8")
@@ -220,7 +220,18 @@ def test_pipeline_run_sequence_and_step_status_summary(web_env):
     assert sdata["calibrated"] is False
     assert sdata["exported_csvs_count"] == 0
     t1_row = next(t for t in sdata["trials"] if t["name"] == "trial_01")
-    assert t1_row["matrix"]["preflight"] == "ready"
+    assert t1_row["matrix"]["preflight"] == "unverified"
+
+    # Writing valid 14-frame sidecars and running verify_trial_sync transitions preflight to "ready"
+    from behavior_pipeline.pipeline import preflight as _preflight
+
+    tsv_lines = "\n".join(f"{i} {i / 30.0:.6f} {100.0 + i / 30.0:.6f}" for i in range(14)) + "\n"
+    for cam in ("SideCam", "FaceCam"):
+        (trial_1 / f"{cam}-relative times.txt").write_text(tsv_lines, encoding="utf-8")
+    _preflight.verify_trial_sync(trial_1, yaml.safe_load(web_env["cfg_path"].read_text(encoding="utf-8")))
+    verified_status = client.get("/api/pipeline/status").json()
+    t1_verified = next(t for t in verified_status["trials"] if t["name"] == "trial_01")
+    assert t1_verified["matrix"]["preflight"] == "ready"
 
     # Reject empty sequence
     empty_seq = client.post(
@@ -692,9 +703,11 @@ def test_diagnostics_metrics_avialsync_export_and_env_dali(web_env):
     assert manifest["application"] == "avialsync"
     assert Path(manifest["trials"][0]["exported_csv"]).exists()
 
+    upstream_pose = tmp_path / "upstream_pose.h5"
+    upstream_pose.write_bytes(b"pose2d-v1")
     another = pose3d_dir / "another.csv"
     another.write_text("x,y,z\n7,8,9\n8,9,10\n", encoding="utf-8")
-    record_pose3d(another, trial_1 / "FaceCam.mp4")
+    record_pose3d(another, upstream_pose)
     untagged = trial_1 / "pose-3d" / "historical.csv"
     untagged.write_text("x,y,z\n0,1,2\n1,2,3\n", encoding="utf-8")
     export = client.post("/api/reports/export-avialsync", json={})
@@ -705,10 +718,14 @@ def test_diagnostics_metrics_avialsync_export_and_env_dali(web_env):
     assert all(item["freshness"] == "current" for item in rows)
     missing_tag = client.post("/api/reports/export-avialsync", json={"model_tag": "unknown"})
     assert missing_tag.status_code == 409
-    another.write_text("x,y,z\n1,2,3\n2,3,4\n", encoding="utf-8")
+    upstream_pose.write_bytes(b"pose2d-v2-modified")
     stale = client.post("/api/reports/export-avialsync", json={})
     assert stale.status_code == 409
     assert "stale" in stale.json()["detail"]
+    another.write_text("x,y,z\n1,2,3\n2,3,4\n", encoding="utf-8")
+    tampered = client.post("/api/reports/export-avialsync", json={})
+    assert tampered.status_code == 409
+    assert "checksum" in tampered.json()["detail"]
 
     # Environment mapping & WSL2 DALI patch state machine on isolated fake env
     fake_env_root = tmp_path / "fake_lp_env"
@@ -1430,12 +1447,17 @@ def test_cleanup_confirmation_requires_a_current_matching_audit(web_env, monkeyp
                "remote_data_root": "/scratch/lab/dataset"}
     assert client.post("/api/compute/profiles", json={"profile": profile}).status_code == 200
     files = [{"path": "/scratch/lab/dataset/trial/SideCam.mp4", "size_bytes": 100}]
-    from behavior_pipeline.utils.file_io import file_digest
+    from behavior_pipeline.compute.ssh_sync import _result_hashes
+    from tests.pose_fixtures import record_pose3d
 
+    source_vid = web_env["workspace"] / "trial" / "SideCam.mp4"
+    source_vid.parent.mkdir(parents=True, exist_ok=True)
+    source_vid.write_bytes(b"video")
     pose3d = web_env["workspace"] / "trial" / "pose-3d" / "study_sv" / "result.csv"
     pose3d.parent.mkdir(parents=True)
     pose3d.write_text("x,y,z\n1,2,3\n2,3,4\n", encoding="utf-8")
-    outputs = {"trial": {pose3d.name: file_digest(pose3d)}}
+    record_pose3d(pose3d, source_vid, tag="study_sv")
+    outputs = {"trial": _result_hashes(pose3d.parent, "study_sv")}
     confirmations = []
 
     def fake_cleanup(profile, tag, confirm_delete=False, *, approved_files=None, expected_outputs=None, journal_id=None):
@@ -1569,10 +1591,17 @@ def test_manual_cleanup_selects_isolated_session_and_resumes_after_restart(web_e
         config_path=str(cfg), model_tag="test_sv", steps=["triangulate"], status="COMPLETED",
         summary={"workspace_profile": isolated, "result_paths": {"analysis_root": str(root)}},
     )
+    from behavior_pipeline.compute.ssh_sync import _result_hashes
+    from tests.pose_fixtures import record_pose3d
+
+    source_vid = root / "trial_01" / "SideCam.mp4"
+    source_vid.parent.mkdir(parents=True, exist_ok=True)
+    source_vid.write_bytes(b"video")
     pose = root / "trial_01" / "pose-3d" / "test_sv" / "track.csv"
     pose.parent.mkdir(parents=True)
     pose.write_text("x,y,z\n1,2,3\n2,3,4\n")
-    expected = {"trial_01": {"track.csv": file_digest(pose)}}
+    record_pose3d(pose, source_vid, tag="test_sv")
+    expected = {"trial_01": _result_hashes(pose.parent, "test_sv")}
     files = [{"path": isolated["remote_data_root"] + "/trial_01/SideCam.mp4", "size_bytes": 100}]
     journal_ids = []
 

@@ -849,7 +849,7 @@ def calculate_frame_mapping(
         return {}
 
     baseline_cam = derive_camera_name(baseline_file.stem, camera_names=camera_names)
-    baseline_sidecar = find_sync_sidecar(trial_src, baseline_cam, spec)
+    baseline_sidecar = find_sync_sidecar(trial_src, baseline_cam, spec, camera_names)
     if baseline_sidecar is None:
         logger.warning(
             "[SMART SYNC] Baseline sync sidecar missing for '%s' in trial %s -- "
@@ -871,13 +871,14 @@ def calculate_frame_mapping(
     video_files = _list_trial_videos(
         trial_src, video_extensions=video_extensions, camera_names=camera_names
     )
+    seen_sidecars = {baseline_sidecar.resolve(): baseline_cam}
     for vid in video_files:
         if vid == baseline_file:
             mappings[vid] = list(range(len(master_times)))
             continue
 
         cam = derive_camera_name(vid.stem, camera_names=camera_names)
-        sidecar_path = find_sync_sidecar(trial_src, cam, spec)
+        sidecar_path = find_sync_sidecar(trial_src, cam, spec, camera_names)
         if sidecar_path is None:
             logger.warning(
                 "[SMART SYNC] Sync sidecar missing for camera '%s' in trial %s -- "
@@ -886,6 +887,12 @@ def calculate_frame_mapping(
                 trial_src.name,
             )
             continue
+        resolved_sidecar = sidecar_path.resolve()
+        if resolved_sidecar in seen_sidecars and seen_sidecars[resolved_sidecar] != cam:
+            raise ValueError(
+                f"{cam} and {seen_sidecars[resolved_sidecar]} use the same timestamp sidecar."
+            )
+        seen_sidecars[resolved_sidecar] = cam
 
         try:
             target_df = parse_sync_table(sidecar_path, spec)
@@ -928,7 +935,7 @@ def verified_smart_sync(
             if Path(entry["video"]).name != entry["video"] or not entry.get("frame_mapping"):
                 return False
             video = trial_dir / entry["video"]
-            sidecar = find_sync_sidecar(trial_dir, camera, spec)
+            sidecar = find_sync_sidecar(trial_dir, camera, spec, cameras)
             if (not sidecar or sidecar.name != entry["sidecar"]
                     or file_digest(sidecar) != entry["timestamps_sha256"]
                     or file_digest(video) != entry["video_sha256"]):
@@ -941,13 +948,14 @@ def verified_smart_sync(
 def _record_smart_sync(tasks: list[dict], spec: SyncSpec) -> None:
     marker = tasks[0]["dst_mp4"].parent / ".smart_sync_applied"
     record = {"spec": asdict(spec), "reference": tasks[0].get("reference_camera"), "cameras": {}}
+    cameras = [task["camera_name"] for task in tasks]
     for task in tasks:
         if task.get("frame_mapping") is None:
             continue
         camera = task["camera_name"]
         video = task["dst_mp4"]
-        source = find_sync_sidecar(task["src_avi"].parent, camera, spec)
-        copied = find_sync_sidecar(video.parent, camera, spec)
+        source = find_sync_sidecar(task["src_avi"].parent, camera, spec, cameras)
+        copied = find_sync_sidecar(video.parent, camera, spec, cameras)
         if not source or not copied or file_digest(source) != file_digest(copied):
             raise ValueError(f"Smart-sync timestamp input differs from published table for {video}")
         record["cameras"][camera] = {
@@ -996,7 +1004,6 @@ def discover_trial_tasks(
                 f
                 for f in avi_files
                 if derive_camera_name(f.stem, camera_names=camera_names).lower() == ref_cam.lower()
-                or ref_cam.lower() in f.stem.lower()
             ),
             avi_files[0],
         )
@@ -1063,7 +1070,7 @@ def discover_trial_tasks(
         for source in frame_mappings:
             cam = derive_camera_name(source.stem, camera_names=camera_names)
             spec = sync_spec or SyncSpec()
-            sidecar = find_sync_sidecar(trial_src, cam, spec)
+            sidecar = find_sync_sidecar(trial_src, cam, spec, camera_names)
             if len(parse_sync_table(sidecar, spec)) != cam_frame_counts[source]:
                 raise ValueError(f"Timestamp rows do not match source frames for {source}.")
         if frame_mappings:

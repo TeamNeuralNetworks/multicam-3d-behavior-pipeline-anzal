@@ -217,6 +217,9 @@ function mountStep2Ingest() {
           <option value="video_only">Externally Synchronized Videos</option>
         </select>
         <p id="sync-mode-hint" class="field-hint">Reads per-camera <code>*-relative times.txt</code> logs to repair dropped frames and enforce &lt;= 2.0 ms inter-camera drift.</p>
+        <label id="external-sync-field" class="checkbox-row hidden">
+          <input type="checkbox" id="cfg-external-sync"> I have independently verified that these recordings are synchronized.
+        </label>
       </div>
 
       <div id="generic-sync-fields" class="form-grid-4 hidden" style="margin-top: 12px;">
@@ -541,6 +544,7 @@ export async function refreshIngestStep() {
 
     const sync = snap.sync || {};
     document.getElementById("cfg-sync-mode").value = sync.mode || "bonsai_tsv";
+    document.getElementById("cfg-external-sync").checked = sync.externally_synchronized === true;
     document.getElementById("cfg-sync-tolerance").value = sync.tolerance_ms ?? 2.0;
     document.getElementById("cfg-sync-pattern").value = sync.pattern || "";
     document.getElementById("cfg-sync-delimiter").value = sync.delimiter || "";
@@ -672,8 +676,7 @@ function renderIngestTrialsTable(trials) {
   verifyBtn.classList.remove("hidden");
   statusLine.textContent = "";
   const selectedCount = trials.filter((trial) => trial.selected && !trial.preflight_failed).length;
-  const verified = trials.filter((trial) => trial.selected && !trial.preflight_failed &&
-    ["presentation_timing_verified", "timestamps_verified", "repair_verified"].includes(trial.preflight_verification?.status)).length;
+  const verified = trials.filter((trial) => trial.selected && trial.matrix?.preflight === "ready").length;
   const excluded = trials.filter((trial) => trial.preflight_failed).length;
   document.getElementById("ingest-trials-summary").textContent =
     `${selectedCount} selected · ${verified} verified among selected · ${excluded} excluded by sync checks`;
@@ -684,11 +687,12 @@ function renderIngestTrialsTable(trials) {
     let syncPill = `<span class="hig-pill pill-neutral">Needs Verification</span>`;
     if (m.preflight === "failed") {
       syncPill = `<span class="hig-pill pill-failed" title="${escapeHtml(t.preflight_error || "")}">Sync Failed</span>`;
-    } else if (m.preflight === "ready") {
+    } else if (t.preflight_verification?.status) {
       const verification = t.preflight_verification || {};
       const label = {
         frame_counts_verified: "Frame Counts Verified (Legacy)",
-        presentation_timing_verified: "Presentation Timing Verified",
+        presentation_timing_verified: verification.acquisition_sync === "externally_confirmed"
+          ? "External Sync Confirmed" : "Playback Timing Only",
         timestamps_verified: "Timestamps Verified",
         timestamps_partial: "Partial Timestamp Check",
         repair_verified: "Repair Verified",
@@ -822,13 +826,14 @@ function renderSkeleton() {
 
 function toggleGenericSyncFields() {
   const mode = document.getElementById("cfg-sync-mode").value;
+  document.getElementById("external-sync-field").classList.toggle("hidden", mode !== "video_only" || ingestMode === "convert");
   document.getElementById("generic-sync-fields").classList.toggle("hidden", mode !== "generic_table" || ingestMode === "convert");
   const hintEl = document.getElementById("sync-mode-hint");
   if (!hintEl) return;
   if (mode === "generic_table") {
     hintEl.textContent = "Reads per-camera CSV or TSV timestamp files matching the filename pattern, column, and time unit below.";
   } else if (mode === "video_only") {
-    hintEl.textContent = "Checks frame counts, frame rates and presentation timestamps. Use recordings synchronized during capture or export.";
+    hintEl.textContent = "Compares playback timing. Triangulation requires independent confirmation of synchronization.";
   } else {
     hintEl.innerHTML = "Reads per-camera <code>*-relative times.txt</code> logs to repair dropped frames and enforce &lt;= 2.0 ms inter-camera drift.";
   }
@@ -853,6 +858,8 @@ async function saveSyncSettingsToConfig() {
       paths,
       sync: Object.assign({}, existing.sync || {}, {
         mode: document.getElementById("cfg-sync-mode").value,
+        externally_synchronized: document.getElementById("cfg-sync-mode").value === "video_only" &&
+          document.getElementById("cfg-external-sync").checked,
         tolerance_ms: Number.isFinite(tolerance) ? tolerance : 2.0,
         pattern: document.getElementById("cfg-sync-pattern").value.trim() || null,
         delimiter: document.getElementById("cfg-sync-delimiter").value || null,

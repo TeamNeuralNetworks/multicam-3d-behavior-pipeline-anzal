@@ -456,7 +456,9 @@ def _reencode_or_move_mp4(tmp_mp4v: Path, dst_mp4: Path, width: int, height: int
         tmp_mp4v.unlink(missing_ok=True)
 
 
-def split_virtual_calibration_videos(calib_root: Path, cfg: dict, *, force: bool = False) -> list[Path]:
+def split_virtual_calibration_videos(
+    calib_root: Path, cfg: dict, *, force: bool = False, refresh_combined: bool = False,
+) -> list[Path]:
     """Split combined calibration videos for all configured virtual and direct-crop views.
 
     Scans *calib_root* at the top level and one subdirectory level deep (matching
@@ -481,23 +483,30 @@ def split_virtual_calibration_videos(calib_root: Path, cfg: dict, *, force: bool
     if not calib_path.exists() or not calib_path.is_dir():
         return []
 
-    specs = get_virtual_cameras(cfg)
-    if not specs:
-        return []
-
-    by_source: Dict[str, List[VirtualViewSpec]] = {}
-    for spec in specs.values():
-        if spec.crop is not None or spec.flip_horizontal or spec.flip_vertical:
-            by_source.setdefault(spec.source_camera, []).append(spec)
-
-    if not by_source:
-        return []
-
     candidate_dirs: List[Path] = [calib_path] + [
         child for child in sorted(calib_path.iterdir()) if child.is_dir()
     ]
 
     written_outputs: List[Path] = []
+
+    specs = get_virtual_cameras(cfg)
+    by_source: Dict[str, List[VirtualViewSpec]] = {}
+    for spec in specs.values():
+        if spec.crop is not None or spec.flip_horizontal or spec.flip_vertical:
+            by_source.setdefault(spec.source_camera, []).append(spec)
+
+    if refresh_combined or force:
+        for vid_dir in candidate_dirs:
+            for combined_backup in sorted(vid_dir.glob("*_combined.mp4")):
+                source_cam = combined_backup.stem[: -len("_combined")]
+                group_specs = by_source.get(source_cam, [])
+                if not any(s.name == source_cam for s in group_specs):
+                    source_vid = vid_dir / f"{source_cam}.mp4"
+                    publish_copy(combined_backup, source_vid)
+                    written_outputs.append(source_vid)
+
+    if not by_source:
+        return written_outputs
 
     for source_cam, group_specs in sorted(by_source.items()):
         direct_spec = next((s for s in group_specs if s.name == source_cam), None)
@@ -509,10 +518,11 @@ def split_virtual_calibration_videos(calib_root: Path, cfg: dict, *, force: bool
             if not source_vid.exists() and not combined_backup.exists():
                 continue
 
+            rebuild = force or refresh_combined
             missing_derived = [
-                s for s in derived_specs if force or not (vid_dir / f"{s.name}.mp4").exists()
+                s for s in derived_specs if rebuild or not (vid_dir / f"{s.name}.mp4").exists()
             ]
-            needs_direct = direct_spec is not None and (force or not combined_backup.exists() or not source_vid.exists())
+            needs_direct = direct_spec is not None and (rebuild or not combined_backup.exists() or not source_vid.exists())
 
             if not missing_derived and not needs_direct:
                 continue

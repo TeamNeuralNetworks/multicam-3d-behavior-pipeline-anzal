@@ -262,14 +262,17 @@ def test_remote_video_cleanup_safety_guards(
 ) -> None:
     remote_root = tmp_path / "remote_hpc_data"
 
-    # 1. Eligible tracked trial: has non-empty pose-3d/default_sv/out.csv, top-level videos + nested overlay
+    from tests.pose_fixtures import record_pose3d
+
+    # 1. Eligible tracked trial: has verified pose-3d/default_sv/out.csv, top-level videos + nested overlay
     tracked = remote_root / "run_01" / "trial_tracked"
     (tracked / "pose-3d" / "default_sv").mkdir(parents=True)
-    (tracked / "pose-3d" / "default_sv" / "out.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    (tracked / "pose-3d" / "default_sv" / "out.csv").write_text("x,y,z\n1,2,3\n2,3,4\n", encoding="utf-8")
     vid_mp4 = tracked / "SideCam.mp4"
     vid_avi = tracked / "FaceCam.avi"
     vid_mp4.write_bytes(b"1" * 1024)
     vid_avi.write_bytes(b"2" * 2048)
+    record_pose3d(tracked / "pose-3d" / "default_sv" / "out.csv", vid_mp4, tag="default_sv")
     nested_overlay = tracked / "labeled_videos" / "SideCam_labeled.mp4"
     nested_overlay.parent.mkdir(parents=True)
     nested_overlay.write_bytes(b"keep_overlay" * 100)
@@ -286,6 +289,13 @@ def test_remote_video_cleanup_safety_guards(
     (zero_csv / "pose-3d" / "default_sv" / "out.csv").write_bytes(b"")
     zero_vid = zero_csv / "SideCam.mp4"
     zero_vid.write_bytes(b"keep_zero" * 100)
+
+    # 4. Unverified finite CSV without provenance -> top-level video MUST NOT be touched
+    unverified_csv = remote_root / "run_01" / "trial_no_provenance"
+    (unverified_csv / "pose-3d" / "default_sv").mkdir(parents=True)
+    (unverified_csv / "pose-3d" / "default_sv" / "out.csv").write_text("x,y,z\n1,2,3\n2,3,4\n", encoding="utf-8")
+    unverified_vid = unverified_csv / "SideCam.mp4"
+    unverified_vid.write_bytes(b"keep_unverified" * 100)
 
     # Dry-run preview (confirm_delete=False): zero files deleted!
     preview = scan_tracked_trial_videos(remote_root, "default_sv", confirm_delete=False)
@@ -309,6 +319,7 @@ def test_remote_video_cleanup_safety_guards(
     assert nested_overlay.exists()
     assert untracked_vid.exists()
     assert zero_vid.exists()
+    assert unverified_vid.exists()
     assert deleted["log_file"] is not None and Path(deleted["log_file"]).is_file()
 
     # Profile & path safety checks on cleanup_remote_tracked_videos
@@ -731,17 +742,21 @@ def test_stage_remote_workspace_uses_active_config_and_external_project_roots(tm
 
 def test_cleanup_requires_finite_points_and_an_unchanged_audit(tmp_path, monkeypatch):
     from behavior_pipeline.compute import ssh_sync
+    from tests.pose_fixtures import record_pose3d
 
-    def add_trial(name, csv_text):
+    def add_trial(name, csv_text, *, with_provenance=False):
         trial = tmp_path / name
         pose = trial / "pose-3d" / "study_sv"
         pose.mkdir(parents=True)
         (pose / "data.csv").write_text(csv_text, encoding="utf-8")
         (trial / "SideCam.mp4").write_bytes(b"sample")
+        if with_provenance:
+            record_pose3d(pose / "data.csv", trial / "SideCam.mp4", tag="study_sv")
         return trial / "SideCam.mp4"
 
-    audited = add_trial("audited", "nose_x,nose_y,nose_z\n1,2,3\n2,3,4\n")
-    invalid = add_trial("invalid", "nose_x,nose_y,nose_z\n1,,3\n")
+    audited = add_trial("audited", "nose_x,nose_y,nose_z\n1,2,3\n2,3,4\n", with_provenance=True)
+    no_provenance = add_trial("no_provenance", "nose_x,nose_y,nose_z\n1,2,3\n2,3,4\n", with_provenance=False)
+    invalid = add_trial("invalid", "nose_x,nose_y,nose_z\n1,,3\n", with_provenance=False)
 
     def local_remote_script(profile, command, *, stdin_text):
         args = shlex.split(command)[3:]
@@ -753,14 +768,14 @@ def test_cleanup_requires_finite_points_and_an_unchanged_audit(tmp_path, monkeyp
     profile = _remote_profile()
     preview = ssh_sync.cleanup_remote_tracked_videos(profile, "study_sv")
     assert preview["files"] == [str(audited)]
-    new_trial = add_trial("new", "x,y,z\n1,2,3\n2,3,4\n")
+    new_trial = add_trial("new", "x,y,z\n1,2,3\n2,3,4\n", with_provenance=True)
     audited.write_bytes(b"modified")
     failed = ssh_sync.cleanup_remote_tracked_videos(
         profile, "study_sv", confirm_delete=True, approved_files=preview["file_details"],
         expected_outputs=preview["outputs"],
     )
     assert not failed["ok"]
-    assert audited.exists() and new_trial.exists()
+    assert audited.exists() and new_trial.exists() and no_provenance.exists()
     refreshed = ssh_sync.cleanup_remote_tracked_videos(profile, "study_sv", trial_rel_paths=["audited"])
     verified = ssh_sync.cleanup_remote_tracked_videos(
         profile, "study_sv", confirm_delete=True, trial_rel_paths=["audited"],
@@ -768,11 +783,12 @@ def test_cleanup_requires_finite_points_and_an_unchanged_audit(tmp_path, monkeyp
     )
     assert '"event": "approved"' in Path(verified["log_file"]).read_text(encoding="utf-8")
     assert verified["ok"]
-    assert not audited.exists() and new_trial.exists() and invalid.exists()
+    assert not audited.exists() and new_trial.exists() and no_provenance.exists() and invalid.exists()
 
 
 def test_cleanup_stops_on_denied_unlink_and_audits_each_outcome(tmp_path, monkeypatch):
     from behavior_pipeline.compute.ssh_sync import _cleanup_audit
+    from tests.pose_fixtures import record_pose3d
 
     trial = tmp_path / "trial"
     pose3d = trial / "pose-3d" / "study_sv"
@@ -781,6 +797,7 @@ def test_cleanup_stops_on_denied_unlink_and_audits_each_outcome(tmp_path, monkey
     videos = [trial / f"{camera}.mp4" for camera in ("A", "B", "C")]
     for video in videos:
         video.write_bytes(b"video")
+    record_pose3d(pose3d / "result.csv", videos[0], tag="study_sv")
     preview = _cleanup_audit(tmp_path, "study_sv", None, None, {}, False)
     approved = {row["path"]: {key: value for key, value in row.items() if key != "deleted"}
                 for row in preview["file_details"]}

@@ -207,9 +207,14 @@ class SyncSpec:
             tolerance_ms=float(raw.get("tolerance_ms", 2.0)),
         )
 
-    def find_sidecar(self, trial_dir: Path, camera_name: str) -> Path | None:
+    def find_sidecar(
+        self,
+        trial_dir: Path,
+        camera_name: str,
+        cameras: Optional[Sequence[str]] = None,
+    ) -> Path | None:
         """Locate the timestamp sidecar file for *camera_name* in *trial_dir*."""
-        return find_sync_sidecar(trial_dir, camera_name, self)
+        return find_sync_sidecar(trial_dir, camera_name, self, cameras=cameras)
 
     def parse_table(self, path: Path) -> pd.DataFrame:
         """Parse *path* into canonical ``[frame_index, relative_time, system_time]``."""
@@ -253,6 +258,7 @@ def find_sync_sidecar(
     trial_dir: Path,
     camera_name: str,
     spec: SyncSpec,
+    cameras: Optional[Sequence[str]] = None,
 ) -> Path | None:
     """Locate the synchronization sidecar file for *camera_name* inside *trial_dir*.
 
@@ -262,6 +268,13 @@ def find_sync_sidecar(
     trial_path = Path(trial_dir)
     if spec.mode == "video_only" or not trial_path.is_dir():
         return None
+    names = list(dict.fromkeys([*(cameras or []), camera_name]))
+
+    def unique(paths) -> Path | None:
+        matches = sorted(path for path in paths if path.is_file())
+        if len(matches) > 1:
+            raise ValueError(f"Multiple timestamp sidecars for {camera_name} in {trial_dir}: {matches}")
+        return matches[0] if matches else None
 
     if spec.pattern:
         has_placeholder = any(
@@ -274,36 +287,29 @@ def find_sync_sidecar(
                 camera_name=camera_name,
             )
             if any(ch in formatted for ch in ("*", "?", "[")):
-                matches = sorted(p for p in trial_path.glob(formatted) if p.is_file())
-                return matches[0] if matches else None
+                return unique(
+                    candidate for candidate in trial_path.glob(formatted)
+                    if candidate.name not in ("sync_drift_report.csv", "conversion_ledger.csv")
+                    and match_camera_from_stem(candidate.stem, names) == camera_name
+                )
             direct = trial_path / formatted
             if direct.is_file():
                 return direct
             # Case-insensitive fallback in the same directory
             target_lower = formatted.lower()
-            for child in sorted(trial_path.iterdir()):
-                if child.is_file() and child.name.lower() == target_lower:
-                    return child
-            return None
+            return unique(child for child in trial_path.iterdir() if child.name.lower() == target_lower)
 
         # Pattern without camera placeholder (e.g., "*_timestamps.csv")
-        for candidate in sorted(trial_path.glob(spec.pattern)):
-            if not candidate.is_file():
-                continue
-            if candidate.name in ("sync_drift_report.csv", "conversion_ledger.csv"):
-                continue
-            if match_camera_from_stem(candidate.stem, [camera_name]) == camera_name:
-                return candidate
-        return None
+        return unique(candidate for candidate in trial_path.glob(spec.pattern)
+                      if candidate.name not in ("sync_drift_report.csv", "conversion_ledger.csv")
+                      and match_camera_from_stem(candidate.stem, names) == camera_name)
 
     if spec.mode == "bonsai_tsv":
         exact = trial_path / f"{camera_name}-relative times.txt"
         if exact.is_file():
             return exact
-        for candidate in sorted(trial_path.glob("*-relative times.txt")):
-            if match_camera_from_stem(candidate.stem, [camera_name]) == camera_name:
-                return candidate
-        return None
+        return unique(candidate for candidate in trial_path.glob("*-relative times.txt")
+                      if match_camera_from_stem(candidate.stem, names) == camera_name)
 
     # Default candidate discovery for generic_table
     default_names = (
@@ -325,15 +331,9 @@ def find_sync_sidecar(
             return cand
 
     ignored = {"sync_drift_report.csv", "conversion_ledger.csv"}
-    for child in sorted(trial_path.iterdir()):
-        if not child.is_file() or child.name in ignored:
-            continue
-        if child.suffix.lower() not in (".csv", ".tsv", ".txt"):
-            continue
-        if match_camera_from_stem(child.stem, [camera_name]) == camera_name:
-            return child
-
-    return None
+    return unique(child for child in trial_path.iterdir()
+                  if child.name not in ignored and child.suffix.lower() in (".csv", ".tsv", ".txt")
+                  and match_camera_from_stem(child.stem, names) == camera_name)
 
 
 def _is_value_token(token: str) -> bool:
@@ -570,9 +570,10 @@ def load_camera_sync_table(
     trial_dir: Path,
     camera_name: str,
     spec: SyncSpec,
+    cameras: Optional[Sequence[str]] = None,
 ) -> pd.DataFrame:
     """Locate and parse the synchronization sidecar for *camera_name* in *trial_dir*."""
-    sidecar = find_sync_sidecar(trial_dir, camera_name, spec)
+    sidecar = find_sync_sidecar(trial_dir, camera_name, spec, cameras=cameras)
     if sidecar is None:
         if spec.mode == "bonsai_tsv" and not spec.pattern:
             expected = Path(trial_dir) / f"{camera_name}-relative times.txt"

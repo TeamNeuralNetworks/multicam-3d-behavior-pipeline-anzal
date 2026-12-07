@@ -194,6 +194,35 @@ def _raincloud_plot(
 # Error collection  (mirrored from evaluate_compression_error.py)
 # ─────────────────────────────────────────────────────────────────────────────
 
+_LEGACY_MULTIVIEW_CAMERAS = {
+    "FaceCam": "default_Face",
+    "FrontCam": "default_Front",
+    "SideCam": "default_Side",
+    "MirrorSideCam": "default_Mirror",
+}
+
+
+def _prediction_dir(trial: Path, tag: str, mode: str) -> Path:
+    root = trial / "predictions"
+    ending = "_mv" if mode == "multiview" else "_sv"
+    if tag.endswith(("_sv", "_mv")):
+        return root / tag if tag.endswith(ending) else root / (tag[:-3] + ending)
+    tagged = root / (tag + ending)
+    return tagged if tagged.is_dir() else root / tag
+
+
+def _camera_prediction(directory: Path, camera: str, suffix: str, mode: str):
+    names = [camera]
+    legacy = _LEGACY_MULTIVIEW_CAMERAS.get(camera) if mode == "multiview" else None
+    if legacy:
+        names.append(legacy)
+    for name in names:
+        parsed = _parse_lp_csv(directory / f"{name}{suffix}.csv")
+        if parsed is not None and parsed[1].get("mode", mode) == mode:
+            return parsed
+    return None
+
+
 def _collect_errors(
     cam: str,
     qualities: List[str],
@@ -205,75 +234,66 @@ def _collect_errors(
     label_map: Optional[dict] = None,
     quality_prefix: str = "",
 ) -> Optional[pd.DataFrame]:
-    """Return a concatenated error DataFrame for one camera + smoothing type across all trials.
-
-    ``quality_prefix`` prepends a string to every Quality label, enabling
-    cross-mode comparisons to distinguish singleview vs multiview rows.
-    """
-    mv_cam_map = {
-        "FaceCam":       "default_Face",
-        "FrontCam":      "default_Front",
-        "SideCam":       "default_Side",
-        "MirrorSideCam": "default_Mirror",
-    }
-    file_cam = mv_cam_map.get(cam, cam) if mode == "multiview" else cam
-
-    def _q_label(q: str) -> str:
-        return f"{quality_prefix}{q}" if quality_prefix else q
-
-    all_errors: List[pd.DataFrame] = []
-
+    """Pair frame IDs and expose missing coordinates and confidence separately."""
+    all_errors = []
     for trial_dir in trial_dirs:
-        base_csv = trial_dir / "predictions" / baseline / f"{file_cam}{suffix}.csv"
-        parsed_base = _parse_lp_csv(base_csv)
+        base_dir = _prediction_dir(trial_dir, baseline, mode)
+        parsed_base = _camera_prediction(base_dir, cam, suffix, mode)
         if parsed_base is None:
             continue
-        df_base, meta_base = parsed_base
-        base_label = _q_label(baseline)
-        if label_map is not None and base_label not in label_map:
-            tag = meta_base.get("model_tag")
-            label_map[base_label] = f"{base_label}\n({tag})" if tag and tag != "generic" else base_label
-
-        for bp in bodyparts:
-            try:
-                x, y, likelihood = _get_bodypart_coords(df_base, bp)
-            except ValueError:
-                continue
-            valid = np.isfinite(x) & np.isfinite(y) & np.isfinite(likelihood) & (likelihood > 0.6)
-            all_errors.append(pd.DataFrame({
-                "Quality": base_label, "BodyPart": bp,
-                "Error": np.zeros(valid.sum()), "Trial": trial_dir.name,
-            }))
-
-        for q in qualities:
-            q_csv = trial_dir / "predictions" / q / f"{file_cam}{suffix}.csv"
-            parsed_q = _parse_lp_csv(q_csv)
-            if parsed_q is None:
-                continue
-            df_q, meta_q = parsed_q
-            q_label = _q_label(q)
-            if label_map is not None and q_label not in label_map:
-                tag = meta_q.get("model_tag")
-                label_map[q_label] = f"{q_label}\n({tag})" if tag and tag != "generic" else q_label
-
-            common_frames = df_base.index.intersection(df_q.index)
-            db = df_base.loc[common_frames]
-            dq = df_q.loc[common_frames]
-
-            for bp in bodyparts:
+        base, _ = parsed_base
+        for condition in [baseline, *qualities]:
+            directory = _prediction_dir(trial_dir, condition, mode)
+            parsed = _camera_prediction(directory, cam, suffix, mode)
+            target, metadata = parsed if parsed is not None else (base.iloc[:0], {})
+            label = f"{quality_prefix}{condition}"
+            if label_map is not None and label not in label_map:
+                tag = metadata.get("model_tag")
+                label_map[label] = f"{label}\n({tag})" if tag and tag != "generic" else label
+            frame_ids = base.index.union(target.index, sort=False)
+            for bodypart in bodyparts:
                 try:
-                    xb, yb, lb = _get_bodypart_coords(db, bp)
-                    xq, yq, lq = _get_bodypart_coords(dq, bp)
+                    xb, yb, lb = _get_bodypart_coords(base.reindex(frame_ids), bodypart)
                 except ValueError:
                     continue
-                mask = np.isfinite([xb, yb, lb, xq, yq, lq]).all(axis=0) & (lb > 0.6) & (lq > 0.6)
-                err  = np.sqrt((xb[mask] - xq[mask]) ** 2 + (yb[mask] - yq[mask]) ** 2)
+                try:
+                    xq, yq, lq = _get_bodypart_coords(target.reindex(frame_ids), bodypart)
+                except ValueError:
+                    xq = yq = lq = np.full(len(frame_ids), np.nan)
+                available = np.isfinite([xb, yb, xq, yq]).all(axis=0)
+                confident = (available & (lb > 0.6) & (lb <= 1) & (lq > 0.6) & (lq <= 1))
+                error = np.full(len(frame_ids), np.nan)
+                error[available] = np.hypot(xb[available] - xq[available], yb[available] - yq[available])
                 all_errors.append(pd.DataFrame({
-                    "Quality": q_label, "BodyPart": bp,
-                    "Error": err, "Trial": trial_dir.name,
+                    "Quality": label, "BodyPart": bodypart, "Error": error,
+                    "Trial": trial_dir.name, "TrialPath": str(trial_dir.resolve()),
+                    "Frame": frame_ids, "Paired": available, "HighConfidence": confident,
                 }))
+    if not all_errors:
+        return None
+    return pd.concat(all_errors, ignore_index=True)
 
-    return pd.concat(all_errors, ignore_index=True) if all_errors else None
+
+def _trial_means(frame: pd.DataFrame) -> pd.Series:
+    return frame.groupby("TrialPath")["Error"].mean().dropna()
+
+
+def _plot_coverage(axis, frame: pd.DataFrame, order: list[str]) -> None:
+    if "Paired" not in frame.columns or "HighConfidence" not in frame.columns:
+        return
+    for position, condition in enumerate(order):
+        rows = frame[frame["Quality"] == condition]
+        if len(rows):
+            axis.text(
+                position,
+                0.98,
+                f"{int(rows['Paired'].sum())}/{len(rows)} paired\n"
+                f"{int(rows['HighConfidence'].sum())} high confidence",
+                transform=axis.get_xaxis_transform(),
+                ha="center",
+                va="top",
+                fontsize=7,
+            )
 
 
 def _collect_slot_errors(
@@ -290,19 +310,10 @@ def _collect_slot_errors(
     Error is the pixel distance from that slot's raw prediction to the
     ensemble mean (predictions/<tag>/<cam>.csv).
     """
-    mv_cam_map = {
-        "FaceCam":       "default_Face",
-        "FrontCam":      "default_Front",
-        "SideCam":       "default_Side",
-        "MirrorSideCam": "default_Mirror",
-    }
-    file_cam = mv_cam_map.get(cam, cam) if mode == "multiview" else cam
-
     all_errors: List[pd.DataFrame] = []
     for trial_dir in trial_dirs:
-        pred_dir = trial_dir / "predictions" / pred_dir_name
-        ensemble_csv = pred_dir / f"{file_cam}.csv"
-        parsed_ens = _parse_lp_csv(ensemble_csv)
+        pred_dir = _prediction_dir(trial_dir, pred_dir_name, mode)
+        parsed_ens = _camera_prediction(pred_dir, cam, "", mode)
         if parsed_ens is None:
             continue
         df_ens, _ = parsed_ens
@@ -316,8 +327,7 @@ def _collect_slot_errors(
             continue
 
         for slot_dir in slot_dirs:
-            slot_csv = slot_dir / f"{file_cam}.csv"
-            parsed_slot = _parse_lp_csv(slot_csv)
+            parsed_slot = _camera_prediction(slot_dir, cam, "", mode)
             if parsed_slot is None:
                 continue
             df_slot, _ = parsed_slot
@@ -410,15 +420,14 @@ class CompressionEvaluator:
             for name, path in paths.get("analysis_roots", {}).items()
         } or {"active": self.analysis_root}
         self.trial_dirs = get_configured_trial_dirs(self.analysis_root, self._cfg)
-        available_tags = sorted({
-            csv_path.parent.relative_to(preds_dir).as_posix()
+        available_tags = {
+            directory.name[:-3] if directory.name.endswith(("_sv", "_mv")) else directory.name
             for trial in self.trial_dirs
-            for preds_dir in [trial / "predictions"]
-            for csv_path in preds_dir.rglob("*.csv")
-        })
-
-        # Determine tags to compare (exclude baseline)
-        self.qualities = [q for q in available_tags if q != self.baseline]
+            for directory in (trial / "predictions").glob("*")
+            if directory.is_dir() and any(directory.glob("*.csv"))
+        }
+        baseline_name = self.baseline[:-3] if self.baseline.endswith(("_sv", "_mv")) else self.baseline
+        self.qualities = sorted(available_tags - {baseline_name})
         if not self.qualities:
             # Fallback if no specific tags found
             self.qualities = ["default"]
@@ -557,12 +566,13 @@ class CompressionEvaluator:
                 if err_df is not None:
                     bp_df = err_df[err_df["BodyPart"] == bp]
                     _raincloud_plot(ax, bp_df, "Quality", "Error", ordered_labels, label_map=label_map)
+                    _plot_coverage(ax, bp_df, ordered_labels)
                 else:
                     ax.text(0.5, 0.5, "no data", ha="center", va="center",
                             transform=ax.transAxes, fontsize=9)
 
                 ax.set_title(f"{bp}  [{sname}]", fontsize=8, pad=3)
-                ax.set_ylabel("Pixel error (px)", fontsize=8)
+                ax.set_ylabel("Prediction disagreement (px)", fontsize=8)
                 ax.grid(axis="y", linestyle="--", alpha=0.5)
                 ax.set_xlabel(
                     "Compression setting" if i == nrows - 1 else "", fontsize=8
@@ -634,12 +644,12 @@ class CompressionEvaluator:
                     bp_df = err_df[err_df["BodyPart"] == bp]
                     means, sems, xs = [], [], []
                     for xi, q in enumerate(plot_labels):
-                        vals = bp_df[bp_df["Quality"] == q]["Error"].dropna().values
+                        vals = _trial_means(bp_df[bp_df["Quality"] == q])
                         if len(vals) == 0:
                             continue
                         means.append(vals.mean())
                         sems.append(
-                            vals.std(ddof=1) / np.sqrt(len(vals)) if len(vals) > 1 else 0.0
+                            vals.std(ddof=1) / np.sqrt(len(vals)) if len(vals) > 1 else np.nan
                         )
                         xs.append(xi)
 
@@ -649,7 +659,7 @@ class CompressionEvaluator:
                     c = self._CAM_COLORS.get(cam, "gray")
                     m = self._CAM_MARKERS.get(cam, "o")
                     ax.errorbar(
-                        xs, means, yerr=sems,
+                        xs, means, yerr=sems if np.isfinite(sems).any() else None,
                         color=c, marker=m, markersize=6,
                         linewidth=1.6, capsize=3, capthick=1.2,
                         label=cam, zorder=3,
@@ -660,7 +670,7 @@ class CompressionEvaluator:
                 rich_labels = [label_map.get(q, q) for q in plot_labels]
                 ax.set_xticklabels(rich_labels, rotation=20, ha="right", fontsize=8)
                 ax.set_xlim(-0.5, len(plot_labels) - 0.5)
-                ax.set_ylabel("Mean pixel error ± SEM (px)", fontsize=8)
+                ax.set_ylabel("Mean trial disagreement ± SEM (px)", fontsize=8)
                 ax.grid(axis="y", linestyle="--", alpha=0.5)
                 ax.axvline(0.5, color="gray", lw=0.8, linestyle=":", alpha=0.6)
 
@@ -669,7 +679,7 @@ class CompressionEvaluator:
 
         title_suffix = f" vs {compare_mode}" if compare_mode else ""
         fig.suptitle(
-            f"Summary — mean compression error across cameras  ({self.mode}{title_suffix})",
+            f"Summary — mean trial disagreement across cameras  ({self.mode}{title_suffix})",
             fontsize=12, y=1.01,
         )
         plt.tight_layout()
@@ -704,12 +714,12 @@ class CompressionEvaluator:
                         q_stats: dict = {}
                         qdf = err_df[err_df["Quality"] == q]
                         for bp in self.bodyparts:
-                            vals = qdf[qdf["BodyPart"] == bp]["Error"].dropna().values
+                            vals = _trial_means(qdf[qdf["BodyPart"] == bp])
                             if len(vals):
                                 q_stats[bp] = (
                                     vals.mean(),
                                     vals.std(ddof=1) / np.sqrt(len(vals))
-                                    if len(vals) > 1 else 0.0,
+                                    if len(vals) > 1 else np.nan,
                                 )
                         cam_stats[q] = q_stats
                 all_stats[sname][cam] = cam_stats
@@ -734,7 +744,7 @@ class CompressionEvaluator:
                             continue
                         xpos = qi + offsets[ci]
                         ax.errorbar(
-                            xpos, entry[0], yerr=entry[1],
+                            xpos, entry[0], yerr=entry[1] if np.isfinite(entry[1]) else None,
                             color=c, marker=cam_markers[cam],
                             markersize=6, markeredgewidth=0.6,
                             markerfacecolor=c, markeredgecolor="white",
@@ -749,12 +759,8 @@ class CompressionEvaluator:
                     cam_means = [v for v in cam_means if v is not None]
                     if cam_means:
                         grand_mean = np.mean(cam_means)
-                        grand_sem  = (
-                            np.std(cam_means, ddof=1) / np.sqrt(len(cam_means))
-                            if len(cam_means) > 1 else 0.0
-                        )
                         h = ax.errorbar(
-                            qi, grand_mean, yerr=grand_sem,
+                            qi, grand_mean, yerr=None,
                             color=c, marker="D", markersize=9, markeredgewidth=1.2,
                             markerfacecolor=c, markeredgecolor="white",
                             linewidth=0, capsize=3, capthick=1.3,
@@ -767,7 +773,7 @@ class CompressionEvaluator:
                 ax.set_xticklabels(rich_labels, rotation=20, ha="right", fontsize=8)
                 ax.set_xlim(-0.6, len(plot_labels) - 0.5)
                 ax.set_title(f"{bp}  —  {sname}", fontsize=9)
-                ax.set_ylabel("Mean pixel error ± SEM (px)", fontsize=8)
+                ax.set_ylabel("Mean trial disagreement ± SEM (px)", fontsize=8)
                 ax.grid(axis="y", linestyle="--", alpha=0.5)
 
                 if col_idx == 0 and row_idx == 0:
@@ -882,15 +888,15 @@ class CompressionEvaluator:
                         bp_df = err_df[err_df["BodyPart"] == bp]
                         means, sems, xs = [], [], []
                         for xi, q in enumerate(eff_labels):
-                            vals = bp_df[bp_df["Quality"] == q]["Error"].dropna().values
+                            vals = _trial_means(bp_df[bp_df["Quality"] == q])
                             if not len(vals):
                                 continue
                             means.append(vals.mean())
-                            sems.append(vals.std(ddof=1) / np.sqrt(len(vals)) if len(vals) > 1 else 0.0)
-                            xs.append(xi)
+                            sems.append(vals.std(ddof=1) / np.sqrt(len(vals)) if len(vals) > 1 else np.nan)
+                            xs.append(xi + modes_to_plot.index((mode_str, prefix)) * len(self.plot_labels))
                         if xs:
                             ax.errorbar(
-                                xs, means, yerr=sems, label=mode_str,
+                                xs, means, yerr=sems if np.isfinite(sems).any() else None, label=mode_str,
                                 marker="o", markersize=6, linewidth=1.4,
                                 capsize=3, capthick=1.2, zorder=3,
                             )
@@ -901,7 +907,7 @@ class CompressionEvaluator:
                         [label_map.get(q, q) for q in eff_labels_all],
                         rotation=20, ha="right", fontsize=7,
                     )
-                    ax.set_ylabel("Mean pixel error ± SEM (px)", fontsize=8)
+                    ax.set_ylabel("Mean trial disagreement ± SEM (px)", fontsize=8)
                     ax.grid(axis="y", linestyle="--", alpha=0.5)
                     if row_idx == 0 and col_idx == 1:
                         ax.legend(fontsize=8, framealpha=0.85)

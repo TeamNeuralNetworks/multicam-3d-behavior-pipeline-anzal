@@ -9,7 +9,7 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
-from behavior_pipeline.core.pose_quality import pose3d_quality
+from behavior_pipeline.core.pose_quality import verified_pose3d_record
 from behavior_pipeline.core.provenance import freshness, load_workspace_locations
 from behavior_pipeline.core.virtual_cameras import resolve_camera_video
 from behavior_pipeline.utils.file_io import file_digest, publish_files
@@ -26,7 +26,6 @@ def export_trajectories(cfg: dict, paths_map: dict, tag: str) -> dict:
         raise ValueError("Invalid model tag.")
     export_dir = (analysis_root / "tracking_export").resolve()
     cameras = list(cfg.get("cameras") or [])
-    coverage = float((cfg.get("quality_control") or {}).get("min_pose3d_coverage", 0.5))
     locations = load_workspace_locations(analysis_root)
     items = []
     rejected = []
@@ -47,17 +46,13 @@ def export_trajectories(cfg: dict, paths_map: dict, tag: str) -> dict:
                   if (video := resolve_camera_video(trial, camera, cfg))}
         for source in sources:
             try:
-                metadata = json.loads(source.with_suffix(".metadata.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                rejected.append(f"{relative}/{source.name}: missing or invalid provenance")
+                metadata = verified_pose3d_record(source, tag, quality=cfg.get("quality_control") or {})
+            except (OSError, ValueError, TypeError) as exc:
+                rejected.append(f"{relative}/{source.name}: {exc}")
                 continue
             state = freshness(source, cfg, locations=locations, workspace_paths=paths_map)
-            count, reason = pose3d_quality(source, expected_frames=metadata.get("frames"),
-                                           bodyparts=metadata.get("bodyparts") or (),
-                                           minimum_coverage=coverage)
-            if (metadata.get("model_tag") != tag or metadata.get("pipeline_step") != "triangulate"
-                    or not metadata.get("output_sha256") or state != "current" or not count):
-                rejected.append(f"{relative}/{source.name}: tag={metadata.get('model_tag')}, {state}; {reason}")
+            if state != "current":
+                rejected.append(f"{relative}/{source.name}: provenance is {state}")
                 continue
             items.append((source, safe_slug + suffix, suffix, {
                 "trial_name": trial.name,
@@ -68,6 +63,7 @@ def export_trajectories(cfg: dict, paths_map: dict, tag: str) -> dict:
                 "sha256": metadata["output_sha256"],
                 "frames": metadata.get("frames"),
                 "fps": metadata.get("fps"),
+                "acquisition_sync": metadata["acquisition_sync"],
                 "bodyparts": metadata.get("bodyparts"),
                 "camera_videos": videos,
             }))

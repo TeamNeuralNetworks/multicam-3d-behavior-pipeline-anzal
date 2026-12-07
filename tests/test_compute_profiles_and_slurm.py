@@ -1017,6 +1017,7 @@ def test_isolated_backlog_resumes_interrupted_pull_without_resubmitting(tmp_path
         pose3d = trial / "pose-3d" / "default_sv"
         pose3d.mkdir(parents=True)
         (pose3d / "result.csv").write_text("x,y,z\n1,2,3\n2,3,4\n", encoding="utf-8")
+        record_pose3d(pose3d / "result.csv", trial / "SideCam.mp4", tag="default_sv")
         return {"ok": True, "errors": []}
 
     monkeypatch.setattr(runner, "stage_remote_workspace", stage)
@@ -1028,7 +1029,7 @@ def test_isolated_backlog_resumes_interrupted_pull_without_resubmitting(tmp_path
                              "/dev/test 10000000 0 10000000 0% /scratch\n", "stderr": "",
     })
     monkeypatch.setattr(runner, "cleanup_remote_tracked_videos", lambda *_args, **_kwargs: {
-        "ok": True, "outputs": {"trial": _result_hashes(trial / "pose-3d" / "default_sv")},
+        "ok": True, "outputs": {"trial": _result_hashes(trial / "pose-3d" / "default_sv", "default_sv")},
     })
 
     def coordinator():

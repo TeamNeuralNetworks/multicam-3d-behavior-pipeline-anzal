@@ -20,8 +20,8 @@ The `behavior_pipeline.analytics` package produces quantitative error distributi
     --converted /path/to/output/run_YYYYMMDD_HHMMSS \
     --workers   2
   ```
-- **Output Location**: `<converted>/outputs/ssim_report.csv` (or custom `--output` path), with columns `Source_AVI`, `Converted_MP4`, `Trial`, `Camera`, `SSIM`, and `Status` (`OK`, `ERROR`, `TIMEOUT`).
-- **Underlying Mechanics**: Pairs `.avi` and `.mp4` files by relative path and converts both streams to grayscale prior to comparison so `yuvj420p` vs `yuv420p` luminance-range metadata differences do not artificially depress similarity scores.
+- **Output Location**: `<converted>/outputs/ssim_report.csv` (or custom `--output` path), with columns `Source_AVI`, `Converted_MP4`, `Trial`, `Camera`, `SSIM`, and `Status` (`OK`, `FRAME_COUNT_MISMATCH`, `REMAPPED_FRAMES`, `PRESENTATION_TIMING_MISMATCH`, `MISSING_CONVERSION`, `AMBIGUOUS_CONVERSION`, `ERROR`, `TIMEOUT`).
+- **Underlying Mechanics**: Pairs `.avi` and `.mp4` files by relative path across `--converted` and any `run_*` subdirectories, verifies identical frame counts, un-remapped smart-sync frame indices, and `<= 2 ms` relative presentation timing before running FFmpeg `ssim=shortest=1:repeatlast=0` in normalized grayscale, and atomically overwrites `ssim_report.csv` on every invocation (including zero-pair runs so stale reports never persist).
 - **Score Thresholds**:
   - `>= 0.98`: Visually transparent compression (expected at default `CRF 15`); pose estimation is unaffected.
   - `0.95 - 0.98`: Minor compression artifacts; verify keypoint error via `evaluate --metric compression`.
@@ -62,19 +62,19 @@ The `behavior_pipeline.analytics` package produces quantitative error distributi
 
 ---
 
-## 3. Pose Error and Ensemble Evaluation (`evaluate --metric compression`)
+## 3. Pose Disagreement and Ensemble Evaluation (`evaluate --metric compression`)
 
-`CompressionEvaluator` computes frame-wise Euclidean pixel distance between a target quality/model set and a baseline reference (`--baseline`, default `test_raw`) across frames where both predictions satisfy `likelihood > 0.6`, always evaluating both `raw` (`<Cam>.csv`) and `smoothed (EKS)` (`<Cam>_eks.csv`) variants.
+`CompressionEvaluator` computes frame-wise Euclidean pixel disagreement between a target quality/model set and a baseline reference (`--baseline`, default `test_raw`) across the union of frame indices in both `raw` (`<Cam>.csv`) and `smoothed (EKS)` (`<Cam>_eks.csv`) predictions (supporting both singleview and multiview `<Cam>.csv` naming while ignoring `model_<slot>/` subdirectories during condition discovery). All paired finite coordinates are retained regardless of confidence so large low-confidence misses are never dropped; paired and high-confidence (`0.6 < likelihood <= 1.0` in both streams) frame counts are annotated directly on each raincloud subplot.
 
 ### 3.1 Per-Camera Raincloud Distributions (`{cam}_{mode}_error_plot.png`)
 - **Trigger**: `behavior-pipeline evaluate --metric compression`
 - **Output Location**: `outputs/evaluation/`
-- **Visual Encoding**: Combines a kernel-density half-violin, median/IQR boxplot, and frame-level jittered scatter per bodypart, contrasting `Raw` and `Smoothed (EKS)` predictions side by side.
+- **Visual Encoding**: Combines a kernel-density half-violin, median/IQR boxplot, frame-level jittered scatter, and paired/high-confidence frame coverage counts per bodypart, contrasting `Raw` and `Smoothed (EKS)` predictions side by side.
 - **Interpretation**: Reveals heavy-tailed outlier frames hidden by summary means and quantifies the variance reduction achieved by Paninski Lab EKS smoothing.
 
 ### 3.2 Cross-Camera and Cross-Model Summaries
-- **Camera Comparison (`summary_{mode}_error_plot.png`)**: Triggered by `--camera-comparison`. Plots mean +/- SEM pixel error across compression levels colored by camera view, identifying which camera angle is most sensitive to bitrate reduction.
-- **Model Comparison (`model_comparison_{mode}_error_plot.png`)**: Triggered by `--model-comparison`. Plots grand-mean diamonds and per-camera markers colored by quality/model tag.
+- **Camera Comparison (`summary_{mode}_error_plot.png`)**: Triggered by `--camera-comparison`. Aggregates mean disagreement per trial first and plots trial-level mean +/- SEM across compression levels colored by camera view, ensuring equal statistical weight across trials of different lengths and avoiding pseudoreplication from correlated consecutive frames.
+- **Model Comparison (`model_comparison_{mode}_error_plot.png`)**: Triggered by `--model-comparison`. Plots grand-mean diamonds and per-camera trial-weighted markers colored by quality/model tag.
 
 ### 3.3 Per-Slot vs. Ensemble Consensus Rainclouds (`{cam}_{mode}_slot_comparison.png`)
 - **Trigger**: `behavior-pipeline evaluate --metric compression --slot-comparison`
@@ -102,8 +102,12 @@ The `behavior_pipeline.analytics` package produces quantitative error distributi
 |---|---|
 | `Quality` | Dataset/quality label (prefixed when `--compare-mode` is active) |
 | `BodyPart` | Canonical keypoint name |
-| `Error` | Euclidean pixel distance relative to `--baseline` |
-| `Trial` | Trial directory name (enables mixed-effects modeling with `Trial` as a random effect) |
+| `Error` | Euclidean pixel disagreement relative to `--baseline` (`NaN` when unpaired) |
+| `Trial` | Trial directory name |
+| `TrialPath` | Resolved absolute trial directory path used for trial-level aggregation |
+| `Frame` | Zero-based frame index across the union of baseline and target predictions |
+| `Paired` | Boolean indicating finite `(x, y)` coordinates exist in both baseline and target |
+| `HighConfidence` | Boolean indicating both baseline and target satisfy `0.6 < likelihood <= 1.0` |
 | `Smoothing` | `raw` or `eks` |
 
 ---

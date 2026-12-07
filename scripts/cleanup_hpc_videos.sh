@@ -26,6 +26,7 @@ import sys
 from behavior_pipeline.compute.ssh_sync import (
     _cleanup_audit, validate_model_tag, verify_cleanup_download,
 )
+from behavior_pipeline.core.config import load_config, resolve_paths
 
 root = Path(sys.argv[1]).resolve()
 tag = validate_model_tag(sys.argv[2])
@@ -37,7 +38,16 @@ if delete and preview["ok"] and preview["files"]:
     local = Path(sys.argv[4]).resolve(strict=True)
     if local == root or root in local.parents or local in root.parents:
         sys.exit("The downloaded workspace must be separate from the remote data root.")
-    verified = verify_cleanup_download(local, tag, preview["outputs"])
+    cfg = None
+    workspace_paths = None
+    for candidate in (local / "config.yml", local.parent / "config.yml"):
+        if candidate.is_file():
+            cfg = load_config(candidate)
+            workspace_paths = resolve_paths(cfg)
+            break
+    verified = verify_cleanup_download(
+        local, tag, preview["outputs"], cfg=cfg, workspace_paths=workspace_paths
+    )
     if verified != preview["outputs"]:
         sys.exit("Downloaded 3D results are missing, invalid, or differ from the remote files.")
     approved = {

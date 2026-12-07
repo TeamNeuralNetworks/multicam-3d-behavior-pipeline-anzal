@@ -1039,6 +1039,7 @@ def test_label_videos_dispatches_to_overlay_renderer(monkeypatch, tmp_path: Path
     calls = []
 
     def fake_overlay_label_layers(**kwargs):
+        Path(kwargs["output_path"]).write_bytes(b"rendered-overlay")
         calls.append(kwargs)
 
     monkeypatch.setattr(postprocess, "overlay_label_layers", fake_overlay_label_layers)
@@ -1059,7 +1060,10 @@ def test_label_videos_dispatches_to_overlay_renderer(monkeypatch, tmp_path: Path
     assert orchestrator._dispatch("label-videos", cfg, paths, tmp_path, force=True) is True
     assert len(calls) == 1
     assert calls[0]["video_path"] == trial_dir / "FaceCam.mp4"
-    assert calls[0]["output_path"] == trial_dir / "labeled_videos" / "FaceCam_eks_raw_models_labeled_default_singleview_ens2.mp4"
+    expected_out = trial_dir / "labeled_videos" / "FaceCam_eks_raw_models_labeled_default_singleview_ens2.mp4"
+    assert Path(calls[0]["output_path"]).name == expected_out.name
+    assert expected_out.read_bytes() == b"rendered-overlay"
+    assert expected_out.with_suffix(".metadata.json").is_file()
     assert [layer["label"] for layer in calls[0]["layers"]] == ["EKS", "model_0", "model_1"]
     assert [layer["csv_path"] for layer in calls[0]["layers"]] == [
         pred_dir / "FaceCam_eks.csv",
@@ -1093,6 +1097,7 @@ def test_label_videos_uses_eks_provenance_slot_count(monkeypatch, tmp_path: Path
     calls = []
 
     def fake_overlay_label_layers(**kwargs):
+        Path(kwargs["output_path"]).write_bytes(b"rendered-overlay")
         calls.append(kwargs)
 
     monkeypatch.setattr(postprocess, "overlay_label_layers", fake_overlay_label_layers)
@@ -1113,7 +1118,10 @@ def test_label_videos_uses_eks_provenance_slot_count(monkeypatch, tmp_path: Path
 
     assert orchestrator._dispatch("label-videos", cfg, paths, tmp_path, force=True) is True
     assert len(calls) == 1
-    assert calls[0]["output_path"] == trial_dir / "labeled_videos" / "FaceCam_eks_raw_models_labeled_tag_with_spaces_multiview_ens2.mp4"
+    expected_out = trial_dir / "labeled_videos" / "FaceCam_eks_raw_models_labeled_tag_with_spaces_multiview_ens2.mp4"
+    assert Path(calls[0]["output_path"]).name == expected_out.name
+    assert expected_out.read_bytes() == b"rendered-overlay"
+    assert expected_out.with_suffix(".metadata.json").is_file()
     assert [layer["label"] for layer in calls[0]["layers"]] == ["EKS", "model_0", "model_2"]
 
 
@@ -1121,16 +1129,18 @@ def test_label_videos_legacy_eks_without_provenance_uses_ens1(monkeypatch, tmp_p
     projects_root = tmp_path / "projects"
     projects_root.mkdir()
     trial_dir = tmp_path / "run" / "trial_01"
-    trial_dir.mkdir(parents=True)
+    pred_dir = trial_dir / "predictions" / "default"
+    pred_dir.mkdir(parents=True)
     (trial_dir / "FaceCam.mp4").touch()
-    (trial_dir / "FaceCam.csv").write_text("predictions\n", encoding="utf-8")
-    (trial_dir / "FaceCam_eks.csv").write_text("eks\n", encoding="utf-8")
+    (pred_dir / "FaceCam.csv").write_text("predictions\n", encoding="utf-8")
+    (pred_dir / "FaceCam_eks.csv").write_text("eks\n", encoding="utf-8")
 
     from behavior_pipeline.pipeline import postprocess
 
     calls = []
 
     def fake_overlay_label_layers(**kwargs):
+        Path(kwargs["output_path"]).write_bytes(b"rendered-overlay")
         calls.append(kwargs)
 
     monkeypatch.setattr(postprocess, "overlay_label_layers", fake_overlay_label_layers)
@@ -1150,10 +1160,12 @@ def test_label_videos_legacy_eks_without_provenance_uses_ens1(monkeypatch, tmp_p
 
     assert orchestrator._dispatch("label-videos", cfg, paths, tmp_path, force=True) is True
     assert len(calls) == 1
-    assert calls[0]["output_path"] == trial_dir / "labeled_videos" / "FaceCam_eks_raw_models_labeled_default_singleview_ens1.mp4"
+    expected_out = trial_dir / "labeled_videos" / "FaceCam_eks_raw_models_labeled_default_singleview_ens1.mp4"
+    assert Path(calls[0]["output_path"]).name == expected_out.name
+    assert expected_out.read_bytes() == b"rendered-overlay"
     assert calls[0]["layers"] == [
-        {"csv_path": trial_dir / "FaceCam_eks.csv", "label": "EKS", "kind": "eks"},
-        {"csv_path": trial_dir / "FaceCam.csv", "label": "raw", "kind": "raw"},
+        {"csv_path": pred_dir / "FaceCam_eks.csv", "label": "EKS", "kind": "eks"},
+        {"csv_path": pred_dir / "FaceCam.csv", "label": "raw", "kind": "raw"},
     ]
 
 
@@ -1163,6 +1175,8 @@ def test_label_videos_fails_when_no_top_level_predictions(monkeypatch, tmp_path:
     trial_dir = tmp_path / "run" / "trial_01"
     trial_dir.mkdir(parents=True)
     (trial_dir / "FaceCam.mp4").touch()
+    (trial_dir / "FaceCam.csv").write_text("other-run\n", encoding="utf-8")
+    (trial_dir / "FaceCam_eks.csv").write_text("other-run-eks\n", encoding="utf-8")
 
     cfg = {
         "paths": {"active_analysis_root": "default"},
@@ -1326,7 +1340,20 @@ def test_eks_rejects_missing_camera_without_publishing_partial_results(monkeypat
 
 
 def _write_pose2d_inputs(directory, indices=(0, 1)):
+    import cv2
+    import numpy as np
     import pandas as pd
+
+    trial_dir = directory.parents[1]
+    for camera in ("FaceCam", "SideCam"):
+        video_path = trial_dir / f"{camera}.mp4"
+        writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (640, 480))
+        assert writer.isOpened()
+        try:
+            for idx in indices:
+                writer.write(np.full((480, 640, 3), int(idx) * 10, dtype=np.uint8))
+        finally:
+            writer.release()
 
     columns = pd.MultiIndex.from_product(
         [["RAW"], ["head_bar"], ["x", "y", "likelihood"]],
@@ -1360,12 +1387,32 @@ def _make_anipose_project(root: Path) -> Path:
     return project_root
 
 
+def _patch_anipose_cli(monkeypatch, anipose_handler):
+    real_which = shutil.which
+    real_run = orchestrator.subprocess.run
+
+    def fake_which(name):
+        if "anipose" in str(name).lower():
+            return f"/fake/{name}"
+        return real_which(name)
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        if cmd and "anipose" in Path(str(cmd[0])).name.lower():
+            return anipose_handler(cmd, kwargs.get("cwd"), kwargs.get("check"))
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "which", fake_which)
+    monkeypatch.setattr(orchestrator.subprocess, "run", fake_subprocess_run)
+
+
 def _triangulate_cfg_and_paths(tmp_path: Path, calibration_root: Path) -> tuple[dict, dict]:
     projects_root = tmp_path / "projects"
     projects_root.mkdir(exist_ok=True)
     cfg = {
         "paths": {"active_analysis_root": "default"},
         "cameras": ["FaceCam", "SideCam"],
+        "reference_camera": "SideCam",
+        "sync": {"mode": "video_only", "externally_synchronized": True},
     }
     paths = {
         "analysis_root": tmp_path / "run",
@@ -1397,7 +1444,8 @@ def test_triangulate_patches_config_and_accepts_per_trial_pose3d(monkeypatch, tm
         pose3d_dir = Path(cwd) / "trial_01" / "pose-3d" / "default"
         pose3d_dir.mkdir(parents=True)
         (pose3d_dir / "trial_01.csv").write_text(
-            "head_bar_x,head_bar_y,head_bar_z\n1,2,3\n2,3,4\n",
+            "fnum,head_bar_x,head_bar_y,head_bar_z,head_bar_error,head_bar_ncams,head_bar_score\n"
+            "0,1,2,3,0.4,2,0.98\n1,2,3,4,0.5,2,0.97\n",
             encoding="utf-8",
         )
 
@@ -1405,8 +1453,7 @@ def test_triangulate_patches_config_and_accepts_per_trial_pose3d(monkeypatch, tm
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.lp._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.eks._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.anipose._require_env", lambda *args, **kwargs: None)
-    monkeypatch.setattr(shutil, "which", lambda name: f"/fake/{name}")
-    monkeypatch.setattr(orchestrator.subprocess, "run", fake_run)
+    _patch_anipose_cli(monkeypatch, fake_run)
 
     cfg, paths = _triangulate_cfg_and_paths(tmp_path, anipose_project)
 
@@ -1442,7 +1489,8 @@ def test_triangulate_applies_configured_score_threshold(monkeypatch, tmp_path: P
         pose3d_dir = Path(cwd) / "trial_01" / "pose-3d" / "default"
         pose3d_dir.mkdir(parents=True)
         (pose3d_dir / "trial_01.csv").write_text(
-            "head_bar_x,head_bar_y,head_bar_z\n1,2,3\n2,3,4\n",
+            "fnum,head_bar_x,head_bar_y,head_bar_z,head_bar_error,head_bar_ncams,head_bar_score\n"
+            "0,1,2,3,0.4,2,0.98\n1,2,3,4,0.5,2,0.97\n",
             encoding="utf-8",
         )
 
@@ -1450,8 +1498,7 @@ def test_triangulate_applies_configured_score_threshold(monkeypatch, tmp_path: P
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.lp._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.eks._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.anipose._require_env", lambda *args, **kwargs: None)
-    monkeypatch.setattr(shutil, "which", lambda name: f"/fake/{name}")
-    monkeypatch.setattr(orchestrator.subprocess, "run", fake_run)
+    _patch_anipose_cli(monkeypatch, fake_run)
 
     cfg, paths = _triangulate_cfg_and_paths(tmp_path, anipose_project)
     cfg["anipose"] = {"triangulation": {"score_threshold": 0.0001}}
@@ -1482,7 +1529,8 @@ def test_triangulate_force_keeps_previous_results_during_anipose(monkeypatch, tm
         assert not fresh_csv.with_name("trial_01.metadata.json").exists()
         fresh_csv.parent.mkdir(parents=True, exist_ok=True)
         fresh_csv.write_text(
-            "head_bar_x,head_bar_y,head_bar_z\n1,2,3\n2,3,4\n",
+            "fnum,head_bar_x,head_bar_y,head_bar_z,head_bar_error,head_bar_ncams,head_bar_score\n"
+            "0,1,2,3,0.4,2,0.98\n1,2,3,4,0.5,2,0.97\n",
             encoding="utf-8",
         )
 
@@ -1490,13 +1538,12 @@ def test_triangulate_force_keeps_previous_results_during_anipose(monkeypatch, tm
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.lp._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.eks._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.anipose._require_env", lambda *args, **kwargs: None)
-    monkeypatch.setattr(shutil, "which", lambda name: f"/fake/{name}")
-    monkeypatch.setattr(orchestrator.subprocess, "run", fake_run)
+    _patch_anipose_cli(monkeypatch, fake_run)
 
     cfg, paths = _triangulate_cfg_and_paths(tmp_path, anipose_project)
 
     assert orchestrator._dispatch("triangulate", cfg, paths, tmp_path, force=True) is True
-    assert "1,2,3" in stale_csv.read_text(encoding="utf-8")
+    assert "1.0,2.0,3.0" in stale_csv.read_text(encoding="utf-8")
     assert (pose3d_dir / "trial_01.metadata.json").exists()
 
 
@@ -1556,8 +1603,7 @@ def test_triangulate_fails_when_anipose_writes_no_pose3d(monkeypatch, tmp_path: 
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.lp._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.eks._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.anipose._require_env", lambda *args, **kwargs: None)
-    monkeypatch.setattr(shutil, "which", lambda name: f"/fake/{name}")
-    monkeypatch.setattr(orchestrator.subprocess, "run", lambda cmd, cwd, check: None)
+    _patch_anipose_cli(monkeypatch, lambda cmd, cwd, check: None)
 
     cfg, paths = _triangulate_cfg_and_paths(tmp_path, anipose_project)
 
@@ -1580,7 +1626,8 @@ def test_triangulate_fails_when_pose3d_has_no_finite_bodyparts(monkeypatch, tmp_
         pose3d_dir = Path(cwd) / "trial_01" / "pose-3d" / "default"
         pose3d_dir.mkdir(parents=True)
         (pose3d_dir / "trial_01.csv").write_text(
-            "head_bar_x,head_bar_y,head_bar_z\n,,\n,,\n",
+            "fnum,head_bar_x,head_bar_y,head_bar_z,head_bar_error,head_bar_ncams,head_bar_score\n"
+            "0,,,,,,\n1,,,,,,\n",
             encoding="utf-8",
         )
 
@@ -1588,8 +1635,7 @@ def test_triangulate_fails_when_pose3d_has_no_finite_bodyparts(monkeypatch, tmp_
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.lp._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.eks._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.anipose._require_env", lambda *args, **kwargs: None)
-    monkeypatch.setattr(shutil, "which", lambda name: f"/fake/{name}")
-    monkeypatch.setattr(orchestrator.subprocess, "run", fake_run)
+    _patch_anipose_cli(monkeypatch, fake_run)
 
     cfg, paths = _triangulate_cfg_and_paths(tmp_path, anipose_project)
 

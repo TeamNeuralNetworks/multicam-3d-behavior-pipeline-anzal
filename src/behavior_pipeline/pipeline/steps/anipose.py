@@ -11,7 +11,7 @@ import tempfile
 import numpy as np
 import pandas as pd
 from behavior_pipeline.core.env import _require_env
-from behavior_pipeline.core.pose_quality import pose3d_quality
+from behavior_pipeline.core.pose_quality import DEFAULT_MAX_REPROJECTION_ERROR_PX, pose3d_quality
 from behavior_pipeline.core.provenance import freshness, input_identity, load_workspace_locations
 from behavior_pipeline.core.utils import _write_metadata_sidecar, _prediction_dir_name_from_cfg
 from behavior_pipeline.utils.log_utils import run_summary
@@ -542,6 +542,52 @@ def _validate_pose2d_group(files: list[Path], pattern: str, cameras: list[str], 
     return {group: next(iter(views.values())) for group, views in groups.items()}
 
 
+def _mask_pose2d(input_path: Path, destination: Path, size: tuple, threshold: float,
+                 original: Path | None = None) -> None:
+    points = pd.read_hdf(input_path)
+    if points.columns.nlevels == 3 and len(points.columns.get_level_values(0).unique()) != 1:
+        raise ValueError(f"{input_path} contains pose data from more than one scorer.")
+    width, height = size
+    fields = ("x", "y", "likelihood")
+
+    def valid_observations(values):
+        x, y, score = (values[field].to_numpy(dtype=float) for field in fields)
+        return (np.isfinite(x) & np.isfinite(y) & np.isfinite(score)
+                & (0 <= x) & (x < width) & (0 <= y) & (y < height)
+                & (threshold <= score) & (score <= 1))
+
+    source = pd.read_hdf(original) if original is not None else None
+    coordinates = points.columns.droplevel(-1).unique()
+    for key in coordinates:
+        columns = [(*key, field) if isinstance(key, tuple) else (key, field) for field in fields]
+        for col in columns:
+            points[col] = pd.to_numeric(points[col], errors="coerce").astype(float)
+        valid = valid_observations(points[key])
+        if source is not None:
+            valid &= valid_observations(source[key])
+        points.loc[~valid, columns] = [np.nan, np.nan, 0.0]
+    points.to_hdf(destination, key="df_with_missing", mode="w")
+
+
+def _publishable_pose3d(path: Path, bodyparts: tuple, timeline: np.ndarray, maximum_error: float) -> None:
+    frame = pd.read_csv(path)
+    if len(frame) != len(timeline):
+        raise ValueError(f"{path.name} has {len(frame)} rows, expected {len(timeline)} frames.")
+    for part in bodyparts:
+        required = [f"{part}_{field}" for field in ("x", "y", "z", "error", "ncams", "score")]
+        missing = [col for col in required if col not in frame.columns]
+        if missing:
+            raise ValueError(f"{path.name} is missing Anipose diagnostic columns for {part!r}: {missing}")
+        for col in required:
+            frame[col] = pd.to_numeric(frame[col], errors="coerce").astype(float)
+        error, cameras, score = (frame[f"{part}_{field}"] for field in ("error", "ncams", "score"))
+        supported = (error.between(0, maximum_error) & np.isfinite(cameras)
+                     & (cameras >= 2) & (cameras % 1 == 0) & score.between(0, 1))
+        frame.loc[~supported, [f"{part}_{axis}" for axis in "xyz"]] = np.nan
+    frame["frame_time_s"] = timeline
+    frame.to_csv(path, index=False)
+
+
 def run_calibrate(cfg, calib_root, analysis_root=None, force=False):
     _require_env("anipose", "calibrate", "anipose")
     calib_toml = calib_root / "calibration.toml"
@@ -572,7 +618,7 @@ def run_calibrate(cfg, calib_root, analysis_root=None, force=False):
             except OSError:
                 shutil.copyfile(source, staging)
 
-        generated = set(split_virtual_calibration_videos(workspace, cfg, force=force))
+        generated = set(split_virtual_calibration_videos(workspace, cfg, force=force, refresh_combined=True))
         generated.update(video for video in videos.glob("*_combined.mp4") if video.name not in source_videos)
         for combined in videos.glob("*_combined.mp4"):
             # Retain combined recordings as inputs for future crop changes. The solver needs one video per view.
@@ -694,14 +740,17 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
         triangulation_cfg.setdefault("cam_regex", _anipose_camera_pattern(names))
     if "score_threshold" in triangulation_cfg:
         triangulation_cfg["score_threshold"] = _coerce_score_threshold(triangulation_cfg["score_threshold"])
+    threshold = triangulation_cfg.get("score_threshold", 0.5)
 
     from behavior_pipeline.pipeline.preflight import verify_trial_sync
     from behavior_pipeline.core.virtual_cameras import get_virtual_cameras, resolve_camera_video
+    from behavior_pipeline.pipeline.native_extractor import _probe_video_metadata
 
     locations = load_workspace_locations(analysis_root)
     quality_cfg = cfg.get("quality_control") or {}
     minimum_coverage = float(quality_cfg.get("min_pose3d_coverage", 0.5))
     maximum_error = float(quality_cfg.get("max_calibration_error_px", 2.0))
+    maximum_reprojection = float(quality_cfg.get("max_pose3d_reprojection_error_px", DEFAULT_MAX_REPROJECTION_ERROR_PX))
     cameras = list(names or [])
     camera_pattern = triangulation_cfg.get("cam_regex")
     if not camera_pattern:
@@ -712,27 +761,27 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
     scopes = {}
     sync_checks = {}
     timelines = {}
-    if cfg.get("reference_camera"):
-        from behavior_pipeline.pipeline.native_extractor import _probe_video_metadata
-
-        specs = get_virtual_cameras(cfg)
-        for trial in trial_dirs:
-            verification, timelines[trial] = verify_trial_sync(trial, cfg)
-            if verification["status"] == "drift_override":
-                raise ValueError(f"{trial} exceeds timestamp tolerance and cannot be triangulated.")
-            sync_checks[trial] = verification
-            for camera in cameras:
-                video = resolve_camera_video(trial, camera, cfg)
-                if video is None:
-                    raise ValueError(f"Missing video for {camera} in {trial}.")
-                _, width, height = _probe_video_metadata(video)
-                spec = specs.get(camera)
-                if spec and spec.crop and (spec.source_camera == camera
-                                           or video == resolve_camera_video(trial, spec.source_camera, cfg)):
-                    x1, y1, x2, y2 = spec.crop
-                    width, height = x2 - x1, y2 - y1
-                if (width, height) != calibration_dims[camera]:
-                    raise ValueError(f"Calibration and trial dimensions differ for {camera} in {trial}.")
+    specs = get_virtual_cameras(cfg)
+    for trial in trial_dirs:
+        verification, timelines[trial] = verify_trial_sync(trial, cfg)
+        if verification["status"] == "drift_override":
+            raise ValueError(f"{trial} exceeds timestamp tolerance and cannot be triangulated.")
+        if verification.get("acquisition_sync") == "unverified":
+            raise ValueError("Confirm external synchronization with sync.externally_synchronized: true "
+                             "or supply acquisition timestamp sidecars before triangulating.")
+        sync_checks[trial] = verification
+        for camera in cameras:
+            video = resolve_camera_video(trial, camera, cfg)
+            if video is None:
+                raise ValueError(f"Missing video for {camera} in {trial}.")
+            _, width, height = _probe_video_metadata(video)
+            spec = specs.get(camera)
+            if spec and spec.crop and (spec.source_camera == camera
+                                       or video == resolve_camera_video(trial, spec.source_camera, cfg)):
+                x1, y1, x2, y2 = spec.crop
+                width, height = x2 - x1, y2 - y1
+            if (width, height) != calibration_dims[camera]:
+                raise ValueError(f"Calibration and trial dimensions differ for {camera} in {trial}.")
     for trial, files in inputs.items():
         scopes[trial] = _validate_pose2d_group(files, camera_pattern, cameras, cfg, locations,
                                               sync_checks.get(trial, {}).get("frames"))
@@ -741,17 +790,24 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
     if not anipose_bin:
         raise RuntimeError("The Anipose executable was not found on PATH.")
 
+    output_groups = {}
+    for trial, groups in scopes.items():
+        name = "trajectory"
+        while name in groups:
+            name += "_"
+        output_groups[trial] = {f"{group or name}.csv": group for group in groups}
+
     by_depth = {}
     total_complete_3d = 0
     for trial in trial_dirs:
         existing = sorted(trial_pose3d_dir(trial, pred_dir_name).glob("*.csv"))
-        expected_names = {f"{group}.csv" for group in scopes[trial]}
+        expected_names = set(output_groups[trial])
         if existing and not force and {path.name for path in existing} == expected_names:
             counts = []
             for path in existing:
-                frames, bodyparts = scopes[trial][path.stem]
+                frames, bodyparts = scopes[trial][output_groups[trial][path.name]]
                 count, _ = pose3d_quality(path, expected_frames=frames, bodyparts=bodyparts,
-                                          minimum_coverage=minimum_coverage)
+                                          minimum_coverage=minimum_coverage, maximum_error=maximum_reprojection)
                 if freshness(path, cfg, locations=locations,
                              workspace_paths={"calibration_root": calib_root}) != "current":
                     break
@@ -791,6 +847,9 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
                         provenance[trial].append(input_identity(source, snapshot=staged_input))
                 if _validate_pose2d_group(sorted(pose2d_dir.glob("*.h5")), camera_pattern, cameras, cfg, {}) != scopes[trial]:
                     raise RuntimeError(f"Pose-2d input changed while staging {trial}. Re-run triangulation.")
+                for path in pose2d_dir.glob("*.h5"):
+                    camera = re.search(camera_pattern, path.stem).group(1)
+                    _mask_pose2d(path, path, calibration_dims[camera], threshold)
 
             if filtered:
                 subprocess.run([anipose_bin, "filter"], cwd=str(workspace), check=True)
@@ -800,34 +859,48 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
                         raise RuntimeError(f"Anipose filtering did not produce every camera for {trial}.")
                     if _validate_pose2d_group(files, camera_pattern, cameras, cfg, {}) != scopes[trial]:
                         raise RuntimeError(f"Anipose filtering changed frame or bodypart coverage for {trial}.")
+                    for path in files:
+                        camera = re.search(camera_pattern, path.stem).group(1)
+                        _mask_pose2d(path, path, calibration_dims[camera], threshold,
+                                     original=staged_trial / pose_directory / path.name)
             subprocess.run([anipose_bin, "triangulate"], cwd=str(workspace), check=True)
             validated = {}
             for trial, staged_trial in staged_trials.items():
-                outputs = sorted(trial_pose3d_dir(staged_trial, pred_dir_name).glob("*.csv"))
+                output_dir = trial_pose3d_dir(staged_trial, pred_dir_name)
+                outputs = (
+                    {
+                        path.name: path
+                        for path in sorted(output_dir.iterdir())
+                        if path.is_file() and (path.name == ".csv" or path.suffix == ".csv")
+                    }
+                    if output_dir.is_dir()
+                    else {}
+                )
                 if not outputs:
                     raise RuntimeError(f"Anipose produced no per-trial pose-3d CSV files for {trial}.")
-                if {path.stem for path in outputs} != set(scopes[trial]):
+                planned = output_groups[trial]
+                if set(outputs) != {f"{group}.csv" for group in planned.values()}:
                     raise RuntimeError(f"Anipose output groups do not match pose-2d inputs for {trial}.")
-                for csv_file in outputs:
-                    frames, bodyparts = scopes[trial][csv_file.stem]
+                for filename, group in planned.items():
+                    csv_file = outputs[f"{group}.csv"]
+                    if csv_file.name != filename:
+                        csv_file = csv_file.rename(output_dir / filename)
+                    frames, bodyparts = scopes[trial][group]
+                    _publishable_pose3d(csv_file, bodyparts, timelines[trial], maximum_reprojection)
                     count, report = pose3d_quality(csv_file, expected_frames=frames, bodyparts=bodyparts,
-                                                   minimum_coverage=minimum_coverage)
+                                                   minimum_coverage=minimum_coverage, maximum_error=maximum_reprojection)
                     if not count:
-                        threshold = triangulation_cfg.get("score_threshold", 0.5)
                         audit = _pose2d_likelihood_summary(inputs[trial], threshold)
                         raise RuntimeError(f"Invalid 3D trajectory {csv_file.name}: {report}. "
                                            f"Score threshold: {threshold}\n{audit}")
                     total_complete_3d += count
-                validated[trial] = outputs
+                validated[trial] = [output_dir / name for name in planned]
 
             for trial, outputs in validated.items():
                 destination = trial_pose3d_dir(trial, pred_dir_name)
                 files = {}
                 for csv_file in outputs:
-                    if trial in timelines:
-                        points = pd.read_csv(csv_file)
-                        points["frame_time_s"] = timelines[trial]
-                        points.to_csv(csv_file, index=False)
+                    frames, bodyparts = scopes[trial][output_groups[trial][csv_file.name]]
                     sidecar = csv_file.with_suffix(".metadata.json")
                     sidecar.write_text(json.dumps({
                         "model_tag": pred_dir_name,
@@ -837,10 +910,12 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
                         "inputs": provenance[trial],
                         "required_input_sidecars": [str(path.absolute()) for path in inputs[trial]],
                         "triangulation": triangulation_cfg,
-                        "frames": scopes[trial][csv_file.stem][0],
-                        "bodyparts": list(scopes[trial][csv_file.stem][1]),
-                        "fps": sync_checks.get(trial, {}).get("fps"),
+                        "frames": frames,
+                        "bodyparts": list(bodyparts),
+                        "fps": sync_checks[trial]["fps"],
                         "min_pose3d_coverage": minimum_coverage,
+                        "max_pose3d_reprojection_error_px": maximum_reprojection,
+                        "acquisition_sync": sync_checks[trial].get("acquisition_sync", sync_checks[trial]["status"]),
                         "workspace_inputs": {"calibration_root": str(calib_root.resolve())},
                         "config_inputs": {
                             "quality_control": cfg.get("quality_control"),

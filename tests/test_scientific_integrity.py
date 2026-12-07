@@ -168,7 +168,10 @@ def test_evaluate_joins_frame_ids_and_anchors_a_single_root(tmp_path, monkeypatc
     assert evaluator.analysis_root == workspace / "runs"
     assert resolve_paths({"paths": {"analysis_root": "runs", "config_path": str(config)}})["analysis_root"] == evaluator.analysis_root
     errors = _collect_errors("A", ["compressed"], "baseline", ["nose"], "", "singleview", [trial])
-    assert errors.loc[errors["Quality"] == "compressed", "Error"].tolist() == [0, 0]
+    compressed = errors.loc[errors["Quality"] == "compressed"].sort_values("Frame")
+    assert compressed["Frame"].tolist() == [0, 1, 2]
+    assert compressed["Paired"].tolist() == [False, True, True]
+    assert compressed["Error"].dropna().tolist() == [0.0, 0.0]
 
 
 def test_holdout_partitions_entire_sessions_before_training(tmp_path):

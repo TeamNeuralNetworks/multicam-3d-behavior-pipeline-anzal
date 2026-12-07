@@ -37,7 +37,7 @@ Note that `_resolve_calib_root()` normalizes any of the following `--calibration
 Before invoking `anipose calibrate`, `_calibration_preflight()` verifies that:
 - `config.toml` and the `calibration/` video subfolder exist (configurable either manually or in `behavior-pipeline ui` Step 6: `Calibrate`).
 - Every physical camera (`cameras` excluding derived `virtual_cameras` views) has a readable video file in a supported codec.
-- For all configured `virtual_cameras` (or legacy `SideCam` / `MirrorSideCam` `preprocess` bounds), `split_virtual_calibration_videos()` (`core/virtual_cameras.py`) splits combined physical recordings into direct-cropped `<SourceCam>.mp4` and derived `<VirtualCam>.mp4` streams while preserving the unsplit source recording as `<SourceCam>_combined.mp4`.
+- For all configured `virtual_cameras` (or legacy `SideCam` / `MirrorSideCam` `preprocess` bounds), `split_virtual_calibration_videos()` (`core/virtual_cameras.py`) splits combined physical recordings into direct-cropped `<SourceCam>.mp4` and derived `<VirtualCam>.mp4` streams while preserving the unsplit source recording as `<SourceCam>_combined.mp4`. Calibration provenance records `virtual_cameras` and `preprocess` in `calibration.metadata.json`; modifying crop coordinates (including fixed-dimension shifts) or removing a direct crop marks `calibration.toml` stale and automatically re-splits or restores from `<SourceCam>_combined.mp4` on the next `step calibrate` run.
 
 Anipose then executes four internal stages:
 1. **Board Detection**: `findChessboardCorners` (checkerboard) or `detectMarkers` + `estimatePoseBoard` (ChArUco) per frame.
@@ -137,13 +137,13 @@ After `anipose triangulate` exits, `step triangulate` audits every generated `po
         └── <stem>.metadata.json                   # Provenance sidecar
 ```
 
-### `pose-3d` CSV Columns
+### `pose-3d` CSV Columns and Quality Control Gates
 
-Each trajectory contains one row per video frame. `{bp}_x`, `{bp}_y` and `{bp}_z` use the physical units of `board_square_side_length`. `{bp}_error` is reprojection error in pixels, `{bp}_ncams` is the number of contributing views and `{bp}_score` is a confidence score. Use a board of known dimensions to establish the physical scale.
+Each trajectory contains one row per video frame (`fnum = 0 .. N-1`) along with `frame_time_s` (the verified reference timeline in seconds anchored at `0.0`). `{bp}_x`, `{bp}_y`, and `{bp}_z` use the physical units of `board_square_side_length`. `{bp}_error` is the 2D reprojection error in pixels, `{bp}_ncams` is the integer number of contributing views, and `{bp}_score` is the combined 3D confidence score. When pose-2d HDF5 inputs carry bare camera names (`<Cam>.h5` without a trial prefix), Anipose's empty-group output is normalized to `trajectory.csv`.
 
-The pipeline requires consecutive frame IDs and matching cameras and bodyparts before triangulation. When Anipose filtering is enabled, it filters the current tagged inputs in the solve workspace. Calibration defaults to a maximum mean reprojection error of 2 px. A publishable trajectory must have at least two finite XYZ observations for each tracked bodypart and meet the minimum coverage of 50% per bodypart. The limits are configurable under `quality_control`.
+Before running Anipose filtering and triangulation, `_mask_pose2d` masks any 2D observation with non-finite coordinates/likelihood, out-of-bounds image coordinates, or likelihood outside `[score_threshold, 1.0]` to `(NaN, NaN, 0.0)`, and re-applies the mask against raw inputs after temporal filtering so originally invalid observations cannot contribute to multi-camera reconstruction.
 
-The browser exports complete results with current provenance for the requested model tag. For previously generated files that lack input provenance, regenerate the affected stages. For legacy trajectory videos without recorded FPS, supply the acquisition rate with `visualize-3d --fps`. Plots leave unobserved positions blank.
+After triangulation, `_publishable_pose3d` masks 3D `(x, y, z)` coordinates to `NaN` on any frame that fails `0 <= {bp}_error <= max_pose3d_reprojection_error_px`, integer `{bp}_ncams >= 2`, or `0 <= {bp}_score <= 1.0`. Calibration defaults to `quality_control.max_calibration_error_px: 2.0`, 3D reprojection gating defaults to `quality_control.max_pose3d_reprojection_error_px: 5.0`, and per-bodypart completeness defaults to `quality_control.min_pose3d_coverage: 0.5` (requiring at least two valid frames and `>= 50%` valid frames for every bodypart). Export (`tracking_export/`), HPC backlog tracking verification, and remote video cleanup audits all enforce `verified_pose3d_record` and current provenance sidecars.
 
 
 
