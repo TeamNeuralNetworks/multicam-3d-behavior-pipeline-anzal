@@ -13,6 +13,7 @@ This allows robust Transfer Learning workflows without manually scrolling throug
 """
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from typing import Dict, List, Any
@@ -71,9 +72,11 @@ def extract_diverse_outliers(
     from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
     trial_dirs = get_configured_trial_dirs(analysis_root, cfg)
     
-    active_root = cfg.get("paths", {}).get("active_analysis_root", "")
-    model_tag = cfg.get("paths", {}).get("model_tag", None)
-    pred_dir_name = model_tag if model_tag is not None else active_root if active_root else "generic"
+    from behavior_pipeline.core.utils import _prediction_dir_name_from_cfg, _relative_path_slug
+    from behavior_pipeline.core.virtual_cameras import resolve_camera_video
+
+    pred_dir_name = _prediction_dir_name_from_cfg(cfg)
+    total_extracted = 0
 
     for trial_dir in sorted(trial_dirs):
         logger.info("Extracting outliers from %s", trial_dir)
@@ -162,14 +165,12 @@ def extract_diverse_outliers(
             selected_frames = bad_frames[:max_frames]
             
         # Extract these frames from all cameras
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        session = f"outliers_{_relative_path_slug(trial_dir, analysis_root)}_{timestamp}"
         for cam in cameras:
-            vid_path = trial_dir / f"{cam}.mp4"
-            if not vid_path.exists():
-                if cam == "MirrorSideCam" and (trial_dir / "SideCam.mp4").exists():
-                    vid_path = trial_dir / "SideCam.mp4" # fallback
-                else:
-                    continue
+            vid_path = resolve_camera_video(trial_dir, cam, cfg)
+            if vid_path is None:
+                raise RuntimeError(f"No video for {cam} in {trial_dir}.")
 
             # Locate the actual DLC project directory (name includes scorer + date suffix).
             projects_root = paths["projects_root"]
@@ -180,8 +181,12 @@ def extract_diverse_outliers(
                     cam, projects_root,
                 )
                 continue
-            out_dir = dlc_cfg_path.parent / "labeled-data" / f"outliers_{timestamp}"
-            out_dir.mkdir(parents=True, exist_ok=True)
+            out_dir = dlc_cfg_path.parent / "labeled-data" / session
+            out_dir.mkdir(parents=True)
+            (out_dir / "trial.json").write_text(json.dumps({
+                "trial": trial_dir.relative_to(analysis_root).as_posix(),
+                "camera": cam,
+            }), encoding="utf-8")
             
             cap = cv2.VideoCapture(str(vid_path))
             extracted = 0
@@ -192,9 +197,11 @@ def extract_diverse_outliers(
                     continue
                 cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
                 ret, frame = cap.read()
-                if ret:
-                    cv2.imwrite(str(out_dir / f"img{frame_idx:05d}.png"), frame)
-                    extracted += 1
+                if not ret or not cv2.imwrite(str(out_dir / f"img{frame_idx:05d}.png"), frame):
+                    cap.release()
+                    raise RuntimeError(f"Could not extract frame {frame_idx} from {vid_path}.")
+                extracted += 1
+            total_extracted += extracted
             cap.release()
             logger.info("  Extracted %d frames for %s into %s", extracted, cam, out_dir.name)
             
@@ -206,7 +213,7 @@ def extract_diverse_outliers(
     logger.warning("==================================================================\n")
 
     from behavior_pipeline.utils.log_utils import run_summary
-    from behavior_pipeline.core.utils import _prediction_dir_name_from_cfg
+    run_summary.add_custom_metric("Frames extracted", str(total_extracted))
     run_summary.add_custom_metric("Trials processed", str(len(sorted(trial_dirs))))
     run_summary.add_custom_metric("Cameras", f"{len(cameras)}  ({', '.join(cameras)})")
     return True

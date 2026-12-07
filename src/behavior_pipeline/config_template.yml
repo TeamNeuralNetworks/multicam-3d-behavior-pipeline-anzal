@@ -18,7 +18,7 @@ cameras:
 - MirrorSideCam
 - SideCam
 reference_camera: SideCam
-strict_sync: false
+strict_sync: true
 annotation:
   num_frames: 250
   scorer: unknown_scorer
@@ -30,6 +30,7 @@ lightning_pose:
   backbone: resnet50_animal_ap10k
   max_epochs: 300
   train_prob: 0.8
+  holdout_trials: []            # optional trial paths relative to analysis_root
   image_height: 256             # input frame height fed to LP (must match image_width aspect)
   image_width: 256              # input frame width
   multiview: true
@@ -51,6 +52,9 @@ lightning_pose:
     early_stop_patience: 3
 
 ensemble_size: 5                # number of model slots used for predict/eks ensembling
+quality_control:
+  max_calibration_error_px: 2.0
+  min_pose3d_coverage: 0.5
 anipose:
   triangulation: {}
 bodyparts:

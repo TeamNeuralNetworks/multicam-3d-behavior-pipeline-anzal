@@ -255,7 +255,7 @@ def run_step(
         logger.info("[SKIP] %s already completed for this selection.", step)
         return True
 
-    if not force and same_scope and _sentinel_exists(step, paths, cfg):
+    if step not in REPEATABLE_STEPS and not force and same_scope and _sentinel_exists(step, paths, cfg):
         logger.info("[SKIP] %s output already exists.", step)
         mark_step(state, state_key, "done")
         return True
@@ -474,7 +474,7 @@ def _dispatch(
         from behavior_pipeline.pipeline import preflight as _pf
         from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
 
-        trial_dirs = get_configured_trial_dirs(analysis_root, cfg, include_failed=bool(force))
+        trial_dirs = get_configured_trial_dirs(analysis_root, cfg, include_failed=True)
         if not trial_dirs:
             logger.warning("[preflight] No eligible trials to verify under %s.", analysis_root)
             return False

@@ -15,11 +15,6 @@ from typing import Dict, List, Tuple
 
 logger = logging.getLogger(__name__)
 
-# Frames delta within this limit is treated as an expected tail-crop difference
-# (matching ingest auto-crop behaviour) rather than a sync mismatch.
-FRAME_MISMATCH_TOLERANCE: int = 5
-
-
 def validate_trial(
     trial_dir: Path,
     cam_mp4s: Dict[str, Path],
@@ -75,7 +70,7 @@ def validate_trial(
         min_frames = min(valid.values())
         max_frames = max(valid.values())
         delta = max_frames - min_frames
-        if delta > FRAME_MISMATCH_TOLERANCE:
+        if delta:
             detail = ", ".join(f"{c}={n}" for c, n in sorted(valid.items()))
             issues.append(
                 f"frame count mismatch across cameras (delta={delta} frames): {detail} — "
@@ -84,11 +79,6 @@ def validate_trial(
             logger.warning(
                 "  [MISMATCH] %s — delta=%d frames: %s",
                 trial_dir.name, delta, detail,
-            )
-        elif delta > 0:
-            logger.info(
-                "  [TRIM OK]  %s — %d-frame tail diff (within %d-frame tolerance, "
-                "treated as auto-crop)", trial_dir.name, delta, FRAME_MISMATCH_TOLERANCE,
             )
 
     # ── Write / clear .preflight_failed ──────────────────────────────────────

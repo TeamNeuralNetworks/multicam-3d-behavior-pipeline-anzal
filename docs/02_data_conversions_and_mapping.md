@@ -118,13 +118,11 @@ The `(unverified)` case arises when `ffprobe` cannot read the source AVI (e.g. a
 
 A re-run after a partial failure (e.g. three cameras converted successfully, one crashed) will therefore only re-encode the one broken file. Everything previously completed is untouched.
 
-### Smart Sync (Hardware Frame Duplication)
+### Hardware Timestamp Mapping
 
-If a camera drops a frame in the middle of a recording due to a missed hardware trigger, tail-cropping alone will not fix the misalignment.
-`behavior-pipeline ingest` enables smart sync by default. The pipeline reads the `*-relative times.txt` hardware files to establish a master timeline.
-It uses a nearest-neighbor algorithm to perfectly map the target camera timestamps to the master timeline, physically **duplicating** frames in memory via OpenCV to seamlessly bridge the gap where a frame was dropped. The repaired, perfectly synced stream is then piped directly into FFmpeg.
+Smart sync maps each reference timestamp to the nearest source frame for each camera. The maximum permitted residual is 2 ms by default. A missing frame whose nearest neighbor falls outside the tolerance fails the trial. Source tables must contain a strictly increasing frame ID and timestamp for each recorded frame. The ingest receipt records the mapping and hashes of the published MP4s and timestamp files. Preflight recomputes the residuals from that mapping.
 
-Use `--no-smart-sync` only when you explicitly want pure FFmpeg conversion without timestamp-based frame repair.
+Use `--no-smart-sync` for direct conversion when the recording is already aligned.
 
 **Camera name extraction for TSV lookup:**
 
@@ -136,13 +134,9 @@ Smart sync looks for a TSV file named `<camera>-relative times.txt` for each AVI
 
 This means `SideCam_trial01.avi`, `FaceCam.avi`, and `MirrorSideCam_2024-01-15.avi` all resolve to the correct camera names and find their TSVs correctly.
 
-**Per-camera degradation when a TSV is missing:**
+**Missing or incompatible timing evidence**
 
-If a TSV is present for some cameras in a trial but missing for one, smart sync now applies on a per-camera basis rather than aborting the entire trial. The camera lacking a TSV falls back to the standard tail-crop, while the other cameras receive hardware-accurate frame remapping. A `WARNING` log entry identifies which camera was demoted to tail-crop. If smart sync is critical for all cameras, confirm that every AVI in the trial has a corresponding `<camera>-relative times.txt` file.
-
-**Frame mapping validation:**
-
-If the master time window and a camera's TSV have no overlapping timestamps, smart sync raises a `ValueError` with a descriptive message rather than producing a silent zero-frame MP4. This guards against trials where the TSV was written for a different recording session.
+Timestamp modes require every participating physical camera to have a sidecar. A virtual view inherits the shared source recording's timing when it uses that recording. Preflight fails for mismatched video lengths, missing cameras or timing residuals above tolerance. Explicit `strict_sync: false` records a drift override for inspection. Triangulation rejects these overrides.
 
 ### Write-Access Pre-Flight Probe
 
@@ -226,14 +220,12 @@ sync:
 
 1. **`bonsai_tsv` *(default)***:
    - Reads headerless 3-column whitespace-delimited `<Cam>-relative times.txt` files (`[frame_index, relative_time, system_time]`), converting either numeric epoch seconds or Bonsai formatted timestamps (`DD-MM-YYYY;HH:MM:SS.ffffff`) into `float64` seconds.
-   - Inner-joins active physical cameras (excluding derived `virtual_cameras` views) on `frame_index` against `reference_camera` and raises `SyncError` (writing `.preflight_failed`) if `abs(cam_time - ref_time) > tolerance_ms / 1000.0` (default `2.0` ms, `0.002 s`).
+   - Verifies each published frame against the corresponding hardware timestamp from every physical recording.
 2. **`generic_table`**:
-   - Parses headered or headerless CSV/TSV timestamp sidecars located via `pattern` (supporting `{camera}`, `{cam}`, or `{camera_name}` placeholders).
-   - Converts `timestamp_col` into `float64` seconds via `time_unit` (`s`, `ms`, `us`, or `ns`), aligns frames on `frame_col` (or sequential indices when `frame_col: null`), and enforces `tolerance_ms` during `preflight` while driving causal nearest-neighbor frame-drop repair during `ingest --smart-sync`.
+   - Reads CSV or TSV sidecars located via `pattern`. It converts `timestamp_col` to seconds using `time_unit` and checks frame IDs in acquisition order.
 3. **`video_only`**:
-   - Operates without external timestamp sidecars. During `ingest`, probes all camera containers via `ffprobe` and applies minimum-length tail-cropping (`-vframes N`). During `step preflight`, verifies container headers and confirms matching frame counts across active physical cameras.
+   - Accepts externally synchronized recordings with matching frame counts, average frame rates and relative presentation timestamps. Unequal counts fail this check. Matching container timelines cannot establish a shared hardware start time.
 
-*(Note: Under `bonsai_tsv` and `generic_table`, `preflight` logs trailing max frame count differences at `INFO` level because `ingest` handles tail-cropping.)*
 
 ---
 

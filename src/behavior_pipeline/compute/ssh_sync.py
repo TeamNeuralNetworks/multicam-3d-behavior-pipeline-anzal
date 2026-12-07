@@ -29,6 +29,7 @@ import yaml
 
 from behavior_pipeline.compute.env_manager import ROLE_SPECS, normalize_role_key
 from behavior_pipeline.compute.profiles import ComputeProfile
+from behavior_pipeline.core.pose_quality import pose3d_quality
 from behavior_pipeline.utils.path_utils import (
     RESERVED_DIRECTORIES,
     configured_trial_selectors,
@@ -622,43 +623,36 @@ def test_compute_profile(
 test_compute_profile.__test__ = False  # type: ignore[attr-defined]
 
 
-def _has_finite_pose3d(pose3d_dir: Path, *, require_all: bool = False) -> bool:
-    valid = set()
-    csv_paths = set(pose3d_dir.glob("*.csv"))
-    for csv_path in csv_paths:
+def _has_finite_pose3d(pose3d_dir: Path, *, require_all: bool = True) -> bool:
+    checks = [
+        path.is_file() and not path.is_symlink() and bool(pose3d_quality(path)[0])
+        for path in pose3d_dir.glob("*.csv")
+    ]
+    return bool(checks) and (all(checks) if require_all else any(checks))
+
+
+def has_valid_pose3d_csv(trial_dir: Path, model_tag: str, *, cfg=None, locations=None, workspace_paths=None) -> bool:
+    """Check that the requested model tag has complete, current trajectories."""
+    from behavior_pipeline.core.provenance import freshness
+
+    directory = trial_pose3d_dir(Path(trial_dir), model_tag)
+    coverage = float(((cfg or {}).get("quality_control") or {}).get("min_pose3d_coverage", 0.5))
+    files = sorted(directory.glob("*.csv"))
+    for path in files:
+        if path.is_symlink():
+            return False
         try:
-            if not csv_path.is_file() or csv_path.is_symlink():
-                continue
-            with csv_path.open(encoding="utf-8-sig", newline="") as handle:
-                reader = csv.DictReader(handle)
-                fields = set(reader.fieldnames or [])
-                triples = [
-                    (field, field[:-2] + "_y", field[:-2] + "_z")
-                    for field in fields
-                    if field.endswith("_x") and {field[:-2] + "_y", field[:-2] + "_z"} <= fields
-                ]
-                if {"x", "y", "z"} <= fields:
-                    triples.append(("x", "y", "z"))
-                for row in reader:
-                    for triple in triples:
-                        try:
-                            if all(math.isfinite(float(row[field])) for field in triple):
-                                valid.add(csv_path)
-                                break
-                        except (TypeError, ValueError):
-                            continue
-                    if csv_path in valid:
-                        if not require_all:
-                            return True
-                        break
-        except (OSError, UnicodeError, csv.Error):
-            continue
-    return bool(valid) and valid == csv_paths
-
-
-def has_valid_pose3d_csv(trial_dir: Path, model_tag: str) -> bool:
-    """Check that the trial has at least one finite 3D point in its tagged CSVs."""
-    return _has_finite_pose3d(trial_pose3d_dir(Path(trial_dir), model_tag))
+            metadata = json.loads(path.with_suffix(".metadata.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if (metadata.get("model_tag") != model_tag or metadata.get("pipeline_step") != "triangulate"
+                or not metadata.get("output_sha256")
+                or not pose3d_quality(path, expected_frames=metadata.get("frames"),
+                                      bodyparts=metadata.get("bodyparts") or (),
+                                      minimum_coverage=coverage)[0]
+                or freshness(path, cfg or {}, locations=locations, workspace_paths=workspace_paths) != "current"):
+            return False
+    return bool(files)
 
 
 def _directory_size_bytes(directory: Path) -> int:
@@ -728,7 +722,14 @@ def select_untracked_trials(
     )
 
     all_trials = _discover_candidate_trials(root, cfg=cfg)
-    untracked = [t for t in all_trials if not has_valid_pose3d_csv(t, tag)]
+    from behavior_pipeline.core.provenance import load_workspace_locations
+    from behavior_pipeline.core.config import resolve_paths
+
+    locations = load_workspace_locations(root)
+    workspace_paths = resolve_paths(cfg) if cfg else None
+    untracked = [trial for trial in all_trials if not has_valid_pose3d_csv(
+        trial, tag, cfg=cfg, locations=locations, workspace_paths=workspace_paths)]
+
     total_untracked = len(untracked)
 
     if per_group is not None:
@@ -1620,6 +1621,7 @@ def cleanup_remote_tracked_videos(
     script = "\n".join((
         "import csv, json, math, sys",
         "from pathlib import Path",
+        inspect.getsource(pose3d_quality),
         inspect.getsource(_has_finite_pose3d),
         inspect.getsource(_result_hashes),
         inspect.getsource(_cleanup_audit),

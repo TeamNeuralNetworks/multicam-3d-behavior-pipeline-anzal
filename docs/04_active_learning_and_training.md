@@ -146,6 +146,10 @@ Model tags automatically append `_sv` (singleview) or `_mv` (multiview) at runti
 
 ---
 
+### Trial-level holdout evaluation
+
+Set `lightning_pose.holdout_trials` to a list of trial paths relative to the analysis root before running `build-lp`. Choose a proper subset of the selected trials with labels for every configured view. The build excludes their videos from training and the training launcher partitions their labeled frames before fitting. The launcher evaluates the completed checkpoint on those frames and saves the predictions and error metrics within the model slot's `image_preds/` directory. Frame-level validation during training measures performance within the training trial set.
+
 ## 5. Active Learning and Iterative Refinement (`extract-outliers`)
 
 When predictions exhibit jitter or low confidence on novel subjects or arena conditions, extract targeted failure frames rather than sampling randomly:
@@ -160,7 +164,7 @@ behavior-pipeline step extract-outliers \
 ### Three-Stage Outlier Selection Heuristic (`active_learning.py`)
 1. **Low-Confidence Detection**: Flags frames where any bodypart likelihood falls below `--threshold` (`0.6`).
 2. **High-Confidence Kinematic Jump Detection**: Computes frame-to-frame Euclidean displacement `sqrt(dx^2 + dy^2)` and flags physically implausible jumps exceeding `--jump-threshold` (`50.0 px`) even when model confidence is `>= threshold`.
-3. **K-Means Postural Diversity**: Clusters flagged reference-camera coordinate vectors via `sklearn.cluster.KMeans` to extract up to `--max-frames` (`50`) distinct poses into `projects/<Cam>_DLC-.../labeled-data/outliers_<timestamp>/img*.png`.
+3. **K-Means Postural Diversity**: Clusters flagged reference-camera coordinate vectors via `sklearn.cluster.KMeans` to extract up to `--max-frames` (`50`) distinct poses into `projects/<Cam>_DLC-.../labeled-data/outliers_<trial>_<timestamp>/img*.png`.
 
 ### Regenerating Downstream Artifacts After Relabeling
 

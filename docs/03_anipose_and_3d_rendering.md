@@ -139,7 +139,13 @@ After `anipose triangulate` exits, `step triangulate` audits every generated `po
 
 ### `pose-3d` CSV Columns
 
-Each `<trial>/pose-3d/<tag>/*.csv` contains one row per frame with columns `{bp}_x`, `{bp}_y`, `{bp}_z` (in world units matching `board_square_side_length`, typically mm), and `{bp}_score` (mean 2D reprojection error in pixels across contributing cameras: `< 5 px` strong agreement, `5-15 px` marginal, `> 15 px` occluded/outlier).
+Each trajectory contains one row per video frame. `{bp}_x`, `{bp}_y` and `{bp}_z` use the physical units of `board_square_side_length`. `{bp}_error` is reprojection error in pixels, `{bp}_ncams` is the number of contributing views and `{bp}_score` is a confidence score. Use a board of known dimensions to establish the physical scale.
+
+The pipeline requires consecutive frame IDs and matching cameras and bodyparts before triangulation. When Anipose filtering is enabled, it filters the current tagged inputs in the solve workspace. Calibration defaults to a maximum mean reprojection error of 2 px. A publishable trajectory must have at least two finite XYZ observations for each tracked bodypart and meet the minimum coverage of 50% per bodypart. The limits are configurable under `quality_control`.
+
+The browser exports complete results with current provenance for the requested model tag. For previously generated files that lack input provenance, regenerate the affected stages. For legacy trajectory videos without recorded FPS, supply the acquisition rate with `visualize-3d --fps`. Plots leave unobserved positions blank.
+
+
 
 ---
 

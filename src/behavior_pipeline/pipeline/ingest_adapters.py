@@ -523,8 +523,8 @@ def parse_sync_table(path: Path, spec: SyncSpec) -> pd.DataFrame:
                 f"Available columns: {list(raw_df.columns)}."
             )
         fc_num = pd.to_numeric(raw_df[spec.frame_col], errors="coerce")
-        if fc_num.isna().any():
-            raise ValueError(f"Non-integer frame_index values in '{file_path.name}'.")
+        if not np.isfinite(fc_num).all() or (fc_num % 1 != 0).any() or (fc_num < 0).any():
+            raise ValueError(f"Invalid frame_index values in '{file_path.name}'. Expected nonnegative integers.")
         frame_idx = fc_num.astype(int).to_numpy()
     else:
         if spec.frame_col >= raw_df.shape[1]:
@@ -533,8 +533,8 @@ def parse_sync_table(path: Path, spec: SyncSpec) -> pd.DataFrame:
                 f"with {raw_df.shape[1]} column(s)."
             )
         fc_num = pd.to_numeric(raw_df.iloc[:, spec.frame_col], errors="coerce")
-        if fc_num.isna().any():
-            raise ValueError(f"Non-integer frame_index values in '{file_path.name}'.")
+        if not np.isfinite(fc_num).all() or (fc_num % 1 != 0).any() or (fc_num < 0).any():
+            raise ValueError(f"Invalid frame_index values in '{file_path.name}'. Expected nonnegative integers.")
         frame_idx = fc_num.astype(int).to_numpy()
 
     # Compute relative_time in seconds

@@ -221,6 +221,9 @@ def eks_to_anipose_h5(
     output_h5: str | Path,
     scorer: str = "EKS",
     cfg: Optional[dict] = None,
+    *,
+    video_path: Optional[Path] = None,
+    view_coordinates: bool = False,
 ) -> Path:
     """Convert an Ensemble Kalman Smoother output CSV to Anipose-compatible HDF5.
 
@@ -303,7 +306,12 @@ def eks_to_anipose_h5(
                 "Ensure the data rows contain only numeric values."
             ) from exc
         # Ensure the top level (scorer) is updated if required
-        data.columns = data.columns.set_levels([scorer], level=0)
+        if len(data.columns.get_level_values(0).unique()) != 1:
+            raise DataIntegrityError(f"Expected a single scorer in {input_csv}.")
+        data.columns = pd.MultiIndex.from_tuples(
+            [(scorer, bp, str(coord).strip().lower()) for _, bp, coord in data.columns],
+            names=["scorer", "bodyparts", "coords"],
+        )
     else:
         logger.debug("Detected flat-column header in '%s'.", input_csv.name)
         data = pd.read_csv(input_csv, index_col=0)
@@ -356,38 +364,31 @@ def eks_to_anipose_h5(
         )
     data = data.loc[:, anipose_cols]
 
-    # --- Apply virtual/cropped camera coordinate transformation if cfg is provided ---
-    if cfg is not None:
-        from behavior_pipeline.core.virtual_cameras import (
-            get_virtual_cameras,
-            transform_virtual_2d_coords,
-        )
+    if not data.columns.is_unique or data.empty:
+        raise DataIntegrityError(f"Empty or duplicate pose coordinates in {input_csv}.")
+    for bodypart in data.columns.get_level_values("bodyparts").unique():
+        if set(data[scorer, bodypart].columns) != _ANIPOSE_COORD_VALUES:
+            raise DataIntegrityError(f"Missing x, y or likelihood for {bodypart!r} in {input_csv}.")
 
-        cam_name = input_csv.stem[:-4] if input_csv.stem.endswith("_eks") else input_csv.stem
-        specs = get_virtual_cameras(cfg)
-        spec = specs.get(cam_name)
-        if spec is not None and (
-            spec.crop is not None or spec.flip_horizontal or spec.flip_vertical
-        ):
-            try:
-                x_cols = [c for c in data.columns if c[2] == "x"]
-                y_cols = [c for c in data.columns if c[2] == "y"]
-                if x_cols and y_cols:
-                    data[x_cols], data[y_cols] = transform_virtual_2d_coords(
-                        data[x_cols], data[y_cols], spec
-                    )
-                    logger.info(
-                        "Applied virtual camera coordinate transform for '%s' "
-                        "(source='%s', crop=%s, flip_horizontal=%s, flip_vertical=%s).",
-                        cam_name,
-                        spec.source_camera,
-                        spec.crop,
-                        spec.flip_horizontal,
-                        spec.flip_vertical,
-                    )
-            except Exception as e:
-                logger.warning("Failed to apply crop shift for '%s': %s", cam_name, e)
-    # ---------------------------------------------------------------------------------
+    if cfg is not None and not view_coordinates:
+        from behavior_pipeline.core.virtual_cameras import get_virtual_cameras, transform_virtual_2d_coords
+
+        camera = input_csv.stem.removesuffix("_eks")
+        spec = get_virtual_cameras(cfg).get(camera)
+        if spec is not None and (spec.crop or spec.flip_horizontal or spec.flip_vertical):
+            shape = None
+            if video_path is not None:
+                from behavior_pipeline.pipeline.native_extractor import _probe_video_metadata
+
+                _, width, height = _probe_video_metadata(video_path)
+                if width <= 0 or height <= 0:
+                    raise DataIntegrityError(f"Cannot determine dimensions of {video_path}.")
+                shape = (height, width)
+                if spec.crop and (spec.crop[2] > width or spec.crop[3] > height):
+                    raise DataIntegrityError(f"Crop for {camera} exceeds video dimensions {width}x{height}.")
+            x_cols = [c for c in data.columns if c[2] == "x"]
+            y_cols = [c for c in data.columns if c[2] == "y"]
+            data[x_cols], data[y_cols] = transform_virtual_2d_coords(data[x_cols], data[y_cols], spec, shape)
 
     # Write HDF5 atomically: write to a temp file then rename so a killed
     # process never leaves a half-written H5 at the real output path.
@@ -402,208 +403,101 @@ def eks_to_anipose_h5(
 # Step 3 — EKS matrix dimension safety
 # ---------------------------------------------------------------------------
 
+def validate_pose_frames(frame: pd.DataFrame, source: Path, expected_count: int | None = None) -> None:
+    """Require one chronologically ordered row for each zero-based video frame."""
+    indices = pd.to_numeric(frame.index, errors="coerce").to_numpy()
+    if not len(indices) or not np.array_equal(indices, np.arange(len(indices))):
+        raise DataIntegrityError(f"{source} must contain consecutive frame IDs starting at 0.")
+    if expected_count is not None and len(indices) != expected_count:
+        raise DataIntegrityError(
+            f"{source} has {len(indices)} prediction rows; expected {expected_count} video frames."
+        )
+
+
 def align_csv_dimensions(csv_file_paths: List[str | Path]) -> int:
-    """Trim EKS prediction CSVs to a common row count before passing to the solver.
+    """Validate frame correspondence without changing the source CSVs."""
+    from behavior_pipeline.pipeline.eks_smoother import _load_prediction_csv
 
-    The Ensemble Kalman Smoother requires all input prediction CSVs to have
-    the **exact** same number of rows.  Frame drops or video-encoding glitches
-    can produce a 1-2 row mismatch that crashes the solver with a cryptic
-    matrix-dimension error.
-
-    This function:
-    1. Reads the row count (excluding the header) of every CSV in the list.
-    2. Finds the minimum length across all files.
-    3. Trims trailing rows from any file that is longer than the minimum.
-    4. Overwrites each file with the trimmed version.
-
-    Parameters
-    ----------
-    csv_file_paths:
-        List of paths to the EKS input/prediction CSV files.  All files are
-        modified **in-place** so they share the minimum row count.
-
-    Returns
-    -------
-    int
-        The common row count after alignment (i.e. the minimum that was found).
-
-    Raises
-    ------
-    ValueError
-        If *csv_file_paths* contains fewer than 2 entries (nothing to align).
-    FileNotFoundError
-        If any path in *csv_file_paths* does not exist.
-    """
     if len(csv_file_paths) < 2:
-        raise ValueError(
-            "align_csv_dimensions requires at least 2 CSV paths; "
-            f"got {len(csv_file_paths)}."
-        )
+        raise ValueError("At least two pose CSVs are required to compare frame correspondence.")
+    expected = None
+    for path in map(Path, csv_file_paths):
+        frame, _ = _load_prediction_csv(path)
+        validate_pose_frames(frame, path, expected)
+        expected = len(frame)
+    return expected
 
-    resolved: List[Path] = []
-    for p in csv_file_paths:
-        rp = Path(p).resolve()
-        if not rp.exists():
-            raise FileNotFoundError(f"EKS CSV not found: {rp}")
-        resolved.append(rp)
-
-    # --- Pass 1: read row counts ---
-    row_counts: List[int] = []
-    for rp in resolved:
-        n_rows = sum(1 for _ in open(rp, encoding="utf-8")) - 1  # subtract header
-        row_counts.append(max(0, n_rows))
-        logger.debug("  %s: %d data rows", rp.name, n_rows)
-
-    min_rows = min(row_counts)
-    max_rows = max(row_counts)
-
-    logger.info(
-        "EKS CSV alignment: row counts = %s  →  trimming to minimum = %d",
-        row_counts, min_rows,
-    )
-
-    if min_rows == max_rows:
-        logger.info("All EKS CSVs already have %d rows — no trimming needed.", min_rows)
-        return min_rows
-
-    # --- Pass 2: trim files that are longer than the minimum. ---
-    for rp, n_rows in zip(resolved, row_counts):
-        if n_rows <= min_rows:
-            continue
-
-        n_extra = n_rows - min_rows
-        logger.warning(
-            "Trimming '%s': removing %d trailing row(s) (%d → %d rows).",
-            rp.name, n_extra, n_rows, min_rows,
-        )
-
-        try:
-            df = pd.read_csv(rp, index_col=0)
-        except pd.errors.EmptyDataError:
-            logger.error("Skipping alignment for completely empty file: %s", rp.name)
-            run_summary.add_corrupted_file(rp.name, "Completely empty file (EmptyDataError)")
-            continue
-
-        df_trimmed = df.iloc[:min_rows]
-        tmp_rp = rp.with_suffix(".csv.trim_tmp")
-        df_trimmed.to_csv(str(tmp_rp))
-        tmp_rp.replace(rp)
-        logger.info("  Trimmed and saved: %s", rp.name)
-
-    logger.info(
-        "EKS CSV alignment complete.  All %d files now have %d rows.",
-        len(resolved), min_rows,
-    )
-    return min_rows
-
-
-# ---------------------------------------------------------------------------
-# Trial-based batch helper
-# ---------------------------------------------------------------------------
 
 def process_trial_eks2anipose(trial_dir: Path, scorer: str = "EKS", cfg: Optional[dict] = None) -> List[Path]:
-    """Process all EKS output CSVs in a Trial directory into Anipose HDF5 files.
-
-    This function implements the trial-based workflow for the EKS → Anipose
-    conversion step:
-
-    1. Discovers all ``.csv`` files directly inside *trial_dir* (EKS outputs).
-    2. Creates a ``pose-2d/`` subdirectory inside *trial_dir*.
-    3. Runs :func:`align_csv_dimensions` on the discovered CSVs to ensure all
-       cameras have the same row count (required by the EKS solver).
-    4. Converts each aligned CSV to a ``.h5`` file via
-       :func:`eks_to_anipose_h5` and places the outputs in ``pose-2d/``.
-
-    Parameters
-    ----------
-    trial_dir:
-        Absolute path to a single Trial directory (the leaf of the
-        ``YYYY-MM-DD / Experiment_Name / Trial_Name`` hierarchy).
-        Must already exist.
-    scorer:
-        Scorer label written into the MultiIndex top level of every ``.h5``.
-        Defaults to ``"EKS"``.
-
-    Returns
-    -------
-    List[Path]
-        Absolute paths to the written ``.h5`` files, one per input CSV.
-
-    Raises
-    ------
-    FileNotFoundError
-        If *trial_dir* does not exist.
-    ValueError
-        If fewer than 2 CSV files are found (``align_csv_dimensions`` requires
-        at least 2 inputs).  If only 1 CSV is present the alignment step is
-        skipped and conversion proceeds for that single file.
-    """
-    trial_dir = trial_dir.resolve()
-
-    if not trial_dir.exists():
-        raise FileNotFoundError(f"Trial directory not found: {trial_dir}")
-        
-    pred_dir_name = _prediction_dir_name_from_cfg(cfg) if cfg else "generic"
-
-    pred_dir = trial_pred_dir(trial_dir, pred_dir_name)
-    if not pred_dir.exists():
-        logger.warning(
-            "[eks2anipose] Prediction directory not found for tag '%s': %s — "
-            "run `behavior-pipeline step eks` with the same tag first.",
-            pred_dir_name, pred_dir,
-        )
-        return []
-
-    # Prioritize _eks.csv if available, otherwise grab all CSVs
-    csv_files: List[Path] = sorted(pred_dir.glob("*_eks.csv"))
-    if not csv_files:
-        csv_files = sorted(pred_dir.glob("*.csv"))
-        # Exclude per-slot subdirectory CSVs — only grab files directly in pred_dir
-        csv_files = [f for f in csv_files if f.parent == pred_dir]
-
-    if not csv_files:
-        logger.warning("[eks2anipose] No EKS CSVs found in '%s'.", pred_dir)
-        return []
-
-    logger.info(
-        "[TRIAL eks2anipose] %s  (%d CSV file(s) from %s)",
-        trial_dir.name, len(csv_files), pred_dir_name,
-    )
-
-    # Create tag-scoped pose-2d output subdirectory so H5 files from different
-    # model tags never accumulate in the same directory and get mixed by triangulate.
-    pose2d_dir = trial_pose2d_dir(trial_dir, pred_dir_name)
-    pose2d_dir.mkdir(parents=True, exist_ok=True)
-    logger.info("Output directory: %s", pose2d_dir)
-
+    """Publish a complete, frame-aligned set of HDF5 camera predictions for one trial."""
+    import json
     import shutil
     import tempfile
-    from behavior_pipeline.core.provenance import input_identity
-    from behavior_pipeline.core.utils import _write_metadata_sidecar
 
-    output_paths: List[Path] = []
-    with tempfile.TemporaryDirectory(prefix="bp-pose2d-") as workdir:
-        staged_csvs = [Path(workdir) / source.name for source in csv_files]
-        for source, staged in zip(csv_files, staged_csvs):
-            shutil.copyfile(source, staged)
-        if len(staged_csvs) >= 2:
-            align_csv_dimensions(staged_csvs)
-        for source, staged in zip(csv_files, staged_csvs):
-            out_h5 = pose2d_dir / f"{source.stem}.h5"
-            try:
-                result = eks_to_anipose_h5(input_csv=staged, output_h5=out_h5, scorer=scorer, cfg=cfg)
-                _write_metadata_sidecar(result, {
-                    "pipeline_step": "eks2anipose", "environment_role": "orchestrator",
-                    "inputs": [input_identity(path) for path in csv_files],
-                })
-                output_paths.append(result)
-                logger.info("  Converted: %s to %s", source.name, result.name)
-            except Exception as exc:
-                logger.error("Failed to convert %s to Anipose H5: %s", source.name, exc)
-                run_summary.add_corrupted_file(source.name, f"EKS parsing failed: {exc}", trial_dir.name)
-
-    logger.info(
-        "[TRIAL eks2anipose] Complete.  %d / %d files converted.",
-        len(output_paths), len(csv_files),
+    from behavior_pipeline.core.provenance import freshness, input_identity
+    from behavior_pipeline.core.virtual_cameras import (
+        get_virtual_cameras,
+        resolve_camera_video,
+        resolve_physical_camera_mp4,
     )
+    from behavior_pipeline.pipeline.batch_convert import probe_frames_fast
+    from behavior_pipeline.utils.file_io import file_digest, publish_files
+
+    trial_dir = trial_dir.resolve()
+    cfg = cfg or {}
+    tag = _prediction_dir_name_from_cfg(cfg)
+    pred_dir = trial_pred_dir(trial_dir, tag)
+    cameras = cfg.get("cameras") or sorted({csv.stem.removesuffix("_eks") for csv in pred_dir.glob("*.csv")})
+    if not cameras:
+        raise DataIntegrityError(f"No camera predictions found in {pred_dir}.")
+    smoothing = any((pred_dir / f"{camera}_eks.csv").is_file() for camera in cameras)
+    suffix = "_eks" if smoothing else ""
+    sources = {camera: pred_dir / f"{camera}{suffix}.csv" for camera in cameras}
+    missing = [camera for camera, source in sources.items() if not source.is_file()]
+    if missing:
+        raise DataIntegrityError(f"Missing {'smoothed' if smoothing else 'raw'} predictions for {missing} in {pred_dir}.")
+
+    destination = trial_pose2d_dir(trial_dir, tag)
+    specs = get_virtual_cameras(cfg)
+    with tempfile.TemporaryDirectory(prefix="bp-pose2d-") as workdir:
+        staging = Path(workdir)
+        snapshots = {}
+        for source in sources.values():
+            if freshness(source, cfg) == "stale":
+                raise DataIntegrityError(f"Stale prediction {source}. Re-run predict and EKS.")
+            snapshot = staging / source.name
+            shutil.copyfile(source, snapshot)
+            snapshots[source] = snapshot
+        inputs = [input_identity(source, snapshot=snapshot) for source, snapshot in snapshots.items()]
+        files = {}
+        output_paths = []
+        expected_count = None
+        for camera, source in sources.items():
+            video = resolve_camera_video(trial_dir, camera, cfg)
+            if cfg.get("cameras") and video is None:
+                raise DataIntegrityError(f"No video for {camera} in {trial_dir}.")
+            video_count = probe_frames_fast(video) if video else None
+            spec = specs.get(camera)
+            already_in_view = bool(spec and spec.source_camera != camera
+                                   and resolve_physical_camera_mp4(trial_dir, camera, cameras) == video)
+            output = eks_to_anipose_h5(snapshots[source], staging / f"{source.stem}.h5", scorer, cfg,
+                                       video_path=video, view_coordinates=already_in_view)
+            frame = pd.read_hdf(output, key="df_with_missing")
+            validate_pose_frames(frame, source, video_count)
+            validate_pose_frames(frame, source, expected_count)
+            expected_count = len(frame)
+            sidecar = output.with_suffix(".metadata.json")
+            sidecar.write_text(json.dumps({
+                "pipeline_step": "eks2anipose", "environment_role": "orchestrator", "model_tag": tag,
+                "inputs": inputs + ([input_identity(video)] if video else []),
+                "required_input_sidecars": [entry["path"] for entry in inputs],
+                "output_sha256": file_digest(output),
+                "config_inputs": {"virtual_cameras": cfg.get("virtual_cameras"), "preprocess": cfg.get("preprocess")},
+            }, indent=2), encoding="utf-8")
+            output_paths.append(destination / output.name)
+            files.update({output: destination / output.name, sidecar: destination / sidecar.name})
+
+        old_h5 = set(destination.glob("*.h5")) - set(output_paths)
+        publish_files(files, destination, remove=[path for old in old_h5
+                                                   for path in (old, old.with_suffix(".metadata.json"))])
     return output_paths

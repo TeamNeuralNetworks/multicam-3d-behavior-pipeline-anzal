@@ -238,6 +238,7 @@ def main():
     viz_p.add_argument("--parallel", action="store_true", default=None, help="[visualize-3d] Use multiprocessing rendering")
     viz_p.add_argument("--no-parallel", dest="parallel", action="store_false", help="[visualize-3d] Disable parallel rendering")
     viz_p.add_argument("--n-workers", type=int, default=None, help="[visualize-3d] Number of worker processes")
+    viz_p.add_argument("--fps", type=float, help="Acquisition frame rate when the pose CSV has no FPS metadata.")
     viz_p.add_argument("--trail-len", type=int, default=230, help="[visualize-3d] Trail length in frames")
     viz_p.add_argument("--static-only", dest="static_only", action="store_true", default=False, help="[visualize-3d] Skip video render — produce static PNG plots only")
 
@@ -751,14 +752,14 @@ def main():
     elif args.command in ["phase", "step", "status", "render", "evaluate", "visualize-3d"]:
         # --- Auto-Context Resolution ---
         cwd = Path.cwd()
+        auto_trial = None
         if hasattr(args, "config") and args.config == Path("config.yml"):  # If user didn't explicitly override
             # 1. Are we inside a trial folder? (contains .mp4s but no config.yml)
             if list(cwd.glob("*.mp4")) and not (cwd / "config.yml").exists():
                 if (cwd.parent / "config.yml").exists():
                     args.config = cwd.parent / "config.yml"
                     if hasattr(args, "analysis_root"): args.analysis_root = str(cwd.parent.resolve())
-                    # Temporarily inject active_analysis_root for this session
-                    os.environ["BEHAVIOR_ACTIVE_ROOT"] = cwd.name
+                    auto_trial = cwd.name
                     logger.info("[Auto-CD] Detected trial directory. Scoped processing to: %s", cwd.name)
             
             # 2. Are we inside the data dropzone parent? (Exp1/)
@@ -790,9 +791,10 @@ def main():
             cfg["paths"]["analysis_root"] = str(Path(args.analysis_root).resolve())
             cfg["paths"].pop("active_analysis_root", None)
             
-        if os.environ.get("BEHAVIOR_ACTIVE_ROOT"):
-            if "paths" not in cfg: cfg["paths"] = {}
-            cfg["paths"]["active_analysis_root"] = os.environ["BEHAVIOR_ACTIVE_ROOT"]
+        if auto_trial is not None:
+            cfg.setdefault("paths", {})["trial_scope"] = [auto_trial]
+        elif os.environ.get("BEHAVIOR_ACTIVE_ROOT"):
+            cfg.setdefault("paths", {})["active_analysis_root"] = os.environ["BEHAVIOR_ACTIVE_ROOT"]
             
         if getattr(args, "projects_root", None):
             if "paths" not in cfg: cfg["paths"] = {}
@@ -1119,6 +1121,7 @@ def _handle_visualize_3d(args, cfg) -> None:
         input_csv=input_csv,
         out_dir=args.outdir,
         trail_len=args.trail_len,
+        fps=args.fps,
         parallel=args.parallel,
         n_workers=args.n_workers,
         anipose_viz=args.anipose_viz,

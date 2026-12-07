@@ -553,6 +553,14 @@ def dlc_label_folders(dlc_config: Path, trials: Sequence[Path] | None = None,
     camera = re.sub(r"_dlc$", "", cfg.get("Task", ""), flags=re.IGNORECASE)
     result = []
     for folder in folders:
+        trial_record = folder / "trial.json"
+        if trial_record.is_file():
+            import json
+
+            trial = analysis_root / json.loads(trial_record.read_text(encoding="utf-8"))["trial"]
+            if trial.resolve() in eligible:
+                result.append(folder)
+            continue
         try:
             trial, _ = _match_ref_folder_to_trial(folder.name, camera, candidates, cfg, strict=True)
         except RuntimeError as exc:
@@ -579,6 +587,7 @@ def build_lp_from_dlc(
     trial_scope_root: Optional[Path] = None,
     label_folders: Optional[Sequence[Path]] = None,
     explicit_label_scope: bool = False,
+    holdout_sessions: Sequence[str] = (),
 ) -> Path:
     """Scaffold a ready-to-train Lightning Pose project from a single DLC project.
 
@@ -883,7 +892,7 @@ def build_lp_from_dlc(
 
     # ── Generate LP Hydra config.yaml ─────────────────────────────────────────
     h, w = image_resize
-    val_prob  = round(1.0 - train_prob, 2)
+    val_prob = (1.0 - train_prob) / 2.0
 
     # milestones scaled to max_epochs
     m1 = max(1, int(max_epochs * 0.50))
@@ -967,6 +976,11 @@ def build_lp_from_dlc(
         },
     }
     
+    if holdout_sessions:
+        lp_hydra_cfg["data"]["holdout_sessions"] = list(holdout_sessions)
+        # A previous checkpoint may have been trained with the held-out trials.
+        lp_hydra_cfg["model"]["checkpoint"] = None
+
     # Conditionally add multiview losses
     losses = {
         "pca_singleview": {
@@ -1121,6 +1135,16 @@ def scaffold_multiview_from_single_projects(
             "No common fully labeled frames were found across camera LP CSVs. "
             "Finish labels for the same frame numbers in every camera view before building multiview."
         )
+
+    held_out = set()
+    for cam in cameras:
+        config_file = projects_root / f"LP_{cam}_{tag}" / "config.yaml"
+        if config_file.is_file():
+            camera_config = yaml.safe_load(config_file.read_text(encoding="utf-8")) or {}
+            held_out.update(camera_config.get("data", {}).get("holdout_sessions", []))
+    if held_out:
+        mv_cfg["data"]["holdout_sessions"] = sorted(held_out)
+        mv_cfg["model"]["checkpoint"] = None
 
     csv_files: List[str] = []
     camera_block: Dict[str, Dict[str, object]] = {}

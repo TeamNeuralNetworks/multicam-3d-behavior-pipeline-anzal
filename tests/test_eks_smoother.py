@@ -93,9 +93,10 @@ def test_smooth_ensemble_pose_csvs_calls_paninski_and_writes_outputs(monkeypatch
     raw = pd.read_csv(raw_out, header=[0, 1, 2], index_col=0)
     eks = pd.read_csv(eks_out, header=[0, 1, 2], index_col=0)
 
-    assert calls["smoother_shape"] == (2, 1, 3, 1, 3)
+    assert calls["smoother_shape"] == (2, 1, 3, 2, 3)
     assert calls["ensemble_shape"] == (2, 1, 3, 1, 3)
-    assert calls["keypoint_names"] == ["paw"]
+    assert calls["keypoint_names"] == ["paw", "paw_padding"]
+    assert list(eks.columns.get_level_values("bodyparts").unique()) == ["paw"]
     assert calls["smoother_avg_mode"] == "mean"
     assert calls["ensemble_avg_mode"] == "mean"
     assert calls["smoother_var_mode"] == "confidence_weighted_var"

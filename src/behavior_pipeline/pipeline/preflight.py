@@ -29,14 +29,14 @@ import logging
 from pathlib import Path
 from typing import Dict, List, Union
 
+import numpy as np
 import pandas as pd
 import yaml
 
-from behavior_pipeline.core.virtual_cameras import is_derived_virtual_camera, resolve_physical_camera_mp4
+from behavior_pipeline.core.virtual_cameras import get_virtual_cameras, resolve_physical_camera_mp4
 from behavior_pipeline.pipeline.ingest_adapters import (
     SyncSpec,
     find_sync_sidecar,
-    load_camera_sync_table,
     parse_sync_table,
 )
 from behavior_pipeline.utils.path_utils import robust_resolve
@@ -72,7 +72,7 @@ def _load_config_dict(config_path: Union[Path, str, dict]) -> dict:
 def _validate_camera_cfg(cfg: dict) -> tuple[List[str], str, bool]:
     cameras: List[str] = cfg.get("cameras", [])
     ref_cam: str = cfg.get("reference_camera", "")
-    strict_sync: bool = bool(cfg.get("strict_sync", False))
+    strict_sync: bool = bool(cfg.get("strict_sync", True))
 
     if not cameras or not ref_cam:
         raise KeyError("cameras and reference_camera must be specified in config.")
@@ -128,305 +128,111 @@ def _mark_ok(trial_dir: Path, **result) -> None:
     _record_result(trial_dir, True, result)
 
 
-def verify_trial_sync(trial_dir: Path, config_path: Union[Path, str, dict]) -> None:
-    """Validate camera synchronisation and MP4 integrity for a single Trial directory."""
+def verify_trial_sync(trial_dir: Path, config_path: Union[Path, str, dict]) -> tuple[dict, np.ndarray]:
+    """Check all physical views and return the reference frame timeline in seconds."""
+    import subprocess
+    from behavior_pipeline.pipeline.batch_convert import (
+        count_frames,
+        ordered_timestamp_values,
+        probe_frames_fast,
+        probe_video_timeline,
+        verified_smart_sync,
+    )
+
     trial_dir = Path(trial_dir).resolve()
-
-    logger.info("[PREFLIGHT] Verifying sync for trial: %s", trial_dir.name)
-
     cfg = _load_config_dict(config_path)
     cameras, ref_cam, strict_sync = _validate_camera_cfg(cfg)
-    sync_spec = SyncSpec.from_cfg(cfg)
+    spec = SyncSpec.from_cfg(cfg)
+    from behavior_pipeline.core.provenance import input_identity
 
-    has_explicit_sync = "sync" in cfg or (
-        isinstance(cfg.get("conversion"), dict) and "sync" in cfg["conversion"]
-    )
-    tolerance_s = sync_spec.tolerance_s if has_explicit_sync else SYNC_TOLERANCE_S
-
-    active_cameras = [
-        cam for cam in cameras if not is_derived_virtual_camera(cam, cfg)
-    ]
-    skipped_derived = [cam for cam in cameras if cam not in active_cameras]
-    if skipped_derived:
-        logger.debug(
-            "  Skipping derived virtual camera(s) during physical sync check: %s",
-            skipped_derived,
-        )
-
-    logger.debug(
-        "  Active cameras: %s  |  Reference: %s  |  Mode: %s  |  Strict: %s",
-        active_cameras,
-        ref_cam,
-        sync_spec.mode,
-        strict_sync,
-    )
-
-    if not active_cameras:
-        _mark_failed(trial_dir)
-        raise SyncError(
-            f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': no physical source cameras "
-            f"remain after filtering derived virtual views from {cameras}."
-        )
-
+    specs = get_virtual_cameras(cfg)
+    timing_sources = []
     try:
-        camera_mp4s = {camera: resolve_physical_camera_mp4(trial_dir, camera, cameras)
-                       for camera in active_cameras}
-    except ValueError as exc:
-        _mark_failed(trial_dir)
-        raise IngestError(str(exc)) from exc
+        # A standalone view carries its own timing. Only views resolved through a
+        # shared physical video may inherit the source camera's timing evidence.
+        physical = {}
+        for camera in cameras:
+            video = resolve_physical_camera_mp4(trial_dir, camera, cameras)
+            physical[camera] = specs[camera].source_camera if video is None and camera in specs else camera
+        active = list(dict.fromkeys(physical.values()))
+        ref_cam = physical[ref_cam]
+        videos = {camera: resolve_physical_camera_mp4(trial_dir, camera, active) for camera in active}
+        missing = [camera for camera, video in videos.items() if video is None]
+        if missing:
+            raise IngestError(f"MP4 missing for {missing}; re-run ingest.")
+        count = probe_frames_fast if spec.mode == "video_only" else count_frames
+        counts = {camera: count(video) for camera, video in videos.items()}
+        if any(frames <= 0 for frames in counts.values()):
+            raise IngestError(f"MP4 unreadable or empty; re-run ingest. Frame counts: {counts}")
+        if len(set(counts.values())) != 1:
+            raise SyncError(f"{spec.mode} frame count mismatch across cameras: {counts}")
+        frame_count = counts[ref_cam]
+        if spec.mode == "video_only":
+            timelines = {camera: probe_video_timeline(video) for camera, video in videos.items()}
+            ref_times, ref_fps = timelines[ref_cam]
+            for camera, (times, fps) in timelines.items():
+                if (len(times) != frame_count or len(ref_times) != frame_count
+                        or not np.isclose(fps, ref_fps, rtol=0.001)
+                        or np.any(np.abs((times - times[0]) - (ref_times - ref_times[0])) > spec.tolerance_s)):
+                    raise SyncError(f"{camera} has a different presentation timeline or frame rate from {ref_cam}.")
+            result = {"status": "presentation_timing_verified", "cameras": active,
+                      "frames": frame_count, "fps": ref_fps}
+        else:
+            data = {}
+            for camera in active:
+                sidecar = find_sync_sidecar(trial_dir, camera, spec)
+                if sidecar is None:
+                    raise SyncError(f"Missing timestamp sidecar for {camera}. Use video_only for externally synchronized MP4s.")
+                timing_sources.append(sidecar)
+                data[camera] = ordered_timestamp_values(parse_sync_table(sidecar, spec), sidecar)
 
-    # -- Mode: video_only (frame-count verification without sidecars) ----------
-    if sync_spec.mode == "video_only":
-        from behavior_pipeline.pipeline.batch_convert import probe_frames_fast as _count_frames
-
-        mp4_counts: Dict[str, int] = {}
-        mp4_issues: List[str] = []
-        for cam in active_cameras:
-            mp4 = camera_mp4s[cam]
-            if mp4 is None:
-                mp4_issues.append(f"  {cam}: MP4 missing -- re-run ingest")
-                mp4_counts[cam] = -1
+            marker = trial_dir / ".smart_sync_applied"
+            if marker.is_file():
+                timing_sources.append(marker)
+                if not verified_smart_sync(trial_dir, active, spec, ref_cam):
+                    raise SyncError("Smart-sync evidence does not match the current timestamps and MP4s. Re-run ingest.")
+                record = json.loads(marker.read_text(encoding="utf-8"))
+                for camera in active:
+                    indices = np.asarray(record["cameras"][camera]["frame_mapping"])
+                    if (indices.dtype.kind not in "iu" or indices.shape != (frame_count,)
+                            or np.any(indices < 0) or np.any(indices >= len(data[camera]))
+                            or np.any(np.diff(indices) < 0)):
+                        raise SyncError(f"Invalid smart-sync frame mapping for {camera}.")
+                    data[camera] = data[camera][indices]
             else:
-                n_frames = _count_frames(mp4)
-                mp4_counts[cam] = n_frames
-                if n_frames <= 0:
-                    mp4_issues.append(
-                        f"  {cam}: MP4 unreadable (ffprobe returned {n_frames}) -- likely corrupt, re-run ingest"
-                    )
+                sizes = {camera: len(times) for camera, times in data.items()}
+                if min(sizes.values()) != frame_count:
+                    raise SyncError(f"Video has {frame_count} frames but timestamp sidecars have {sizes}.")
+                data = {camera: times[:frame_count] for camera, times in data.items()}
 
-        if mp4_issues:
-            _mark_failed(trial_dir)
-            raise IngestError(
-                f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': ingest incomplete or corrupt:\n"
-                + "\n".join(mp4_issues)
-            )
-
-        effective_ref = ref_cam if ref_cam in mp4_counts else active_cameras[0]
-        ref_frames = mp4_counts[effective_ref]
-        mismatch_lines = [
-            f"  {cam}: frames={cnt} (ref {effective_ref}={ref_frames}, delta={cnt - ref_frames})"
-            for cam, cnt in mp4_counts.items()
-            if cam != effective_ref and cnt != ref_frames
-        ]
-        if mismatch_lines:
-            err_msg = (
-                f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': video_only frame count mismatch "
-                f"across physical cameras:\n" + "\n".join(mismatch_lines)
-            )
-            _mark_failed(trial_dir)
-            raise SyncError(err_msg)
-
-        logger.info(
-            "[PREFLIGHT OK ] Trial '%s': all %d physical camera MP4(s) verified in video_only mode "
-            "(reference: %s, frame_count: %d).",
-            trial_dir.name,
-            len(mp4_counts),
-            effective_ref,
-            ref_frames,
-        )
-        _mark_ok(trial_dir, status="frame_counts_verified", cameras=active_cameras)
-        return
-
-    # -- Modes: bonsai_tsv & generic_table -------------------------------------
-    try:
-        from behavior_pipeline.pipeline.batch_convert import probe_frames_fast as _count_frames
-
-        _mp4_frame_counts: dict = {}
-        _mp4_issues: list = []
-        for _cam in active_cameras:
-            _sidecar = find_sync_sidecar(trial_dir, _cam, sync_spec)
-            if _sidecar is None:
-                logger.debug(
-                    "  [MP4 CHECK] Skipping %s -- no sync sidecar found.", _cam
-                )
-                continue
-            _mp4 = camera_mp4s[_cam]
-            if _mp4 is None:
-                _mp4_issues.append(f"  {_cam}: MP4 missing -- re-run ingest")
-                _mp4_frame_counts[_cam] = -1
+            residuals = {camera: np.abs(times - data[ref_cam]) * 1000
+                         for camera, times in data.items() if camera != ref_cam}
+            drift_records = [
+                {"camera": camera, "frame_index": frame, "drift_ms": drift}
+                for camera, residual in residuals.items() for frame, drift in enumerate(residual)
+            ]
+            if drift_records:
+                try:
+                    pd.DataFrame(drift_records).to_csv(trial_dir / "sync_drift_report.csv", index=False)
+                except OSError as exc:
+                    logger.warning("Could not save drift report: %s", exc)
+            max_drift = max((float(residual.max()) for residual in residuals.values()), default=0.0)
+            if max_drift > spec.tolerance_ms + 1e-9:
+                message = f"Timestamp residual {max_drift:.3f} ms exceeds {spec.tolerance_ms:g} ms in {trial_dir.name}."
+                if strict_sync or marker.is_file():
+                    raise SyncError(message)
+                logger.warning("%s Recording an explicit drift override.", message)
+                status = "drift_override"
             else:
-                _n = _count_frames(_mp4)
-                _mp4_frame_counts[_cam] = _n
-                if _n < 0:
-                    _mp4_issues.append(
-                        f"  {_cam}: MP4 unreadable (ffprobe failed) -- likely corrupt, re-run ingest"
-                    )
-        if _mp4_issues:
-            _msg = (
-                f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': ingest incomplete or corrupt:\n"
-                + "\n".join(_mp4_issues)
-            )
-            _mark_failed(trial_dir)
-            raise IngestError(_msg)
-    except IngestError:
+                status = "repair_verified" if marker.is_file() else "timestamps_verified"
+            ref_times = data[ref_cam]
+            periods = np.diff(ref_times)
+            fps = float(1 / np.median(periods)) if len(periods) else None
+            result = {"status": status, "cameras": active, "frames": frame_count,
+                      "max_drift_ms": max_drift, "fps": fps}
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError, SyncError, IngestError, subprocess.SubprocessError) as exc:
+        _record_result(trial_dir, False, {"status": "failed", "error": str(exc)})
         raise
-    except Exception as _e:
-        logger.warning("  [MP4 CHECK] Could not validate MP4s: %s", _e)
-        _mp4_frame_counts = {}
-
-    data: Dict[str, pd.DataFrame] = {}
-    missing: List[str] = []
-
-    for cam in active_cameras:
-        try:
-            df = load_camera_sync_table(trial_dir, cam, sync_spec)
-            data[cam] = df
-            logger.debug("  Loaded %s: %d frames", cam, len(df))
-        except FileNotFoundError as exc:
-            logger.warning("  %s", exc)
-            missing.append(cam)
-        except ValueError:
-            _mark_failed(trial_dir)
-            raise
-
-    min_required = 1 if len(active_cameras) == 1 else 2
-    if len(data) < min_required:
-        _mark_failed(trial_dir)
-        raise SyncError(
-            f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': fewer than {min_required} camera "
-            f"timestamp sidecar files found (missing: {missing}). Cannot validate synchronisation."
-        )
-    if missing:
-        logger.warning(
-            "  Timestamp files missing for camera(s): %s -- sync check will proceed "
-            "with %d available camera(s).",
-            missing,
-            len(data),
-        )
-
-    if ref_cam not in data:
-        original_ref_cam = ref_cam
-        ref_cam = next(iter(data))
-        logger.warning(
-            "  Reference camera '%s' has no timestamp sidecar; falling back to '%s'.",
-            original_ref_cam,
-            ref_cam,
-        )
-
-    ref_df = data[ref_cam]
-    ref_max_frame = int(ref_df["frame_index"].max())
-    logger.debug("  Reference (%s) max frame_index: %d", ref_cam, ref_max_frame)
-
-    frame_count_errors: List[str] = []
-    for cam, df in data.items():
-        if cam == ref_cam:
-            continue
-        cam_max_frame = int(df["frame_index"].max())
-        if cam_max_frame != ref_max_frame:
-            frame_count_errors.append(
-                f"  {cam}: max_frame={cam_max_frame}  "
-                f"(ref={ref_max_frame}, delta={cam_max_frame - ref_max_frame})"
-            )
-        else:
-            logger.debug("  %s: max frame_index matches reference (%d).", cam, cam_max_frame)
-
-    if frame_count_errors:
-        logger.info(
-            "[PREFLIGHT] Hardware frame count mismatch in timestamp tables (likely tail frames). "
-            "This is handled by ingest auto-crop:\n" + "\n".join(frame_count_errors)
-        )
-
-    if _mp4_frame_counts:
-        for _cam, _mp4_n in _mp4_frame_counts.items():
-            if _mp4_n < 0:
-                continue
-            _tsv_max = int(data[_cam]["frame_index"].max()) if _cam in data else ref_max_frame
-            if _mp4_n < _tsv_max:
-                logger.info(
-                    "  [MP4/SYNC] %s: MP4=%d frames, sidecar max=%d -- delta of %d frame(s) "
-                    "(expected if auto-crop was applied for sync)",
-                    _cam,
-                    _mp4_n,
-                    _tsv_max,
-                    _tsv_max - _mp4_n,
-                )
-
-    ref_times = ref_df.set_index("frame_index")["system_time"]
-    drift_errors: List[str] = []
-    drift_records: List[dict] = []
-
-    for cam, df in data.items():
-        if cam == ref_cam:
-            continue
-
-        cam_times = df.set_index("frame_index")["system_time"]
-
-        aligned = pd.DataFrame({
-            "ref": ref_times,
-            "target": cam_times,
-        }).dropna()
-
-        if aligned.empty:
-            _mark_failed(trial_dir)
-            raise SyncError(
-                f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': no overlapping "
-                f"frame indices between '{ref_cam}' and '{cam}'."
-            )
-
-        drift = (aligned["target"] - aligned["ref"]).abs()
-        max_drift = float(drift.max())
-        max_drift_frame = int(drift.idxmax())
-        mean_drift = float(drift.mean())
-
-        for frame_idx, drift_val in drift.items():
-            drift_records.append({
-                "camera": cam,
-                "frame_index": frame_idx,
-                "drift_ms": float(drift_val * 1000),
-            })
-
-        logger.debug(
-            "  %s -> max_drift=%.4f ms (frame %d)  mean_drift=%.4f ms",
-            cam,
-            max_drift * 1000,
-            max_drift_frame,
-            mean_drift * 1000,
-        )
-
-        if max_drift > tolerance_s:
-            drift_errors.append(
-                f"  {cam}: max_drift={max_drift * 1000:.3f} ms "
-                f"at frame {max_drift_frame}  "
-                f"(tolerance={tolerance_s * 1000:.1f} ms)"
-            )
-
-    if drift_records:
-        drift_df = pd.DataFrame(drift_records)
-        report_path = trial_dir / "sync_drift_report.csv"
-        try:
-            drift_df.to_csv(report_path, index=False)
-            logger.info("  [REPORT] Saved per-frame drift to %s", report_path.name)
-        except OSError as e:
-            logger.warning("  [REPORT] Could not save drift report (I/O error): %s", e)
-
-    status = "timestamps_partial" if missing else "timestamps_verified"
-    if drift_errors:
-        from behavior_pipeline.pipeline.batch_convert import verified_smart_sync
-
-        repaired = verified_smart_sync(trial_dir, list(data), sync_spec, ref_cam)
-
-        if repaired:
-            err_msg = (
-                f"[PREFLIGHT REPAIRED] Trial '{trial_dir.name}': hardware drift detected, "
-                "but video was realigned by smart-sync:\n" + "\n".join(drift_errors)
-            )
-            logger.info(err_msg)
-            status = "repair_verified"
-        else:
-            err_msg = (
-                f"[PREFLIGHT FAIL] Trial '{trial_dir.name}': temporal drift exceeds "
-                f"{tolerance_s * 1000:.1f} ms tolerance vs. reference "
-                f"camera '{ref_cam}':\n" + "\n".join(drift_errors)
-            )
-            if strict_sync:
-                _mark_failed(trial_dir)
-                raise SyncError(err_msg)
-            status = "drift_override"
-            logger.warning(
-                "[PREFLIGHT OVERRIDE] 'strict_sync: false' detected. Proceeding despite drift:\n%s",
-                err_msg,
-            )
-
-    logger.info("[PREFLIGHT] Trial '%s': %s (%d cameras, reference %s, tolerance %.1f ms).",
-                trial_dir.name, status, len(data), ref_cam, tolerance_s * 1000)
-    _mark_ok(trial_dir, status=status, cameras=list(data), missing_timestamp_cameras=missing)
+    result["timing_inputs"] = [input_identity(path) for path in [*videos.values(), *timing_sources]]
+    _mark_ok(trial_dir, **result)
+    return result, ref_times - ref_times[0]

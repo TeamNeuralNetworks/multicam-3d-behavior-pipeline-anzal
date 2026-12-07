@@ -203,7 +203,7 @@ def file_digest(path: Path) -> str:
     return digest.hexdigest()
 
 
-def publish_files(files: dict[Path, Path], directory: Path) -> None:
+def publish_files(files: dict[Path, Path], directory: Path, *, remove=()) -> None:
     """Prepare a set of replacements before publishing and restore on failure."""
     directory.mkdir(parents=True, exist_ok=True)
     with locked_path(directory / ".publication"):
@@ -227,6 +227,14 @@ def publish_files(files: dict[Path, Path], directory: Path) -> None:
                     shutil.copyfile(target, backup)
                     preserve_access(backup, target)
                     backups[target] = backup
+            for index, target in enumerate(remove):
+                if target not in candidates and target.is_file():
+                    backup = previous / f"removed-{index}-{target.name}"
+                    shutil.copyfile(target, backup)
+                    preserve_access(backup, target)
+                    backups[target] = backup
+                    target.unlink()
+                    published.append(target)
             for target in files.values():
                 replace_preserving_access(candidates[target], target)
                 published.append(target)

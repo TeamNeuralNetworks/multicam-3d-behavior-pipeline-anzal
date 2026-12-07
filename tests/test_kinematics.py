@@ -59,10 +59,10 @@ class TestLoadCoords:
         assert n == 50
         assert coords["head_bar"].shape == (50, 3)
 
-    def test_forward_fill_removes_nans(self, minimal_pose_csv_with_nans):
+    def test_missing_pose_rows_remain_missing(self, minimal_pose_csv_with_nans):
         from behavior_pipeline.analytics.kinematics import _load_coords
         coords, n = _load_coords(minimal_pose_csv_with_nans, ["head_bar"])
-        assert not np.isnan(coords["head_bar"]).any()
+        assert np.isnan(coords["head_bar"]).all(axis=1).any()
 
     def test_missing_requested_bodypart_raises_clear_error(self, minimal_pose_csv):
         from behavior_pipeline.analytics.kinematics import _load_coords
@@ -163,6 +163,7 @@ class TestPlot3DTrajectory:
                     input_csv=minimal_pose_csv,
                     out_dir=tmp_path / "out",
                     parallel=True,
+                    fps=60,
                 )
                 mock_par.assert_called_once()
                 mock_ser.assert_not_called()
@@ -175,6 +176,7 @@ class TestPlot3DTrajectory:
                     input_csv=minimal_pose_csv,
                     out_dir=tmp_path / "out",
                     parallel=False,
+                    fps=60,
                 )
                 mock_ser.assert_called_once()
                 mock_par.assert_not_called()
@@ -200,7 +202,7 @@ class TestPlot3DTrajectory:
         # Create a sidecar file next to the minimal_pose_csv
         sidecar_path = minimal_pose_csv.with_name(f"{minimal_pose_csv.stem}.metadata.json")
         with open(sidecar_path, "w", encoding="utf-8") as f:
-            json.dump({"model_tag": "test_metadata_tag"}, f)
+            json.dump({"model_tag": "test_metadata_tag", "fps": 37}, f)
             
         with patch("behavior_pipeline.analytics.kinematics._render_serial") as mock_ser:
             plot_3d_trajectory(
@@ -211,8 +213,9 @@ class TestPlot3DTrajectory:
             # Assert _render_serial was called and the kwarg metadata was passed with the parsed dict
             mock_ser.assert_called_once()
             _, kwargs = mock_ser.call_args
+            assert kwargs["fps"] == 37
             assert "metadata" in kwargs
-            assert kwargs["metadata"] == {"model_tag": "test_metadata_tag"}
+            assert kwargs["metadata"] == {"model_tag": "test_metadata_tag", "fps": 37}
 
     def test_infers_available_bodyparts_when_defaults_are_missing(self, tmp_path):
         from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
@@ -237,6 +240,7 @@ class TestPlot3DTrajectory:
                     input_csv=csv_path,
                     out_dir=tmp_path / "out",
                     parallel=False,
+                    fps=60,
                 )
 
         assert mock_static.call_args.args[3] == ["head_bar", "right_paw"]
@@ -264,6 +268,7 @@ class TestPlot3DTrajectory:
                     input_csv=csv_path,
                     out_dir=tmp_path / "out",
                     parallel=False,
+                    fps=60,
                 )
 
         assert mock_static.call_args.args[3] == ["head_bar"]
@@ -291,6 +296,7 @@ class TestPlot3DTrajectory:
                     input_csv=csv_path,
                     out_dir=tmp_path / "out",
                     parallel=False,
+                    fps=60,
                 )
 
         mock_static.assert_not_called()

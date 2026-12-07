@@ -273,8 +273,8 @@ def robust_resolve(path_str: str, config_dir: Path = None) -> Path:
     Resolves a path robustly, tolerating if the user cd'd up or down.
     
     Order of operations:
-    1. Check absolute path or exact relative to cwd
-    2. Check relative to config_dir (if provided)
+    1. Resolve absolute paths and paths anchored to an explicit config directory.
+    2. Otherwise check the working directory.
     3. Fuzzy search: if path is a single folder name, check if cwd matches it
     4. Fuzzy search: check if it exists in cwd.parent, cwd.parent.parent
     5. Fallback to standard relative to cwd.
@@ -288,16 +288,12 @@ def robust_resolve(path_str: str, config_dir: Path = None) -> Path:
         
     cwd = Path.cwd()
     
-    # 1. Check relative to cwd
+    if config_dir is not None:
+        return (config_dir / p).resolve()
+
     candidate_cwd = (cwd / p).resolve()
     if candidate_cwd.exists():
         return candidate_cwd
-        
-    # 2. Check relative to config_dir
-    if config_dir:
-        candidate_cfg = (config_dir / p).resolve()
-        if candidate_cfg.exists():
-            return candidate_cfg
             
     # 3. Fuzzy search: is cwd already inside the target directory?
     # e.g., config says "analysis_root", we are in "analysis_root/trial_1"
@@ -317,7 +313,4 @@ def robust_resolve(path_str: str, config_dir: Path = None) -> Path:
             return candidate
         current = current.parent
         
-    # Fallback to standard config_dir relative or cwd relative
-    if config_dir:
-        return (config_dir / p).resolve()
     return candidate_cwd

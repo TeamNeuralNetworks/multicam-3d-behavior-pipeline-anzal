@@ -55,7 +55,9 @@ def _load_prediction_csv(input_csv: Path) -> tuple[pd.DataFrame, bool]:
         is_multiindex = False
     else:
         row2_vals = {str(v).strip().lower() for v in peek.iloc[2].values}
-        is_multiindex = bool(row2_vals & coord_values) and len(row2_vals) <= len(coord_values) + 2
+        is_multiindex = str(peek.index[2]).lower() == "coords" or (
+            bool(row2_vals & coord_values) and len(row2_vals) <= len(coord_values) + 2
+        )
 
     if is_multiindex:
         return pd.read_csv(input_csv, header=[0, 1, 2], index_col=0), True
@@ -213,20 +215,7 @@ def smooth_ensemble_pose_csvs(
         if not path.exists():
             raise FileNotFoundError(f"Input CSV not found: {path}")
 
-    loaded = []
-    valid_csv_paths = []
-    for path in csv_paths:
-        try:
-            loaded.append(_load_prediction_csv(path))
-            valid_csv_paths.append(path)
-        except Exception as exc:
-            logger.warning("Dropping corrupted model prediction from ensemble: %s (%s)", path.name, exc)
-            run_summary.add_corrupted_file(path.name, f"EKS smooth load failed: {exc}")
-
-    if not loaded:
-        raise ValueError("All supplied prediction CSVs were empty or corrupted. Cannot ensemble.")
-
-    csv_paths = valid_csv_paths
+    loaded = [_load_prediction_csv(path) for path in csv_paths]
     frames = [item[0] for item in loaded]
     is_multiindex = loaded[0][1]
     if any(item[1] != is_multiindex for item in loaded):
@@ -261,13 +250,25 @@ def smooth_ensemble_pose_csvs(
         fields=("x", "y", "likelihood"),
     )
 
+    if len(frames[0]) < 2:
+        raise ValueError("EKS needs at least two video frames to estimate a trajectory.")
+    smoother_input = marker_array
+    smoother_keypoints = keypoints
+    # Paninski's single-camera implementation squeezes singleton axes before
+    # transposing. An independent duplicate preserves the keypoint axis.
+    if len(keypoints) == 1:
+        smoother_input = marker_array_class(np.repeat(marker_array.get_array(), 2, axis=3),
+                                             data_fields=marker_array.data_fields)
+        smoother_keypoints = [keypoints[0], f"{keypoints[0]}_padding"]
     smoothed_df, _smooth_params = paninski_smoother(
-        marker_array=marker_array,
-        keypoint_names=keypoints,
+        marker_array=smoother_input,
+        keypoint_names=smoother_keypoints,
         smooth_param=smooth_param,
         avg_mode="mean",
         var_mode="confidence_weighted_var",
     )
+    if len(keypoints) == 1:
+        smoothed_df = smoothed_df.loc[:, smoothed_df.columns.get_level_values("bodyparts") == keypoints[0]]
     smoothed_df.index = frames[0].index
 
     output_csv = Path(output_csv).resolve()

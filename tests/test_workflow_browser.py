@@ -390,7 +390,11 @@ def test_progress_is_partial_and_reconnect_resynchronizes_jobs(workflow_browser,
     for stage, name in (("pose-2d", "Left.h5"), ("pose-3d", "trial1.csv")):
         output = tmp_path / "trial1" / stage / "default_sv" / name
         output.parent.mkdir(parents=True)
-        output.write_text("frame,nose_x,nose_y,nose_z\n0,1,2,3\n", encoding="utf-8")
+        output.write_text("frame,nose_x,nose_y,nose_z\n0,1,2,3\n1,2,3,4\n", encoding="utf-8")
+        if stage == "pose-3d":
+            from tests.pose_fixtures import record_pose3d
+
+            record_pose3d(output, next(output.parents[2].glob("*.mp4")))
     exercise("""
         await app.switchView('step-track');
         const track = document.querySelector('[data-view="step-track"]');

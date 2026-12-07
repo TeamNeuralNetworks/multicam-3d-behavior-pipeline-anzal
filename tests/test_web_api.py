@@ -645,6 +645,12 @@ def test_diagnostics_metrics_avialsync_export_and_env_dali(web_env):
         encoding="utf-8",
     )
 
+    from tests.pose_fixtures import record_pose3d
+
+    cfg_path = web_env["cfg_path"]
+    settings = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    settings["paths"]["selected_trials"] = ["trial_01"]
+    cfg_path.write_text(yaml.safe_dump(settings), encoding="utf-8")
     # Synthetic triangulated pose-3d CSV for trial_01
     pose3d_dir = trial_1 / "pose-3d" / "default_mv"
     pose3d_dir.mkdir(parents=True, exist_ok=True)
@@ -652,6 +658,8 @@ def test_diagnostics_metrics_avialsync_export_and_env_dali(web_env):
         "head_bar_x,head_bar_y,head_bar_z\n1.2,3.4,5.6\n1.3,3.5,5.7\n",
         encoding="utf-8",
     )
+
+    record_pose3d(pose3d_dir / "trial_01.csv", trial_1 / "FaceCam.mp4")
 
     m_resp = client.get("/api/telemetry/metrics")
     assert m_resp.status_code == 200
@@ -684,15 +692,23 @@ def test_diagnostics_metrics_avialsync_export_and_env_dali(web_env):
     assert manifest["application"] == "avialsync"
     assert Path(manifest["trials"][0]["exported_csv"]).exists()
 
-    (pose3d_dir / "another.csv").write_text("x,y,z\n7,8,9\n", encoding="utf-8")
-    untagged = workspace / "pose-3d" / "historical.csv"
-    untagged.parent.mkdir()
-    untagged.write_text("x,y,z\n0,1,2\n", encoding="utf-8")
-    export = client.post("/api/reports/export-avialsync", json={}).json()
-    rows = export["trials"]
-    assert len({item["exported_csv"] for item in rows}) == len(rows) == 3
-    assert {item["source_model_tag"] for item in rows} == {"default_mv", None}
-    assert all(item["freshness"] == "unknown" for item in rows)
+    another = pose3d_dir / "another.csv"
+    another.write_text("x,y,z\n7,8,9\n8,9,10\n", encoding="utf-8")
+    record_pose3d(another, trial_1 / "FaceCam.mp4")
+    untagged = trial_1 / "pose-3d" / "historical.csv"
+    untagged.write_text("x,y,z\n0,1,2\n1,2,3\n", encoding="utf-8")
+    export = client.post("/api/reports/export-avialsync", json={})
+    assert export.status_code == 200
+    rows = export.json()["trials"]
+    assert len({item["exported_csv"] for item in rows}) == len(rows) == 2
+    assert {item["source_model_tag"] for item in rows} == {"default_mv"}
+    assert all(item["freshness"] == "current" for item in rows)
+    missing_tag = client.post("/api/reports/export-avialsync", json={"model_tag": "unknown"})
+    assert missing_tag.status_code == 409
+    another.write_text("x,y,z\n1,2,3\n2,3,4\n", encoding="utf-8")
+    stale = client.post("/api/reports/export-avialsync", json={})
+    assert stale.status_code == 409
+    assert "stale" in stale.json()["detail"]
 
     # Environment mapping & WSL2 DALI patch state machine on isolated fake env
     fake_env_root = tmp_path / "fake_lp_env"
@@ -1418,7 +1434,7 @@ def test_cleanup_confirmation_requires_a_current_matching_audit(web_env, monkeyp
 
     pose3d = web_env["workspace"] / "trial" / "pose-3d" / "study_sv" / "result.csv"
     pose3d.parent.mkdir(parents=True)
-    pose3d.write_text("x,y,z\n1,2,3\n", encoding="utf-8")
+    pose3d.write_text("x,y,z\n1,2,3\n2,3,4\n", encoding="utf-8")
     outputs = {"trial": {pose3d.name: file_digest(pose3d)}}
     confirmations = []
 
@@ -1555,7 +1571,7 @@ def test_manual_cleanup_selects_isolated_session_and_resumes_after_restart(web_e
     )
     pose = root / "trial_01" / "pose-3d" / "test_sv" / "track.csv"
     pose.parent.mkdir(parents=True)
-    pose.write_text("x,y,z\n1,2,3\n")
+    pose.write_text("x,y,z\n1,2,3\n2,3,4\n")
     expected = {"trial_01": {"track.csv": file_digest(pose)}}
     files = [{"path": isolated["remote_data_root"] + "/trial_01/SideCam.mp4", "size_bytes": 100}]
     journal_ids = []

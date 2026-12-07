@@ -12,7 +12,8 @@ logger = logging.getLogger(__name__)
 PHASE_STEPS: Dict[str, List[str]] = {}
 INTERACTIVE_STEPS: set = set()
 ALL_STEPS: List[str] = []
-REPEATABLE_STEPS: set = {"train", "predict", "eks", "repath-dlc"}
+REPEATABLE_STEPS: set = {"train", "predict", "eks", "repath-dlc", "preflight", "calibrate",
+                         "eks2anipose", "triangulate", "label-videos", "visualize-3d"}
 
 # Steps whose done-state must be scoped per prediction tag.
 # Switching tags silently skips these if state is keyed by step name alone.
@@ -20,7 +21,7 @@ TAG_STEPS: set = {"build-lp", "eks2anipose", "label-videos", "triangulate", "vis
 
 # Steps that actually consume the model tag (for directory naming / LP project lookup).
 # Only these need the Smart Model Tag Resolution block to run.
-MODEL_TAG_STEPS: set = {"build-lp", "train", "predict", "eks", "eks2anipose", "label-videos", "triangulate", "visualize-3d"}
+MODEL_TAG_STEPS: set = {"extract-outliers", "build-lp", "train", "predict", "eks", "eks2anipose", "label-videos", "triangulate", "visualize-3d"}
 
 def camera_label_step_names(camera: str) -> List[str]:
     """Return accepted CLI label-step aliases for a configured camera."""
@@ -171,6 +172,8 @@ def resolve_paths(cfg: dict) -> dict:
     if p.get("config_path"):
         config_path = robust_resolve(p["config_path"])
 
+    config_dir = config_path.parent if config_path else None
+
     # Handle analysis_root first to use for smart defaults
     analysis_root = None
     if "analysis_roots" in p and "active_analysis_root" in p:
@@ -178,41 +181,37 @@ def resolve_paths(cfg: dict) -> dict:
         active_key = p["active_analysis_root"]
         roots_dict = p.get("analysis_roots", {})
         if active_key in roots_dict:
-            analysis_root = robust_resolve(roots_dict[active_key])
+            analysis_root = robust_resolve(roots_dict[active_key], config_dir=config_dir)
         else:
-            logger.warning("active_analysis_root '%s' not found in analysis_roots. "
-                         "Falling back to first available.", active_key)
-            if roots_dict:
-                first_key = next(iter(roots_dict))
-                analysis_root = robust_resolve(roots_dict[first_key])
+            raise ValueError(f"Unknown active_analysis_root {active_key!r} in paths.analysis_roots.")
     
     if analysis_root is None:
         # Legacy single-root mode
-        analysis_root = robust_resolve(p.get("analysis_root", "."))
+        analysis_root = robust_resolve(p.get("analysis_root", "."), config_dir=config_dir)
 
-    raw_root = robust_resolve(p.get("raw_root", "."))
+    raw_root = robust_resolve(p.get("raw_root", "."), config_dir=config_dir)
     
     # Projects root (for DLC/LP training projects)
     if "projects_root" in p:
-        projects_root = robust_resolve(p["projects_root"])
+        projects_root = robust_resolve(p["projects_root"], config_dir=config_dir)
     elif (analysis_root / "projects").exists():
         projects_root = analysis_root / "projects"
     else:
-        projects_root = robust_resolve("projects")
+        projects_root = robust_resolve("projects", config_dir=config_dir)
 
     # Calibration root — normalize to the anipose project directory regardless
     # of whether the user passed a project dir, a calibration/ subdir, a
     # config.toml file, or a video file inside the project.
     if "calibration_root" in p:
-        calibration_root = _resolve_calib_root(robust_resolve(p["calibration_root"]))
+        calibration_root = _resolve_calib_root(robust_resolve(p["calibration_root"], config_dir=config_dir))
     elif (analysis_root / "calibration").exists():
         calibration_root = analysis_root / "calibration"
     else:
-        calibration_root = robust_resolve(".")
+        calibration_root = robust_resolve(".", config_dir=config_dir)
         
     # Model dir (for pre-trained inference models)
     if "model_dir" in p:
-        model_dir = robust_resolve(p["model_dir"])
+        model_dir = robust_resolve(p["model_dir"], config_dir=config_dir)
     elif (analysis_root / "models").exists():
         model_dir = analysis_root / "models"
     else:

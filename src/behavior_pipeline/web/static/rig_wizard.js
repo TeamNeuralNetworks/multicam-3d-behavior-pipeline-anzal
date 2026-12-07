@@ -214,7 +214,7 @@ function mountStep2Ingest() {
         <select id="cfg-sync-mode" title="Choose how inter-camera frame alignment and temporal drift are validated">
           <option value="bonsai_tsv">Bonsai Timestamp File</option>
           <option value="generic_table">Custom CSV / TSV</option>
-          <option value="video_only">Video Frame Count Only</option>
+          <option value="video_only">Externally Synchronized Videos</option>
         </select>
         <p id="sync-mode-hint" class="field-hint">Reads per-camera <code>*-relative times.txt</code> logs to repair dropped frames and enforce &lt;= 2.0 ms inter-camera drift.</p>
       </div>
@@ -673,7 +673,7 @@ function renderIngestTrialsTable(trials) {
   statusLine.textContent = "";
   const selectedCount = trials.filter((trial) => trial.selected && !trial.preflight_failed).length;
   const verified = trials.filter((trial) => trial.selected && !trial.preflight_failed &&
-    ["frame_counts_verified", "timestamps_verified", "repair_verified"].includes(trial.preflight_verification?.status)).length;
+    ["presentation_timing_verified", "timestamps_verified", "repair_verified"].includes(trial.preflight_verification?.status)).length;
   const excluded = trials.filter((trial) => trial.preflight_failed).length;
   document.getElementById("ingest-trials-summary").textContent =
     `${selectedCount} selected · ${verified} verified among selected · ${excluded} excluded by sync checks`;
@@ -687,7 +687,8 @@ function renderIngestTrialsTable(trials) {
     } else if (m.preflight === "ready") {
       const verification = t.preflight_verification || {};
       const label = {
-        frame_counts_verified: "Frame Counts Verified",
+        frame_counts_verified: "Frame Counts Verified (Legacy)",
+        presentation_timing_verified: "Presentation Timing Verified",
         timestamps_verified: "Timestamps Verified",
         timestamps_partial: "Partial Timestamp Check",
         repair_verified: "Repair Verified",
@@ -827,7 +828,7 @@ function toggleGenericSyncFields() {
   if (mode === "generic_table") {
     hintEl.textContent = "Reads per-camera CSV or TSV timestamp files matching the filename pattern, column, and time unit below.";
   } else if (mode === "video_only") {
-    hintEl.textContent = "Aligns cameras by container frame count when external hardware timestamp logs are not recorded.";
+    hintEl.textContent = "Checks frame counts, frame rates and presentation timestamps. Use recordings synchronized during capture or export.";
   } else {
     hintEl.innerHTML = "Reads per-camera <code>*-relative times.txt</code> logs to repair dropped frames and enforce &lt;= 2.0 ms inter-camera drift.";
   }

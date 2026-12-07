@@ -1586,7 +1586,11 @@ class BacklogCoordinator:
                     trial for trial, relative in zip(batch_trials, trial_paths) if relative in downloaded
                 ]
             else:
-                verified_trials = [trial for trial in batch_trials if has_valid_pose3d_csv(trial, self.model_tag)]
+                from behavior_pipeline.core.provenance import load_workspace_locations
+
+                locations = load_workspace_locations(self.local_data_root)
+                verified_trials = [trial for trial in batch_trials if has_valid_pose3d_csv(
+                    trial, self.model_tag, cfg=self.cfg, locations=locations)]
             unverified_trials = [
                 t for t in batch_trials if t not in verified_trials
             ]

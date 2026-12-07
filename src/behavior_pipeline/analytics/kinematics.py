@@ -144,12 +144,11 @@ def _available_bodyparts(df: pd.DataFrame) -> List[str]:
 
 
 def _load_coords(input_csv: Path, bodyparts: List[str]) -> Tuple[Dict[str, np.ndarray], int]:
-    """Load and forward-fill pose-3d CSV; return coords dict and frame count."""
+    """Load complete 3D points while preserving missing observations."""
     try:
         df = pd.read_csv(input_csv)
     except pd.errors.EmptyDataError:
         raise ValueError(f"Input CSV is empty: {input_csv}")
-    df = df.ffill().bfill()
     num_frames = len(df)
     coords: Dict[str, np.ndarray] = {}
     available = _available_bodyparts(df)
@@ -163,7 +162,9 @@ def _load_coords(input_csv: Path, bodyparts: List[str]) -> Tuple[Dict[str, np.nd
         x = pd.to_numeric(df[f"{bp}_x"], errors="coerce").values
         y = pd.to_numeric(df[f"{bp}_y"], errors="coerce").values
         z = pd.to_numeric(df[f"{bp}_z"], errors="coerce").values
-        coords[bp] = np.stack([x, y, z], axis=1)   # shape (N, 3)
+        points = np.column_stack([x, y, z]).astype(float, copy=False)
+        points[~np.isfinite(points).all(axis=1)] = np.nan
+        coords[bp] = points
     return coords, num_frames
 
 
@@ -526,6 +527,8 @@ def _render_serial(
     trail_len: int,
     metadata: Optional[dict] = None,
     output_path: Optional[Path] = None,
+    *,
+    fps: float,
 ) -> None:
     """Serial FuncAnimation render — mirrors plot_3d_trajectory.py exactly."""
     limits = _compute_axis_limits(coords, bodyparts)
@@ -544,7 +547,7 @@ def _render_serial(
     out_vid = Path(output_path) if output_path is not None else out_dir / "3d_trajectory.mp4"
     out_vid.parent.mkdir(parents=True, exist_ok=True)
     logger.info(f"Saving video to {out_vid}…")
-    ani.save(str(out_vid), writer="ffmpeg", fps=230,
+    ani.save(str(out_vid), writer="ffmpeg", fps=fps,
              extra_args=_FFMPEG_ENCODE_ARGS)
     logger.info("Serial render done.")
 
@@ -581,6 +584,8 @@ def _render_parallel(
     n_workers: Optional[int],
     metadata: Optional[dict] = None,
     output_path: Optional[Path] = None,
+    *,
+    fps: float,
 ) -> None:
     """Parallel frame-chunk render + ffmpeg stitch — mirrors plot_3d_trajectory_parallel.py."""
     frames_dir = out_dir / "frames"
@@ -623,7 +628,7 @@ def _render_parallel(
 
     cmd = [
         "ffmpeg", "-y",
-        "-framerate", "230",
+        "-framerate", str(fps),
         "-i",         str(frames_dir / "frame_%05d.png"),
         *_FFMPEG_ENCODE_ARGS,
         str(out_vid),
@@ -694,6 +699,7 @@ def plot_3d_trajectory(
     static_only: bool = False,
     static_output_path: Optional[Path] = None,
     video_output_path: Optional[Path] = None,
+    fps: Optional[float] = None,
 ) -> None:
     """
     Generate 3D trajectory visualisation from an Anipose pose-3d CSV.
@@ -788,6 +794,11 @@ def plot_3d_trajectory(
         return
 
     # ── Dispatch to serial or parallel render ─────────────────────────────────
+    if fps is None:
+        fps = (metadata or {}).get("fps")
+    if fps is None or not np.isfinite(fps) or fps <= 0:
+        raise ValueError("A positive acquisition frame rate is required. Set --fps or use a pose CSV with FPS metadata.")
+
     if parallel:
         _parallel_trail_len = min(trail_len, 50)   # memory-efficient for chunk mode
         logger.info(f"Parallel mode: {n_workers or 'auto'} workers, "
@@ -801,6 +812,7 @@ def plot_3d_trajectory(
             n_workers,
             metadata=metadata,
             output_path=video_output_path,
+            fps=fps,
         )
     else:
         logger.info(f"Serial mode: trail_len={trail_len}")
@@ -812,4 +824,5 @@ def plot_3d_trajectory(
             trail_len,
             metadata=metadata,
             output_path=video_output_path,
+            fps=fps,
         )

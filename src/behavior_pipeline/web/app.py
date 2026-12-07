@@ -861,7 +861,9 @@ def create_app(
             has_p2d = p2d.exists() and any(p2d.glob("*.h5"))
             p3d = trial_pose3d_dir(tdir, tag)
             pose3d_files = [file for file in sorted(p3d.glob("*.csv")) if file.is_file() and file.stat().st_size > 0]
-            has_p3d = bool(pose3d_files)
+            from behavior_pipeline.compute.ssh_sync import has_valid_pose3d_csv
+
+            has_p3d = has_valid_pose3d_csv(tdir, tag, cfg=cfg, locations=locations, workspace_paths=paths_map)
             if is_selected and not is_failed and has_p3d:
                 pose3d_ready_count += 1
 
@@ -2711,112 +2713,17 @@ def create_app(
 
     @app.post("/api/reports/export-avialsync")
     def export_for_avialsync(req: ExportAvialsyncRequest) -> Dict[str, Any]:
+        from behavior_pipeline.pipeline.export import ExportError, export_trajectories
+
         cfg_path = _resolve_active_config(req.config_path)
         cfg = _read_yaml_config(cfg_path)
         paths_map = _resolve_cfg_paths_anchored(cfg, cfg_path)
-        analysis_root = paths_map["analysis_root"]
-        tag = req.model_tag or _effective_prediction_tag(cfg)
-
-        import hashlib
-        import tempfile
-        from collections import Counter
-        from behavior_pipeline.utils.file_io import publish_files
-        from behavior_pipeline.utils.path_utils import configured_trial_selectors
-
-        if not re.fullmatch(r"[A-Za-z0-9._-]+", tag) or tag in {".", ".."}:
-            raise HTTPException(status_code=400, detail="Invalid model tag.")
-        export_dir = (analysis_root / "tracking_export").resolve()
-        cameras = list(cfg.get("cameras") or [])
         try:
-            locations = load_workspace_locations(analysis_root)
-        except (ValueError, OSError):
-            locations = {}
-        candidates = []
-        trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False)
-        for trial in trial_dirs:
-            tagged = sorted(trial_pose3d_dir(trial, tag).glob("*.csv"))
-            sources = tagged or sorted((trial / "pose-3d").glob("*.csv"))
-            relative = trial.relative_to(analysis_root)
-            slug = "__".join(relative.parts) or trial.name
-            camera_videos = {}
-            for camera in cameras:
-                video = adapters.resolve_camera_video(trial, camera, cfg)
-                if video:
-                    camera_videos[camera] = str(video.resolve())
-            for source in sources:
-                candidates.append((trial, source, tag if tagged else None, slug, camera_videos))
-        if not configured_trial_selectors(cfg) and cfg.get("paths", {}).get("trial_scope") is None:
-            if not (analysis_root / ".preflight_failed").exists():
-                root_sources = {source for _, source, _, _, _ in candidates}
-                for source in sorted((analysis_root / "pose-3d").glob("*.csv")):
-                    if source not in root_sources:
-                        candidates.append((analysis_root, source, None, source.stem, {}))
-
-        items = []
-        for trial, source, actual_tag, slug, videos in candidates:
-            if not source.is_file() or source.stat().st_size == 0:
-                continue
-            safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", slug).strip("._") or "trial"
-            suffix = f"__{tag}__pose3d.csv"
-            preferred = safe_slug + suffix
-            items.append((source, preferred, suffix, {
-                "trial_name": trial.name,
-                "trial_dir": str(trial.resolve()),
-                "source_pose3d_csv": str(source.resolve()),
-                "source_model_tag": actual_tag,
-                "freshness": freshness(source, cfg, locations=locations, workspace_paths=paths_map),
-                "camera_videos": videos,
-            }))
-
-        counts = Counter(name.casefold() for _, name, _, _ in items)
-        used = {name.casefold() for _, name, _, _ in items if counts[name.casefold()] == 1}
-        exported_items = []
-        files = {}
-        for source, name, suffix, entry in items:
-            if counts[name.casefold()] > 1:
-                slug = name[:-len(suffix)]
-                source_name = re.sub(r"[^A-Za-z0-9._-]+", "_", source.stem).strip("._") or "poses"
-                identity = source.relative_to(analysis_root).as_posix()
-                digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
-                name = f"{slug}__{source_name}__{digest[:12]}{suffix}"
-                index = 2
-                while name.casefold() in used:
-                    name = f"{slug}__{source_name}__{digest[:12]}_{index}{suffix}"
-                    index += 1
-                used.add(name.casefold())
-            destination = export_dir / name
-            entry["exported_csv"] = str(destination)
-            files[source] = destination
-            exported_items.append(entry)
-
-        calib_toml = paths_map["calibration_root"] / "calibration.toml"
-        manifest = {
-            "application": "avialsync",
-            "generated_at": datetime.datetime.now(tz=datetime.timezone.utc).isoformat(),
-            "analysis_root": str(analysis_root.resolve()),
-            "tracking_export_dir": str(export_dir),
-            "model_tag": tag,
-            "calibration_toml": str(calib_toml.resolve()) if calib_toml.exists() else None,
-            "bodyparts": list(cfg.get("bodyparts") or []),
-            "cameras": cameras,
-            "trials": exported_items,
-        }
-        manifest_path = export_dir / "avialsync_manifest.json"
-        try:
-            with tempfile.TemporaryDirectory(prefix="bp-export-") as workdir:
-                staged_manifest = Path(workdir) / manifest_path.name
-                staged_manifest.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-                files[staged_manifest] = manifest_path
-                publish_files(files, export_dir)
-        except OSError as exc:
-            raise HTTPException(status_code=409, detail=f"Could not publish export at {export_dir}: {exc}") from exc
-
-        return {
-            "tracking_export_dir": str(export_dir),
-            "manifest_path": str(manifest_path),
-            "exported_count": len(exported_items),
-            "trials": exported_items,
-        }
+            return export_trajectories(cfg, paths_map, req.model_tag or _effective_prediction_tag(cfg))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (ExportError, OSError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     # -- Conda Environments & WSL2 DALI Manager --------------------------------
 

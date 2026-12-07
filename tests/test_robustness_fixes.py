@@ -111,6 +111,10 @@ def test_predict_pristine_config_override(monkeypatch, tmp_path):
         def terminate(self):
             pass
 
+    from behavior_pipeline.core.provenance import input_identity
+    from tests.pose_fixtures import write_prediction
+
+    monkeypatch.setattr("behavior_pipeline.pipeline.batch_convert.probe_frames_fast", lambda video: 2)
     popen_calls = []
 
     def fake_popen(cmd, env, stdout, stderr):
@@ -121,7 +125,9 @@ def test_predict_pristine_config_override(monkeypatch, tmp_path):
         out_paths = [Path(p) for p in cmd[out_idx + 1 : end_idx]]
         for vp, od in zip(video_paths, out_paths):
             od.mkdir(parents=True, exist_ok=True)
-            (od / f"{vp.stem}.csv").write_text("predictions\n", encoding="utf-8")
+            write_prediction(od / f"{vp.stem}.csv")
+            import json
+            (od / "prediction_inputs.json").write_text(json.dumps({"inputs": [input_identity(vp)]}))
         return FakeProc()
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)

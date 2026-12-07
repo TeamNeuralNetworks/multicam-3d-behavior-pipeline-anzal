@@ -21,7 +21,7 @@ Authoritative specification of all directories, data artifacts, provenance sidec
     │   └── calibration.toml                       # Intrinsic and extrinsic camera matrices
     ├── tracking_export/                           # Clean export bundle for avialsync
     │   ├── avialsync_manifest.json                # Trial video + calibration_toml + bodyparts manifest (Web UI Step 8)
-    │   └── <trial_slug>__<tag>__pose3d.csv        # Ensemble-level 3D CSVs (or mirrored 2D/3D CSVs via export_tracking_csvs.py)
+    │   └── <trial_slug>__<tag>__pose3d.csv        # Verified, tag-scoped 3D trajectories
     ├── outputs/
     │   ├── hardware_analysis/
     │   │   ├── conversion_ledger.csv              # Per-file transcoding metrics from ingest or adopt

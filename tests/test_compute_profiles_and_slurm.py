@@ -4,6 +4,8 @@ job queue parsing, and iterative quota-aware BacklogCoordinator execution.
 """
 from __future__ import annotations
 
+from tests.pose_fixtures import record_pose3d
+
 import threading
 import os
 from pathlib import Path
@@ -410,7 +412,8 @@ def test_backlog_coordinator_multi_batch_cycle(
         for trial_path in uploaded_batches[-1]:
             pose3d = trial_path / "pose-3d" / "default_sv"
             pose3d.mkdir(parents=True, exist_ok=True)
-            (pose3d / "pose3d.csv").write_text("frame,nose_x,nose_y,nose_z\n0,1.0,2.0,3.0\n", encoding="utf-8")
+            (pose3d / "pose3d.csv").write_text("frame,nose_x,nose_y,nose_z\n0,1.0,2.0,3.0\n1,2.0,3.0,4.0\n", encoding="utf-8")
+            record_pose3d(pose3d / "pose3d.csv", next(trial_path.glob("*.mp4")))
         return {"ok": True, "dry_run": False, "commands": [], "errors": []}
 
     def fake_cleanup(
@@ -559,7 +562,8 @@ def test_backlog_coordinator_aborts_if_local_pose3d_missing_without_cleanup(
         for trial in trials[:verified_count]:
             pose = trial / "pose-3d" / "default_sv"
             pose.mkdir(parents=True)
-            (pose / "pose3d.csv").write_text("frame,x,y,z\n0,1,2,3\n", encoding="utf-8")
+            (pose / "pose3d.csv").write_text("frame,x,y,z\n0,1,2,3\n1,2,3,4\n", encoding="utf-8")
+            record_pose3d(pose / "pose3d.csv", next(trial.glob("*.mp4")))
         return {"ok": True, "errors": []}
 
     monkeypatch.setattr(
@@ -1012,7 +1016,7 @@ def test_isolated_backlog_resumes_interrupted_pull_without_resubmitting(tmp_path
             return {"ok": False, "errors": ["SSH expired"]}
         pose3d = trial / "pose-3d" / "default_sv"
         pose3d.mkdir(parents=True)
-        (pose3d / "result.csv").write_text("x,y,z\n1,2,3\n", encoding="utf-8")
+        (pose3d / "result.csv").write_text("x,y,z\n1,2,3\n2,3,4\n", encoding="utf-8")
         return {"ok": True, "errors": []}
 
     monkeypatch.setattr(runner, "stage_remote_workspace", stage)

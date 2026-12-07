@@ -800,6 +800,33 @@ def _list_trial_videos(
     return videos
 
 
+def ordered_timestamp_values(table: pd.DataFrame, source: Path) -> np.ndarray:
+    """Return one timestamp per recorded frame in acquisition order."""
+    frame_ids = table["frame_index"].to_numpy()
+    times = table["system_time"].to_numpy(dtype=float)
+    if (not len(times) or not np.isfinite(times).all()
+            or np.any(np.diff(frame_ids) <= 0) or np.any(np.diff(times) <= 0)):
+        raise ValueError(f"Frame IDs and timestamps must be strictly increasing in {source}.")
+    return times
+
+
+def probe_video_timeline(path: Path) -> tuple[np.ndarray, float]:
+    """Read presentation time in decode order and the nominal average frame rate."""
+    from fractions import Fraction
+
+    result = _run([
+        FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_frames", "-show_streams",
+        "-show_entries", "frame=best_effort_timestamp_time:stream=avg_frame_rate",
+        "-of", "json", str(path),
+    ], timeout=300)
+    data = json.loads(result.stdout)
+    times = np.asarray([float(frame["best_effort_timestamp_time"]) for frame in data["frames"]])
+    fps = float(Fraction(data["streams"][0]["avg_frame_rate"]))
+    if not len(times) or not np.isfinite(times).all() or np.any(np.diff(times) <= 0) or fps <= 0:
+        raise ValueError(f"Invalid presentation timeline in {path}.")
+    return times, fps
+
+
 def calculate_frame_mapping(
     trial_src: Path,
     baseline_file: Path,
@@ -838,7 +865,7 @@ def calculate_frame_mapping(
         logger.warning("Failed to parse baseline sync table %s: %s", baseline_sidecar.name, exc)
         return {}
 
-    master_times = base_df["system_time"].values
+    master_times = ordered_timestamp_values(base_df, baseline_sidecar)
     mappings: Dict[Path, List[int]] = {}
 
     video_files = _list_trial_videos(
@@ -866,13 +893,7 @@ def calculate_frame_mapping(
             logger.warning("Failed to parse sync table %s: %s", sidecar_path.name, exc)
             return {}
 
-        target_times = target_df["system_time"].values
-
-        if (len(target_times) == 0 or len(master_times) == 0
-                or target_times[-1] < master_times[0] or master_times[-1] < target_times[0]
-                or np.any(np.diff(target_times) < 0)):
-            logger.warning("Cannot smart-sync %s: timestamp ranges do not align.", vid.name)
-            continue
+        target_times = ordered_timestamp_values(target_df, sidecar_path)
 
         indices = np.searchsorted(target_times, master_times)
         indices = np.clip(indices, 0, len(target_times) - 1)
@@ -883,6 +904,12 @@ def calculate_frame_mapping(
         diff_left = np.abs(target_times[left_indices] - master_times)
 
         closest = np.where(diff_left <= diff_right + 1e-12, left_indices, indices)
+        residual = np.abs(target_times[closest] - master_times)
+        if np.any(residual > spec.tolerance_s + 1e-12):
+            raise ValueError(
+                f"Smart-sync residual for {vid.name} exceeds {spec.tolerance_ms:g} ms "
+                f"(maximum {residual.max() * 1000:.3f} ms)."
+            )
         mappings[vid] = closest.tolist()
 
     return mappings
@@ -898,7 +925,7 @@ def verified_smart_sync(
             return False
         for camera in cameras:
             entry = record["cameras"][camera]
-            if Path(entry["video"]).name != entry["video"]:
+            if Path(entry["video"]).name != entry["video"] or not entry.get("frame_mapping"):
                 return False
             video = trial_dir / entry["video"]
             sidecar = find_sync_sidecar(trial_dir, camera, spec)
@@ -926,6 +953,7 @@ def _record_smart_sync(tasks: list[dict], spec: SyncSpec) -> None:
         record["cameras"][camera] = {
             "sidecar": copied.name, "timestamps_sha256": file_digest(copied),
             "video": video.name, "video_sha256": file_digest(video),
+            "frame_mapping": task["frame_mapping"],
         }
     with atomic_destination(marker) as staged:
         staged.write_text(json.dumps(record), encoding="utf-8")
@@ -982,6 +1010,8 @@ def discover_trial_tasks(
         cam_frame_counts[avi] = n
         logger.info("  Pre-flight frames: %s -> %d", avi.name, n)
 
+    if sync_spec is not None and sync_spec.mode == "video_only" and len(set(cam_frame_counts.values())) > 1:
+        raise ValueError(f"{trial_src} has unequal source frame counts in video_only mode. Synchronize before ingest.")
     baseline_frames = cam_frame_counts[baseline_file]
 
     valid_counts = [n for n in cam_frame_counts.values() if n >= 0]
@@ -1018,6 +1048,7 @@ def discover_trial_tasks(
     trial_converted.mkdir(parents=True, exist_ok=True)
     mirror_aux_files(trial_src, trial_converted, sync_spec=sync_spec)
 
+    (trial_converted / ".smart_sync_applied").unlink(missing_ok=True)
     frame_mappings = {}
     master_fps = None
     if smart_sync and (sync_spec is None or sync_spec.mode != "video_only"):
@@ -1029,6 +1060,12 @@ def discover_trial_tasks(
             video_extensions=video_extensions,
             camera_names=camera_names,
         )
+        for source in frame_mappings:
+            cam = derive_camera_name(source.stem, camera_names=camera_names)
+            spec = sync_spec or SyncSpec()
+            sidecar = find_sync_sidecar(trial_src, cam, spec)
+            if len(parse_sync_table(sidecar, spec)) != cam_frame_counts[source]:
+                raise ValueError(f"Timestamp rows do not match source frames for {source}.")
         if frame_mappings:
             logger.info("  [SMART SYNC] Mapping computed; resampling dropped frames via OpenCV pipe.")
             import cv2
@@ -1045,8 +1082,9 @@ def discover_trial_tasks(
     for avi in avi_files:
         dst_mp4 = trial_converted / (avi.stem + ".mp4")
         n_frames = cam_frame_counts[avi]
-        needs_crop = n_frames >= 0 and min_frames >= 0 and n_frames > min_frames
-        lost_frames = (n_frames - min_frames) if needs_crop else 0
+        mapping = frame_mappings.get(avi)
+        needs_crop = mapping is None and n_frames > min_frames >= 0
+        lost_frames = n_frames - len(set(mapping)) if mapping is not None else (n_frames - min_frames if needs_crop else 0)
         tasks.append({
             "src_avi": avi,
             "dst_mp4": dst_mp4,

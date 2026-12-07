@@ -39,14 +39,17 @@ def test_modern_trial_scope_overrides_legacy_and_done_state_tracks_scope(tmp_pat
     paths = {key: tmp_path for key in ("analysis_root", "projects_root", "calibration_root")}
     assert orchestrator.run_step("triangulate", config, paths, state, tmp_path)
     assert orchestrator.run_step("triangulate", config, paths, state, tmp_path)
-    assert calls == ["triangulate"]
+    assert calls == ["triangulate", "triangulate"]
     assert state["steps"]["triangulate:test"]["trial_scope"] == [second.name]
 
 
 def test_prefixed_video_names_and_denied_preflight_marker(tmp_path, monkeypatch):
     (tmp_path / "capture_SideCam.mp4").touch()
     cfg = {"cameras": ["SideCam"], "reference_camera": "SideCam", "sync": {"mode": "video_only"}}
+    import numpy as np
+
     monkeypatch.setattr(batch_convert, "probe_frames_fast", lambda video: 5)
+    monkeypatch.setattr(batch_convert, "probe_video_timeline", lambda video: (np.arange(5) / 30, 30.0))
     preflight.verify_trial_sync(tmp_path, cfg)
     assert (tmp_path / ".preflight_ok").is_file()
     (tmp_path / ".preflight_failed").write_text("Previous failure")
@@ -129,7 +132,7 @@ def _cleanup_fixture(root):
     sibling.write_bytes(b"second")
     output = trial / "pose-3d" / "test"
     output.mkdir(parents=True)
-    (output / "track.csv").write_text("x,y,z\n1,2,3\n")
+    (output / "track.csv").write_text("x,y,z\n1,2,3\n2,3,4\n")
     preview = ssh_sync._cleanup_audit(root, "test", None, None, {}, False)
     approved = {entry["path"]: {k: v for k, v in entry.items() if k != "deleted"}
                 for entry in preview["file_details"]}

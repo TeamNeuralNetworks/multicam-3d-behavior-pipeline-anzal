@@ -174,17 +174,17 @@ def test_transform_virtual_2d_coords_crop_and_flips():
         flip_horizontal=True,
         flip_vertical=True,
     )
-    # Scalar point (150, 120) -> shifted (50, 70) -> flipped (350, 230)
+    # Scalar point (150, 120) -> shifted (50, 70) -> flipped (349, 229)
     x_s, y_s = transform_virtual_2d_coords(150.0, 120.0, spec_hv)
-    assert x_s == pytest.approx(350.0)
-    assert y_s == pytest.approx(230.0)
+    assert x_s == pytest.approx(349.0)
+    assert y_s == pytest.approx(229.0)
 
     # NumPy array with NaN preservation and non-mutation of inputs
     x_in = np.array([100.0, 250.0, np.nan])
     y_in = np.array([50.0, 200.0, np.nan])
     x_arr, y_arr = transform_virtual_2d_coords(x_in, y_in, spec_hv)
-    assert np.allclose(x_arr[:2], [400.0, 250.0])
-    assert np.allclose(y_arr[:2], [300.0, 150.0])
+    assert np.allclose(x_arr[:2], [399.0, 249.0])
+    assert np.allclose(y_arr[:2], [299.0, 149.0])
     assert np.isnan(x_arr[2]) and np.isnan(y_arr[2])
     assert np.allclose(x_in[:2], [100.0, 250.0])
 
@@ -198,7 +198,7 @@ def test_transform_virtual_2d_coords_crop_and_flips():
     with pytest.raises(ValueError, match="without crop bounds or frame_shape"):
         transform_virtual_2d_coords(30.0, 40.0, spec_uncropped_flip)
     xf, yf = transform_virtual_2d_coords(30.0, 40.0, spec_uncropped_flip, frame_shape=(480, 640))
-    assert (xf, yf) == (610.0, 40.0)
+    assert (xf, yf) == (609.0, 40.0)
 
 
 def test_eks_to_anipose_h5_generalizes_virtual_camera_transforms(tmp_path: Path):
@@ -231,15 +231,15 @@ def test_eks_to_anipose_h5_generalizes_virtual_camera_transforms(tmp_path: Path)
     pd.DataFrame([[40.0, 160.0, 0.95]], columns=cols).to_csv(left_csv)
     left_h5 = format_utils.eks_to_anipose_h5(left_csv, tmp_path / "MirrorLeft_eks.h5", cfg=cfg)
     left_df = pd.read_hdf(left_h5, key="df_with_missing")
-    # width=200: 200 - (40 - 0) = 160; y: 160 - 100 = 60
-    assert left_df.iloc[0].tolist() == pytest.approx([160.0, 60.0, 0.95])
+    # width=200: 199 - (40 - 0) = 159; y: 160 - 100 = 60
+    assert left_df.iloc[0].tolist() == pytest.approx([159.0, 60.0, 0.95])
 
     bottom_csv = tmp_path / "MirrorBottom_eks.csv"
     pd.DataFrame([[250.0, 550.0, 0.90]], columns=cols).to_csv(bottom_csv)
     bottom_h5 = format_utils.eks_to_anipose_h5(bottom_csv, tmp_path / "MirrorBottom_eks.h5", cfg=cfg)
     bottom_df = pd.read_hdf(bottom_h5, key="df_with_missing")
-    # x: 250 - 200 = 50; height=200: 200 - (550 - 500) = 150
-    assert bottom_df.iloc[0].tolist() == pytest.approx([50.0, 150.0, 0.90])
+    # x: 250 - 200 = 50; height=200: 199 - (550 - 500) = 149
+    assert bottom_df.iloc[0].tolist() == pytest.approx([50.0, 149.0, 0.90])
 
     # Verify load_crop_config compatibility when SideCam/MirrorSideCam are in virtual_cameras
     vc_legacy_cfg = {
@@ -379,6 +379,11 @@ def test_pipeline_steps_use_generalized_virtual_camera_helpers(monkeypatch, tmp_
         anipose_steps._calibration_preflight(cfg, calib_root, tmp_path / "run")
 
     # 3. lp.run_predict falls back to Overhead.mp4 for custom virtual camera MirrorLeft
+    import json
+    from behavior_pipeline.core.provenance import input_identity
+    from tests.pose_fixtures import write_prediction
+
+    monkeypatch.setattr("behavior_pipeline.pipeline.batch_convert.probe_frames_fast", lambda video: 2)
     outputs_root = tmp_path / "outputs"
     model_dir = outputs_root / "default" / "single" / "model_0" / "MirrorLeft"
     model_dir.mkdir(parents=True)
@@ -407,7 +412,8 @@ def test_pipeline_steps_use_generalized_virtual_camera_helpers(monkeypatch, tmp_
         end_idx = cmd.index("--skip_viz") if "--skip_viz" in cmd else len(cmd)
         for vp, od in zip([Path(p) for p in cmd[4:out_idx]], [Path(p) for p in cmd[out_idx + 1 : end_idx]]):
             od.mkdir(parents=True, exist_ok=True)
-            (od / f"{vp.stem}.csv").write_text("predictions\n", encoding="utf-8")
+            write_prediction(od / f"{vp.stem}.csv")
+            (od / "prediction_inputs.json").write_text(json.dumps({"inputs": [input_identity(vp)]}))
         return FakeProc()
 
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.lp._require_env", lambda *a, **kw: None)

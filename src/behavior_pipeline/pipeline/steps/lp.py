@@ -122,6 +122,15 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
 
     # ── Resolve active bodyparts once for all generated LP projects ──────────
     canonical_bodyparts = _configured_bodyparts(cfg)
+    holdout_selectors = lp_cfg.get("holdout_trials") or []
+    held_out = set()
+    if holdout_selectors:
+        selection = {"paths": {"selected_trials": holdout_selectors}}
+        held_out = set(get_configured_trial_dirs(paths["analysis_root"], selection))
+        if not held_out or not held_out < set(trial_dirs):
+            raise ValueError("holdout_trials must select a nonempty proper subset of the training project trials.")
+    training_trials = [trial for trial in trial_dirs if trial not in held_out]
+    holdout_folders = {}
     camera_labels = {}
     explicit = bool(configured_trial_selectors(cfg)) or (cfg.get("paths") or {}).get("trial_scope") is not None
     for cam in cameras:
@@ -129,6 +138,11 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
         if dlc_cfg_path:
             folders = _lp.dlc_label_folders(dlc_cfg_path, trial_dirs, paths["analysis_root"], explicit=explicit)
             camera_labels[cam] = (dlc_cfg_path, folders)
+            if held_out:
+                holdout_folders[cam] = _lp.dlc_label_folders(dlc_cfg_path, sorted(held_out), paths["analysis_root"],
+                                                          explicit=True)
+                if not holdout_folders[cam] or not (set(folders) - set(holdout_folders[cam])):
+                    raise ValueError(f"{cam} needs labels in both training and held-out trials.")
     all_label_csvs = [next(iter(sorted(folder.glob("CollectedData_*.csv"))))
                      for _, folders in camera_labels.values() for folder in folders]
     active_bodyparts_list = None
@@ -186,7 +200,7 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
         _lp.build_lp_from_dlc(
             dlc_config    = dlc_cfg_path,
             output_lp_dir = lp_out,
-            video_dir     = trial_dirs,
+            video_dir     = training_trials,
             trial_scope_root = paths["analysis_root"],
             label_folders = folders,
             explicit_label_scope = explicit,
@@ -198,8 +212,11 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
             training_overrides = lp_cfg.get("singleview_overrides", {}),
             active_bodyparts   = active_bodyparts_list,
             force              = force,
+            holdout_sessions   = [folder.name for folder in holdout_folders.get(cam, ())],
         )
         lp_projects_built += 1
+    if held_out and lp_projects_built != len(cameras):
+        raise RuntimeError(f"Every camera needs training and holdout labels. Missing projects: {skipped_cams}")
     if lp_projects_built == 0:
         raise RuntimeError(
             "No LP projects were built — every camera either lacked a DLC project "
@@ -723,7 +740,7 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
 def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, lp_cfg):
     _require_env("lightning_pose", "predict", "lightning-pose")
     import shutil
-    from behavior_pipeline.core.utils import _write_metadata_sidecar, _relative_path_slug
+    from behavior_pipeline.core.utils import _relative_path_slug
 
     max_slots = cfg.get("ensemble_size", 5)
     pred_dir_name = _prediction_dir_name_from_cfg(cfg)
@@ -740,112 +757,59 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
     from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
     trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False)
 
-    if not model_root.exists():
-        opposite_kind = "single" if model_kind == "multiview" else "multiview"
-        opposite_root = outputs_base / tag / opposite_kind
-        if opposite_root.exists() and any(opposite_root.glob("model_*")):
-            raise RuntimeError(
-                f"\nERROR: You are attempting to predict using '{tracking_mode}' mode, but no models exist there. "
-                f"However, models DO exist in the '{opposite_kind}' folder under '{tag}'. "
-                f"Did you accidentally change the 'multiview' flag in config.yml since training?\n"
-            )
-            
-    if not model_root.exists() and root_to_use:
-        logger.warning(
-            "[predict] No models found for tag '%s' (%s). Falling back to 'default' models — "
-            "verify this is the correct model for your data.",
-            root_to_use, model_root,
-        )
-        model_root = outputs_base / "default" / model_kind
-        run_summary.add_custom_metric(
-            "Model source",
-            f"FALLBACK: '{root_to_use}' not found → using 'default' ({model_root})",
-        )
-
-    selected_slots = None if force is True or force == [] else orchestrator._parse_model_slots(force, max_slots)
+    if not trial_dirs or not cameras_list:
+        raise RuntimeError("No eligible trials or configured cameras for prediction.")
 
     from behavior_pipeline.core.virtual_cameras import resolve_camera_video
+    from behavior_pipeline.pipeline.batch_convert import probe_frames_fast
+    from behavior_pipeline.pipeline.format_utils import validate_pose_frames
+    from behavior_pipeline.pipeline.eks_smoother import _load_prediction_csv
+    from behavior_pipeline.pipeline.lp_builder import _multiview_view_name
+    from behavior_pipeline.utils.file_io import file_digest, publish_files
 
+    multiview = tracking_mode == "multiview"
+    check_sync = multiview or cfg.get("sync") or (cfg.get("conversion") or {}).get("sync")
+    if check_sync:
+        from behavior_pipeline.pipeline.preflight import verify_trial_sync
+
+    trial_videos = {}
+    trial_counts = {}
+    for trial in sorted(trial_dirs):
+        if check_sync:
+            verification, _ = verify_trial_sync(trial, cfg)
+            if verification["status"] == "drift_override":
+                raise RuntimeError(f"{trial} exceeds timestamp tolerance.")
+        videos = {camera: resolve_camera_video(trial, camera, cfg) for camera in cameras_list}
+        missing = [camera for camera, video in videos.items() if video is None]
+        if missing:
+            raise RuntimeError(f"Missing video for {missing} in {trial}.")
+        trial_videos[trial] = videos
+        counts = {video: probe_frames_fast(video) for video in set(videos.values())}
+        if len(set(counts.values())) != 1 or min(counts.values()) <= 0:
+            raise RuntimeError(f"Unreadable or frame-count-mismatched videos in {trial}: {counts}")
+        trial_counts[trial] = next(iter(counts.values()))
+
+    selected_slots = None if force is True or force == [] else orchestrator._parse_model_slots(force, max_slots)
+    base_model_dirs = [(model_root, None)] if multiview else [(model_root, cam) for cam in cameras_list]
+    slots = selected_slots if selected_slots is not None else sorted({
+        slot for model_dir in base_model_dirs for slot in orchestrator._available_model_slots(model_dir, max_slots)
+    })
+    if not slots:
+        raise RuntimeError(f"No completed model slots for {tag} in {model_root}. Run train first.")
+
+    view_names = [_multiview_view_name(camera) for camera in cameras_list] if multiview else []
+    if len(set(view_names)) != len(view_names):
+        raise ValueError("Camera names map to duplicate Lightning Pose view names.")
     tasks = []
-    if tracking_mode == "multiview":
-        base_model_dir = (model_root, None)
-        available_slots = orchestrator._available_model_slots(base_model_dir, max_slots)
-        slots_to_predict = selected_slots if selected_slots is not None else available_slots
-        if not slots_to_predict:
-            logger.warning("No completed multiview model slots – skipping prediction.")
-        for slot in slots_to_predict:
-            outputs_root = orchestrator._model_slot_dir(base_model_dir, slot)
-            if not orchestrator._is_training_complete(outputs_root):
-                logger.warning("Multiview model slot %s is not complete – skipping.", orchestrator._model_slot_label(slot))
-                continue
-
-            ckpt_files = sorted(outputs_root.rglob("*.ckpt"))
-            if not ckpt_files:
-                logger.warning("No trained checkpoint for multiview %s – skipping.", orchestrator._model_slot_label(slot))
-                continue
-            if not (outputs_root / "config.yaml").exists():
-                logger.warning("No config.yaml in outputs/ for multiview %s – skipping.", orchestrator._model_slot_label(slot))
-                continue
-
-            total_trials = len(trial_dirs)
-            for cam in cameras_list:
-                for i, trial_dir in enumerate(sorted(trial_dirs), 1):
-                    cam_vid = resolve_camera_video(trial_dir, cam, cfg)
-                    if cam_vid is None:
-                        continue
-                    if cam_vid.stem != cam:
-                        logger.info(
-                            "%s.mp4 not found for prediction in '%s'; falling back to %s.",
-                            cam,
-                            trial_dir.name,
-                            cam_vid.name,
-                        )
-                    tasks.append((cam, slot, i, total_trials, trial_dir, cam_vid, outputs_root))
-    else:
-        base_model_dirs = [(model_root, cam) for cam in cameras_list]
-        for base_model_dir in base_model_dirs:
-            cam = base_model_dir[1]
-            available_slots = orchestrator._available_model_slots(base_model_dir, max_slots)
-            slots_to_predict = selected_slots if selected_slots is not None else available_slots
-            if not slots_to_predict:
-                logger.warning("No completed model slots for %s – skipping.", cam)
-                continue
-
-            for slot in slots_to_predict:
-                outputs_root = orchestrator._model_slot_dir(base_model_dir, slot)
-                if not orchestrator._is_training_complete(outputs_root):
-                    logger.warning("Model slot %s for %s is not complete – skipping.", orchestrator._model_slot_label(slot), cam)
-                    continue
-
-                ckpt_files = sorted(outputs_root.rglob("*.ckpt"))
-                if not ckpt_files:
-                    logger.warning("No trained checkpoint for %s %s – skipping.", cam, orchestrator._model_slot_label(slot))
-                    continue
-                if not (outputs_root / "config.yaml").exists():
-                    logger.warning("No config.yaml in outputs/ for %s %s – skipping.", cam, orchestrator._model_slot_label(slot))
-                    continue
-
-                total_trials = len(trial_dirs)
-                for i, trial_dir in enumerate(sorted(trial_dirs), 1):
-                    cam_vid = resolve_camera_video(trial_dir, cam, cfg)
-                    if cam_vid is None:
-                        continue
-                    if cam_vid.stem != cam:
-                        logger.info(
-                            "%s.mp4 not found for prediction in '%s'; falling back to %s.",
-                            cam,
-                            trial_dir.name,
-                            cam_vid.name,
-                        )
-
-                    tasks.append((cam, slot, i, total_trials, trial_dir, cam_vid, outputs_root))
-
-    if not tasks:
-        raise RuntimeError(
-            "No prediction tasks were scheduled because no completed model "
-            "slots were found. Run `behavior-pipeline step train` to completion "
-            "before `behavior-pipeline step predict`."
-        )
+    for model_dir in base_model_dirs:
+        camera = model_dir[1]
+        for slot in slots:
+            outputs_root = orchestrator._model_slot_dir(model_dir, slot)
+            if (not orchestrator._is_training_complete(outputs_root) or not any(outputs_root.rglob("*.ckpt"))
+                    or not (outputs_root / "config.yaml").is_file()):
+                raise RuntimeError(f"Incomplete model for {camera or 'multiview'} slot {slot}: {outputs_root}")
+            for trial, videos in trial_videos.items():
+                tasks.append((camera, slot, trial, videos if multiview else {camera: videos[camera]}, outputs_root))
 
     try:
         max_concurrent_predictions = int(lp_cfg.get("max_concurrent_predictions", 16))
@@ -857,7 +821,8 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
     import uuid
     from itertools import groupby
 
-    from behavior_pipeline.utils.file_io import file_digest
+    publication_files = {trial: {} for trial in trial_videos}
+    scratch_dirs = []
 
     def _finish_prediction_group(
         cam: str,
@@ -901,49 +866,32 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
             )
 
         slot_label = orchestrator._model_slot_label(proc_slot)
-        for trial_dir, v_preds, source_stem in trial_infos:
-            raw_csv = v_preds / f"{source_stem}.csv"
-            if not raw_csv.exists():
-                raise RuntimeError(
-                    f"Prediction for {cam} {slot_label} in {trial_dir.name} exited OK "
-                    f"but CSV not found: {raw_csv}. Log: {log_path}"
-                )
+        for trial_dir, v_preds, results in trial_infos:
             observed_inputs = v_preds / "prediction_inputs.json"
             observed = json.loads(observed_inputs.read_text(encoding="utf-8")) if observed_inputs.exists() else {}
             pred_dir = trial_slot_pred_dir(trial_dir, pred_dir_name, slot_label)
-            pred_dir.mkdir(parents=True, exist_ok=True)
-            dest_csv = pred_dir / f"{cam}.csv"
-            shutil.move(str(raw_csv), str(dest_csv))
-            logger.info("  -> Secured CSV into %s", dest_csv)
-            _write_metadata_sidecar(
-                target_filepath=dest_csv,
-                metadata={
-                    "model_tag": pred_dir_name,
-                    "mode": tracking_mode,
-                    "ensemble_slots": [slot_label],
-                    "pipeline_step": "predict",
-                    "environment_role": "lightning-pose",
-                    **observed,
-                    "output_sha256": file_digest(dest_csv),
+            for camera, source_stem in results.items():
+                raw_csv = v_preds / f"{source_stem}.csv"
+                if not raw_csv.is_file():
+                    raise RuntimeError(f"Prediction exited OK but CSV not found: {raw_csv}. Log: {log_path}")
+                frame, _ = _load_prediction_csv(raw_csv)
+                validate_pose_frames(frame, raw_csv, trial_counts[trial_dir])
+                if not observed.get("inputs"):
+                    raise RuntimeError(f"Prediction did not record its video and checkpoint inputs: {raw_csv}.")
+                metadata = v_preds / f"{source_stem}.metadata.json"
+                metadata.write_text(json.dumps({
+                    "model_tag": pred_dir_name, "mode": tracking_mode, "ensemble_slots": [slot_label],
+                    "pipeline_step": "predict", "environment_role": "lightning-pose",
+                    **observed, "output_sha256": file_digest(raw_csv),
                     "config_inputs": {
-                        f"virtual_cameras.{cam}": cfg["virtual_cameras"].get(cam),
-                    } if isinstance(cfg.get("virtual_cameras"), dict) else {
                         "virtual_cameras": cfg.get("virtual_cameras"), "preprocess": cfg.get("preprocess"),
                     },
-                    "timestamp": datetime.datetime.now().isoformat() + "Z",
-                },
-            )
-            provenance_file = pred_dir / f"{cam}_model_provenance.txt"
-            try:
-                provenance_file.write_text(
-                    f"Model Directory: {cam}\n"
-                    f"Model Slot: {slot_label}\n"
-                    f"Absolute Path: {outputs_root.resolve()}\n"
-                    f"Prediction Log: {log_path.resolve()}\n"
-                )
-            except OSError as _prov_err:
-                logger.warning("[predict] Could not write provenance file %s: %s", provenance_file, _prov_err)
-            shutil.rmtree(v_preds)
+                    "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                }, indent=2), encoding="utf-8")
+                publication_files[trial_dir].update({
+                    raw_csv: pred_dir / f"{camera}.csv",
+                    metadata: pred_dir / f"{camera}.metadata.json",
+                })
 
     max_vram_wait_s = lp_cfg.get("max_vram_wait_minutes", 30) * 60
 
@@ -951,7 +899,7 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
     # so the model is loaded once per group rather than once per trial.
     task_groups = [
         (key, list(grp))
-        for key, grp in groupby(tasks, key=lambda t: (t[0], t[1], t[6]))
+        for key, grp in groupby(tasks, key=lambda task: (task[0], task[1], task[4]))
     ]
 
     settle_timeout_s = lp_cfg.get("predict_settle_timeout_s", 300)
@@ -982,13 +930,14 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
             trial_infos = []
             video_files = []
             output_dirs = []
-            for _, _, i, total_trials, trial_dir, cam_vid, _ in group_tasks:
+            for _, _, trial_dir, videos, _ in group_tasks:
                 trial_slug = _relative_path_slug(trial_dir, analysis_root)
                 unique_vid_preds = outputs_root / f"video_preds_{trial_slug}_{cam}_{uuid.uuid4().hex[:8]}"
-                if unique_vid_preds.exists():
-                    shutil.rmtree(unique_vid_preds)
-                trial_infos.append((trial_dir, unique_vid_preds, cam_vid.stem))
-                video_files.append(cam_vid)
+                scratch_dirs.append(unique_vid_preds)
+                results = {camera: f"prediction_{_multiview_view_name(camera)}" if multiview else video.stem
+                           for camera, video in videos.items()}
+                trial_infos.append((trial_dir, unique_vid_preds, results))
+                video_files.extend(videos.values())
                 output_dirs.append(unique_vid_preds)
 
             vram_wait_start = time.time()
@@ -1097,7 +1046,9 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                 "--skip_viz",
             ]
 
-            log_path = outputs_root / "prediction_logs" / f"predict_{cam}_{slot_label}.log"
+            if multiview:
+                cmd.extend(["--views", *view_names])
+            log_path = outputs_root / "prediction_logs" / f"predict_{cam or 'multiview'}_{slot_label}.log"
             log_path.parent.mkdir(parents=True, exist_ok=True)
             log_fh = log_path.open("w", encoding="utf-8")
             pre_launch_used, _ = _query_gpu_vram(gpu_idx)
@@ -1193,27 +1144,22 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                     _drain_last_log = _now
                 time.sleep(10)
 
-        cameras_predicted = {cam for cam, *_ in tasks}
-        trials_predicted = {trial_dir for _, _, _, _, trial_dir, *_ in tasks}
-        cameras_no_model = [cam for cam in cameras_list if cam not in cameras_predicted]
+        for trial, files in publication_files.items():
+            publish_files(files, trial / "predictions" / pred_dir_name)
         run_summary.add_custom_metric("Tasks completed", str(len(tasks)))
-        run_summary.add_custom_metric("Trials predicted", str(len(trials_predicted)))
-        run_summary.add_custom_metric(
-            "Cameras",
-            f"{len(cameras_predicted)}  ({', '.join(sorted(cameras_predicted))})",
-        )
-        if cameras_no_model:
-            run_summary.add_custom_metric(
-                "Cameras skipped (no model)",
-                f"{len(cameras_no_model)}  ({', '.join(sorted(cameras_no_model))})",
-            )
+        run_summary.add_custom_metric("Trials predicted", str(len(trial_videos)))
+        run_summary.add_custom_metric("Cameras", ", ".join(cameras_list))
 
     finally:
         for c, slot, p, out_dir, t_infos, log_fh, log_path, _gpu in procs:
             if p.poll() is None:
                 logger.warning("Forcefully terminating background inference process for %s to prevent VRAM leak.", c)
                 p.kill()  # SIGKILL — SIGTERM is ignored by CUDA processes during cleanup
+                p.wait()
             if not log_fh.closed:
                 log_fh.close()
+        for directory in scratch_dirs:
+            if directory.is_dir():
+                shutil.rmtree(directory)
 
     return True

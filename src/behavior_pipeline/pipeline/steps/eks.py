@@ -28,7 +28,7 @@ def _eks_one_job(args: tuple) -> dict:
     """
     (
         trial_dir_str, cam, pred_dir_name, smooth_param,
-        tracking_mode, selected_slot_labels,
+        tracking_mode, selected_slot_labels, staging_root,
     ) = args
 
     trial_dir = Path(trial_dir_str)
@@ -42,36 +42,19 @@ def _eks_one_job(args: tuple) -> dict:
 
     try:
         from behavior_pipeline.pipeline import eks_smoother as _eks
-        from behavior_pipeline.core.utils import _write_metadata_sidecar
         from behavior_pipeline.core.provenance import input_identity
+        from behavior_pipeline.pipeline.format_utils import validate_pose_frames
         from behavior_pipeline.utils.file_io import file_digest
         from behavior_pipeline.core.hardware import _model_slot_label
         import datetime, shutil
 
-        slot_dirs = sorted(
-            d for d in pred_dir.glob("model_*")
-            if d.is_dir() and d.name.split("_")[-1].isdigit()
-        )
-        if selected_slot_labels is not None:
-            slot_dirs = [pred_dir / lbl for lbl in selected_slot_labels]
-
-        raw_sources = [
-            slot_dir / f"{cam}.csv"
-            for slot_dir in slot_dirs
-            if (slot_dir / f"{cam}.csv").exists()
-        ]
-
-        if not raw_sources:
-            legacy_csv = pred_dir / f"{cam}.csv"
-            if not legacy_csv.exists() and (trial_dir / f"{cam}.csv").exists():
-                legacy_csv = trial_dir / f"{cam}.csv"
-            if legacy_csv.exists():
-                raw_sources = [legacy_csv]
-
-        if not raw_sources:
-            result["error"] = "no_csvs"
-            result["ok"] = True
-            return result
+        raw_sources = [pred_dir / slot / f"{cam}.csv" for slot in selected_slot_labels]
+        missing = [source for source in raw_sources if not source.is_file()]
+        if missing:
+            raise ValueError(f"Missing ensemble predictions: {missing}. Run predict for all selected slots and cameras.")
+        for source in raw_sources:
+            frame, _ = _eks._load_prediction_csv(source)
+            validate_pose_frames(frame, source)
 
         if len(raw_sources) > 1:
             import pandas as pd
@@ -95,7 +78,9 @@ def _eks_one_job(args: tuple) -> dict:
             slot_label = raw_source.parent.name if raw_source.parent.name.startswith("model_") else "legacy"
             sidecar_path = None
             if slot_label.startswith("model_"):
-                sidecar_path = raw_source.with_name(f"{cam}_eks_input.csv")
+                source_directory = Path(staging_root) / slot_label
+                source_directory.mkdir(parents=True, exist_ok=True)
+                sidecar_path = source_directory / f"{cam}_eks_input.csv"
                 shutil.copyfile(raw_source, sidecar_path)
             source_records.append({
                 "slot": slot_label,
@@ -103,47 +88,40 @@ def _eks_one_job(args: tuple) -> dict:
                 "sidecar": sidecar_path.resolve() if sidecar_path is not None else None,
             })
 
-        raw_csv = pred_dir / f"{cam}.csv"
+        raw_csv = Path(staging_root) / f"{cam}.csv"
         eks_csv = raw_csv.parent / f"{cam}_eks.csv"
 
-        inputs = [input_identity(source) for source in raw_sources if source.resolve() != raw_csv.resolve()]
+        inputs = [input_identity(record["source"], snapshot=record["sidecar"]) for record in source_records]
         _eks.smooth_ensemble_pose_csvs(
-            input_csvs=raw_sources,
+            input_csvs=[record["sidecar"] for record in source_records],
             ensemble_raw_csv=raw_csv,
             output_csv=eks_csv,
             smooth_param=smooth_param,
         )
 
-        now_ts = datetime.datetime.now().isoformat() + "Z"
-        for csv_output in [eks_csv, raw_csv]:
-            _write_metadata_sidecar(
-                target_filepath=csv_output,
-                metadata={
-                    "model_tag": pred_dir_name,
-                    "mode": tracking_mode,
-                    "ensemble_slots": [r["slot"] for r in source_records],
-                    "pipeline_step": "eks",
-                    "environment_role": "lightning-pose",
-                    "inputs": inputs,
-                    "output_sha256": file_digest(csv_output),
-                    "smooth_param": smooth_param,
-                    "config_inputs": {"lightning_pose.smooth_param": smooth_param},
-                    "config_defaults": {"lightning_pose.smooth_param": 10.0},
-                    "timestamp": now_ts,
-                },
-            )
+        import json
+
+        for csv_output in (eks_csv, raw_csv):
+            csv_output.with_suffix(".metadata.json").write_text(json.dumps({
+                "model_tag": pred_dir_name, "mode": tracking_mode,
+                "ensemble_slots": selected_slot_labels,
+                "pipeline_step": "eks", "environment_role": "lightning-pose",
+                "inputs": inputs, "output_sha256": file_digest(csv_output),
+                "required_input_sidecars": [entry["path"] for entry in inputs],
+                "smooth_param": smooth_param,
+                "config_inputs": {"lightning_pose.smooth_param": smooth_param},
+                "config_defaults": {"lightning_pose.smooth_param": 10.0},
+                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            }, indent=2), encoding="utf-8")
 
         slots_used = ", ".join(r["slot"] for r in source_records)
         source_lines = "\n".join(
             f"  - Slot: {r['slot']}\n"
             f"    Source CSV: {r['source']}\n"
-            f"    EKS input sidecar: {r['sidecar'] if r['sidecar'] is not None else 'n/a'}"
+            f"    EKS input sidecar: {pred_dir / r['sidecar'].relative_to(staging_root)}"
             for r in source_records
         )
-        selected_text = (
-            ", ".join(selected_slot_labels) if selected_slot_labels is not None
-            else "all discovered model slots"
-        )
+        selected_text = ", ".join(selected_slot_labels)
         provenance_file = raw_csv.parent / f"{cam}_eks_model_provenance.txt"
         try:
             provenance_file.write_text(
@@ -174,127 +152,57 @@ def _eks_one_job(args: tuple) -> dict:
 
 def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
     _require_env("lightning_pose", "eks", "lightning-pose")
-    smooth_param = lp_cfg.get("smooth_param", 10.0)
-    pred_dir_name = _prediction_dir_name_from_cfg(cfg)
-    tracking_mode = _tracking_mode_from_cfg(cfg)
-    selected_slots = None if force is True or force == [] else _parse_model_slots(force, cfg.get("ensemble_size", 5))
-    selected_slot_labels = (
-        [_model_slot_label(s) for s in selected_slots]
-        if selected_slots is not None else None
-    )
-
-    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
-    trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False)
-    trial_dirs = sorted(trial_dirs)
-    total_trials = len(trial_dirs)
-
-    # Build flat job list: one entry per (trial, camera)
-    jobs = [
-        (str(trial_dir), cam, pred_dir_name, smooth_param, tracking_mode, selected_slot_labels)
-        for trial_dir in trial_dirs
-        for cam in cameras
-    ]
-    n_jobs = len(jobs)
-
-    n_workers = min(n_jobs, int(lp_cfg.get("eks_workers", os.cpu_count() or 4)))
-    logger.info(
-        "[eks] Smoothing %d trial(s) × %d camera(s) = %d jobs across %d worker(s).",
-        total_trials, len(cameras), n_jobs, n_workers,
-    )
-
     import concurrent.futures
-    eks_outputs_written = 0
-    skipped_cam_trials = 0
-    cameras_smoothed: set = set()
-    trials_with_output: set = set()
-    failures: list = []
+    import tempfile
 
-    def _record_eks_result(done_count: int, job: tuple, res: dict) -> None:
-        nonlocal eks_outputs_written, skipped_cam_trials
-        trial_dir_str, cam = job[0], job[1]
-        trial_name = Path(trial_dir_str).name
-        if not res["ok"]:
-            logger.error("[eks] Failed %s / %s: %s", trial_name, cam, res.get("error"))
-            failures.append((trial_name, cam, res.get("error", "unknown")))
-        elif res.get("error") == "no_csvs":
-            logger.warning("[eks] No prediction CSVs for camera '%s' in trial '%s' — skipping.", cam, trial_name)
-            skipped_cam_trials += 1
-        elif res.get("wrote"):
-            logger.info(
-                "[eks] %d/%d  %s / %s → %s",
-                done_count, n_jobs, trial_name, cam, res.get("eks_csv", ""),
-            )
-            eks_outputs_written += 1
-            cameras_smoothed.add(cam)
-            trials_with_output.add(trial_name)
+    from behavior_pipeline.core.provenance import freshness, load_workspace_locations
+    from behavior_pipeline.utils.file_io import publish_files
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
 
-    if n_workers <= 1:
-        for done_count, job in enumerate(jobs, 1):
-            trial_name, cam = Path(job[0]).name, job[1]
-            try:
-                res = _eks_one_job(job)
-            except Exception as exc:
-                logger.error("[eks] Unexpected worker crash for %s / %s: %s", trial_name, cam, exc)
-                failures.append((trial_name, cam, str(exc)))
-                continue
-            _record_eks_result(done_count, job, res)
-    else:
-        with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers) as pool:
-            future_to_job = {pool.submit(_eks_one_job, job): job for job in jobs}
-            done_count = 0
-            for future in concurrent.futures.as_completed(future_to_job):
-                done_count += 1
-                job = future_to_job[future]
-                trial_name, cam = Path(job[0]).name, job[1]
-                try:
-                    res = future.result()
-                except Exception as exc:
-                    logger.error("[eks] Unexpected worker crash for %s / %s: %s", trial_name, cam, exc)
-                    failures.append((trial_name, cam, str(exc)))
-                    continue
-                _record_eks_result(done_count, job, res)
+    smooth_param = lp_cfg.get("smooth_param", 10.0)
+    tag = _prediction_dir_name_from_cfg(cfg)
+    mode = _tracking_mode_from_cfg(cfg)
+    trials = sorted(get_configured_trial_dirs(analysis_root, cfg))
+    if not trials or not cameras:
+        raise RuntimeError("No eligible trials or configured cameras for EKS.")
+    selected = None if force is True or force == [] else _parse_model_slots(force, cfg.get("ensemble_size", 5))
+    slots = [_model_slot_label(slot) for slot in selected] if selected is not None else sorted({
+        directory.name for trial in trials for directory in (trial / "predictions" / tag).glob("model_*")
+        if directory.is_dir() and directory.name.removeprefix("model_").isdecimal()
+    })
+    if not slots:
+        raise RuntimeError(f"No ensemble prediction slots found for {tag}. Run predict first.")
+    locations = load_workspace_locations(analysis_root)
+    for trial in trials:
+        for slot in slots:
+            for camera in cameras:
+                source = trial / "predictions" / tag / slot / f"{camera}.csv"
+                if not source.is_file() or freshness(source, cfg, locations=locations, workspace_paths=paths) == "stale":
+                    raise RuntimeError(f"Missing or stale ensemble prediction: {source}. Run predict for every view and slot.")
 
-    if failures:
-        fail_lines = "\n".join(f"  {t}/{c}: {e}" for t, c, e in failures)
-        logger.error("[eks] %d job(s) failed:\n%s", len(failures), fail_lines)
-
-    trials_dropped = [d.name for d in trial_dirs if d.name not in trials_with_output]
-    if trials_dropped:
-        logger.warning(
-            "[eks] %d/%d trial(s) produced no EKS output: %s",
-            len(trials_dropped), total_trials, trials_dropped,
-        )
-    if skipped_cam_trials:
-        logger.warning(
-            "[eks] Skipped %d camera/trial combination(s) with no prediction CSVs.",
-            skipped_cam_trials,
-        )
-    if eks_outputs_written == 0:
-        raise RuntimeError(
-            "EKS did not produce any smoothed outputs. Run `behavior-pipeline step predict` "
-            "first and verify per-slot prediction CSVs exist under "
-            f"trial/predictions/{pred_dir_name}/model_<slot>/<camera>.csv."
-        )
-
-    run_summary.add_custom_metric(
-        "Trials producing output",
-        f"{len(trials_with_output)}/{total_trials}",
-    )
-    run_summary.add_custom_metric(
-        "Cameras smoothed",
-        f"{len(cameras_smoothed)}  ({', '.join(sorted(cameras_smoothed))})" if cameras_smoothed else "0",
-    )
-    run_summary.add_custom_metric("EKS outputs written", str(eks_outputs_written))
-    if skipped_cam_trials:
-        run_summary.add_custom_metric("Camera/trial skips", str(skipped_cam_trials))
-    if trials_dropped:
-        run_summary.add_custom_metric(
-            "Trials with no output",
-            f"{len(trials_dropped)}: {', '.join(trials_dropped)}",
-        )
-    if failures:
-        run_summary.add_custom_metric("EKS failures", str(len(failures)))
+    with tempfile.TemporaryDirectory(prefix="bp-eks-") as workdir:
+        staging = {trial: Path(workdir) / str(index) for index, trial in enumerate(trials)}
+        jobs = [(str(trial), camera, tag, smooth_param, mode, slots, str(staging[trial]))
+                for trial in trials for camera in cameras]
+        workers = max(1, min(len(jobs), int(lp_cfg.get("eks_workers", os.cpu_count() or 4))))
+        if workers == 1:
+            results = [_eks_one_job(job) for job in jobs]
+        else:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(_eks_one_job, jobs))
+        failures = [f"{result['trial']}/{result['cam']}: {result['error']}"
+                    for result in results if not result["ok"] or not result["wrote"]]
+        if failures:
+            raise RuntimeError("EKS failed: " + "; ".join(failures))
+        for trial, directory in staging.items():
+            destination = trial / "predictions" / tag
+            publish_files({source: destination / source.relative_to(directory)
+                           for source in directory.rglob("*") if source.is_file()}, destination)
+    run_summary.add_custom_metric("Trials producing output", f"{len(trials)}/{len(trials)}")
+    run_summary.add_custom_metric("Cameras smoothed", ", ".join(cameras))
+    run_summary.add_custom_metric("EKS outputs written", str(len(jobs)))
     return True
+
 
 
 def _eks_ensemble_count(pred_dir: Path, cam: str) -> int:

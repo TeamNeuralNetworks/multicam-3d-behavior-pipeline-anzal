@@ -171,25 +171,19 @@ def test_ingest_error_on_corrupt_mp4(trial_dir):
     for cam in CAMERAS:
         (tdir / f"{cam}.mp4").touch()
     with patch("behavior_pipeline.pipeline.batch_convert.count_frames", return_value=-1):
-        with pytest.raises(IngestError, match="unreadable"):
+        with pytest.raises(IngestError, match="[Uu]nreadable"):
             verify_trial_sync(tdir, cfg)
     assert (tdir / ".preflight_failed").exists()
 
 
-def test_mp4_frame_count_below_tsv_logs_not_raises(trial_dir, caplog):
-    """MP4 frame count < TSV max logs an info message but does NOT raise.
-
-    Ingest auto-crop intentionally trims cameras to the shortest peer's frame
-    count, so MP4 < TSV is the expected case after sync cropping — not an error.
-    """
+def test_preflight_rejects_video_shorter_than_all_timestamp_tables(trial_dir):
     tdir, cfg = trial_dir
     for cam in CAMERAS:
         (tdir / f"{cam}.mp4").touch()
-    # TSV has 10 frames; 5 simulates heavy auto-crop (valid and expected)
     with patch("behavior_pipeline.pipeline.batch_convert.count_frames", return_value=5):
-        verify_trial_sync(tdir, cfg)  # must NOT raise
-    assert (tdir / ".preflight_ok").exists()
-    assert not (tdir / ".preflight_failed").exists()
+        with pytest.raises(SyncError, match="timestamp sidecars"):
+            verify_trial_sync(tdir, cfg)
+    assert (tdir / ".preflight_failed").exists()
 
 
 def test_mp4_integrity_passes_when_frames_within_tolerance(trial_dir):

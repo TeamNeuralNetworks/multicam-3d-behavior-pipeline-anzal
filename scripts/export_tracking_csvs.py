@@ -1,58 +1,28 @@
-"""
-Copy tracking CSVs from the analysis root to tracking_export/.
+"""Export current 3D trajectories and their manifest for avialsync."""
 
-Copies:
-  - predictions/default_sv/*.csv      (2D inference + EKS per camera, ensemble level only)
-  - pose-3d/default_sv/_eks.csv       (3D EKS trajectory)
-
-Skips:
-  - sync_drift_report.csv
-  - conversion_ledger.csv
-
-Destination mirrors the source path relative to ANALYSIS_ROOT.
-"""
-
-import shutil
+import argparse
 from pathlib import Path
 
-ANALYSIS_ROOT = Path("/mnt/c/Users/anzal.shahul/Documents/data/anthime_data")
-EXPORT_DIR = ANALYSIS_ROOT / "tracking_export"
-
-SKIP_NAMES = {"sync_drift_report.csv", "conversion_ledger.csv"}
-
-
-def is_tracking_csv(path: Path) -> bool:
-    if path.name in SKIP_NAMES:
-        return False
-    parts = path.parts
-    if any(p.startswith("model_") for p in parts):
-        return False
-    return "predictions" in parts or "pose-3d" in parts
+from behavior_pipeline.core.config import load_config, resolve_paths
+from behavior_pipeline.pipeline.export import ExportError, export_trajectories
 
 
 def main():
-    candidates = list(ANALYSIS_ROOT.rglob("*.csv"))
-
-    # Exclude anything already inside tracking_export
-    candidates = [p for p in candidates if EXPORT_DIR not in p.parents and p != EXPORT_DIR]
-
-    tracking = [p for p in candidates if is_tracking_csv(p)]
-
-    print(f"Found {len(tracking)} tracking CSV(s) to copy.")
-
-    copied = skipped = 0
-    for src in sorted(tracking):
-        rel = src.relative_to(ANALYSIS_ROOT)
-        dst = EXPORT_DIR / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        if dst.exists() and dst.stat().st_mtime >= src.stat().st_mtime:
-            skipped += 1
-            continue
-        shutil.copyfile(src, dst)
-        copied += 1
-
-    print(f"Done. Copied: {copied}  |  Already up-to-date: {skipped}")
-    print(f"Output: {EXPORT_DIR}")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=Path("config.yml"))
+    parser.add_argument("--model-tag", help="Override the model tag from the config.")
+    args = parser.parse_args()
+    cfg = load_config(args.config)
+    paths = cfg.setdefault("paths", {})
+    paths["config_path"] = str(args.config.resolve())
+    view_suffix = "_mv" if (cfg.get("lightning_pose") or {}).get("multiview") else "_sv"
+    base_tag = paths.get("active_model_tag", "default").removesuffix("_mv").removesuffix("_sv")
+    tag = args.model_tag or paths.get("model_tag") or f"{base_tag}{view_suffix}"
+    try:
+        result = export_trajectories(cfg, resolve_paths(cfg), tag)
+    except (ExportError, ValueError, OSError) as exc:
+        parser.exit(1, f"{exc}\n")
+    print(f"Exported {result['exported_count']} trajectories to {result['tracking_export_dir']}")
 
 
 if __name__ == "__main__":

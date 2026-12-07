@@ -64,6 +64,8 @@ def _parse_lp_csv(csv_path: Path) -> Optional[Tuple[pd.DataFrame, dict]]:
     except (FileNotFoundError, pd.errors.EmptyDataError):
         return None
         
+    if not df.index.is_unique:
+        raise ValueError(f"Duplicate frame IDs in {csv_path}.")
     import json
     metadata = {}
     sidecar_path = csv_path.with_name(f"{csv_path.stem}.metadata.json")
@@ -87,7 +89,8 @@ def _get_bodypart_coords(
     l_col = [c for c in cols if c[2] == "likelihood"]
     if not x_col or not y_col or not l_col:
         raise ValueError(f"Could not find x/y/likelihood columns for '{bodypart}'")
-    return df[x_col[0]].values, df[y_col[0]].values, df[l_col[0]].values
+    return tuple(pd.to_numeric(df[column], errors="coerce").to_numpy(dtype=float)
+                 for column in (x_col[0], y_col[0], l_col[0]))
 
 
 def _find_first_frame(
@@ -231,14 +234,16 @@ def _collect_errors(
             tag = meta_base.get("model_tag")
             label_map[base_label] = f"{base_label}\n({tag})" if tag and tag != "generic" else base_label
 
-        num_frames = len(df_base)
         for bp in bodyparts:
-            all_errors.append(
-                pd.DataFrame({
-                    "Quality": base_label, "BodyPart": bp,
-                    "Error": np.zeros(num_frames), "Trial": trial_dir.name,
-                })
-            )
+            try:
+                x, y, likelihood = _get_bodypart_coords(df_base, bp)
+            except ValueError:
+                continue
+            valid = np.isfinite(x) & np.isfinite(y) & np.isfinite(likelihood) & (likelihood > 0.6)
+            all_errors.append(pd.DataFrame({
+                "Quality": base_label, "BodyPart": bp,
+                "Error": np.zeros(valid.sum()), "Trial": trial_dir.name,
+            }))
 
         for q in qualities:
             q_csv = trial_dir / "predictions" / q / f"{file_cam}{suffix}.csv"
@@ -251,9 +256,9 @@ def _collect_errors(
                 tag = meta_q.get("model_tag")
                 label_map[q_label] = f"{q_label}\n({tag})" if tag and tag != "generic" else q_label
 
-            min_len = min(len(df_q), num_frames)
-            db = df_base.iloc[:min_len]
-            dq = df_q.iloc[:min_len]
+            common_frames = df_base.index.intersection(df_q.index)
+            db = df_base.loc[common_frames]
+            dq = df_q.loc[common_frames]
 
             for bp in bodyparts:
                 try:
@@ -261,7 +266,7 @@ def _collect_errors(
                     xq, yq, lq = _get_bodypart_coords(dq, bp)
                 except ValueError:
                     continue
-                mask = (lb > 0.6) & (lq > 0.6)
+                mask = np.isfinite([xb, yb, lb, xq, yq, lq]).all(axis=0) & (lb > 0.6) & (lq > 0.6)
                 err  = np.sqrt((xb[mask] - xq[mask]) ** 2 + (yb[mask] - yq[mask]) ** 2)
                 all_errors.append(pd.DataFrame({
                     "Quality": q_label, "BodyPart": bp,
@@ -317,9 +322,9 @@ def _collect_slot_errors(
                 continue
             df_slot, _ = parsed_slot
 
-            min_len = min(len(df_ens), len(df_slot))
-            de = df_ens.iloc[:min_len]
-            ds = df_slot.iloc[:min_len]
+            common_frames = df_ens.index.intersection(df_slot.index)
+            de = df_ens.loc[common_frames]
+            ds = df_slot.loc[common_frames]
 
             for bp in bodyparts:
                 try:
@@ -327,7 +332,7 @@ def _collect_slot_errors(
                     xs, ys, ls = _get_bodypart_coords(ds, bp)
                 except ValueError:
                     continue
-                mask = (le > 0.6) & (ls > 0.6)
+                mask = np.isfinite([xe, ye, le, xs, ys, ls]).all(axis=0) & (le > 0.6) & (ls > 0.6)
                 err = np.sqrt((xe[mask] - xs[mask]) ** 2 + (ye[mask] - ys[mask]) ** 2)
                 all_errors.append(pd.DataFrame({
                     "Slot": slot_dir.name, "BodyPart": bp,
@@ -391,30 +396,27 @@ class CompressionEvaluator:
         with open(self.config_path) as fh:
             self._cfg = yaml.safe_load(fh)
 
-        self.cameras         = self._cfg.get("cameras", ["FaceCam", "FrontCam", "SideCam", "MirrorSideCam"])
-        self.analysis_roots  = self._cfg.get("paths", {}).get("analysis_roots", {})
-        self.bodyparts       = self._cfg.get("annotation", {}).get("bodyparts", [])
-
+        self.cameras = self._cfg.get("cameras", ["FaceCam", "FrontCam", "SideCam", "MirrorSideCam"])
+        self.bodyparts = self._cfg.get("bodyparts") or self._cfg.get("annotation", {}).get("bodyparts", [])
+        from behavior_pipeline.core.config import resolve_paths
         from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, robust_resolve
 
-        active_root_name = self._cfg.get("paths", {}).get("active_analysis_root")
-        if not active_root_name:
-            raise ValueError("No active_analysis_root set in config.")
-
-        self.analysis_root = robust_resolve(self.analysis_roots[active_root_name])
+        paths = self._cfg.setdefault("paths", {})
+        paths["config_path"] = str(self.config_path.resolve())
+        anchor = self.config_path.resolve().parent
+        self.analysis_root = resolve_paths(self._cfg)["analysis_root"]
+        self.analysis_roots = {
+            name: robust_resolve(path, config_dir=anchor)
+            for name, path in paths.get("analysis_roots", {}).items()
+        } or {"active": self.analysis_root}
         self.trial_dirs = get_configured_trial_dirs(self.analysis_root, self._cfg)
+        available_tags = sorted({
+            csv_path.parent.relative_to(preds_dir).as_posix()
+            for trial in self.trial_dirs
+            for preds_dir in [trial / "predictions"]
+            for csv_path in preds_dir.rglob("*.csv")
+        })
 
-        available_tags = []
-        if self.trial_dirs:
-            preds_dir = self.trial_dirs[0] / "predictions"
-            if preds_dir.exists():
-                found_tags = set()
-                for csv_path in preds_dir.rglob("*.csv"):
-                    rel_dir = csv_path.parent.relative_to(preds_dir)
-                    # Convert to posix string to match baseline args (e.g. "default/model_0")
-                    found_tags.add(rel_dir.as_posix())
-                available_tags = sorted(list(found_tags))
-        
         # Determine tags to compare (exclude baseline)
         self.qualities = [q for q in available_tags if q != self.baseline]
         if not self.qualities:
@@ -969,7 +971,7 @@ def generate_static_gradient_plot(
     except pd.errors.EmptyDataError:
         print(f"Warning: Input CSV is empty: {input_csv}")
         return
-    df         = df.ffill().bfill()
+
     num_frames = len(df)
 
     coords: dict = {}

@@ -6,6 +6,19 @@ import pytest
 
 from behavior_pipeline.pipeline import orchestrator
 from behavior_pipeline.core import hardware, utils, state, env
+from behavior_pipeline.core.provenance import input_identity
+from tests.pose_fixtures import write_prediction
+
+
+@pytest.fixture(autouse=True)
+def mock_prediction_video_probe(request, monkeypatch):
+    if request.node.name.startswith("test_predict"):
+        monkeypatch.setattr("behavior_pipeline.pipeline.batch_convert.probe_frames_fast", lambda video: 2)
+
+
+def _fake_prediction(output, video, stem=None):
+    write_prediction(output / f"{stem or video.stem}.csv")
+    (output / "prediction_inputs.json").write_text(json.dumps({"inputs": [input_identity(video)]}))
 
 
 def test_run_step_passes_force_to_dispatch(monkeypatch, tmp_path: Path):
@@ -416,7 +429,7 @@ def test_predict_fails_when_no_completed_model_slots(monkeypatch, tmp_path: Path
         "calibration_root": tmp_path,
     }
 
-    with pytest.raises(RuntimeError, match="No prediction tasks were scheduled"):
+    with pytest.raises(RuntimeError, match="No completed model slots"):
         orchestrator._dispatch("predict", cfg, paths, tmp_path)
 
 
@@ -466,7 +479,7 @@ def test_predict_bare_force_runs_all_completed_slots_with_internal_launcher(monk
         for vp, od in zip(video_paths, out_paths):
             output_dirs.append(od)
             od.mkdir(parents=True, exist_ok=True)
-            (od / f"{vp.stem}.csv").write_text("predictions\n", encoding="utf-8")
+            _fake_prediction(od, vp)
         return FakeProc()
 
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.dlc._require_env", lambda *args, **kwargs: None)
@@ -541,9 +554,15 @@ def test_predict_multiview_uses_shared_model_root_for_all_cameras(monkeypatch, t
         popen_calls.append(cmd)
         out_idx = cmd.index("--output_dirs")
         end_idx = cmd.index("--skip_viz") if "--skip_viz" in cmd else len(cmd)
-        for vp, od in zip([Path(p) for p in cmd[4:out_idx]], [Path(p) for p in cmd[out_idx + 1 : end_idx]]):
-            od.mkdir(parents=True, exist_ok=True)
-            (od / f"{vp.stem}.csv").write_text("predictions\n", encoding="utf-8")
+        views = cmd[cmd.index("--views") + 1:]
+        assert len(views) == 2
+        videos = [Path(path) for path in cmd[4:out_idx]]
+        directories = [Path(path) for path in cmd[out_idx + 1:end_idx]]
+        assert len(directories) == 1
+        output = directories[0]
+        output.mkdir(parents=True, exist_ok=True)
+        for view, video in zip(views, videos):
+            _fake_prediction(output, video, f"prediction_{view}")
         return FakeProc()
 
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.dlc._require_env", lambda *args, **kwargs: None)
@@ -553,6 +572,8 @@ def test_predict_multiview_uses_shared_model_root_for_all_cameras(monkeypatch, t
     monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 9999, 9999))
     monkeypatch.setattr(orchestrator.subprocess, "Popen", fake_popen)
     monkeypatch.setattr("time.sleep", lambda seconds: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.preflight.verify_trial_sync",
+                        lambda *args: ({"status": "timestamps_verified"}, None))
 
     cfg = {
         "paths": {"model_tag": "test1_mv", "active_analysis_root": "default"},
@@ -569,7 +590,7 @@ def test_predict_multiview_uses_shared_model_root_for_all_cameras(monkeypatch, t
     }
 
     assert orchestrator._dispatch("predict", cfg, paths, tmp_path, force=True) is True
-    assert len(popen_calls) == 2
+    assert len(popen_calls) == 1
     assert all(cmd[3] == str(model_dir) for cmd in popen_calls)
     assert (trial_dir / "predictions" / "test1_mv" / "model_0" / "FaceCam.csv").exists()
     assert (trial_dir / "predictions" / "test1_mv" / "model_0" / "SideCam.csv").exists()
@@ -755,7 +776,7 @@ def test_predict_default_concurrency_waits_for_active_process(monkeypatch, tmp_p
         end_idx = cmd.index("--skip_viz") if "--skip_viz" in cmd else len(cmd)
         for vp, od in zip([Path(p) for p in cmd[4:out_idx]], [Path(p) for p in cmd[out_idx + 1 : end_idx]]):
             od.mkdir(parents=True, exist_ok=True)
-            (od / f"{vp.stem}.csv").write_text("predictions\n", encoding="utf-8")
+            _fake_prediction(od, vp)
         active += 1
         max_active = max(max_active, active)
         return FakeProc()
@@ -826,7 +847,7 @@ def test_predict_uses_relative_path_slug_for_duplicate_trial_names(monkeypatch, 
         for vp, od in zip([Path(p) for p in cmd[4:out_idx]], [Path(p) for p in cmd[out_idx + 1 : end_idx]]):
             output_dirs.append(od)
             od.mkdir(parents=True, exist_ok=True)
-            (od / f"{vp.stem}.csv").write_text("predictions\n", encoding="utf-8")
+            _fake_prediction(od, vp)
         return FakeProc()
 
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.dlc._require_env", lambda *args, **kwargs: None)
@@ -898,7 +919,7 @@ def test_predict_respects_configured_trial_subset(monkeypatch, tmp_path: Path):
         for vp, od in zip([Path(p) for p in cmd[4:out_idx]], [Path(p) for p in cmd[out_idx + 1 : end_idx]]):
             predicted_videos.append(vp.parent.name)
             od.mkdir(parents=True, exist_ok=True)
-            (od / f"{vp.stem}.csv").write_text("predictions\n", encoding="utf-8")
+            _fake_prediction(od, vp)
         return FakeProc()
 
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.dlc._require_env", lambda *args, **kwargs: None)
@@ -965,7 +986,7 @@ def test_predict_mirrorside_fallback_saves_camera_named_csv(monkeypatch, tmp_pat
         end_idx = cmd.index("--skip_viz") if "--skip_viz" in cmd else len(cmd)
         for vp, od in zip([Path(p) for p in cmd[4:out_idx]], [Path(p) for p in cmd[out_idx + 1 : end_idx]]):
             od.mkdir(parents=True, exist_ok=True)
-            (od / f"{vp.stem}.csv").write_text("predictions\n", encoding="utf-8")
+            _fake_prediction(od, vp)
         return FakeProc()
 
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.dlc._require_env", lambda *args, **kwargs: None)
@@ -1171,7 +1192,7 @@ def test_eks_selected_slots_writes_sidecars_and_resolved_provenance(monkeypatch,
     for slot in (0, 1, 2):
         slot_dir = pred_dir / f"model_{slot}"
         slot_dir.mkdir(parents=True)
-        (slot_dir / "FaceCam.csv").write_text(f"slot-{slot}\n", encoding="utf-8")
+        write_prediction(slot_dir / "FaceCam.csv", values=[[slot, 2, 0.9], [slot, 3, 0.9]])
 
     calls = {}
 
@@ -1196,7 +1217,7 @@ def test_eks_selected_slots_writes_sidecars_and_resolved_provenance(monkeypatch,
         "paths": {"active_analysis_root": "default"},
         "cameras": ["FaceCam"],
         "reference_camera": "SideCam",
-        "lightning_pose": {"smooth_param": 0.25},
+        "lightning_pose": {"smooth_param": 0.25, "eks_workers": 1},
     }
     paths = {
         "analysis_root": tmp_path / "run",
@@ -1208,16 +1229,16 @@ def test_eks_selected_slots_writes_sidecars_and_resolved_provenance(monkeypatch,
 
     assert orchestrator._dispatch("eks", cfg, paths, tmp_path, force="0,2") is True
 
-    assert calls["input_csvs"] == [
-        pred_dir / "model_0" / "FaceCam.csv",
-        pred_dir / "model_2" / "FaceCam.csv",
+    assert [(path.parent.name, path.name) for path in calls["input_csvs"]] == [
+        ("model_0", "FaceCam_eks_input.csv"), ("model_2", "FaceCam_eks_input.csv"),
     ]
-    assert calls["ensemble_raw_csv"] == pred_dir / "FaceCam.csv"
-    assert calls["output_csv"] == pred_dir / "FaceCam_eks.csv"
+    assert calls["ensemble_raw_csv"].name == "FaceCam.csv"
+    assert calls["output_csv"].name == "FaceCam_eks.csv"
     assert calls["smooth_param"] == 0.25
-    assert (pred_dir / "model_0" / "FaceCam_eks_input.csv").read_text(encoding="utf-8") == "slot-0\n"
+    for slot in (0, 2):
+        slot_dir = pred_dir / f"model_{slot}"
+        assert (slot_dir / "FaceCam_eks_input.csv").read_bytes() == (slot_dir / "FaceCam.csv").read_bytes()
     assert not (pred_dir / "model_1" / "FaceCam_eks_input.csv").exists()
-    assert (pred_dir / "model_2" / "FaceCam_eks_input.csv").read_text(encoding="utf-8") == "slot-2\n"
 
     provenance = (pred_dir / "FaceCam_eks_model_provenance.txt").read_text(encoding="utf-8")
     assert f"Trial: {trial_dir.resolve()}" in provenance
@@ -1258,11 +1279,11 @@ def test_eks_fails_when_no_outputs_are_written(monkeypatch, tmp_path: Path):
         "calibration_root": tmp_path,
     }
 
-    with pytest.raises(RuntimeError, match="EKS did not produce any smoothed outputs"):
+    with pytest.raises(RuntimeError, match="No ensemble prediction slots"):
         orchestrator._dispatch("eks", cfg, paths, tmp_path, force=True)
 
 
-def test_eks_succeeds_when_one_camera_smooths_and_another_skips(monkeypatch, tmp_path: Path):
+def test_eks_rejects_missing_camera_without_publishing_partial_results(monkeypatch, tmp_path: Path):
     projects_root = tmp_path / "projects"
     projects_root.mkdir()
     trial_dir = tmp_path / "run" / "trial_01"
@@ -1298,9 +1319,22 @@ def test_eks_succeeds_when_one_camera_smooths_and_another_skips(monkeypatch, tmp
         "calibration_root": tmp_path,
     }
 
-    assert orchestrator._dispatch("eks", cfg, paths, tmp_path, force=True) is True
-    assert (pred_dir / "FaceCam_eks.csv").exists()
+    with pytest.raises(RuntimeError, match="Missing or stale ensemble prediction"):
+        orchestrator._dispatch("eks", cfg, paths, tmp_path, force=True)
+    assert not (pred_dir / "FaceCam_eks.csv").exists()
     assert not (pred_dir / "FrontCam_eks.csv").exists()
+
+
+def _write_pose2d_inputs(directory, indices=(0, 1)):
+    import pandas as pd
+
+    columns = pd.MultiIndex.from_product(
+        [["RAW"], ["head_bar"], ["x", "y", "likelihood"]],
+        names=["scorer", "bodyparts", "coords"],
+    )
+    for camera in ("FaceCam", "SideCam"):
+        pd.DataFrame([[float(index), 0.0, 0.99] for index in indices],
+                     index=indices, columns=columns).to_hdf(directory / f"trial_01{camera}.h5", key="df_with_missing")
 
 
 def _make_anipose_project(root: Path) -> Path:
@@ -1318,8 +1352,10 @@ def _make_anipose_project(root: Path) -> Path:
         encoding="utf-8",
     )
     (calibration_dir / "calibration.toml").write_text(
-        '[cam_0]\nname = "FaceCam"\n',
-        encoding="utf-8",
+        "".join(f'[cam_{index}]\nname = "{camera}"\nsize = [640, 480]\n'
+                f'matrix = [[800,0,320],[0,800,240],[0,0,1]]\ndistortions = [0,0,0,0,0]\n'
+                f'rotation = [0,0,0]\ntranslation = [{-100 * index},0,0]\n'
+                for index, camera in enumerate(("FaceCam", "SideCam"))), encoding="utf-8",
     )
     return project_root
 
@@ -1329,8 +1365,7 @@ def _triangulate_cfg_and_paths(tmp_path: Path, calibration_root: Path) -> tuple[
     projects_root.mkdir(exist_ok=True)
     cfg = {
         "paths": {"active_analysis_root": "default"},
-        "cameras": ["FaceCam"],
-        "reference_camera": "SideCam",
+        "cameras": ["FaceCam", "SideCam"],
     }
     paths = {
         "analysis_root": tmp_path / "run",
@@ -1348,7 +1383,7 @@ def test_triangulate_patches_config_and_accepts_per_trial_pose3d(monkeypatch, tm
     pose2d_dir = trial_dir / "pose-2d" / "default"
     pose2d_dir.mkdir(parents=True)
     (trial_dir / "FaceCam.mp4").touch()
-    (pose2d_dir / "FaceCam_eks.h5").touch()
+    _write_pose2d_inputs(pose2d_dir)
 
     from behavior_pipeline.pipeline.steps import anipose
 
@@ -1362,7 +1397,7 @@ def test_triangulate_patches_config_and_accepts_per_trial_pose3d(monkeypatch, tm
         pose3d_dir = Path(cwd) / "trial_01" / "pose-3d" / "default"
         pose3d_dir.mkdir(parents=True)
         (pose3d_dir / "trial_01.csv").write_text(
-            "head_bar_x,head_bar_y,head_bar_z\n1,2,3\n",
+            "head_bar_x,head_bar_y,head_bar_z\n1,2,3\n2,3,4\n",
             encoding="utf-8",
         )
 
@@ -1394,7 +1429,7 @@ def test_triangulate_applies_configured_score_threshold(monkeypatch, tmp_path: P
     pose2d_dir = trial_dir / "pose-2d" / "default"
     pose2d_dir.mkdir(parents=True)
     (trial_dir / "FaceCam.mp4").touch()
-    (pose2d_dir / "FaceCam_eks.h5").touch()
+    _write_pose2d_inputs(pose2d_dir)
 
     from behavior_pipeline.pipeline.steps import anipose
 
@@ -1407,7 +1442,7 @@ def test_triangulate_applies_configured_score_threshold(monkeypatch, tmp_path: P
         pose3d_dir = Path(cwd) / "trial_01" / "pose-3d" / "default"
         pose3d_dir.mkdir(parents=True)
         (pose3d_dir / "trial_01.csv").write_text(
-            "head_bar_x,head_bar_y,head_bar_z\n1,2,3\n",
+            "head_bar_x,head_bar_y,head_bar_z\n1,2,3\n2,3,4\n",
             encoding="utf-8",
         )
 
@@ -1435,7 +1470,7 @@ def test_triangulate_force_keeps_previous_results_during_anipose(monkeypatch, tm
     pose2d_dir.mkdir(parents=True)
     pose3d_dir.mkdir(parents=True)
     (trial_dir / "FaceCam.mp4").touch()
-    (pose2d_dir / "FaceCam_eks.h5").touch()
+    _write_pose2d_inputs(pose2d_dir)
     stale_csv = pose3d_dir / "trial_01.csv"
     stale_csv.write_text("head_bar_x,head_bar_y,head_bar_z\n,,\n", encoding="utf-8")
     (pose3d_dir / "trial_01.metadata.json").write_text("{}", encoding="utf-8")
@@ -1447,7 +1482,7 @@ def test_triangulate_force_keeps_previous_results_during_anipose(monkeypatch, tm
         assert not fresh_csv.with_name("trial_01.metadata.json").exists()
         fresh_csv.parent.mkdir(parents=True, exist_ok=True)
         fresh_csv.write_text(
-            "head_bar_x,head_bar_y,head_bar_z\n1,2,3\n",
+            "head_bar_x,head_bar_y,head_bar_z\n1,2,3\n2,3,4\n",
             encoding="utf-8",
         )
 
@@ -1515,7 +1550,7 @@ def test_triangulate_fails_when_anipose_writes_no_pose3d(monkeypatch, tmp_path: 
     pose2d_dir = trial_dir / "pose-2d" / "default"
     pose2d_dir.mkdir(parents=True)
     (trial_dir / "FaceCam.mp4").touch()
-    (pose2d_dir / "FaceCam_eks.h5").touch()
+    _write_pose2d_inputs(pose2d_dir)
 
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.dlc._require_env", lambda *args, **kwargs: None)
     monkeypatch.setattr("behavior_pipeline.pipeline.steps.lp._require_env", lambda *args, **kwargs: None)
@@ -1539,18 +1574,7 @@ def test_triangulate_fails_when_pose3d_has_no_finite_bodyparts(monkeypatch, tmp_
     pose2d_dir.mkdir(parents=True)
     (trial_dir / "FaceCam.mp4").touch()
 
-    cols = pd.MultiIndex.from_tuples(
-        [
-            ("RAW", "head_bar", "x"),
-            ("RAW", "head_bar", "y"),
-            ("RAW", "head_bar", "likelihood"),
-        ],
-        names=["scorer", "bodyparts", "coords"],
-    )
-    pd.DataFrame([[1.0, 2.0, 0.01], [3.0, 4.0, 0.02]], columns=cols).to_hdf(
-        pose2d_dir / "FaceCam_eks.h5",
-        key="df_with_missing",
-    )
+    _write_pose2d_inputs(pose2d_dir)
 
     def fake_run(cmd, cwd, check):
         pose3d_dir = Path(cwd) / "trial_01" / "pose-3d" / "default"
@@ -1569,7 +1593,7 @@ def test_triangulate_fails_when_pose3d_has_no_finite_bodyparts(monkeypatch, tmp_
 
     cfg, paths = _triangulate_cfg_and_paths(tmp_path, anipose_project)
 
-    with pytest.raises(RuntimeError, match="none contain complete finite bodypart"):
+    with pytest.raises(RuntimeError, match="Insufficient finite XYZ coverage"):
         orchestrator._dispatch("triangulate", cfg, paths, tmp_path, force=True)
 
 
@@ -1690,21 +1714,14 @@ def test_visualize_3d_keeps_legacy_root_pose3d(monkeypatch, tmp_path: Path):
 
 def test_tag_step_uses_tag_scoped_state_key(monkeypatch, tmp_path: Path):
     """eks2anipose is in TAG_STEPS — state key must be 'eks2anipose:<tag>'."""
-    seen_key = {}
-
-    def fake_step_done(state, key):
-        seen_key["key"] = key
-        return True  # pretend already done so we return early
-
-    monkeypatch.setattr(orchestrator, "step_done", fake_step_done)
-    monkeypatch.setattr(orchestrator, "_sentinel_exists", lambda step, paths, cfg: False)
+    monkeypatch.setattr(orchestrator, "_dispatch", lambda *args, **kwargs: True)
 
     cfg = {"paths": {"active_analysis_root": "my_tag"}}
     paths = {"analysis_root": tmp_path}
     state = {"steps": {}}
 
     orchestrator.run_step("eks2anipose", cfg, paths, state, tmp_path, force=False)
-    assert seen_key["key"] == "eks2anipose:my_tag"
+    assert state["steps"]["eks2anipose:my_tag"]["status"] == "done"
 
 
 def test_non_tag_step_uses_bare_state_key(monkeypatch, tmp_path: Path):
@@ -1752,7 +1769,7 @@ def test_changing_tag_forces_rerun_of_tag_step(monkeypatch, tmp_path: Path):
     assert len(dispatched) == 2
 
 
-def test_same_tag_does_not_rerun_tag_step(monkeypatch, tmp_path: Path):
+def test_same_tag_revalidates_outputs_on_repeat(monkeypatch, tmp_path: Path):
     """If the same tag is active, a completed TAG_STEPS step must be skipped."""
     dispatched = []
 
@@ -1774,7 +1791,7 @@ def test_same_tag_does_not_rerun_tag_step(monkeypatch, tmp_path: Path):
 
     # Second run with same tag — state says done → must skip
     orchestrator.run_step("eks2anipose", cfg, paths, state, tmp_path, force=False)
-    assert len(dispatched) == 1  # no second dispatch
+    assert len(dispatched) == 2
 
 
 def test_orchestrator_exposes_phase_and_repeatable_steps():

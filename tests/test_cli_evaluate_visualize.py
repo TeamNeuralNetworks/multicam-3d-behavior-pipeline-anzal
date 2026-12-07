@@ -165,6 +165,7 @@ class TestVisualize3DCLI:
         args.input = tmp_path / "trial_.csv"
         args.outdir = tmp_path / "out"
         args.trail_len = 230
+        args.fps = 60.0
         args.parallel = False
         args.n_workers = None
 
@@ -181,6 +182,7 @@ class TestVisualize3DCLI:
         args.input = csv
         args.outdir = tmp_path / "out"
         args.trail_len = 230
+        args.fps = 60.0
         args.parallel = True
         args.n_workers = 4
         args.anipose_viz = False
@@ -192,6 +194,7 @@ class TestVisualize3DCLI:
                 input_csv=csv,
                 out_dir=args.outdir,
                 trail_len=230,
+                fps=60.0,
                 parallel=True,
                 n_workers=4,
                 anipose_viz=False,

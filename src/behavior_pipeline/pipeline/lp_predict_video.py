@@ -21,12 +21,14 @@ def main() -> int:
     parser.add_argument("--output_dirs", nargs="+", type=Path, required=True)
     parser.add_argument("--overrides", nargs="*", default=[])
     parser.add_argument("--skip_viz", action="store_true")
+    parser.add_argument("--views", nargs="+", help="View names in configured order, repeated once per trial.")
     args = parser.parse_args()
 
-    if len(args.video_files) != len(args.output_dirs):
+    views_per_trial = len(args.views) if args.views else 1
+    if len(args.video_files) != len(args.output_dirs) * views_per_trial:
         raise ValueError(
             f"video_files ({len(args.video_files)}) and --output_dirs "
-            f"({len(args.output_dirs)}) must have the same length"
+            f"({len(args.output_dirs)}) must match at {views_per_trial} view(s) per trial"
         )
 
     os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
@@ -62,21 +64,38 @@ def main() -> int:
                 selection = {"model_logs": str(logs.absolute()), "checkpoint": str(ckpt.absolute()),
                              "latest_at_prediction": sorted(versions[max(versions)]) if versions else []}
 
-    for video_file, output_dir in zip(args.video_files, args.output_dirs):
-        inputs = [input_identity(video_file), *model_inputs] if model_inputs else []
-        video_file = video_file.resolve()
+    if args.views and list(model.cfg.data.view_names) != args.views:
+        raise ValueError(f"Model view order {list(model.cfg.data.view_names)} differs from requested views {args.views}.")
+
+    for index, output_dir in enumerate(args.output_dirs):
+        video_files = args.video_files[index * views_per_trial:(index + 1) * views_per_trial]
+        inputs = [*(input_identity(video) for video in video_files), *model_inputs]
         output_dir = output_dir.resolve()
         output_dir.mkdir(parents=True, exist_ok=True)
-        print(f"Predicting {video_file.name} -> {output_dir}")
-        model.predict_on_video_file(
-            video_file=video_file,
-            output_dir=output_dir,
-            compute_metrics=False,
-            generate_labeled_video=not args.skip_viz,
-        )
-        if inputs:
-            (output_dir / "prediction_inputs.json").write_text(json.dumps({"inputs": inputs, "checkpoint_selection": selection}), encoding="utf-8")
-
+        if args.views:
+            aliases = []
+            for view, video in zip(args.views, video_files):
+                alias = output_dir / f"prediction_{view}.mp4"
+                try:
+                    alias.symlink_to(video.resolve())
+                except OSError:
+                    import shutil
+                    shutil.copyfile(video, alias)
+                aliases.append(alias)
+            model.predict_on_video_file_multiview(
+                video_file_per_view=aliases, output_dir=output_dir, compute_metrics=False,
+                generate_labeled_video=not args.skip_viz,
+            )
+        else:
+            video_file = video_files[0].resolve()
+            print(f"Predicting {video_file.name} -> {output_dir}")
+            model.predict_on_video_file(
+                video_file=video_file, output_dir=output_dir, compute_metrics=False,
+                generate_labeled_video=not args.skip_viz,
+            )
+        if model_inputs:
+            (output_dir / "prediction_inputs.json").write_text(
+                json.dumps({"inputs": inputs, "checkpoint_selection": selection}), encoding="utf-8")
     return 0
 
 

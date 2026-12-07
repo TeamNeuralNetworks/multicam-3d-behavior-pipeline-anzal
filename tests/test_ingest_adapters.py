@@ -190,7 +190,9 @@ def test_preflight_honors_generic_table_tolerance_and_virtual_cameras(tmp_path: 
     assert not (trial_dir / ".preflight_failed").exists()
 
 
-def test_preflight_video_only_mode_verifies_frame_counts(tmp_path: Path):
+def test_preflight_video_only_mode_verifies_frame_counts(tmp_path: Path, monkeypatch):
+    import numpy as np
+    monkeypatch.setattr(batch_convert, "probe_video_timeline", lambda _: (np.arange(120) / 30, 30.0))
     trial_dir = tmp_path / "trial_vid_only"
     trial_dir.mkdir()
     (trial_dir / "CamA.mp4").touch()
@@ -299,13 +301,13 @@ def test_batch_convert_smart_sync_and_flexible_extensions(monkeypatch, tmp_path:
     cam_a.touch()
     cam_b.touch()
 
-    # Overhead has 4 frames (0, 20, 40, 60 ms); Lateral dropped frame at 40 ms
+    # Lateral has the same four frames with a slight clock offset
     (trial_src / "Overhead_ts.csv").write_text(
         "frame,ts_ms\n0,0.0\n1,20.0\n2,40.0\n3,60.0\n",
         encoding="utf-8",
     )
     (trial_src / "Lateral_ts.csv").write_text(
-        "frame,ts_ms\n0,0.0\n1,20.0\n2,60.0\n",
+        "frame,ts_ms\n0,0.3\n1,20.3\n2,40.3\n3,60.3\n",
         encoding="utf-8",
     )
 
@@ -324,7 +326,7 @@ def test_batch_convert_smart_sync_and_flexible_extensions(monkeypatch, tmp_path:
         camera_names=["Overhead", "Lateral"],
     )
     assert mappings[cam_a] == [0, 1, 2, 3]
-    assert mappings[cam_b] == [0, 1, 1, 2]
+    assert mappings[cam_b] == [0, 1, 2, 3]
 
     # video_only smart sync returns empty mapping cleanly
     assert (

@@ -109,7 +109,7 @@ cd /data/experiment_root
 behavior-pipeline step visualize-3d --static-only
 ```
 
-Repeat steps 1-4 until `sync_new_trials_to_hpc.sh` reports zero untracked trials remaining. To assemble a clean directory containing only ensemble-level 2D/EKS and 3D CSVs for downstream analysis, run `python scripts/export_tracking_csvs.py` (after setting `ANALYSIS_ROOT` in the script).
+Repeat steps 1-4 until `sync_new_trials_to_hpc.sh` reports zero untracked trials remaining. To export the configured tag's current 3D trajectories and manifest, run `python scripts/export_tracking_csvs.py --config config.yml`.
 
 ---
 

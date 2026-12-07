@@ -1,15 +1,9 @@
 """Input identities for pipeline artifacts, including resolved project links."""
 
-from functools import lru_cache
 import json
 from pathlib import Path, PurePosixPath
 
 from behavior_pipeline.utils.file_io import atomic_destination, file_digest, locked_path
-
-
-@lru_cache(maxsize=1024)
-def _digest(path: Path, size: int, modified: int, changed: int) -> str:
-    return file_digest(path)
 
 
 def input_identity(path: Path, *, snapshot: Path | None = None) -> dict:
@@ -22,7 +16,7 @@ def input_identity(path: Path, *, snapshot: Path | None = None) -> dict:
         "mtime_ns": status.st_mtime_ns,
     }
     if snapshot is not None or path.suffix.lower() not in {".mp4", ".avi", ".mkv", ".mov"}:
-        identity["sha256"] = _digest(source, status.st_size, status.st_mtime_ns, status.st_ctime_ns)
+        identity["sha256"] = file_digest(source)
     return identity
 
 
@@ -125,6 +119,7 @@ def freshness(artifact: Path, cfg: dict, checked: dict | None = None, *,
                 value = record.get("config_defaults", {}).get(key)
             if expected != value:
                 result = "stale"
+        required_sidecars = set(record.get("required_input_sidecars", []))
         for entry in inputs:
             source = _relocated(entry["path"], locations)
             if not source.exists():
@@ -141,16 +136,18 @@ def freshness(artifact: Path, cfg: dict, checked: dict | None = None, *,
             status = source.stat()
             if status.st_size != entry["size"]:
                 result = "stale"
-            elif "sha256" in entry and _digest(source, status.st_size, status.st_mtime_ns,
-                                                 status.st_ctime_ns) != entry["sha256"]:
+            elif "sha256" in entry and file_digest(source) != entry["sha256"]:
                 result = "stale"
             elif "sha256" not in entry and status.st_mtime_ns != entry["mtime_ns"]:
                 result = "stale"
-            if metadata_path(source).exists() and freshness(source, cfg, checked, locations=locations, workspace_paths=workspace_paths) == "stale":
+            dependency = (freshness(source, cfg, checked, locations=locations, workspace_paths=workspace_paths)
+                          if metadata_path(source).is_file() else "unknown")
+            if dependency == "stale":
                 result = "stale"
+            elif entry["path"] in required_sidecars and dependency != "current" and result == "current":
+                result = "unknown"
         if record.get("output_sha256"):
-            status = artifact.stat()
-            digest = _digest(artifact, status.st_size, status.st_mtime_ns, status.st_ctime_ns)
+            digest = file_digest(artifact)
             if digest != record["output_sha256"]:
                 result = "stale"
     except (OSError, KeyError, TypeError, ValueError, StopIteration):

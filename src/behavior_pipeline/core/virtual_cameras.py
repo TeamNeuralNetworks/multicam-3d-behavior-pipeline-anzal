@@ -270,8 +270,8 @@ def transform_virtual_2d_coords(
     """Transform 2D coordinates from uncropped source-camera space into *spec* space.
 
     Applies crop origin subtraction ``(x - x1, y - y1)`` followed by optional
-    horizontal reflection ``width - x_shifted`` and vertical reflection
-    ``height - y_shifted``. Accepts scalar numbers, NumPy arrays, or pandas
+    horizontal reflection ``width - 1 - x_shifted`` and vertical reflection
+    ``height - 1 - y_shifted``. Accepts scalar numbers, NumPy arrays, or pandas
     Series/DataFrame objects without mutating inputs in place.
 
     Parameters
@@ -313,7 +313,7 @@ def transform_virtual_2d_coords(
                 f"Cannot apply horizontal flip for virtual camera '{spec.name}' "
                 "without crop bounds or frame_shape."
             )
-        x_out = width - x_out
+        x_out = width - 1 - x_out
 
     if spec.flip_vertical:
         if height is None:
@@ -321,7 +321,7 @@ def transform_virtual_2d_coords(
                 f"Cannot apply vertical flip for virtual camera '{spec.name}' "
                 "without crop bounds or frame_shape."
             )
-        y_out = height - y_out
+        y_out = height - 1 - y_out
 
     if is_scalar:
         return float(x_out), float(y_out)

@@ -17,11 +17,8 @@ import subprocess
 from behavior_pipeline.pipeline import batch_convert
 from behavior_pipeline.pipeline.batch_convert import calculate_frame_mapping, convert_avi_to_mp4
 
-def test_calculate_frame_mapping_nearest_neighbor(tmp_path):
-    """
-    Test that calculate_frame_mapping correctly duplicates frames when a target
-    camera drops a frame, aligning exactly with the baseline's system_time.
-    """
+def test_calculate_frame_mapping_rejects_excessive_residual(tmp_path):
+    """Reject a missing frame when its nearest neighbor exceeds tolerance."""
     trial_dir = tmp_path / "trial_01"
     trial_dir.mkdir()
 
@@ -48,17 +45,9 @@ def test_calculate_frame_mapping_nearest_neighbor(tmp_path):
     )
     (trial_dir / "FaceCam-relative times.txt").write_text(target_tsv_content)
 
-    # Run the alignment
-    mappings = calculate_frame_mapping(trial_dir, baseline_avi)
+    with pytest.raises(ValueError, match="residual.*exceeds"):
+        calculate_frame_mapping(trial_dir, baseline_avi)
 
-    assert baseline_avi in mappings
-    assert target_avi in mappings
-
-    # Baseline should just map 1:1
-    assert mappings[baseline_avi] == [0, 1, 2, 3]
-
-    # Target should duplicate index 1 (the 33ms frame) to cover the missing 66ms frame
-    assert mappings[target_avi] == [0, 1, 1, 2]
 
 def test_calculate_frame_mapping_missing_tsv(tmp_path):
     """

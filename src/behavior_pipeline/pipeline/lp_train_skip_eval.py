@@ -57,6 +57,38 @@ def _rebase_project_paths(cfg, project_dir: Path, model_root: Path) -> None:
         model_cfg["checkpoint"] = str(resolved)
 
 
+def _prepare_holdout(cfg, output_dir: Path, sessions: set[str]) -> list[Path]:
+    """Partition each view by trial session before any model fitting."""
+    import pandas as pd
+
+    scalar = isinstance(cfg.data.csv_file, str)
+    source_files = [cfg.data.csv_file] if scalar else list(cfg.data.csv_file)
+    data_root = Path(cfg.data.data_dir)
+    staging = output_dir / "label_splits"
+    staging.mkdir(parents=True, exist_ok=True)
+    training_paths, holdout_paths = [], []
+    expected_split = None
+    for name in source_files:
+        source = data_root / name
+        frame = pd.read_csv(source, header=[0, 1, 2], index_col=0)
+        mask = [PurePosixPath(str(index).replace("\\", "/")).parent.name in sessions for index in frame.index]
+        train = frame.loc[[not held_out for held_out in mask]]
+        holdout = frame.loc[mask]
+        if train.empty or holdout.empty:
+            raise ValueError(f"{source} must have labels for both training and held-out trials.")
+        if expected_split is not None and mask != expected_split:
+            raise ValueError("Held-out frame order differs between Lightning Pose views.")
+        expected_split = mask
+        train_path = staging / f"training_{source.name}"
+        holdout_path = staging / f"holdout_{source.name}"
+        train.to_csv(train_path)
+        holdout.to_csv(holdout_path)
+        training_paths.append(str(train_path))
+        holdout_paths.append(holdout_path)
+    cfg.data.csv_file = training_paths[0] if scalar else training_paths
+    return holdout_paths
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Train Lightning Pose without post-training evaluation.")
     parser.add_argument("config_file", type=Path)
@@ -75,7 +107,7 @@ def main() -> int:
     print(f"Output directory: {output_dir}")
     if args.overrides:
         print(f"Overrides: {args.overrides}")
-    print("Skipping Lightning Pose post-training evaluation; use behavior-pipeline step predict.")
+
 
     with hydra.initialize_config_dir(
         version_base="1.1",
@@ -88,6 +120,20 @@ def main() -> int:
     from behavior_pipeline.core.provenance import input_identity
     from behavior_pipeline.core.utils import _write_metadata_sidecar
 
+    data = cfg.get("data") or {}
+    holdout_sessions = set(data.get("holdout_sessions") or [])
+    if holdout_sessions:
+        from omegaconf import open_dict
+
+        with open_dict(data):
+            del data["holdout_sessions"]
+    original_csvs = data.get("csv_file") or []
+    if isinstance(original_csvs, str):
+        original_csvs = [original_csvs]
+    holdout_csvs = []
+    if holdout_sessions:
+        holdout_csvs = _prepare_holdout(cfg, output_dir, holdout_sessions)
+
     sources = [args.config_file.resolve()]
     data = cfg.get("data") or {}
     project = Path(data.get("data_dir") or args.config_file.resolve().parent)
@@ -95,6 +141,9 @@ def main() -> int:
     if isinstance(csv_paths, str):
         csv_paths = [csv_paths]
     sources.extend(project / name for name in csv_paths)
+    if holdout_csvs:
+        sources.extend(holdout_csvs)
+        sources.extend(project / name for name in original_csvs)
     if data.get("video_dir"):
         sources.extend(sorted((project / data["video_dir"]).glob("*.mp4")))
     checkpoint = (cfg.get("model") or {}).get("checkpoint")
@@ -111,13 +160,22 @@ def main() -> int:
         _write_metadata_sidecar(checkpoint, {
             "pipeline_step": "train", "environment_role": "lightning-pose", "inputs": inputs,
         })
+    if holdout_csvs:
+        from lightning_pose.api.model import Model
+
+        model = Model.from_dir2(output_dir)
+        if isinstance(cfg.data.csv_file, str):
+            model.predict_on_label_csv(holdout_csvs[0], data_dir=project, compute_metrics=True)
+        else:
+            model.predict_on_label_csv_multiview(holdout_csvs, data_dir=project, compute_metrics=True)
     status_file = output_dir / "train_status.json"
     training_cfg = cfg.get("training", {})
     max_epochs = int(training_cfg.get("max_epochs", 0))
     status = {
         "status": "COMPLETED",
         "progress": {"completed": max_epochs, "total": max_epochs},
-        "skip_evaluation": True,
+        "skip_evaluation": not bool(holdout_csvs),
+        "held_out_trial_sessions": sorted(holdout_sessions),
     }
     if all(
         training_cfg.get(key) is not None

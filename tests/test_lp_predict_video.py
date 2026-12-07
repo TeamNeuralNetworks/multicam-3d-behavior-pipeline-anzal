@@ -65,3 +65,39 @@ def test_lp_predict_video_uses_explicit_output_dir(monkeypatch, tmp_path: Path):
     assert calls["compute_metrics"] is False
     assert calls["generate_labeled_video"] is False
     assert os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] == "1"
+
+
+def test_lp_predict_video_passes_synchronized_views_together(monkeypatch, tmp_path: Path):
+    checkpoint = tmp_path / "model.ckpt"
+    checkpoint.touch()
+    (tmp_path / "config.yaml").touch()
+    recording = tmp_path / "Combined.mp4"
+    recording.write_bytes(b"fixture")
+    outputs = [tmp_path / "a", tmp_path / "b"]
+    calls = []
+
+    class Model:
+        cfg = types.SimpleNamespace(
+            data=types.SimpleNamespace(view_names=["Left", "Right"]),
+            model=types.SimpleNamespace(model_name="demo"),
+        )
+
+        @classmethod
+        def from_dir2(cls, model_dir, hydra_overrides):
+            return cls()
+
+        def predict_on_video_file_multiview(self, video_file_per_view, output_dir, **kwargs):
+            calls.append((video_file_per_view, output_dir))
+            assert [path.stem for path in video_file_per_view] == ["prediction_Left", "prediction_Right"]
+            assert all(path.read_bytes() == b"fixture" for path in video_file_per_view)
+
+    monkeypatch.setitem(sys.modules, "lightning_pose.api.model", types.SimpleNamespace(Model=Model))
+    monkeypatch.setitem(sys.modules, "lightning_pose.utils.io",
+                        types.SimpleNamespace(ckpt_path_from_base_path=lambda *args, **kwargs: str(checkpoint)))
+    monkeypatch.setattr(sys, "argv", [
+        "lp_predict_video", str(tmp_path), *[str(recording)] * 4,
+        "--output_dirs", *map(str, outputs), "--skip_viz", "--views", "Left", "Right",
+    ])
+    assert lp_predict_video.main() == 0
+    assert [directory for _, directory in calls] == outputs
+    assert all((directory / "prediction_inputs.json").is_file() for directory in outputs)

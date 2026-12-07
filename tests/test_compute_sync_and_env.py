@@ -83,8 +83,11 @@ def test_select_untracked_trials_modes_and_exclusions(tmp_path: Path) -> None:
     (tracked / "pose-3d" / "default_sv").mkdir(parents=True)
     (tracked / "SideCam.mp4").write_bytes(b"c" * 500)
     (tracked / "pose-3d" / "default_sv" / "triangulated.csv").write_text(
-        "frame,x,y,z\n0,1,2,3\n", encoding="utf-8"
+        "frame,x,y,z\n0,1,2,3\n1,2,3,4\n", encoding="utf-8"
     )
+    from tests.pose_fixtures import record_pose3d
+
+    record_pose3d(tracked / "pose-3d" / "default_sv" / "triangulated.csv", next(tracked.glob("*.mp4")))
 
     empty_csv_trial = run_a / "2026-06-26" / "exp_02" / "trial_zero_csv"
     (empty_csv_trial / "pose-3d" / "default_sv").mkdir(parents=True)
@@ -737,7 +740,7 @@ def test_cleanup_requires_finite_points_and_an_unchanged_audit(tmp_path, monkeyp
         (trial / "SideCam.mp4").write_bytes(b"sample")
         return trial / "SideCam.mp4"
 
-    audited = add_trial("audited", "nose_x,nose_y,nose_z\n1,2,3\n")
+    audited = add_trial("audited", "nose_x,nose_y,nose_z\n1,2,3\n2,3,4\n")
     invalid = add_trial("invalid", "nose_x,nose_y,nose_z\n1,,3\n")
 
     def local_remote_script(profile, command, *, stdin_text):
@@ -750,7 +753,7 @@ def test_cleanup_requires_finite_points_and_an_unchanged_audit(tmp_path, monkeyp
     profile = _remote_profile()
     preview = ssh_sync.cleanup_remote_tracked_videos(profile, "study_sv")
     assert preview["files"] == [str(audited)]
-    new_trial = add_trial("new", "x,y,z\n1,2,3\n")
+    new_trial = add_trial("new", "x,y,z\n1,2,3\n2,3,4\n")
     audited.write_bytes(b"modified")
     failed = ssh_sync.cleanup_remote_tracked_videos(
         profile, "study_sv", confirm_delete=True, approved_files=preview["file_details"],
@@ -774,7 +777,7 @@ def test_cleanup_stops_on_denied_unlink_and_audits_each_outcome(tmp_path, monkey
     trial = tmp_path / "trial"
     pose3d = trial / "pose-3d" / "study_sv"
     pose3d.mkdir(parents=True)
-    (pose3d / "result.csv").write_text("x,y,z\n1,2,3\n", encoding="utf-8")
+    (pose3d / "result.csv").write_text("x,y,z\n1,2,3\n2,3,4\n", encoding="utf-8")
     videos = [trial / f"{camera}.mp4" for camera in ("A", "B", "C")]
     for video in videos:
         video.write_bytes(b"video")
