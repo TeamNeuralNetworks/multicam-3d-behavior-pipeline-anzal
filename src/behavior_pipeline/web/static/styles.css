@@ -97,7 +97,6 @@ body {
 }
 
 .brand-glyph {
-  color: var(--accent-blue);
   flex-shrink: 0;
 }
 

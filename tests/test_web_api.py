@@ -177,6 +177,11 @@ def test_static_assets_and_zero_build_constraints(web_env):
     assert "terminal-dock" not in html
     assert "<video" not in html.lower()
 
+    assert 'rel="icon" type="image/svg+xml" href="/static/favicon.svg"' in html
+    favicon = client.get("/static/favicon.svg")
+    assert favicon.status_code == 200
+    assert favicon.headers["content-type"] == "image/svg+xml"
+
     for asset in (
         "styles.css",
         "app.js",
