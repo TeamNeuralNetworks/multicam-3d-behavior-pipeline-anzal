@@ -4,6 +4,23 @@ This repository provides `behavior-pipeline`, a command-line orchestration frame
 
 ---
 
+## Install from a Git clone
+
+You’ll need Git and Conda. On Windows, run these commands from Ubuntu in WSL for the WSL workflow. Install [FFmpeg and FFprobe](#system-prerequisites) on the same machine before importing or converting videos.
+
+```bash
+git clone --branch fix/web-hpc-workflow https://github.com/TeamNeuralNetworks/multicam-3d-behavior-pipeline-anzal.git
+cd multicam-3d-behavior-pipeline-anzal
+conda create -n behavior-pipeline python=3.10 pip -y
+conda activate behavior-pipeline
+python -m pip install -e .
+behavior-pipeline --help
+```
+
+Once installed, [launch the browser UI](#browser-ui). Before running Lightning Pose or Anipose jobs, [map or create their Conda environments](#isolated-processing-environments).
+
+---
+
 ## 1. End-to-End Execution Overview: What Runs When and Where
 
 The pipeline is structured into three sequential phases (`local`, `hpc`, and `3d`), an integrated FastAPI web platform (`behavior-pipeline ui`), and standalone diagnostic and synchronization utilities. Depending on available hardware, all phases can execute on a single GPU-equipped workstation or be partitioned between a local workstation (ingestion, rig setup, and keypoint annotation) and a remote SSH server or institutional HPC cluster (GPU training, batched inference, EKS, and 3D triangulation).
@@ -168,24 +185,20 @@ To execute the same standalone conversion in the browser (`behavior-pipeline ui`
 
 FFmpeg (`ffmpeg` and `ffprobe`) must be installed on the host operating system for video transcoding, stream probing, SSIM auditing, and overlay rendering.
 
+On Ubuntu 24.04, including WSL, install these FFmpeg and OpenCV packages.
+
 ```bash
-# Ubuntu / WSL2:
-sudo apt update && sudo apt install ffmpeg libgl1-mesa-glx libglib2.0-0 -y
+sudo apt update
+sudo apt install ffmpeg libgl1 libglib2.0-0t64
 ```
 
-### Orchestrator Conda Environment
+On Ubuntu 22.04, use `libglib2.0-0` for the GLib package.
 
-DeepLabCut, Lightning Pose, and Anipose carry conflicting Python, PyTorch, and CUDA dependencies. Install `behavior-pipeline` (which includes FastAPI and Uvicorn for `behavior-pipeline ui`) into a lightweight orchestrator environment (Python 3.10 recommended), then map or provision the isolated sub-environments via `setup-envs` or the Web Platform (`System` sheet):
+### Isolated Processing Environments
+
+After installing the pipeline from the [Git clone](#install-from-a-git-clone), map or create separate environments for Lightning Pose, Anipose, and optional DeepLabCut. Run the setup command from the active `behavior-pipeline` environment or use **System** in the browser.
 
 ```bash
-conda create -n behavior-pipeline python=3.10 -y
-conda activate behavior-pipeline
-
-git clone git@github.com:TeamNeuralNetworks/multicam-3d-behavior-pipeline-anzal.git
-cd multicam-3d-behavior-pipeline-anzal
-pip install -e ".[dev]"
-
-# Map existing Conda environments or automatically provision bp_lightning-pose-eks, bp_anipose, and (optionally) bp_deeplabcut:
 behavior-pipeline setup-envs
 ```
 
