@@ -2,7 +2,7 @@
 
 This guide outlines the standard operational procedure for processing newly acquired experimental recordings from raw video capture (`.avi`, `.mp4`, `.mkv`, `.mov`) through calibrated 3D kinematic coordinates, covering both the browser control plane (`behavior-pipeline ui`) and command-line execution across local workstations and HPC clusters.
 
-> **Browser Control Plane:** Every workflow below (rig setup, virtual-camera mirror cropping, video ingestion, `sync.mode` verification, synchronized multi-camera labeling, local/WSL or remote HPC Conda environment mapping, 2FA/SSH `ControlMaster` session login, disconnect-safe `tmux`/Slurm training and tracking, camera calibration, 3D triangulation, static report inspection, and `avialsync` export) is organized chronologically across the 8-step top navigation bar (`1. Rig` through `8. Export`) plus the `System` and `Manage Servers...` sheets in `behavior-pipeline ui --config /data/experiment_root/config.yml --open-browser`. See [`docs/07_web_ui_and_hpc_sessions.md`](07_web_ui_and_hpc_sessions.md) for the complete screenshot-guided pure-UI operational manual and HPC reconnection protocol. Interactive 2D/3D video-trajectory playback is delegated to `avialsync` via `<analysis_root>/tracking_export/` (consult https://avialsync.readthedocs.io/en/stable/index.html if needed).
+Open the browser with `behavior-pipeline ui --config /data/experiment_root/config.yml --open-browser`. Choose **Track new recordings**, **Train a new model**, or **Convert videos only** from **Start**. The [browser UI guide](07_web_ui_and_hpc_sessions.md) explains every stage, outputs, and recovery steps. The [screenshot action key](images/ui_actions.md) identifies the numbered controls. Use the exported `tracking_export/` bundle for playback in [avialsync](https://avialsync.readthedocs.io/en/stable/index.html).
 
 ---
 
@@ -29,7 +29,7 @@ behavior-pipeline ingest \
 ### Underlying Mechanics
 1. Scans every `--dropzone` directory for `YYYY-MM-DD/<experiment>/<trial>/*.avi` files.
 2. Creates `/data/experiment_root/run_YYYYMMDD_HHMMSS/` and transcodes each stream to all-keyframe H.264 `.mp4` (`CRF 15`, `GOP 1`, `yuv420p`) while repairing dropped hardware frames via `--smart-sync`.
-3. Bootstraps or updates `/data/experiment_root/config.yml`, registers the new folder under `paths.analysis_roots`, sets `paths.active_analysis_root`, writes `.ingest_complete`, and automatically runs `step preflight` to verify `<= 2 ms` inter-camera synchronization.
+3. Writes the conversion ledger and runs scoped preflight using the configured sync mode and drift tolerance. Once verification and the required writes succeed, the run is registered in `paths.analysis_roots` and selected through `paths.active_analysis_root`. If activation fails, the output path remains available in the job result.
 
 > **External Pre-Converted MP4s:** If `.mp4` recordings were received pre-converted without running `ingest`, execute `behavior-pipeline step adopt --analysis-root <run_folder>` followed by `behavior-pipeline step preflight`.
 >
@@ -80,8 +80,8 @@ When GPU inference runs on an HPC cluster or remote SSH GPU server, choose eithe
 #### Browser Workflow (Disconnect-Safe `tmux` / Slurm Sessions)
 1. Open **Manage Servers...** in `behavior-pipeline ui`, configure the cluster host and Slurm/SSH settings, and click **Connect SSH Session** (if the cluster enforces Duo/2FA, execute the displayed `ssh -MNf -o ControlPersist=12h -S ...` command once in a local terminal so the Web UI reuses the multiplexed socket for 12 hours).
 2. In **System** -> **Remote Server / HPC**, click **Scan Remote Environments** and **Save Remote Mapping** once to bind `Lightning Pose + EKS` and `Anipose 3D` in the cluster's `~/.behavior_pipeline_envs.json`.
-3. Navigate to Step 5 (**Track**), select **Remote Session (tmux / Slurm)** (for a single detached batch) or **Quota-Batched HPC Loop** (for multi-chunk `--budget-gb` / `--per-group` streaming), and submit. Closing the browser tab or stopping `behavior-pipeline ui` does not interrupt Slurm or detached `tmux` execution.
-4. Reopen Step 5 at any later time and click **Refresh / Reconnect HPC** to inspect live tailed output (**Logs**), attach via `tmux`, or click **Pull Results** once `status` reaches `COMPLETED` (see [`docs/07_web_ui_and_hpc_sessions.md`](07_web_ui_and_hpc_sessions.md)).
+3. In **Track**, select **Cluster**, then **One Job** or **Process a Backlog**. Preview the first batch before starting a backlog. Slurm and detached tmux jobs can keep running after the browser closes.
+4. Open **Cluster Jobs** from Train or Track. Click **Refresh Jobs** or **Logs** to check progress and **Download Results** after completion. Use **Retry Download** if the transfer fails. If SSH expired, reconnect from **Manage Servers** first. For an interrupted backlog, confirm the dataset and model, then choose **Start or Resume Backlog**. [Cluster job controls](07_web_ui_and_hpc_sessions.md#track-and-manage-cluster-jobs)
 
 #### Shell Script Workflow (Bounded Scratch Quotas)
 When coordinating manually from the command line, transfer only untracked trials in manageable chunks:

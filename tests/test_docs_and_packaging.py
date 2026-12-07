@@ -35,7 +35,6 @@ def _load_screenshot_module():
 def test_all_markdown_links_and_images_work_locally_and_on_github() -> None:
     md_files = [REPO_ROOT / "README.md"] + sorted((REPO_ROOT / "docs").rglob("*.md"))
     broken: list[str] = []
-    image_count = 0
 
     for md_path in md_files:
         text = md_path.read_text(encoding="utf-8")
@@ -84,11 +83,24 @@ def test_all_markdown_links_and_images_work_locally_and_on_github() -> None:
                     broken.append(
                         f"{md_path.relative_to(REPO_ROOT)}:{lineno}: target '{raw_target}' does not exist ({resolved})"
                     )
-                elif is_img:
-                    image_count += 1
 
     assert not broken, "Broken or non-portable Markdown links:\n" + "\n".join(broken)
-    assert image_count >= 34, f"Expected all 17 UI screenshots referenced in README and docs/07, found {image_count}"
+
+
+def test_screenshot_guide_and_action_key_cover_every_capture() -> None:
+    mod = _load_screenshot_module()
+    guide = (REPO_ROOT / "docs" / "07_web_ui_and_hpc_sessions.md").read_text(encoding="utf-8")
+    key = (REPO_ROOT / "docs" / "images" / mod.ACTION_INDEX).read_text(encoding="utf-8")
+    assert "Choose this action in the current view." not in key
+    sections = dict(re.findall(r"^## (ui_\w+)\n([\s\S]*?)(?=^## |\Z)", key, re.MULTILINE))
+    assert set(sections) == {Path(name).stem for name in mod.EXPECTED_SCREENSHOTS}
+    for name in mod.EXPECTED_SCREENSHOTS:
+        assert f"(images/{name})" in guide
+        section = sections[Path(name).stem]
+        assert f"(./{name})" in section
+        rows = re.findall(r"^\| (\d+) \| (.+?) \| (.+?) \|$", section, re.MULTILINE)
+        assert rows, name
+        assert [int(number) for number, _, _ in rows] == list(range(1, len(rows) + 1)), name
 
 
 def test_ui_screenshots_crc_and_not_gitignored() -> None:

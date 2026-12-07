@@ -18,10 +18,9 @@ Underlying Mechanics
    ephemeral loopback port with deterministic host/cluster environment stubs
    so generated screenshots never expose developer-specific paths or require
    live cluster hardware.
-3. Drives a headless Chromium-family browser (via ``playwright`` when installed,
-   or directly over the Chrome DevTools Protocol using ``websockets``) to
-   navigate every step, drawer, popover, and modal of the 8-step interface and
-   writes PNG assets into ``docs/images/``.
+3. Drives a headless Chromium-family browser over the Chrome DevTools Protocol,
+   outlines the controls in each example, and writes the PNGs and numbered
+   Markdown key into ``docs/images/``.
 
 Usage (from a git clone of the repository)
 ------------------------------------------
@@ -60,25 +59,39 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 EXPECTED_SCREENSHOTS: Tuple[str, ...] = (
+    "ui_start.png",
     "ui_workspace_modal.png",
+    "ui_folder_browser.png",
     "ui_step1_rig.png",
     "ui_step1_virtual_cameras.png",
     "ui_step2_ingest.png",
+    "ui_step2_custom_sync.png",
+    "ui_step2_existing_mp4.png",
+    "ui_step2_convert.png",
+    "ui_step2_import_result.png",
     "ui_step3_extract.png",
     "ui_step3_label.png",
     "ui_step4_train_hpc.png",
+    "ui_step4_train_local.png",
+    "ui_step5_track_local.png",
     "ui_step5_track_sessions.png",
+    "ui_cluster_jobs.png",
+    "ui_cluster_retry_download.png",
     "ui_step5_quota_loop.png",
     "ui_remote_logs_modal.png",
     "ui_step6_calibrate.png",
+    "ui_step6_charuco.png",
     "ui_step7_triangulate.png",
     "ui_step8_export.png",
+    "ui_figure_preview.png",
     "ui_system_envs.png",
     "ui_system_remote_envs.png",
     "ui_hpc_server_modal.png",
     "ui_console_drawer.png",
+    "ui_run_context.png",
 )
 
+ACTION_INDEX = "ui_actions.md"
 DISPLAY_WORKSPACE_ROOT = "/data/reaching_cohort_01"
 DISPLAY_RAW_ROOT = "/data/raw_recordings/2026-11-15"
 
@@ -818,6 +831,8 @@ def seed_database_records(app: Any, demo: Dict[str, Any]) -> None:
         summary={
             "job_name": "bp_track_20261115T150500Z",
             "tmux_attach_cmd": 'ssh -t -p 22 researcher@gpu01.neuro.university.edu "tmux attach -t bp_track_20261115T150500Z"',
+            "workspace_profile": {"remote_data_root": "/data/researcher/reaching_cohort_01"},
+            "result_paths": {"analysis_root": str(demo["run_dir"])},
         },
     )
 
@@ -847,6 +862,11 @@ def seed_database_records(app: Any, demo: Dict[str, Any]) -> None:
         summary={"batches_completed": 2, "trials_completed": 12},
     )
     db.update_backlog_run("bkl_94a21c", status="completed", batches_completed=2, trials_completed=12)
+    db.create_backlog_run(
+        run_id="bkl_372c67", profile_id="cluster-a100", config_path=cfg_str,
+        model_tag=tag, budget_gb=50.0, status="interrupted",
+        summary={"phase": "downloading", "error": "SSH connection expired."},
+    )
 
     db.create_job(
         job_id="job_demo_seq_01",
@@ -870,7 +890,7 @@ def seed_database_records(app: Any, demo: Dict[str, Any]) -> None:
 
 
 # ==============================================================================
-# 3. Headless Browser Engine (Playwright or Zero-Extra-Dep CDP over WebSockets)
+# 3. Headless Browser Engine (CDP over WebSockets)
 # ==============================================================================
 
 
@@ -1038,7 +1058,7 @@ class CdpBrowserSession:
             raise RuntimeError(f"JS evaluation error: {res['exceptionDetails']}")
         return (res.get("result") or {}).get("value")
 
-    async def screenshot(self, dst_path: Path, min_height: int = 860) -> None:
+    async def screenshot(self, dst_path: Path, min_height: int = 860, *, annotate: bool = False) -> List[Dict[str, str]]:
         await self.set_viewport(self.width, min_height)
         await asyncio.sleep(0.12)
         measured_h = await self.evaluate(
@@ -1059,12 +1079,18 @@ class CdpBrowserSession:
         target_h = max(int(min_height), min(int(measured_h or min_height), 2400))
         await self.set_viewport(self.width, target_h)
         await asyncio.sleep(0.18)
-        shot = await self.call("Page.captureScreenshot", {"format": "png", "fromSurface": True})
+        actions = await self.evaluate(ANNOTATE_CONTROLS_JS) if annotate else []
+        try:
+            shot = await self.call("Page.captureScreenshot", {"format": "png", "fromSurface": True})
+        finally:
+            if annotate:
+                await self.evaluate("document.getElementById('docs-action-callouts')?.remove()")
         png_bytes = base64.b64decode(shot["data"])
         dst_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = dst_path.with_suffix(".png.tmp")
         tmp_path.write_bytes(png_bytes)
         tmp_path.replace(dst_path)
+        return actions
 
 
 # ==============================================================================
@@ -1073,22 +1099,166 @@ class CdpBrowserSession:
 
 
 SANITIZE_PATHS_JS = """
-(realExpRoot, realRawRoot, displayExpRoot, displayRawRoot) => {
+(paths) => {
   const replaceStr = (val) => {
     if (!val || typeof val !== 'string') return val;
     const norm = val.replace(/\\\\/g, '/');
-    const expNorm = realExpRoot.replace(/\\\\/g, '/');
-    const rawNorm = realRawRoot.replace(/\\\\/g, '/');
-    return norm.split(expNorm).join(displayExpRoot).split(rawNorm).join(displayRawRoot);
+    return paths.reduce((value, [from, to]) => value.split(from).join(to), norm);
   };
   document.querySelectorAll('input[type="text"], textarea').forEach((el) => {
     if (el.value) el.value = replaceStr(el.value);
   });
-  document.querySelectorAll('option, .mono-caption, #calib-path-caption, #avialsync-export-result').forEach((el) => {
-    if (el.textContent) el.textContent = replaceStr(el.textContent);
+  const tree = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (tree.nextNode()) {
+    const node = tree.currentNode;
+    if (paths.some(([from]) => node.data.replace(/\\\\/g, '/').includes(from))) node.data = replaceStr(node.data);
+  }
+  document.querySelectorAll('[title]').forEach((el) => {
+    if (paths.some(([from]) => el.title.replace(/\\\\/g, '/').includes(from))) el.title = replaceStr(el.title);
   });
 }
 """
+
+ANNOTATE_CONTROLS_JS = """
+(() => {
+  const dialog = [...document.querySelectorAll('.hig-backdrop:not(.hidden)')].at(-1);
+  const scope = dialog || document;
+  const normalize = (value) => (value || '').replace(/\\s+/g, ' ').trim();
+  const label = (el) => normalize(el.getAttribute('aria-label')) ||
+    normalize([...el.labels || []].map((item) => item.textContent).join(' ')) ||
+    normalize(el.innerText) || normalize(el.title) || normalize(el.placeholder);
+  const controls = [];
+  const selector = 'button, summary, select, input:not([type="hidden"]), a[href], ' +
+    '.fs-entry[title], .plot-card, #crop-canvas, #ann-multicam-grid canvas';
+  for (const el of scope.querySelectorAll(selector)) {
+    const rect = el.getBoundingClientRect();
+    if (!rect.width || !rect.height || rect.left < 0 || rect.top < 0 ||
+        rect.right > innerWidth || rect.bottom > innerHeight) continue;
+    const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+    if (!el.contains(hit)) continue;
+    controls.push({el, rect});
+  }
+  controls.sort((a, b) => Math.round(a.rect.top / 10) - Math.round(b.rect.top / 10) || a.rect.left - b.rect.left);
+
+  const layer = document.createElement('div');
+  layer.id = 'docs-action-callouts';
+  layer.setAttribute('aria-hidden', 'true');
+  layer.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647';
+  const actions = controls.map(({el, rect}, index) => {
+    const number = index + 1;
+    const outline = document.createElement('div');
+    outline.style.cssText = 'position:absolute;box-sizing:border-box;border:2px solid #1555a5;' +
+      'border-radius:4px;box-shadow:0 0 0 1px white';
+    Object.assign(outline.style, {left: rect.left + 'px', top: rect.top + 'px',
+      width: rect.width + 'px', height: rect.height + 'px'});
+    const badge = document.createElement('span');
+    badge.textContent = String(number);
+    badge.style.cssText = 'position:absolute;right:-5px;top:-9px;min-width:16px;padding:0 2px;' +
+      'background:#1555a5;color:white;border:1px solid white;border-radius:4px;text-align:center;' +
+      'font:bold 10px/13px system-ui;box-sizing:border-box';
+    outline.append(badge);
+    layer.append(outline);
+    let name = label(el) || el.id || el.tagName.toLowerCase();
+    let hint = normalize(el.title || el.getAttribute('aria-description'));
+    if (el.matches('.plot-card')) hint = 'Open this figure in the larger preview.';
+    if (el.matches('#crop-canvas')) name = 'Crop canvas';
+    if (el.matches('#ann-multicam-grid canvas')) {
+      name = el.closest('.ann-camera-card')?.querySelector('.ann-camera-name')?.textContent || 'Camera canvas';
+      hint = 'Click to place a landmark. Right-click to mark it occluded. Scroll to zoom.';
+    }
+    return {number: String(number), label: name, hint,
+      kind: el.tagName.toLowerCase(), disabled: Boolean(el.disabled)};
+  });
+  document.body.append(layer);
+  return actions;
+})()
+"""
+
+ACTION_HELP = {
+    "Start": "Open the workflow chooser.",
+    "Continue with the current dataset": "Go to Track using the active dataset and saved model.",
+    "Change Dataset or Model": "Open the run context. Apply saves the dataset, model, and view mode.",
+    "Review Trials": "Open the active dataset’s trial table.",
+    "Import raw recordings": "Choose conversion and synchronization verification.",
+    "Use existing MP4s": "Choose videos that are already converted. Verify them before activating the folder.",
+    "Convert videos only": "Choose MP4 conversion to an output folder with synchronization checks skipped.",
+    "Convert videos": "Return to the conversion form.",
+    "Extract Frames": "Sample synchronized frames from the selected trials.",
+    "Previous frame ([)": "Save pending edits and open the previous synchronized frame.",
+    "Next frame (])": "Save pending edits and open the next synchronized frame.",
+    "Save": "Save the current frame to the annotation CSV files.",
+    "Prepare Training Dataset": "Build Lightning Pose training datasets from the saved labels.",
+    "Reset Zoom & Pan": "Restore the original framing of the camera canvases.",
+    "Add": "Extract additional frames per trial while preserving existing labels.",
+    "Extract Outlier Frames": "Sample prediction frames that need review based on confidence and motion.",
+    "This Computer": "Run the job on the machine or WSL environment where the UI was started.",
+    "Cluster": "Show server and job options for remote execution.",
+    "Connect": "Open SSH or show the terminal login command for interactive authentication.",
+    "Manage Servers...": "Open server profiles and SSH settings.",
+    "Multi-View": "Use a model with cross-camera constraints.",
+    "Single-View": "Use independent per-camera models.",
+    "Rebuild LP Dataset": "Refresh the Lightning Pose dataset from the current labels.",
+    "Submit Detached Training": "Stage training inputs as configured and start a durable remote job.",
+    "Cluster Jobs": "Open the workspace’s remote jobs and backlog history.",
+    "Train Pose Model": "Start local Lightning Pose training for the active model.",
+    "Predict": "Run pose inference for this selection with the active model.",
+    "Smooth (EKS)": "Smooth predicted 2D coordinates with the Ensemble Kalman Smoother.",
+    "Format 2D": "Write Anipose-compatible 2D pose files.",
+    "Render Labeled Videos": "Render videos with pose predictions overlaid.",
+    "Track Selected Trials": "Run prediction, smoothing, and 2D formatting in sequence.",
+    "One Job": "Configure a detached remote tracking job.",
+    "Process a Backlog": "Configure batches of untracked recordings within available scratch space.",
+    "Submit Tracking Job": "Stage inputs as configured and queue the selected tracking steps.",
+    "Refresh Jobs": "Poll the cluster and update the status of recorded or discovered jobs.",
+    "Close": "Dismiss this panel.",
+    "Logs": "Open the selected remote job’s log viewer.",
+    "Stop": "Request cancellation of the selected job or backlog.",
+    "Download Results": "Transfer artifacts from the completed job to its recorded local workspace.",
+    "Retry Download": "Repeat the result transfer for the same job.",
+    "Reuse Settings": "Load the server and batch settings for review before starting.",
+    "1. Run Cleanup Audit": "Preview eligible remote videos and their reclaimable size. This records an approval.",
+    "2. Confirm Delete Verified Videos": "Apply the recorded approval after rechecking the file set and 3D results.",
+    "Discard Approval": "Remove the saved cleanup approval.",
+    "Preview Batch": "Estimate the first batch from local recordings, sizes, and the chosen policy.",
+    "Start or Resume Backlog": "Start processing or use a matching dataset, model, and server checkpoint.",
+    "Use Saved Calibration": "Continue to 3D reconstruction using the existing calibration.",
+    "Run Static Plots Only": "Generate plots from already reconstructed coordinates.",
+    "Reconstruct 3D": "Triangulate selected trials using formatted 2D poses and camera calibration.",
+    "Copy Export Folder": "Copy the local export folder path.",
+    "Export 3D Trajectories": "Write trajectory CSVs and the avialsync manifest into the export folder.",
+    "Run Evaluation Plots": "Generate evaluation diagnostics from available data.",
+    "Run SSIM Quality Audit": "Compare source and converted image quality where both videos are available.",
+}
+
+def write_action_index(output_dir: Path, scenes: Dict[str, List[Dict[str, str]]]) -> None:
+    """Keep the numbers in the guide in sync with the browser layout."""
+    def cell(text: str) -> str:
+        return text.replace("|", "&#124;").replace("[", "&#91;").replace("]", "&#93;").replace("<", "&lt;")
+
+    lines = [
+        "# Screenshot action key", "",
+        "Match each blue numbered outline to its row below. Numbers restart in each image.",
+        "The [browser guide](../07_web_ui_and_hpc_sessions.md) explains the workflow, APIs, outputs, and follow-up steps.", "",
+    ]
+    for filename, actions in scenes.items():
+        stem = Path(filename).stem
+        lines += [f"## {stem}", "", f"[View screenshot](./{filename})", "",
+                  "| No. | Control | Detail |", "| --- | --- | --- |"]
+        for action in actions:
+            hint = action["hint"]
+            if not hint or hint.casefold() == action["label"].casefold():
+                hint = ACTION_HELP.get(action["label"]) or {
+                    "summary": "Show or hide these options.",
+                    "select": "Choose a value for this setting.",
+                    "input": "Set this value or toggle this option.",
+                }.get(action["kind"], "Choose this action in the current view.")
+            if action["label"].startswith(("Track new recordings ", "Train a new model ", "Convert videos only ")):
+                hint = "Open this workflow and show its relevant steps."
+            if action["disabled"]:
+                hint = f"{hint} Unavailable in this example.".strip()
+            lines.append(f"| {action['number']} | {cell(action['label'])} | {cell(hint)} |")
+        lines.append("")
+    (output_dir / ACTION_INDEX).write_text("\n".join(lines), encoding="utf-8")
 
 
 async def capture_all_scenes(
@@ -1100,6 +1270,7 @@ async def capture_all_scenes(
 ) -> List[Path]:
     """Navigate through every UI stage, drawer, popover, and modal and save crisp PNG screenshots."""
     written: List[Path] = []
+    scenes: Dict[str, List[Dict[str, str]]] = {}
     real_exp = str(demo["exp_dir"].resolve())
     real_raw = str(demo["raw_root"].resolve())
 
@@ -1107,10 +1278,14 @@ async def capture_all_scenes(
         return not only_names or filename in only_names or Path(filename).stem in only_names
 
     async def _sanitize_dom() -> None:
-        await session.evaluate(
-            f"({SANITIZE_PATHS_JS})({json.dumps(real_exp)}, {json.dumps(real_raw)}, "
-            f"{json.dumps(DISPLAY_WORKSPACE_ROOT)}, {json.dumps(DISPLAY_RAW_ROOT)})"
-        )
+        replacements = [
+            (demo["exp_dir"].resolve().as_posix(), DISPLAY_WORKSPACE_ROOT),
+            (demo["raw_root"].resolve().as_posix(), DISPLAY_RAW_ROOT),
+            (demo["exp_dir"].resolve().parent.as_posix(), "/data/example"),
+            (REPO_ROOT.as_posix(), "/opt/behavior-pipeline"),
+            (Path.home().as_posix(), "/home/researcher"),
+        ]
+        await session.evaluate(f"({SANITIZE_PATHS_JS})({json.dumps(replacements)})")
 
     async def _close_overlays() -> None:
         await session.evaluate(
@@ -1134,11 +1309,14 @@ async def capture_all_scenes(
             return
         await _sanitize_dom()
         dst = output_dir / filename
-        await session.screenshot(dst, min_height=min_height)
+        actions = await session.screenshot(dst, min_height=min_height, annotate=True)
+        if not actions:
+            raise RuntimeError(f"No visible controls to annotate in {filename}")
+        scenes[filename] = actions
         print(f"  [OK] {dst.relative_to(REPO_ROOT) if dst.is_relative_to(REPO_ROOT) else dst}")
         written.append(dst)
 
-    # Trigger avialsync export via API first so Step 8 and stepper show 8 of 8 Complete
+    # Seed a real export so the example can show its folder and manifest.
     req = urllib.request.Request(
         f"{base_url}/api/reports/export-avialsync",
         data=json.dumps({"config_path": str(demo["cfg_path"].resolve())}).encode("utf-8"),
@@ -1150,6 +1328,7 @@ async def capture_all_scenes(
 
     await session.goto(base_url)
     await asyncio.sleep(0.9)
+    await _save("ui_start.png", min_height=760)
 
     # 1. Workspace Project Modal
     await _close_overlays()
@@ -1163,6 +1342,14 @@ async def capture_all_scenes(
     )
     await asyncio.sleep(0.25)
     await _save("ui_workspace_modal.png", min_height=780)
+    await session.evaluate(f"""
+        (async () => {{
+          const mod = await import('/static/app.js');
+          await mod.openFolderBrowser({json.dumps(real_exp)}, () => {{}}, {{allowFiles: true}});
+        }})()
+        """)
+    await asyncio.sleep(0.4)
+    await _save("ui_folder_browser.png", min_height=820)
 
     # 2. Step 1: Rig & Keypoints (Standard card + Skeleton Connections expanded)
     await _close_overlays()
@@ -1239,6 +1426,53 @@ async def capture_all_scenes(
     )
     await asyncio.sleep(0.4)
     await _save("ui_step2_ingest.png", min_height=980)
+    await session.evaluate("""
+        (() => {
+          const mode = document.getElementById('cfg-sync-mode');
+          mode.value = 'generic_table';
+          mode.dispatchEvent(new Event('change'));
+        })()
+        """)
+    await _save("ui_step2_custom_sync.png", min_height=1000)
+    await session.evaluate("""
+        (() => {
+          const mode = document.getElementById('cfg-sync-mode');
+          mode.value = 'bonsai_tsv';
+          mode.dispatchEvent(new Event('change'));
+        })()
+        """)
+
+    await session.evaluate("""document.querySelector('[data-ingest-mode="adopt"]').click()""")
+    await _save("ui_step2_existing_mp4.png", min_height=880)
+    await session.evaluate("""document.querySelector('[data-ingest-mode="convert"]').click()""")
+    await _save("ui_step2_convert.png", min_height=840)
+    await session.evaluate(
+        """
+        (async () => {
+          const mod = await import('/static/app.js');
+          document.querySelector('[data-ingest-mode="ingest"]').click();
+          const job = mod.state.jobs[0];
+          window.originalScreenshotJobSummary = job.summary;
+          job.summary = {...job.summary, ingest_result: {
+            output_dir: '/data/reaching_cohort_01/run_20261115_154500',
+            conversion: 'saved', verification: 'verified', audit: 'saved', activation: 'failed'
+          }};
+          await mod.focusJobInTerminal(job);
+          document.querySelector('#ingest-result-card details').open = true;
+          document.querySelector('#step-ingest > div details').open = false;
+        })()
+        """
+    )
+    await _save("ui_step2_import_result.png", min_height=960)
+    await session.evaluate(
+        """
+        (async () => {
+          const mod = await import('/static/app.js');
+          mod.state.jobs[0].summary = window.originalScreenshotJobSummary;
+          await mod.refreshPipelineStatus();
+        })()
+        """
+    )
 
     # 5. Step 3a: Initial Frame Extraction Progressive Empty State
     await _close_overlays()
@@ -1265,8 +1499,7 @@ async def capture_all_scenes(
           const ann = await import('/static/annotator.js');
           await ann.refreshAnnotator();
           const disclosures = document.querySelectorAll('#ann-studio-state details.hig-disclosure');
-          if (disclosures[1]) disclosures[1].open = true;
-          if (disclosures[2]) disclosures[2].open = true;
+          disclosures.forEach((disclosure) => { disclosure.open = true; });
         })()
         """
     )
@@ -1300,6 +1533,8 @@ async def capture_all_scenes(
     )
     await asyncio.sleep(0.5)
     await _save("ui_step4_train_hpc.png", min_height=1180)
+    await session.evaluate("""document.querySelector('[data-train-runon="local"]').click()""")
+    await _save("ui_step4_train_local.png", min_height=900)
 
     # 8. Step 5a: Track 2D Trajectories — Remote Session (tmux / Slurm) & Reconnect List
     await _close_overlays()
@@ -1308,12 +1543,42 @@ async def capture_all_scenes(
         (async () => {
           const mod = await import('/static/app.js');
           await mod.switchView('step-track');
-          document.querySelector('[data-track-mode="remote_session"]').click();
+          document.querySelector('[data-track-mode="local"]').click();
+          document.querySelector('#track-local-pane details').open = true;
         })()
         """
     )
+    await _save("ui_step5_track_local.png", min_height=940)
+    await session.evaluate("document.getElementById('btn-track-cluster').click()")
     await asyncio.sleep(0.45)
     await _save("ui_step5_track_sessions.png", min_height=980)
+    await session.evaluate("document.getElementById('btn-track-refresh-sessions').click()")
+    await asyncio.sleep(0.45)
+    await _save("ui_cluster_jobs.png", min_height=900)
+    await session.evaluate(
+        """
+        (async () => {
+          const success = document.querySelector('#track-sessions-list .btn-sess-pull:not([disabled])');
+          if (!success) throw new Error('No completed cluster job with a result destination');
+          const originalFetch = window.fetch;
+          window.fetch = (url, init) => new URL(url, location.origin).pathname.endsWith('/pull')
+            ? Promise.resolve(new Response(JSON.stringify({ok: false, error: 'Example SSH connection expired.'}),
+                {headers: {'Content-Type': 'application/json'}}))
+            : originalFetch(url, init);
+          try {
+            success.click();
+            const until = Date.now() + 3000;
+            while (![...document.querySelectorAll('.btn-sess-pull')].some((button) => button.textContent === 'Retry Download')) {
+              if (Date.now() > until) throw new Error('Retry Download did not appear');
+              await new Promise((resolve) => setTimeout(resolve, 50));
+            }
+          } finally {
+            window.fetch = originalFetch;
+          }
+        })()
+        """
+    )
+    await _save("ui_cluster_retry_download.png", min_height=900)
 
     # 9. Remote Session Logs & tmux Terminal Attach Modal
     await session.evaluate(
@@ -1322,7 +1587,9 @@ async def capture_all_scenes(
           const rows = Array.from(document.querySelectorAll('#track-sessions-list .session-row-card'));
           const tmuxRow = rows.find((r) => r.textContent.includes('tmux')) || rows[0];
           const logBtn = tmuxRow ? tmuxRow.querySelector('.btn-sess-logs') : null;
-          if (logBtn) logBtn.click();
+          if (!logBtn) throw new Error('No recorded cluster jobs are available');
+          logBtn.click();
+          document.getElementById('modal-cluster-jobs').classList.add('hidden');
         })()
         """
     )
@@ -1349,6 +1616,7 @@ async def capture_all_scenes(
           }
           const confirmBtn = document.getElementById('btn-cleanup-confirm');
           if (confirmBtn) confirmBtn.disabled = false;
+          document.getElementById('btn-cleanup-discard').classList.remove('hidden');
         })()
         """
     )
@@ -1368,6 +1636,8 @@ async def capture_all_scenes(
     )
     await asyncio.sleep(0.35)
     await _save("ui_step6_calibrate.png", min_height=880)
+    await session.evaluate("""document.querySelector('[data-calib-board="charuco"]').click()""")
+    await _save("ui_step6_charuco.png", min_height=880)
 
     # 12. Step 7: Reconstruct 3D Trajectories
     await _close_overlays()
@@ -1391,8 +1661,7 @@ async def capture_all_scenes(
         (async () => {
           const mod = await import('/static/app.js');
           await mod.switchView('step-export');
-          const disc = document.querySelector('#step-export details.hig-disclosure');
-          if (disc) disc.open = true;
+          document.querySelectorAll('#step-export details').forEach((disclosure) => { disclosure.open = true; });
         })()
         """
     )
@@ -1414,6 +1683,17 @@ async def capture_all_scenes(
     )
     await asyncio.sleep(0.25)
     await _save("ui_step8_export.png", min_height=1180)
+    await session.evaluate(
+        """
+        (async () => {
+          const mod = await import('/static/app.js');
+          const plot = document.querySelector('#reports-plot-gallery img');
+          if (!plot) throw new Error('No report figure is available');
+          mod.openLightbox(plot.alt || '3D trajectory', plot.src);
+        })()
+        """
+    )
+    await _save("ui_figure_preview.png", min_height=860)
 
     # 14. System & Environments — Local / WSL2 Tab
     await _close_overlays()
@@ -1488,7 +1768,6 @@ async def capture_all_scenes(
             jobSel.selectedIndex = 0;
             jobSel.dispatchEvent(new Event('change'));
           }
-          document.getElementById('btn-run-tag-pill').click();
           const banner = document.getElementById('inline-job-banner');
           if (banner) {
             banner.classList.remove('hidden');
@@ -1503,6 +1782,12 @@ async def capture_all_scenes(
     )
     await asyncio.sleep(0.4)
     await _save("ui_console_drawer.png", min_height=920)
+    await _close_overlays()
+    await session.evaluate("document.getElementById('btn-edit-run-context').click()")
+    await _save("ui_run_context.png", min_height=850)
+
+    if not only_names:
+        write_action_index(output_dir, scenes)
 
     return written
 
