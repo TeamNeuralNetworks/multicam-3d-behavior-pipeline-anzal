@@ -49,6 +49,8 @@ behavior-pipeline ui --host 127.0.0.1 --port 8765 --open-browser
 
 Pass `--config /path/to/experiment/config.yml` to open an existing workspace. The UI runs in the browser without Node.js or Docker. On Windows, start it inside WSL if local jobs should use your WSL Conda environments.
 
+![Behavior Pipeline workflow chooser](docs/images/ui_preview_start.png)
+
 | Choose from Start | What happens next |
 | --- | --- |
 | **Track new recordings** | Import raw recordings or use existing MP4s, review the active dataset and model, then track the selected trials. Use saved calibration or calibrate cameras before reconstructing and exporting 3D results. |
@@ -56,6 +58,8 @@ Pass `--config /path/to/experiment/config.yml` to open an existing workspace. Th
 | **Convert videos only** | Choose the recordings and a destination. The import result reports where the MP4s were saved. |
 
 **Open Workspace** switches configs. **Change Dataset or Model** controls what downstream steps use. **Review Trials** opens the current selection. **Console** shows local job logs. **Cluster Jobs**, shared by Train and Track, shows remote logs, results, download retries, and backlog history. Open **System** to check FFmpeg, Conda roles, and GPU readiness.
+
+![Synchronized multi-camera labeling studio](docs/images/ui_preview_label.png)
 
 The [browser UI guide](docs/07_web_ui_and_hpc_sessions.md) has the labeled screenshots and explains what each action does, where outputs are saved, and what to do next.
 

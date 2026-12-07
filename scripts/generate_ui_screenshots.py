@@ -19,8 +19,8 @@ Underlying Mechanics
    so generated screenshots never expose developer-specific paths or require
    live cluster hardware.
 3. Drives a headless Chromium-family browser over the Chrome DevTools Protocol,
-   outlines the controls in each example, and writes the PNGs and numbered
-   Markdown key into ``docs/images/``.
+   captures clean README previews and outlined examples for the detailed guide,
+   and writes the PNGs and numbered Markdown key into ``docs/images/``.
 
 Usage (from a git clone of the repository)
 ------------------------------------------
@@ -91,6 +91,11 @@ EXPECTED_SCREENSHOTS: Tuple[str, ...] = (
     "ui_run_context.png",
 )
 
+README_PREVIEWS = {
+    "ui_start.png": "ui_preview_start.png",
+    "ui_step3_label.png": "ui_preview_label.png",
+}
+SCREENSHOT_FILES = (*EXPECTED_SCREENSHOTS, *README_PREVIEWS.values())
 ACTION_INDEX = "ui_actions.md"
 DISPLAY_WORKSPACE_ROOT = "/data/reaching_cohort_01"
 DISPLAY_RAW_ROOT = "/data/raw_recordings/2026-11-15"
@@ -1304,6 +1309,19 @@ async def capture_all_scenes(
             """
         )
 
+    def _record_capture(dst: Path) -> None:
+        print(f"  [OK] {dst.relative_to(REPO_ROOT) if dst.is_relative_to(REPO_ROOT) else dst}")
+        written.append(dst)
+
+    async def _save_preview(scene: str, min_height: int) -> None:
+        filename = README_PREVIEWS[scene]
+        if not _want(filename):
+            return
+        await _sanitize_dom()
+        dst = output_dir / filename
+        await session.screenshot(dst, min_height=max(min_height, math.ceil(700 / session.scale)))
+        _record_capture(dst)
+
     async def _save(filename: str, min_height: int = 860) -> None:
         if not _want(filename):
             return
@@ -1313,8 +1331,7 @@ async def capture_all_scenes(
         if not actions:
             raise RuntimeError(f"No visible controls to annotate in {filename}")
         scenes[filename] = actions
-        print(f"  [OK] {dst.relative_to(REPO_ROOT) if dst.is_relative_to(REPO_ROOT) else dst}")
-        written.append(dst)
+        _record_capture(dst)
 
     # Seed a real export so the example can show its folder and manifest.
     req = urllib.request.Request(
@@ -1328,6 +1345,7 @@ async def capture_all_scenes(
 
     await session.goto(base_url)
     await asyncio.sleep(0.9)
+    await _save_preview("ui_start.png", min_height=560)
     await _save("ui_start.png", min_height=760)
 
     # 1. Workspace Project Modal
@@ -1498,8 +1516,7 @@ async def capture_all_scenes(
         (async () => {
           const ann = await import('/static/annotator.js');
           await ann.refreshAnnotator();
-          const disclosures = document.querySelectorAll('#ann-studio-state details.hig-disclosure');
-          disclosures.forEach((disclosure) => { disclosure.open = true; });
+          document.querySelectorAll('#ann-studio-state details').forEach((disclosure) => { disclosure.open = false; });
         })()
         """
     )
@@ -1516,6 +1533,11 @@ async def capture_all_scenes(
         })
         """
     )
+    await _save_preview("ui_step3_label.png", min_height=900)
+    await session.evaluate("""
+        document.querySelectorAll('#ann-studio-state details.hig-disclosure')
+          .forEach((disclosure) => { disclosure.open = true; })
+        """)
     await _save("ui_step3_label.png", min_height=980)
 
     # 7. Step 4: Train Pose Model (Remote GPU/HPC + Advanced Options + Sessions + Convergence Curves)
@@ -1797,7 +1819,7 @@ async def capture_all_scenes(
 # ==============================================================================
 
 
-def verify_screenshots(output_dir: Path, names: Sequence[str] = EXPECTED_SCREENSHOTS) -> None:
+def verify_screenshots(output_dir: Path, names: Sequence[str] = SCREENSHOT_FILES) -> None:
     """Validate that every expected PNG exists, has intact CRC32 chunks, and decodes cleanly."""
     missing = [name for name in names if not (output_dir / name).is_file()]
     if missing:
@@ -1909,7 +1931,7 @@ def run_generation(
             else:
                 os.environ["BEHAVIOR_PIPELINE_PROFILES_PATH"] = prev_profiles_env
 
-    target_verify = [p.name for p in written] if only_names else list(EXPECTED_SCREENSHOTS)
+    target_verify = [p.name for p in written] if only_names else SCREENSHOT_FILES
     verify_screenshots(output_dir, names=target_verify)
     return written
 
@@ -1961,7 +1983,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     out_dir = args.output_dir.resolve()
     if args.verify_only:
         verify_screenshots(out_dir)
-        print(f"Verified {len(EXPECTED_SCREENSHOTS)} PNG screenshot(s) in {out_dir}")
+        print(f"Verified {len(SCREENSHOT_FILES)} PNG screenshot(s) in {out_dir}")
         return 0
 
     print(f"Generating Web UI documentation screenshots into {out_dir} ...")

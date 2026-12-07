@@ -89,11 +89,14 @@ def test_all_markdown_links_and_images_work_locally_and_on_github() -> None:
 
 def test_screenshot_guide_and_action_key_cover_every_capture() -> None:
     mod = _load_screenshot_module()
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     guide = (REPO_ROOT / "docs" / "07_web_ui_and_hpc_sessions.md").read_text(encoding="utf-8")
     key = (REPO_ROOT / "docs" / "images" / mod.ACTION_INDEX).read_text(encoding="utf-8")
     assert "Choose this action in the current view." not in key
     sections = dict(re.findall(r"^## (ui_\w+)\n([\s\S]*?)(?=^## |\Z)", key, re.MULTILINE))
     assert set(sections) == {Path(name).stem for name in mod.EXPECTED_SCREENSHOTS}
+    readme_screenshots = re.findall(r"!\[[^\]]*\]\((?:\./)?docs/images/(ui_\w+\.png)\)", readme)
+    assert set(readme_screenshots) == set(mod.README_PREVIEWS.values())
     for name in mod.EXPECTED_SCREENSHOTS:
         assert f"(images/{name})" in guide
         section = sections[Path(name).stem]
@@ -109,7 +112,7 @@ def test_ui_screenshots_crc_and_not_gitignored() -> None:
     mod.verify_screenshots(images_dir)
 
     git_check = subprocess.run(
-        ["git", "check-ignore", *[f"docs/images/{name}" for name in mod.EXPECTED_SCREENSHOTS]],
+        ["git", "check-ignore", *[f"docs/images/{name}" for name in mod.SCREENSHOT_FILES]],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,

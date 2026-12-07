@@ -312,4 +312,4 @@ python scripts/generate_ui_screenshots.py
 python scripts/generate_ui_screenshots.py --verify-only
 ```
 
-The generator starts a temporary local workspace and browser session. It captures the actual UI using synthetic data, outlines the controls visible in each example, and writes the matching Markdown key. A full capture updates all examples together. The `--only` option is intended for spot checks in a separate output directory. [Screenshot generator](../scripts/generate_ui_screenshots.py)
+The generator starts a temporary local workspace and browser session. It captures clean README previews and numbered screenshots for this guide using synthetic data. A full capture updates both sets and the Markdown action key. The `--only` option is intended for spot checks in a separate output directory. [Screenshot generator](../scripts/generate_ui_screenshots.py)
