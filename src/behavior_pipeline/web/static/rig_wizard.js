@@ -12,6 +12,7 @@ import {
   setWideStudio,
   showToast,
   state,
+  updateStepperAndProgress,
   waitForJob,
 } from "./app.js";
 import { mountCropDrawer, syncCropDrawerCameras, syncCropDrawerFromConfig } from "./crop_drawer.js";
@@ -21,7 +22,8 @@ let localBodyparts = [];
 let localSkeleton = [];
 let rigConfigPath = null;
 let rigDirty = false;
-let ingestMode = "ingest"; // "ingest" | "adopt"
+let ingestMode = "ingest";
+let folderPreviewId = 0;
 let calibBoardType = "checkerboard"; // "checkerboard" | "charuco"
 
 export function initRigWizard() {
@@ -162,22 +164,21 @@ function mountStep2Ingest() {
   mount.innerHTML = `
     <div class="step-header">
       <div>
-        <div class="step-eyebrow">Step 2 of 8</div>
         <h1 id="heading-step-ingest">Import &amp; Verify Videos</h1>
-        <p class="step-subtitle">Import raw session recordings or adopt existing MP4 trials and verify inter-camera synchronization.</p>
       </div>
     </div>
 
     <div class="hig-card">
       <div class="form-field">
-        <span class="field-title">Import Source</span>
+        <span class="field-title">What do you want to do with these videos?</span>
         <div>
-          <div class="segmented-control" role="tablist" aria-label="Video import mode">
-            <button type="button" class="seg-btn active" data-ingest-mode="ingest" title="Transcode raw .avi, .mp4, .mkv, or .mov recordings into frame-accurate H.264 MP4s and verify synchronization">Import Raw Videos</button>
-            <button type="button" class="seg-btn" data-ingest-mode="adopt" title="Register pre-converted MP4 trial folders without re-encoding and run synchronization checks">Adopt Existing MP4s</button>
+          <div class="segmented-control" role="group" aria-label="Video import mode">
+            <button type="button" class="seg-btn active" data-ingest-mode="ingest">Import raw recordings</button>
+            <button type="button" class="seg-btn" data-ingest-mode="adopt">Use existing MP4s</button>
+            <button type="button" class="seg-btn" data-ingest-mode="convert">Convert videos only</button>
           </div>
         </div>
-        <p id="ingest-mode-hint" class="field-hint">Transcodes raw <code>.avi</code>, <code>.mp4</code>, <code>.mkv</code>, or <code>.mov</code> recordings into frame-accurate H.264 MP4s and verifies synchronization.</p>
+        <p id="ingest-mode-hint" class="field-hint"></p>
       </div>
 
       <div id="ingest-raw-folder-field" class="form-field">
@@ -187,7 +188,7 @@ function mountStep2Ingest() {
           <button class="btn btn-secondary" data-browse-target="ingest-source-dir" type="button" title="Browse for raw session recordings folder">Browse</button>
           <button id="btn-preview-raw-trials" class="btn btn-secondary" type="button" title="Scan the selected folder and count candidate trial directories before converting">Scan</button>
         </div>
-        <div id="raw-preview-summary" class="field-hint"></div>
+        <div id="raw-preview-summary" class="field-hint" role="status"></div>
       </div>
 
       <div id="ingest-standalone-output-field" class="form-field hidden">
@@ -196,7 +197,7 @@ function mountStep2Ingest() {
           <input id="ingest-output-dir" type="text" placeholder="/path/to/converted_output" title="Target folder where converted H.264 MP4 trials and conversion_ledger.csv will be written" />
           <button class="btn btn-secondary" data-browse-target="ingest-output-dir" type="button" title="Browse for destination output folder">Browse</button>
         </div>
-        <div class="field-hint">Used for standalone batch conversion when no Step 1 workspace has been saved yet.</div>
+        <div class="field-hint">Converted videos go into a new run folder here.</div>
       </div>
 
       <div id="ingest-adopt-folder-field" class="form-field hidden">
@@ -205,9 +206,10 @@ function mountStep2Ingest() {
           <input id="adopt-source-dir" type="text" placeholder="/path/to/preconverted_trials" title="Directory containing pre-converted per-trial MP4 files" />
           <button class="btn btn-secondary" data-browse-target="adopt-source-dir" type="button" title="Browse for pre-converted MP4 trials folder">Browse</button>
         </div>
+        <div id="adopt-preview-summary" class="field-hint" role="status"></div>
       </div>
 
-      <div class="form-field">
+      <div id="ingest-sync-field" class="form-field">
         <label for="cfg-sync-mode">Synchronization Method</label>
         <select id="cfg-sync-mode" title="Choose how inter-camera frame alignment and temporal drift are validated">
           <option value="bonsai_tsv">Bonsai Timestamp File</option>
@@ -258,7 +260,7 @@ function mountStep2Ingest() {
               <label for="ingest-workers">Parallel Workers</label>
               <input id="ingest-workers" type="number" min="1" max="16" value="3" title="Number of concurrent FFmpeg transcoding workers" />
             </div>
-            <div class="form-field">
+            <div id="ingest-drift-field" class="form-field">
               <label for="cfg-sync-tolerance">Drift Tolerance (ms)</label>
               <input id="cfg-sync-tolerance" type="number" step="0.1" min="0.1" value="2.0" title="Maximum allowed inter-camera timestamp drift in milliseconds before flagging Sync Failed" />
             </div>
@@ -266,17 +268,13 @@ function mountStep2Ingest() {
 
           <div class="inline-row" style="margin-top: 12px; justify-content: space-between;">
             <div class="inline-row">
-              <label class="checkbox-row" title="Causally resample dropped frames from hardware timestamp sidecars during encoding (--smart-sync)">
+              <label id="ingest-smart-sync-field" class="checkbox-row" title="Repair dropped frames using hardware timestamps">
                 <input type="checkbox" id="ingest-smart-sync" checked title="Toggle hardware timestamp dropped-frame repair" />
                 <span>Repair dropped frames from hardware timestamps</span>
               </label>
               <label class="checkbox-row" title="Re-encode or re-adopt trials even if output MP4s already exist (--force)">
                 <input type="checkbox" id="ingest-force" title="Toggle forced video re-import" />
                 <span>Re-import existing videos</span>
-              </label>
-              <label class="checkbox-row" title="Transcode videos and write conversion_ledger.csv without modifying config.yml or running sync preflight (--convert-only)">
-                <input type="checkbox" id="ingest-convert-only" title="Toggle standalone conversion-only mode" />
-                <span>Convert videos only (skip sync check)</span>
               </label>
             </div>
             <button id="btn-ingest-ssim" class="btn btn-secondary btn-sm" type="button" title="Compute grayscale Structural Similarity (SSIM >= 0.98 visually lossless) between raw .avi and converted .mp4 files">Run SSIM Quality Audit</button>
@@ -293,16 +291,31 @@ function mountStep2Ingest() {
       </div>
     </div>
 
+    <div id="ingest-result-card" class="hig-card compact-card hidden">
+      <h3 id="ingest-result-title" role="status"></h3>
+      <p class="mono-caption folder-path" id="ingest-result-path"></p>
+      <div class="inline-row">
+        <button id="btn-copy-ingest-path" type="button" class="btn btn-secondary btn-sm">Copy Output Path</button>
+        <button id="btn-view-ingest-logs" type="button" class="btn btn-secondary btn-sm">View Job Log</button>
+        <button id="btn-ingest-result-next" type="button" class="btn btn-primary btn-sm hidden" data-goto-step="step-track">Continue to Tracking</button>
+      </div>
+      <details class="hig-disclosure">
+        <summary>Import details</summary>
+        <p id="ingest-result-details" class="field-hint"></p>
+      </details>
+    </div>
+
     <!-- Trial Scope & Sync Status Table (Only shown when trials exist) -->
     <div id="ingest-trials-card" class="hig-card hidden">
       <div class="card-header-row">
         <div>
-          <h3>Imported Trials</h3>
+          <h3>Trials in the current dataset</h3>
           <p class="field-hint">Uncheck trials to exclude them from downstream processing. Failed synchronization checks are excluded automatically.</p>
+          <p id="ingest-trials-summary" class="field-hint"></p>
         </div>
         <div class="inline-row">
           <button id="btn-select-all-trials" class="btn btn-secondary btn-sm" type="button" title="Check all verified trials for inclusion in downstream steps">Select All</button>
-          <button id="btn-save-trial-selection" class="btn btn-secondary btn-sm" type="button" title="Save the checked trial subset to paths.selected_trials in config.yml">Save Selection</button>
+          <button id="btn-save-trial-selection" class="btn btn-secondary btn-sm" type="button" title="Save the checked trial subset for later processing">Save Trial Selection</button>
         </div>
       </div>
       <div class="table-wrap">
@@ -420,7 +433,10 @@ function mountStep6Calibrate() {
 
       <div class="cta-row">
         <span id="calib-path-caption" class="subtle-caption">Solves camera intrinsics and extrinsics across all views.</span>
-        <button id="btn-run-calibrate" class="btn btn-primary" type="button" title="Save board configuration and solve multi-camera intrinsic and extrinsic matrices via Anipose">Calibrate Cameras</button>
+        <div class="inline-row">
+          <button id="btn-use-saved-calibration" class="btn btn-primary hidden" type="button" data-goto-step="step-triangulate">Use Saved Calibration</button>
+          <button id="btn-run-calibrate" class="btn btn-primary" type="button" title="Save board configuration and solve camera calibration">Calibrate Cameras</button>
+        </div>
       </div>
     </div>
 
@@ -481,18 +497,17 @@ function syncStandaloneIngestControls() {
   const field = document.getElementById("ingest-standalone-output-field");
   const outInput = document.getElementById("ingest-output-dir");
   if (!field || !outInput) return;
-  const isStandalone = !state.activeConfigPath && ingestMode === "ingest";
+  const isStandalone = ingestMode === "convert";
   field.classList.toggle("hidden", !isStandalone);
   if (isStandalone && !outInput.value.trim()) {
+    const workspaceRoot = state.configSnapshot?.config?.paths?.analysis_root;
     const step1Root = document.getElementById("cfg-analysis-root");
-    if (step1Root && step1Root.value.trim()) {
-      outInput.value = step1Root.value.trim();
-    }
+    outInput.value = workspaceRoot || step1Root?.value.trim() || "";
   }
 }
 
 export async function refreshIngestStep() {
-  syncStandaloneIngestControls();
+  setIngestMode(ingestMode === "convert" && ["track", "train"].includes(state.workflow) ? "ingest" : ingestMode);
   if (!state.activeConfigPath) {
     renderIngestTrialsTable([]);
     return;
@@ -511,12 +526,16 @@ export async function refreshIngestStep() {
 
     const rawInput = document.getElementById("ingest-source-dir");
     if (rawInput.dataset.editedFor !== configPath) {
-      rawInput.value = paths.raw_root || resolved.raw_root || "";
+      const source = paths.raw_root || resolved.raw_root || "";
+      if (rawInput.value !== source) document.getElementById("raw-preview-summary").textContent = "";
+      rawInput.value = source;
       delete rawInput.dataset.editedFor;
     }
     const adoptInput = document.getElementById("adopt-source-dir");
     if (adoptInput.dataset.editedFor !== configPath) {
-      adoptInput.value = paths.analysis_root || resolved.analysis_root || "";
+      const source = resolved.analysis_root || paths.analysis_root || "";
+      if (adoptInput.value !== source) document.getElementById("adopt-preview-summary").textContent = "";
+      adoptInput.value = source;
       delete adoptInput.dataset.editedFor;
     }
 
@@ -537,16 +556,23 @@ export async function refreshIngestStep() {
 }
 
 export async function refreshCalibrateStep() {
-  if (!state.activeConfigPath) return;
+  const configPath = state.activeConfigPath;
+  if (!configPath) return;
   try {
     const [calibInfo] = await Promise.all([
-      apiGet(`/api/calibration/config?config_path=${encodeURIComponent(state.activeConfigPath)}`),
+      apiGet(`/api/calibration/config?config_path=${encodeURIComponent(configPath)}`),
       refreshPipelineStatus(),
     ]);
+    if (configPath !== state.activeConfigPath) return;
     const isCalib = Boolean(calibInfo.calibrated);
     const pill = document.getElementById("calib-status-pill");
     pill.className = `hig-pill ${isCalib ? "pill-done" : "pill-neutral"}`;
     pill.textContent = isCalib ? "Calibrated" : "Not Yet Calibrated";
+    document.getElementById("btn-use-saved-calibration").classList.toggle("hidden", !isCalib);
+    const calibrateBtn = document.getElementById("btn-run-calibrate");
+    calibrateBtn.classList.toggle("btn-secondary", isCalib);
+    calibrateBtn.classList.toggle("btn-primary", !isCalib);
+    calibrateBtn.textContent = isCalib ? "Recalibrate Cameras" : "Calibrate Cameras";
 
     const board = calibInfo.content || "";
     setCalibBoardType(board.match(/^\s*board_type\s*=\s*["']([^"']+)["']/m)?.[1]);
@@ -580,20 +606,38 @@ function applyVirtualCameraToggleState() {
   setWideStudio("crop", enabled);
 }
 
-function setIngestMode(mode) {
-  ingestMode = mode === "adopt" ? "adopt" : "ingest";
+export function setIngestMode(mode) {
+  ingestMode = state.activeConfigPath ? mode : "convert";
+  const converting = ingestMode === "convert";
+  const adopting = ingestMode === "adopt";
   document.querySelectorAll("[data-ingest-mode]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.ingestMode === ingestMode);
+    const active = btn.dataset.ingestMode === ingestMode;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
+    btn.disabled = !state.activeConfigPath && btn.dataset.ingestMode !== "convert";
   });
-  document.getElementById("ingest-raw-folder-field").classList.toggle("hidden", ingestMode !== "ingest");
-  document.getElementById("ingest-adopt-folder-field").classList.toggle("hidden", ingestMode !== "adopt");
-  const modeHint = document.getElementById("ingest-mode-hint");
-  if (modeHint) {
-    modeHint.innerHTML = ingestMode === "adopt"
-      ? "Registers pre-converted MP4 trial folders directly without re-encoding, then verifies synchronization."
-      : "Transcodes raw <code>.avi</code>, <code>.mp4</code>, <code>.mkv</code>, or <code>.mov</code> recordings into frame-accurate H.264 MP4s and verifies synchronization.";
-  }
+  document.getElementById("ingest-raw-folder-field").classList.toggle("hidden", adopting);
+  document.getElementById("ingest-adopt-folder-field").classList.toggle("hidden", !adopting);
+  document.getElementById("ingest-sync-field").classList.toggle("hidden", converting);
+  document.getElementById("ingest-drift-field").classList.toggle("hidden", converting);
+  document.getElementById("ingest-smart-sync-field").classList.toggle("hidden", converting || adopting);
+  document.getElementById("ingest-mode-hint").textContent = {
+    ingest: "Convert recordings to MP4 and check camera synchronization.",
+    adopt: "Check synchronization and use the MP4s in place.",
+    convert: "Save MP4 copies to the destination folder. Synchronization checks are skipped.",
+  }[ingestMode];
+  document.getElementById("heading-step-ingest").textContent = converting ? "Convert Videos" : "Import & Verify Videos";
+  document.getElementById("btn-launch-ingest").textContent = converting ? "Convert Videos"
+    : adopting ? "Use These MP4s" : "Import & Verify Videos";
   syncStandaloneIngestControls();
+  toggleGenericSyncFields();
+  if (converting) {
+    document.getElementById("ingest-trials-card").classList.add("hidden");
+    document.getElementById("btn-verify-sync").classList.add("hidden");
+    document.getElementById("ingest-empty-status").textContent = "";
+  } else {
+    renderIngestTrialsTable(state.pipelineStatus?.trials || []);
+  }
 }
 
 function setCalibBoardType(btype) {
@@ -616,18 +660,23 @@ function renderIngestTrialsTable(trials) {
   const statusLine = document.getElementById("ingest-empty-status");
   const tbody = document.querySelector("#trials-matrix-table tbody");
 
-  if (!trials || trials.length === 0) {
+  if (ingestMode === "convert" || !trials || trials.length === 0) {
     card.classList.add("hidden");
     verifyBtn.classList.add("hidden");
-    statusLine.textContent = "No imported trials in this workspace yet.";
+    statusLine.textContent = ingestMode === "convert" ? "" : "No imported trials in this workspace yet.";
     tbody.innerHTML = "";
     return;
   }
 
   card.classList.remove("hidden");
   verifyBtn.classList.remove("hidden");
-  const readyCount = trials.filter((t) => t.matrix && t.matrix.preflight === "ready").length;
-  statusLine.textContent = `${trials.length} trial(s) discovered · ${readyCount} with sync inputs`;
+  statusLine.textContent = "";
+  const selectedCount = trials.filter((trial) => trial.selected && !trial.preflight_failed).length;
+  const verified = trials.filter((trial) => trial.selected && !trial.preflight_failed &&
+    ["frame_counts_verified", "timestamps_verified", "repair_verified"].includes(trial.preflight_verification?.status)).length;
+  const excluded = trials.filter((trial) => trial.preflight_failed).length;
+  document.getElementById("ingest-trials-summary").textContent =
+    `${selectedCount} selected · ${verified} verified among selected · ${excluded} excluded by sync checks`;
 
   tbody.innerHTML = "";
   for (const t of trials) {
@@ -772,7 +821,7 @@ function renderSkeleton() {
 
 function toggleGenericSyncFields() {
   const mode = document.getElementById("cfg-sync-mode").value;
-  document.getElementById("generic-sync-fields").classList.toggle("hidden", mode !== "generic_table");
+  document.getElementById("generic-sync-fields").classList.toggle("hidden", mode !== "generic_table" || ingestMode === "convert");
   const hintEl = document.getElementById("sync-mode-hint");
   if (!hintEl) return;
   if (mode === "generic_table") {
@@ -833,6 +882,30 @@ async function saveCalibrationBoardConfig() {
   });
 }
 
+async function previewIngestFolder(input, summary) {
+  const folder = input.value.trim();
+  const configPath = state.activeConfigPath;
+  const request = ++folderPreviewId;
+  if (!folder) {
+    summary.textContent = "";
+    return;
+  }
+  summary.textContent = "Scanning for trial folders…";
+  const isCurrent = () => request === folderPreviewId && input.value.trim() === folder && configPath === state.activeConfigPath;
+  try {
+    const params = new URLSearchParams({ source_root: folder });
+    if (configPath) params.set("config_path", configPath);
+    const data = await apiGet(`/api/trials?${params}`);
+    if (!isCurrent()) return;
+    const adopting = input.id === "adopt-source-dir";
+    const count = adopting ? data.trials.filter((trial) => trial.videos.some((name) => /\.mp4$/i.test(name))).length : data.total_trials;
+    const kind = adopting ? "MP4 trial" : "candidate trial";
+    summary.textContent = `Found ${count} ${kind} folder${count === 1 ? "" : "s"}.`;
+  } catch (err) {
+    if (isCurrent()) summary.textContent = `Could not scan this folder. ${err.message}`;
+  }
+}
+
 function bindRigWizardEvents() {
   // Shared Browse triggers across Steps 1, 2, 6
   document.querySelectorAll("#step-setup [data-browse-target], #step-ingest [data-browse-target], #step-calibrate [data-browse-target]").forEach((btn) => {
@@ -841,6 +914,7 @@ function bindRigWizardEvents() {
       openFolderBrowser(input.value, (chosen) => {
         input.value = chosen;
         input.dispatchEvent(new Event("input", { bubbles: true }));
+        if (input.matches("#ingest-source-dir, #adopt-source-dir")) input.dispatchEvent(new Event("change"));
       });
     });
   });
@@ -982,34 +1056,34 @@ function bindRigWizardEvents() {
   });
 
   // Step 2: Ingest / Adopt & Sync
-  for (const id of ["ingest-source-dir", "adopt-source-dir"]) {
-    document.getElementById(id).addEventListener("input", (ev) => {
-      ev.target.dataset.editedFor = state.activeConfigPath || "";
+  for (const [inputId, summaryId] of [["ingest-source-dir", "raw-preview-summary"], ["adopt-source-dir", "adopt-preview-summary"]]) {
+    const input = document.getElementById(inputId);
+    const summary = document.getElementById(summaryId);
+    input.addEventListener("input", () => {
+      input.dataset.editedFor = state.activeConfigPath || "";
+      ++folderPreviewId;
+      summary.textContent = "";
     });
+    input.addEventListener("change", () => previewIngestFolder(input, summary));
   }
   document.querySelectorAll("[data-ingest-mode]").forEach((btn) => {
-    btn.addEventListener("click", () => setIngestMode(btn.dataset.ingestMode));
+    btn.addEventListener("click", () => {
+      setIngestMode(btn.dataset.ingestMode);
+      if (ingestMode === "convert") state.workflow = "convert";
+      else if (state.workflow === "convert") state.workflow = null;
+      updateStepperAndProgress();
+    });
   });
 
   document.getElementById("cfg-sync-mode").addEventListener("change", toggleGenericSyncFields);
 
-  document.getElementById("btn-preview-raw-trials").addEventListener("click", async () => {
-    const rawRoot = document.getElementById("ingest-source-dir").value.trim();
-    if (!rawRoot) {
+  document.getElementById("btn-preview-raw-trials").addEventListener("click", () => {
+    const input = document.getElementById("ingest-source-dir");
+    if (!input.value.trim()) {
       showToast("Choose a Raw Recordings Folder first.", true);
       return;
     }
-    try {
-      const qs = new URLSearchParams({ source_root: rawRoot });
-      if (state.activeConfigPath) {
-        qs.set("config_path", state.activeConfigPath);
-      }
-      const data = await apiGet(`/api/trials?${qs.toString()}`);
-      document.getElementById("raw-preview-summary").textContent =
-        `Found ${data.total_trials} candidate trial folder(s) in ${data.root}.`;
-    } catch (err) {
-      showToast(err.message, true);
-    }
+    previewIngestFolder(input, document.getElementById("raw-preview-summary"));
   });
 
   document.getElementById("btn-launch-ingest").addEventListener("click", async () => {
@@ -1082,22 +1156,20 @@ function bindRigWizardEvents() {
           showToast("Choose the Raw Recordings Folder to import.", true);
           return;
         }
-        const convertOnly = document.getElementById("ingest-convert-only").checked || !configPath;
-        const workspace = configPath ? await getWorkspaceConfig(configPath) : null;
-        const outRoot = workspace
-          ? workspace.config.paths?.analysis_root || configPath.replace(/[/\\][^/\\]+$/, "")
-          : (document.getElementById("ingest-output-dir").value.trim() ||
-             document.getElementById("cfg-analysis-root").value.trim());
-        if (!configPath && !outRoot) {
-          showToast("Choose a Destination Output Folder (or save Step 1 Rig) first.", true);
+        const convertOnly = ingestMode === "convert" || !configPath;
+        const workspace = convertOnly ? null : await getWorkspaceConfig(configPath);
+        const outRoot = convertOnly
+          ? document.getElementById("ingest-output-dir").value.trim()
+          : workspace.config.paths?.analysis_root || configPath.replace(/[/\\][^/\\]+$/, "");
+        if (!outRoot) {
+          showToast("Choose a destination folder first.", true);
           return;
         }
         if (configPath && !convertOnly) {
           await saveSyncSettingsToConfig();
         }
         const syncMode = document.getElementById("cfg-sync-mode").value;
-        const smartSync =
-          syncMode === "video_only" ? false : document.getElementById("ingest-smart-sync").checked;
+        const smartSync = !convertOnly && syncMode !== "video_only" && document.getElementById("ingest-smart-sync").checked;
         const crfField = document.getElementById("ingest-crf");
         if (!crfField.reportValidity()) return;
         const res = await apiPost("/api/ingest", {

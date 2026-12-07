@@ -3,6 +3,7 @@ import {
   refreshSetupStep,
   refreshIngestStep,
   refreshCalibrateStep,
+  setIngestMode,
 } from "./rig_wizard.js";
 import { initAnnotator, refreshAnnotator, saveCurrentFrameAnnotations } from "./annotator.js";
 import {
@@ -33,6 +34,12 @@ export const STEP_ORDER = [
 
 const CHECKMARK_SVG = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>`;
 
+const WORKFLOW_STEPS = {
+  track: ["step-ingest", "step-track", "step-triangulate", "step-export"],
+  train: ["step-setup", "step-ingest", "step-label", "step-train"],
+  convert: ["step-ingest"],
+};
+
 export const state = {
   activeConfigPath: null,
   configSnapshot: null,
@@ -43,7 +50,8 @@ export const state = {
   selectedJobId: null,
   lastLogSeq: 0,
   latestLogLine: "",
-  activeView: "step-setup",
+  activeView: "step-workflow",
+  workflow: null,
   wideStudio: {
     crop: false,
     label: false,
@@ -106,6 +114,16 @@ export function showToast(message, isError = false) {
   el.classList.remove("hidden");
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.add("hidden"), isError ? 7000 : 4000);
+}
+
+export async function copyPath(path) {
+  if (!path) return;
+  try {
+    await navigator.clipboard.writeText(path);
+    showToast("Copied folder path.");
+  } catch {
+    showToast("Select and copy the folder path shown on screen.", true);
+  }
 }
 
 export function statusPillClass(status) {
@@ -226,7 +244,7 @@ export function updateStepperAndProgress() {
   const report = state.reportsSummary;
   const exportedCount = report && report.model_tag === status.model_tag && report.analysis_root === status.analysis_root
     ? (report.exported_csvs || []).filter((path) => path.endsWith(`__${status.model_tag}__pose3d.csv`)).length
-    : 0;
+    : status.exported_csvs_count || 0;
 
   const completionMap = {
     "step-setup": Boolean(state.activeConfigPath) && camsCount >= 1 && bpsCount >= 1,
@@ -248,18 +266,17 @@ export function updateStepperAndProgress() {
     "step-export": !completionMap["step-export"] && exportedCount > 0,
   };
 
-  let completedCount = 0;
   for (const step of STEP_ORDER) {
     const isComplete = Boolean(completionMap[step.id]);
     const isRunning = runningStepId === step.id;
     const isPartial = Boolean(partialMap[step.id]);
-    if (isComplete) completedCount += 1;
-
     const btn = document.querySelector(`.step-tab[data-view="${step.id}"]`);
     const badge = document.querySelector(`[data-badge-for="${step.id}"]`);
     if (!btn || !badge) continue;
 
     btn.classList.toggle("active", state.activeView === step.id);
+    if (state.activeView === step.id) btn.setAttribute("aria-current", "step");
+    else btn.removeAttribute("aria-current");
     btn.classList.toggle("is-complete", isComplete && !isRunning);
     btn.classList.toggle("is-running", isRunning);
     btn.classList.toggle("is-partial", isPartial && !isRunning);
@@ -273,20 +290,75 @@ export function updateStepperAndProgress() {
     }
   }
 
-  const labelEl = document.getElementById("stepper-progress-label");
-  if (labelEl) {
-    labelEl.textContent = `${completedCount} of 8 Complete`;
+  updateWorkflowProgress(completionMap, runningStepId);
+  updateRunContext();
+}
+
+function updateWorkflowProgress(completed, runningStep) {
+  const steps = WORKFLOW_STEPS[state.workflow] || [];
+  const onStart = state.activeView === "step-workflow";
+  const start = document.getElementById("btn-workflows");
+  start.classList.toggle("active", onStart);
+  if (onStart) start.setAttribute("aria-current", "page");
+  else start.removeAttribute("aria-current");
+  const nav = document.getElementById("workflow-steps");
+  const bar = document.getElementById("stepper-progressbar");
+  const label = document.getElementById("stepper-progress-label");
+  const showProgress = !onStart && steps.length > 0;
+  nav.classList.toggle("hidden", !showProgress);
+  bar.classList.toggle("hidden", !showProgress);
+  label.textContent = "";
+  if (!showProgress) return;
+
+  const conversion = state.workflow === "convert";
+  if (conversion) {
+    const result = latestIngestJob({ conversionOnly: true })?.summary.ingest_result;
+    completed = { "step-ingest": runningStep !== "step-ingest" && result?.conversion === "saved" && result.audit === "saved" };
   }
-  const fillEl = document.getElementById("stepper-progress-fill");
-  const barEl = document.getElementById("stepper-progressbar");
-  if (fillEl) {
-    const pct = Math.round((completedCount / STEP_ORDER.length) * 100);
-    fillEl.style.width = `${pct}%`;
-    fillEl.classList.toggle("all-complete", completedCount === STEP_ORDER.length);
+  const count = steps.filter((step) => completed[step]).length;
+  const fill = document.getElementById("stepper-progress-fill");
+  label.textContent = `${count} of ${steps.length} complete`;
+  bar.setAttribute("aria-valuemax", String(steps.length));
+  bar.setAttribute("aria-valuenow", String(count));
+  fill.style.width = `${100 * count / steps.length}%`;
+  fill.classList.toggle("all-complete", count === steps.length);
+
+  const buttons = steps.map((step) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn-secondary btn-sm workflow-step";
+    btn.dataset.gotoStep = step;
+    btn.textContent = conversion ? "Convert videos" : STEP_ORDER.find(({ id }) => id === step).title;
+    const status = step === runningStep ? "Running" : completed[step] ? "Complete" : "";
+    if (status) btn.setAttribute("aria-label", `${btn.textContent}, ${status}`);
+    if (status === "Complete") btn.classList.add("workflow-step-complete");
+    if (step === state.activeView) btn.setAttribute("aria-current", "step");
+    return btn;
+  });
+  const existing = [...nav.children];
+  if (existing.length !== buttons.length || buttons.some((btn, index) => !btn.isEqualNode(existing[index]))) {
+    nav.replaceChildren(...buttons);
   }
-  if (barEl) {
-    barEl.setAttribute("aria-valuenow", String(completedCount));
-  }
+}
+
+function updateRunContext() {
+  const status = state.pipelineStatus;
+  const paths = state.configSnapshot?.config?.paths || {};
+  const canTrack = Boolean(status?.has_trained_model && selectedTrials(status).length);
+  document.getElementById("btn-continue-tracking").hidden = !canTrack;
+  const show = Boolean(state.activeConfigPath && !["step-workflow", "step-setup"].includes(state.activeView) &&
+    state.workflow !== "convert");
+  document.getElementById("workspace-run-context").classList.toggle("hidden", !show);
+  if (!show) return;
+
+  const dataset = document.getElementById("context-dataset");
+  const root = status?.analysis_root || state.configSnapshot?.resolved_paths?.analysis_root || "";
+  dataset.textContent = paths.active_analysis_root || root.split(/[/\\]/).filter(Boolean).at(-1) || "Workspace folder";
+  dataset.title = root;
+  document.getElementById("context-model").textContent = status?.model_tag || paths.active_model_tag || "default";
+  const count = status?.configured_trials;
+  document.getElementById("context-trials").textContent = count == null ? "" : `${count} selected trial${count === 1 ? "" : "s"}`;
+  document.getElementById("btn-review-selected-trials").classList.toggle("hidden", state.activeView === "step-ingest");
 }
 
 // -- Modals, Console Drawer & Directory Browser -------------------------------
@@ -428,12 +500,7 @@ async function navigateFolderBrowser(targetPath, { fallback = false } = {}) {
 
 export async function focusJobInTerminal(job, { openDrawer = false } = {}) {
   if (!job || !job.id) return;
-  const existingIdx = state.jobs.findIndex((j) => j.id === job.id);
-  if (existingIdx >= 0) {
-    state.jobs[existingIdx] = job;
-  } else {
-    state.jobs.unshift(job);
-  }
+  if (!state.jobs.some((existing) => existing.id === job.id)) state.jobs.unshift(job);
   state.selectedJobId = job.id;
   state.lastLogSeq = 0;
   state.latestLogLine = "Starting process...";
@@ -476,8 +543,42 @@ function renderJobSelector() {
   updateActiveJobBadge(activeJob);
 }
 
+function latestIngestJob({ conversionOnly = false } = {}) {
+  return state.jobs.find((job) => {
+    const result = job.summary?.ingest_result;
+    return result && (job.config_path || null) === state.activeConfigPath &&
+      (!conversionOnly || result.verification === "skipped");
+  });
+}
+
 function formatIngestResult(result) {
-  return `Conversion ${result.conversion} ? Verification ${result.verification} ? Conversion audit ${result.audit} ? Activation ${result.activation}. ${result.output_dir}`;
+  if (result.conversion !== "saved") {
+    return result.published ? `Saved ${result.published} videos before conversion stopped.`
+      : "Video conversion did not finish. Check the job log for details.";
+  }
+  if (result.verification === "failed") return "Videos saved. Synchronization could not be verified.";
+  if (result.audit === "failed") return "Videos saved. The conversion record is incomplete.";
+  if (result.activation === "failed") return "Videos saved and verified. Could not switch to this dataset.";
+  if (result.activation === "activated") return "Videos saved, verified, and activated.";
+  return "Videos saved.";
+}
+
+function renderIngestResult() {
+  const card = document.getElementById("ingest-result-card");
+  const job = latestIngestJob();
+  const result = job?.summary.ingest_result;
+  card.classList.toggle("hidden", !result);
+  if (!result) return;
+
+  document.getElementById("ingest-result-title").textContent = formatIngestResult(result);
+  document.getElementById("ingest-result-path").textContent = result.output_dir || "";
+  document.getElementById("ingest-result-details").textContent =
+    `Conversion: ${result.conversion} · Verification: ${result.verification} · Conversion record: ${result.audit} · Dataset activation: ${result.activation}`;
+  document.getElementById("btn-copy-ingest-path").disabled = !result.output_dir;
+  const activeRun = state.pipelineStatus?.analysis_root;
+  document.getElementById("btn-ingest-result-next").classList.toggle("hidden",
+    result.activation !== "activated" || result.output_dir !== activeRun ||
+    !state.pipelineStatus?.has_trained_model || !selectedTrials().length);
 }
 
 function updateActiveJobBadge(job) {
@@ -499,6 +600,7 @@ function updateActiveJobBadge(job) {
 }
 
 function updateInlineJobBanner() {
+  renderIngestResult();
   const banner = document.getElementById("inline-job-banner");
   const consoleBadge = document.getElementById("header-console-badge");
   const runningJob = activeWorkspaceJob();
@@ -639,6 +741,7 @@ export async function refreshPipelineStatus() {
     if (configPath !== state.activeConfigPath) return null;
     state.pipelineStatus = status;
     updateStepperAndProgress();
+    renderIngestResult();
     return status;
   } catch (_err) {
     return null;
@@ -667,13 +770,19 @@ export async function reloadWorkspace() {
 
     const configPath = projResp.active_config || (projects[0] && projects[0].config_path) || null;
     if (configPath !== state.activeConfigPath) {
+      state.configSnapshot = null;
       state.pipelineStatus = null;
       state.reportsSummary = null;
     }
     state.activeConfigPath = configPath;
     if (!state.activeConfigPath) {
       document.getElementById("header-project-name").textContent = "Open Workspace";
+      const { jobs } = await apiGet("/api/jobs?limit=25");
+      state.jobs = jobs || [];
+      renderJobSelector();
+      updateInlineJobBanner();
       updateStepperAndProgress();
+      await refreshActiveView();
       return;
     }
 
@@ -746,18 +855,16 @@ function populateHeaderRunControls(snap) {
 // -- Step Switching & System Health Dot ---------------------------------------
 
 export async function switchView(viewId) {
-  if (!STEP_ORDER.some((s) => s.id === viewId)) return;
-  if (state.activeView === "step-label" && viewId !== "step-label" && !await saveCurrentFrameAnnotations(true)) return;
+  if (viewId !== "step-workflow" && !STEP_ORDER.some((s) => s.id === viewId)) return false;
+  if (state.activeView === "step-label" && viewId !== "step-label" && !await saveCurrentFrameAnnotations(true)) return false;
   state.activeView = viewId;
-  document.querySelectorAll(".step-tab").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.view === viewId);
-  });
   document.querySelectorAll(".step-panel").forEach((panel) => {
     panel.classList.toggle("active", panel.id === viewId);
   });
   updateViewportWidth();
   updateStepperAndProgress();
   await refreshActiveView();
+  return true;
 }
 
 async function refreshActiveView() {
@@ -801,15 +908,30 @@ window.addEventListener("DOMContentLoaded", async () => {
   initReportsAndEnvs();
 
   // Stepper tab clicks
-  document.querySelectorAll(".step-tab").forEach((btn) => {
+  document.querySelectorAll(".step-tab[data-view]").forEach((btn) => {
     btn.addEventListener("click", () => switchView(btn.dataset.view));
   });
 
   // Delegated bottom step navigation clicks
-  document.addEventListener("click", (ev) => {
+  document.addEventListener("click", async (ev) => {
+    const startBtn = ev.target.closest("[data-workflow]");
+    if (startBtn) {
+      const workflow = startBtn.dataset.workflow;
+      const view = startBtn.dataset.gotoStep ||
+        (workflow === "train" || (workflow === "track" && !state.activeConfigPath) ? "step-setup" : "step-ingest");
+      if (await switchView(view)) {
+        state.workflow = workflow;
+        setIngestMode(workflow === "convert" ? "convert" : "ingest");
+        updateStepperAndProgress();
+      }
+      return;
+    }
     const gotoBtn = ev.target.closest("[data-goto-step]");
     if (gotoBtn) {
-      switchView(gotoBtn.dataset.gotoStep);
+      if (await switchView(gotoBtn.dataset.gotoStep) && gotoBtn.id === "btn-review-selected-trials") {
+        const trials = document.getElementById("ingest-trials-card");
+        if (!trials.classList.contains("hidden")) trials.scrollIntoView({ block: "start" });
+      }
     }
   });
 
@@ -828,11 +950,13 @@ window.addEventListener("DOMContentLoaded", async () => {
   // Header popover toggle & outside click
   const tagPill = document.getElementById("btn-run-tag-pill");
   const tagPopover = document.getElementById("popover-run-context");
-  tagPill.addEventListener("click", (ev) => {
+  const toggleRunContext = (ev) => {
     ev.stopPropagation();
     const isHidden = tagPopover.classList.toggle("hidden");
     tagPill.setAttribute("aria-expanded", String(!isHidden));
-  });
+  };
+  tagPill.addEventListener("click", toggleRunContext);
+  document.getElementById("btn-edit-run-context").addEventListener("click", toggleRunContext);
   document.addEventListener("click", (ev) => {
     if (!tagPopover.classList.contains("hidden") && !ev.target.closest(".popover-anchor")) {
       tagPopover.classList.add("hidden");
@@ -943,6 +1067,12 @@ window.addEventListener("DOMContentLoaded", async () => {
   });
   document.getElementById("btn-close-console").addEventListener("click", closeConsoleDrawer);
   document.getElementById("btn-open-system").addEventListener("click", openSystemModal);
+  document.getElementById("btn-copy-ingest-path").addEventListener("click", () => {
+    copyPath(latestIngestJob()?.summary.ingest_result.output_dir);
+  });
+  document.getElementById("btn-view-ingest-logs").addEventListener("click", () => {
+    focusJobInTerminal(latestIngestJob(), { openDrawer: true });
+  });
 
   // Inline job banner buttons
   document.getElementById("btn-banner-view-logs").addEventListener("click", openConsoleDrawer);

@@ -1,6 +1,7 @@
 import {
   apiGet,
   apiPost,
+  copyPath,
   escapeHtml,
   focusJobInTerminal,
   openComputeProfilesModal,
@@ -31,9 +32,7 @@ function mountStep7Triangulate() {
   mount.innerHTML = `
     <div class="step-header">
       <div>
-        <div class="step-eyebrow">Step 7 of 8</div>
         <h1 id="heading-step-triangulate">Reconstruct 3D Trajectories</h1>
-        <p class="step-subtitle">Triangulate calibrated 3D world coordinates across verified trials and generate orthographic 3D plots.</p>
       </div>
     </div>
 
@@ -74,8 +73,12 @@ function mountStep7Triangulate() {
       </details>
 
       <div class="cta-row">
-        <span class="subtle-caption">Requires camera calibration and formatted 2D trajectories.</span>
-        <button id="btn-run-triangulate" class="btn btn-primary" type="button">Reconstruct 3D Trajectories</button>
+        <span id="triangulate-next-hint" class="subtle-caption">Requires camera calibration and formatted 2D trajectories.</span>
+        <div class="inline-row">
+          <button id="btn-triangulate-calibrate" class="btn btn-secondary hidden" type="button" data-goto-step="step-calibrate">Calibrate Cameras</button>
+          <button id="btn-triangulate-track" class="btn btn-secondary hidden" type="button" data-goto-step="step-track">Go to Tracking</button>
+          <button id="btn-run-triangulate" class="btn btn-primary" type="button">Reconstruct 3D</button>
+        </div>
       </div>
     </div>
 
@@ -88,9 +91,7 @@ function mountStep8Export() {
   mount.innerHTML = `
     <div class="step-header">
       <div>
-        <div class="step-eyebrow">Step 8 of 8</div>
-        <h1 id="heading-step-export">Export &amp; Diagnostics</h1>
-        <p class="step-subtitle">Export standardized 3D trajectory bundles for synchronized playback and review diagnostic figures.</p>
+        <h1 id="heading-step-export">Review &amp; Export Results</h1>
       </div>
     </div>
 
@@ -104,7 +105,11 @@ function mountStep8Export() {
         <span id="export-status-badge" class="hig-pill pill-neutral">Ready to Export</span>
       </div>
 
-      <div id="avialsync-export-result" class="mono-caption hidden" style="margin-bottom: 12px;"></div>
+      <div id="avialsync-export-result" class="hidden">
+        <p id="avialsync-export-count" role="status"></p>
+        <p id="avialsync-export-folder" class="mono-caption folder-path"></p>
+        <button id="btn-copy-export-folder" class="btn btn-secondary btn-sm" type="button">Copy Export Folder</button>
+      </div>
 
       <div class="cta-row" style="margin-top: 14px;">
         <span id="export-ready-note" class="subtle-caption">Exports verified 3D trajectories for the active model tag.</span>
@@ -112,6 +117,8 @@ function mountStep8Export() {
       </div>
     </div>
 
+    <details class="hig-card compact-card diagnostics-panel">
+      <summary>Diagnostics</summary>
     <!-- Diagnostic Figures Gallery (Full card when plots > 0; quiet 1-line row when 0) -->
     <div id="export-plots-populated" class="hig-card hidden">
       <div class="card-header-row">
@@ -147,6 +154,7 @@ function mountStep8Export() {
         </div>
       </details>
     </div>
+    </details>
 
     ${renderStepFooter("step-triangulate", "Triangulate", null, "")}
   `;
@@ -229,12 +237,14 @@ function mountEnvsSheet() {
 // -- Step Refreshers ----------------------------------------------------------
 
 export async function refreshTriangulateStep() {
-  if (!state.activeConfigPath) return;
+  const configPath = state.activeConfigPath;
+  if (!configPath) return;
   try {
     const [snap, status] = await Promise.all([
-      apiGet(`/api/config?config_path=${encodeURIComponent(state.activeConfigPath)}`),
+      apiGet(`/api/config?config_path=${encodeURIComponent(configPath)}`),
       refreshPipelineStatus(),
     ]);
+    if (configPath !== state.activeConfigPath) return;
     state.configSnapshot = snap;
     const triCfg = ((snap.config || {}).anipose || {}).triangulation || {};
     const threshold = document.getElementById("triangulate-score-threshold");
@@ -266,34 +276,46 @@ export async function refreshTriangulateStep() {
     const calibPill = document.getElementById("triangulate-calib-pill");
     calibPill.className = `hig-pill ${isCalib ? "pill-done" : "pill-pending"}`;
     calibPill.textContent = isCalib ? "Calibration Ready" : "Calibration Needed";
+    document.getElementById("btn-triangulate-calibrate").classList.toggle("hidden", isCalib);
+    document.getElementById("btn-triangulate-track").classList.toggle("hidden", !isCalib || ready2d > 0);
+    document.getElementById("triangulate-next-hint").textContent = isCalib
+      ? ready2d > 0 ? "Using the workspace’s saved calibration." : "Track trials before reconstructing 3D."
+      : "Set up camera calibration before reconstructing 3D.";
   } catch (err) {
     showToast(`Could not load triangulation status: ${err.message}`, true);
   }
 }
 
-export async function refreshExportStep() {
-  if (!state.activeConfigPath) return;
+function showExportReceipt(folder, exportedCount, trialCount = null) {
+  document.getElementById("avialsync-export-result").classList.toggle("hidden", exportedCount === 0);
+  document.getElementById("avialsync-export-count").textContent = trialCount === null ? ""
+    : `${trialCount} trial${trialCount === 1 ? "" : "s"} exported.`;
+  document.getElementById("avialsync-export-folder").textContent = folder;
+}
+
+export async function refreshExportStep(exportResult = null) {
+  const configPath = state.activeConfigPath;
+  if (!configPath) return;
   try {
     const [summary, status] = await Promise.all([
-      apiGet(`/api/reports/summary?config_path=${encodeURIComponent(state.activeConfigPath)}`),
+      apiGet(`/api/reports/summary?config_path=${encodeURIComponent(configPath)}`),
       refreshPipelineStatus(),
     ]);
+    if (configPath !== state.activeConfigPath) return;
     state.reportsSummary = summary;
     updateStepperAndProgress();
 
-    const exportedCount = (summary.exported_csvs || []).length;
+    const exportedCount = exportResult?.exported_count ?? (summary.exported_csvs || []).length;
     const badge = document.getElementById("export-status-badge");
-    const resultEl = document.getElementById("avialsync-export-result");
+    const trialCount = exportResult ? new Set(exportResult.trials.map((trial) => trial.trial_dir)).size : null;
+    showExportReceipt(summary.tracking_export_dir, exportedCount, trialCount);
 
     if (exportedCount > 0) {
       badge.className = "hig-pill pill-done";
       badge.textContent = `Exported (${exportedCount} CSV${exportedCount === 1 ? "" : "s"})`;
-      resultEl.classList.remove("hidden");
-      resultEl.textContent = `${summary.tracking_export_dir} · ${exportedCount} exported trajectory file(s)`;
     } else {
       badge.className = "hig-pill pill-neutral";
-      badge.textContent = "Ready to Export";
-      resultEl.classList.add("hidden");
+      badge.textContent = status?.pose3d_ready_trials ? "Ready to Export" : "Waiting for 3D Results";
     }
 
     const ready3d = (status && status.pose3d_ready_trials) || 0;
@@ -953,20 +975,22 @@ function bindReportsAndEnvsEvents() {
   });
 
   // Step 8: Export & Diagnostics
+  document.getElementById("btn-copy-export-folder").addEventListener("click", () => {
+    copyPath(document.getElementById("avialsync-export-folder").textContent);
+  });
   document.getElementById("btn-export-avialsync").addEventListener("click", async () => {
-    if (!state.activeConfigPath) {
+    const configPath = state.activeConfigPath;
+    if (!configPath) {
       showToast("Open a workspace first.", true);
       return;
     }
     try {
-      const res = await apiPost("/api/reports/export-avialsync", { config_path: state.activeConfigPath });
-      const el = document.getElementById("avialsync-export-result");
-      el.classList.remove("hidden");
-      el.textContent = res.exported_count > 0
-        ? `Exported ${res.exported_count} 3D trajectory CSV(s) and manifest to ${res.tracking_export_dir}`
-        : `Created ${res.manifest_path} (0 3D CSVs found — complete Step 7 first).`;
-      showToast(`Exported ${res.exported_count} trajectory file(s) for avialsync.`);
-      await refreshExportStep();
+      const result = await apiPost("/api/reports/export-avialsync", { config_path: configPath });
+      if (configPath !== state.activeConfigPath) return;
+      const trialCount = new Set(result.trials.map((trial) => trial.trial_dir)).size;
+      showExportReceipt(result.tracking_export_dir, result.exported_count, trialCount);
+      showToast(result.exported_count ? "Results exported for avialsync." : "Reconstruct 3D trajectories before exporting.");
+      await refreshExportStep(result);
     } catch (err) {
       showToast(`Export failed: ${err.message}`, true);
     }

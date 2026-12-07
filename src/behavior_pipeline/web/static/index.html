@@ -104,7 +104,8 @@
       <!-- Row 2: Chronological 8-Step Pipeline Stepper & Progress -->
       <div class="hig-stepper-row">
         <nav id="pipeline-stepper" class="stepper-track" aria-label="Pipeline steps">
-          <button class="step-tab active" data-view="step-setup" data-step-num="1" type="button" title="Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions">
+          <button id="btn-workflows" class="step-tab active" type="button" data-goto-step="step-workflow">Start</button>
+          <button class="step-tab" data-view="step-setup" data-step-num="1" type="button" title="Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions">
             <span class="step-badge" data-badge-for="step-setup">1</span>
             <span class="step-tab-label"><span class="step-num-inline">1.</span> Rig</span>
           </button>
@@ -138,11 +139,11 @@
           </button>
         </nav>
 
-        <div id="stepper-progress-label" class="stepper-counter" aria-live="polite" title="Number of pipeline stages completed in the active workspace">0 of 8 Complete</div>
+        <div id="stepper-progress-label" class="stepper-counter" aria-live="polite"></div>
       </div>
 
       <!-- Continuous Top Progress Bar (3px) -->
-      <div class="stepper-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="8" aria-valuenow="0" id="stepper-progressbar">
+      <div class="stepper-progress-track hidden" role="progressbar" aria-label="Workflow progress" aria-valuemin="0" aria-valuemax="8" aria-valuenow="0" id="stepper-progressbar">
         <div id="stepper-progress-fill" class="stepper-progress-fill" style="width: 0%"></div>
       </div>
     </header>
@@ -168,8 +169,41 @@
           </div>
         </div>
 
+        <nav id="workflow-steps" class="workflow-steps hidden" aria-label="Current workflow"></nav>
+
+        <div id="workspace-run-context" class="run-context hidden">
+          <div class="run-context-details">
+            <span>Dataset <strong id="context-dataset"></strong></span>
+            <span>Model <strong id="context-model"></strong></span>
+            <span id="context-trials"></span>
+          </div>
+          <div class="inline-row">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-edit-run-context">Change Dataset or Model</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-goto-step="step-ingest" id="btn-review-selected-trials">Review Trials</button>
+          </div>
+        </div>
+
+        <section id="step-workflow" class="step-panel active" aria-labelledby="heading-workflow">
+          <div class="step-header"><h1 id="heading-workflow">What would you like to do?</h1></div>
+          <div class="workflow-options">
+            <button class="hig-card workflow-option" type="button" data-workflow="track">
+              <strong>Track new recordings</strong>
+              <span>Import or reuse videos, then use an existing model to track them.</span>
+            </button>
+            <button class="hig-card workflow-option" type="button" data-workflow="train">
+              <strong>Train a new model</strong>
+              <span>Set up the rig, label frames, and train a pose model.</span>
+            </button>
+            <button class="hig-card workflow-option" type="button" data-workflow="convert">
+              <strong>Convert videos only</strong>
+              <span>Save MP4 copies to a folder, with no tracking setup needed.</span>
+            </button>
+          </div>
+          <button class="btn btn-secondary" type="button" id="btn-continue-tracking" data-goto-step="step-track" data-workflow="track" hidden>Continue with the current dataset</button>
+        </section>
+
         <!-- STEP 1: Rig -->
-        <section id="step-setup" class="step-panel active" aria-labelledby="heading-step-setup">
+        <section id="step-setup" class="step-panel" aria-labelledby="heading-step-setup">
           <div id="step-setup-mount"></div>
         </section>
 
@@ -334,7 +368,33 @@
     </div>
   </div>
 
-  <!-- Sheet 6: Remote HPC Session Log & tmux Reconnect Viewer -->
+  <!-- Cluster job history shared by Train and Track -->
+  <div id="modal-cluster-jobs" class="hig-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="cluster-jobs-title">
+    <div class="hig-sheet sheet-lg">
+      <div class="sheet-header">
+        <h3 id="cluster-jobs-title">Cluster Jobs</h3>
+        <div class="inline-row">
+          <button id="btn-refresh-cluster-jobs" class="btn btn-secondary btn-sm" type="button">Refresh Jobs</button>
+          <button class="sheet-close" data-close-modal="modal-cluster-jobs" type="button" aria-label="Close">&times;</button>
+        </div>
+      </div>
+      <div class="sheet-body">
+        <div id="backlog-runs-wrap" class="hidden">
+          <h4>Recording Backlogs</h4>
+          <div class="table-wrap">
+            <table class="data-table" id="backlog-runs-table">
+              <thead><tr><th>Run</th><th>Server</th><th>Model</th><th>Status</th><th>Batches</th><th>Action</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+        <h4>Training and Tracking Jobs</h4>
+        <div id="track-sessions-list" class="session-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Remote HPC session logs -->
   <div id="modal-remote-logs" class="hig-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="remote-logs-title">
     <div class="hig-sheet sheet-lg">
       <div class="sheet-header">

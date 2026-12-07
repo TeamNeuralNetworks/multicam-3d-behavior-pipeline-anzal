@@ -15,6 +15,7 @@ import {
   showToast,
   state,
   statusPillClass,
+  switchView,
   waitForJob,
 } from "./app.js";
 import { drawLossChart } from "./reports_envs.js";
@@ -31,6 +32,8 @@ let activeLogModalSessionId = null;
 let cleanupAuditId = null;
 let remoteRefreshPending = false;
 let backlogRuns = [];
+const queuedDownloads = new Set();
+const failedDownloads = new Set();
 
 export function initHpcCoordinator() {
   mountStep4Train();
@@ -38,7 +41,7 @@ export function initHpcCoordinator() {
   mountComputeProfilesSheet();
   bindHpcEvents();
   setInterval(() => {
-    if (!document.hidden && ["step-train", "step-track"].includes(state.activeView) &&
+    if (!document.hidden && !document.getElementById("modal-cluster-jobs").classList.contains("hidden") &&
         remoteSessions.some((session) => !["COMPLETED", "FAILED", "CANCELLED"].includes(session.status))) {
       refreshRemoteSessions({ refreshRemote: true, discover: false });
     }
@@ -61,8 +64,8 @@ function mountStep4Train() {
         <span class="field-title">Run On</span>
         <div>
           <div class="segmented-control" role="tablist" aria-label="Training target">
-            <button type="button" class="seg-btn active" data-train-runon="local">This Machine</button>
-            <button type="button" class="seg-btn" data-train-runon="remote">Remote GPU / HPC</button>
+            <button type="button" class="seg-btn active" data-train-runon="local">This Computer</button>
+            <button type="button" class="seg-btn" data-train-runon="remote">Cluster</button>
           </div>
         </div>
       </div>
@@ -161,17 +164,7 @@ function mountStep4Train() {
       </div>
     </div>
 
-    <!-- Disconnect-Safe Remote HPC Sessions Card (Step 4) -->
-    <div id="train-sessions-card" class="hig-card hidden">
-      <div class="card-header-row">
-        <div>
-          <h3>Remote HPC Sessions (Reconnect &amp; Logs)</h3>
-          <p class="field-hint">Detached Slurm and tmux sessions continue running if you close this browser tab or stop the local Web UI.</p>
-        </div>
-        <button id="btn-train-refresh-sessions" class="btn btn-secondary btn-sm" type="button">Refresh / Reconnect HPC</button>
-      </div>
-      <div id="train-sessions-list" class="session-list"></div>
-    </div>
+    <button id="btn-train-refresh-sessions" class="btn btn-secondary btn-sm cluster-jobs-link" type="button">Cluster Jobs</button>
 
     <!-- Training Convergence Card (Strictly hidden until metrics.csv exists) -->
     <div id="train-loss-card" class="hig-card hidden">
@@ -217,12 +210,20 @@ function mountStep5Track() {
 
     <div class="hig-card">
       <div class="form-field">
-        <span class="field-title">Execution Mode</span>
+        <span class="field-title">Where to run tracking</span>
         <div>
-          <div class="segmented-control" role="tablist" aria-label="Tracking execution mode">
-            <button type="button" class="seg-btn active" data-track-mode="local">This Machine</button>
-            <button type="button" class="seg-btn" data-track-mode="remote_session">Remote Session (tmux / Slurm)</button>
-            <button type="button" class="seg-btn" data-track-mode="hpc">Quota-Batched HPC Loop</button>
+          <div class="segmented-control" role="group" aria-label="Tracking location">
+            <button type="button" class="seg-btn active" data-track-mode="local" aria-pressed="true">This Computer</button>
+            <button type="button" id="btn-track-cluster" class="seg-btn" data-track-mode="remote_session" aria-pressed="false">Cluster</button>
+          </div>
+        </div>
+      </div>
+      <div id="track-cluster-job-type" class="form-field hidden">
+        <span class="field-title">Cluster job type</span>
+        <div>
+          <div class="segmented-control" role="group" aria-label="Cluster job type">
+            <button type="button" class="seg-btn" data-track-mode="remote_session">One Job</button>
+            <button type="button" class="seg-btn" data-track-mode="hpc">Process a Backlog</button>
           </div>
         </div>
       </div>
@@ -270,7 +271,7 @@ function mountStep5Track() {
 
         <div class="cta-row">
           <span id="track-ready-caption" class="subtle-caption">0 verified trials queued</span>
-          <button id="btn-run-track-sequence" class="btn btn-primary" type="button">Run Prediction &amp; Smoothing</button>
+          <button id="btn-run-track-sequence" class="btn btn-primary" type="button">Track Selected Trials</button>
         </div>
       </div>
 
@@ -323,7 +324,7 @@ function mountStep5Track() {
 
         <div class="cta-row">
           <span class="subtle-caption">Submits a detached cluster or tmux session; reconnect later to inspect logs or pull results.</span>
-          <button id="btn-submit-detached-track" class="btn btn-primary" type="button">Submit Detached Tracking</button>
+          <button id="btn-submit-detached-track" class="btn btn-primary" type="button">Submit Tracking Job</button>
         </div>
       </div>
 
@@ -376,32 +377,12 @@ function mountStep5Track() {
             <input type="checkbox" id="backlog-dry-run" />
             <span>Preview the first batch without connecting</span>
           </label>
-          <label class="checkbox-row">
-            <input type="checkbox" id="backlog-auto-cleanup" />
-            <span>Remove remote videos automatically after local 3D verification</span>
-          </label>
         </div>
 
         <div id="backlog-preview-box" class="field-hint hidden" style="margin: 8px 0;"></div>
 
-        <div id="backlog-runs-wrap" class="table-wrap hidden" style="margin-top: 14px;">
-          <table class="data-table" id="backlog-runs-table">
-            <thead>
-              <tr>
-                <th>Run</th>
-                <th>Server</th>
-                <th>Tag</th>
-                <th>Status</th>
-                <th>Batches</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody></tbody>
-          </table>
-        </div>
-
         <details class="hig-disclosure">
-          <summary>Free Up Remote Disk Space (Verified Raw Video Cleanup)</summary>
+          <summary>Remote Disk Cleanup</summary>
           <div class="disclosure-body">
             <p class="field-hint" style="margin-top: 0; margin-bottom: 10px;">
               Audits remote trial folders that already have verified 3D trajectories on disk before allowing raw video deletion.
@@ -414,32 +395,26 @@ function mountStep5Track() {
               <button id="btn-cleanup-discard" class="btn btn-secondary btn-sm hidden" type="button">Discard Approval</button>
             </div>
             <pre id="cleanup-output-box" class="code-block hidden" style="margin-top: 10px; max-height: 180px;"></pre>
+            <label class="checkbox-row">
+              <input type="checkbox" id="backlog-auto-cleanup" />
+              <span>Allow this backlog to remove remote videos after local 3D verification</span>
+            </label>
           </div>
         </details>
 
         <div class="cta-row">
-          <span class="subtle-caption">Uploads untracked chunks, runs cluster tracking, and pulls results back locally.</span>
+          <span class="subtle-caption">A saved batch resumes when the dataset, model, and server match.</span>
           <div class="inline-row">
             <button id="btn-backlog-preview" class="btn btn-secondary" type="button">Preview Batch</button>
-            <button id="btn-backlog-start" class="btn btn-primary" type="button">Start HPC Batch Loop</button>
+            <button id="btn-backlog-start" class="btn btn-primary" type="button">Start or Resume Backlog</button>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- Disconnect-Safe Remote HPC Sessions Card (Step 5) -->
-    <div id="track-sessions-card" class="hig-card hidden">
-      <div class="card-header-row">
-        <div>
-          <h3>Remote HPC Sessions (Reconnect &amp; Logs)</h3>
-          <p class="field-hint">Inspect live Slurm or tmux jobs, attach from a terminal, or pull completed predictions and 3D coordinates.</p>
-        </div>
-        <button id="btn-track-refresh-sessions" class="btn btn-secondary btn-sm" type="button">Refresh / Reconnect HPC</button>
-      </div>
-      <div id="track-sessions-list" class="session-list"></div>
-    </div>
+    <button id="btn-track-refresh-sessions" class="btn btn-secondary btn-sm cluster-jobs-link" type="button">Cluster Jobs</button>
 
-    ${renderStepFooter("step-train", "Train", "step-calibrate", "Calibrate")}
+    ${renderStepFooter("step-ingest", "Import", "step-triangulate", "Reconstruct 3D")}
   `;
 }
 
@@ -696,9 +671,10 @@ export async function refreshTrainStep() {
 }
 
 export async function refreshTrackStep() {
-  if (!state.activeConfigPath) return;
+  const configPath = state.activeConfigPath;
+  if (!configPath) return;
   try {
-    const q = `?config_path=${encodeURIComponent(state.activeConfigPath)}`;
+    const q = `?config_path=${encodeURIComponent(configPath)}`;
     const [snap, profResp, runsResp, sessResp, status] = await Promise.all([
       apiGet(`/api/config${q}`),
       apiGet(`/api/compute/profiles${q}`),
@@ -706,6 +682,7 @@ export async function refreshTrackStep() {
       apiGet(`/api/compute/sessions${q}`).catch(() => ({ sessions: [] })),
       refreshPipelineStatus(),
     ]);
+    if (configPath !== state.activeConfigPath) return;
     state.configSnapshot = snap;
     hpcProfiles = profResp.profiles || [];
     remoteSessions = sessResp.sessions || [];
@@ -816,8 +793,11 @@ function setTrainViewMode(mode) {
 function setTrackMode(mode) {
   trackMode = ["local", "remote_session", "hpc"].includes(mode) ? mode : "local";
   document.querySelectorAll("[data-track-mode]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.trackMode === trackMode);
+    const active = btn.id === "btn-track-cluster" ? trackMode !== "local" : btn.dataset.trackMode === trackMode;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
   });
+  document.getElementById("track-cluster-job-type").classList.toggle("hidden", trackMode === "local");
   document.getElementById("track-local-pane").classList.toggle("hidden", trackMode !== "local");
   document.getElementById("track-remote-session-pane").classList.toggle("hidden", trackMode !== "remote_session");
   document.getElementById("track-hpc-pane").classList.toggle("hidden", trackMode !== "hpc");
@@ -1117,8 +1097,8 @@ async function refreshScriptPreview() {
 
 // -- Disconnect-Safe Remote HPC Sessions (List, Refresh, Logs, Pull, Cancel) --
 
-async function refreshRemoteSessions({ refreshRemote = false, profileId = "", discover = true } = {}) {
-  if (remoteRefreshPending && !discover) return;
+async function refreshRemoteSessions({ refreshRemote = false, profileId = "", discover = true, showError = discover } = {}) {
+  if (remoteRefreshPending) return;
   const configPath = state.activeConfigPath;
   remoteRefreshPending = true;
   try {
@@ -1134,10 +1114,32 @@ async function refreshRemoteSessions({ refreshRemote = false, profileId = "", di
     renderRemoteSessionsCards();
     if (discover && res.errors?.length) showToast(res.errors.join("\n"), true);
   } catch (err) {
-    if (discover) showToast(`Could not refresh remote HPC sessions: ${err.message}`, true);
+    if (showError && configPath === state.activeConfigPath) {
+      document.getElementById("track-sessions-list").textContent = "Could not load cluster jobs.";
+      showToast(`Could not refresh cluster jobs. ${err.message}`, true);
+    }
   } finally {
     remoteRefreshPending = false;
   }
+}
+
+async function openClusterJobs() {
+  const configPath = state.activeConfigPath;
+  if (!configPath) {
+    showToast("Open a workspace to see its cluster jobs.", true);
+    return;
+  }
+  document.getElementById("track-sessions-list").textContent = "Loading cluster jobs…";
+  document.getElementById("backlog-runs-wrap").classList.add("hidden");
+  document.getElementById("modal-cluster-jobs").classList.remove("hidden");
+  await Promise.all([
+    refreshRemoteSessions({ discover: false, showError: true }),
+    apiGet(`/api/hpc/backlog?config_path=${encodeURIComponent(configPath)}`)
+      .then(({ runs }) => {
+        if (configPath === state.activeConfigPath) renderBacklogRuns(runs);
+      })
+      .catch((err) => showToast(`Could not load backlogs. ${err.message}`, true)),
+  ]);
 }
 
 export function updateRemoteSession(session) {
@@ -1149,11 +1151,6 @@ export function updateRemoteSession(session) {
 }
 
 function renderRemoteSessionsCards() {
-  const trainCard = document.getElementById("train-sessions-card");
-  const trackCard = document.getElementById("track-sessions-card");
-  const trainList = document.getElementById("train-sessions-list");
-  const trackList = document.getElementById("track-sessions-list");
-
   const cleanupSelect = document.getElementById("cleanup-session-select");
   if (cleanupSelect) {
     const current = cleanupSelect.value;
@@ -1164,65 +1161,56 @@ function renderRemoteSessionsCards() {
       ...options.map(session => new Option(`Batch ${session.remote_job_id} ? ${session.model_tag}`, session.session_id)));
     if (options.some(session => session.session_id === current)) cleanupSelect.value = current;
   }
-  const hasSessions = remoteSessions.length > 0;
-  if (trainCard) {
-    trainCard.classList.toggle("hidden", !hasSessions && trainRunOn !== "remote");
+  const container = document.getElementById("track-sessions-list");
+  container.replaceChildren();
+  if (!remoteSessions.length) {
+    container.innerHTML = `<p class="subtle-caption">No cluster jobs recorded for this workspace. Refresh Jobs to check the cluster.</p>`;
+    return;
   }
-  if (trackCard) {
-    trackCard.classList.toggle("hidden", !hasSessions && trackMode === "local");
-  }
+  for (const sess of remoteSessions) {
+    const row = document.createElement("div");
+    row.className = "session-row-card";
+    const modeRaw = String(sess.mode || "slurm").toLowerCase();
+    const modeLabel = ({ tmux: "tmux", nohup: "nohup", slurm: "Slurm", sge: "SGE", pbs: "PBS" })[modeRaw] || modeRaw;
+    const statusLabel = String(sess.status || "RUNNING").toUpperCase();
+    const stepsSummary = Array.isArray(sess.steps) && sess.steps.length > 0 ? sess.steps.join(" -> ") : "remote job";
+    const jobTitle = sess.job_name || sess.tmux_session || sess.remote_job_id || sess.session_id;
+    const idSub = sess.remote_job_id && sess.remote_job_id !== jobTitle ? ` · ID ${sess.remote_job_id}` : "";
+    const isActive = ["RUNNING", "PENDING", "CONFIGURING", "COMPLETING", "QUEUED", "UNKNOWN"].includes(statusLabel);
+    const canPull = sess.can_pull && statusLabel === "COMPLETED";
+    const downloading = queuedDownloads.has(sess.session_id);
+    const downloadLabel = downloading ? "Downloading…" : failedDownloads.has(sess.session_id) ? "Retry Download" : "Download Results";
+    const pullHint = sess.can_pull ? "Wait for the session to complete." : "This session has no recorded result destination.";
 
-  for (const container of [trainList, trackList]) {
-    if (!container) continue;
-    container.innerHTML = "";
-    if (!hasSessions) {
-      container.innerHTML = `<p class="subtle-caption" style="margin: 0;">No active or recorded remote sessions yet. Click Refresh / Reconnect HPC to discover running Slurm or tmux jobs on your cluster.</p>`;
-      continue;
+    row.innerHTML = `
+      <div class="session-row-meta">
+        <div class="session-row-title">
+          <span>${escapeHtml(jobTitle)}</span>
+          <span class="hig-pill pill-neutral">${escapeHtml(modeLabel)}</span>
+          <span class="hig-pill ${sessionStatusPillClass(statusLabel)}">${escapeHtml(statusLabel)}</span>
+        </div>
+        <div class="mono-caption">
+          ${escapeHtml(sess.profile_name || sess.profile_id)}${escapeHtml(idSub)} · ${escapeHtml(stepsSummary)}${
+      sess.model_tag ? " · Tag " + escapeHtml(sess.model_tag) : ""
+    }
+        </div>
+        ${sess.status_message ? `<div class="field-hint">${escapeHtml(sess.status_message)}</div>` : ""}
+      </div>
+      <div class="session-row-actions">
+        <button type="button" class="btn btn-secondary btn-sm btn-sess-logs">Logs</button>
+        <button type="button" class="btn btn-primary btn-sm btn-sess-pull" ${canPull && !downloading ? "" : `disabled title="${escapeHtml(downloading ? "Download in progress" : pullHint)}"`}>${downloadLabel}</button>
+        ${isActive ? `<button type="button" class="btn btn-danger-subtle btn-sm btn-sess-stop">Stop</button>` : ""}
+      </div>
+    `;
+
+    row.querySelector(".btn-sess-logs").addEventListener("click", () => openRemoteSessionLogsModal(sess));
+    row.querySelector(".btn-sess-pull").addEventListener("click", () => pullRemoteSessionResults(sess));
+    const stopBtn = row.querySelector(".btn-sess-stop");
+    if (stopBtn) {
+      stopBtn.addEventListener("click", () => cancelRemoteSession(sess));
     }
 
-    for (const sess of remoteSessions) {
-      const row = document.createElement("div");
-      row.className = "session-row-card";
-      const modeRaw = String(sess.mode || "slurm").toLowerCase();
-      const modeLabel = ({ tmux: "tmux", nohup: "nohup", slurm: "Slurm", sge: "SGE", pbs: "PBS" })[modeRaw] || modeRaw;
-      const statusLabel = String(sess.status || "RUNNING").toUpperCase();
-      const stepsSummary = Array.isArray(sess.steps) && sess.steps.length > 0 ? sess.steps.join(" -> ") : "remote job";
-      const jobTitle = sess.job_name || sess.tmux_session || sess.remote_job_id || sess.session_id;
-      const idSub = sess.remote_job_id && sess.remote_job_id !== jobTitle ? ` · ID ${sess.remote_job_id}` : "";
-      const isActive = ["RUNNING", "PENDING", "CONFIGURING", "COMPLETING", "QUEUED", "UNKNOWN"].includes(statusLabel);
-      const canPull = sess.can_pull && statusLabel === "COMPLETED";
-      const pullHint = sess.can_pull ? "Wait for the session to complete." : "This session has no recorded result destination.";
-
-      row.innerHTML = `
-        <div class="session-row-meta">
-          <div class="session-row-title">
-            <span>${escapeHtml(jobTitle)}</span>
-            <span class="hig-pill pill-neutral">${escapeHtml(modeLabel)}</span>
-            <span class="hig-pill ${sessionStatusPillClass(statusLabel)}">${escapeHtml(statusLabel)}</span>
-          </div>
-          <div class="mono-caption">
-            ${escapeHtml(sess.profile_name || sess.profile_id)}${escapeHtml(idSub)} · ${escapeHtml(stepsSummary)}${
-        sess.model_tag ? " · Tag " + escapeHtml(sess.model_tag) : ""
-      }
-          </div>
-          ${sess.status_message ? `<div class="field-hint">${escapeHtml(sess.status_message)}</div>` : ""}
-        </div>
-        <div class="session-row-actions">
-          <button type="button" class="btn btn-secondary btn-sm btn-sess-logs">Logs</button>
-          <button type="button" class="btn btn-primary btn-sm btn-sess-pull" ${canPull ? "" : `disabled title="${escapeHtml(pullHint)}"`}>Pull Results</button>
-          ${isActive ? `<button type="button" class="btn btn-danger-subtle btn-sm btn-sess-stop">Stop</button>` : ""}
-        </div>
-      `;
-
-      row.querySelector(".btn-sess-logs").addEventListener("click", () => openRemoteSessionLogsModal(sess));
-      row.querySelector(".btn-sess-pull").addEventListener("click", () => pullRemoteSessionResults(sess));
-      const stopBtn = row.querySelector(".btn-sess-stop");
-      if (stopBtn) {
-        stopBtn.addEventListener("click", () => cancelRemoteSession(sess));
-      }
-
-      container.appendChild(row);
-    }
+    container.appendChild(row);
   }
 }
 
@@ -1283,18 +1271,26 @@ async function fetchActiveRemoteSessionLogs() {
 }
 
 async function pullRemoteSessionResults(sess) {
+  if (queuedDownloads.has(sess.session_id)) return;
+  queuedDownloads.add(sess.session_id);
+  renderRemoteSessionsCards();
   try {
     showToast(`Pulling predictions, checkpoints, and 3D coordinates from '${sess.profile_id}'...`);
     const res = await apiPost(`/api/compute/sessions/${encodeURIComponent(sess.session_id)}/pull`, {});
     if (res && res.ok === false) {
       throw new Error(res.error || res.stderr || "Remote rsync pull failed.");
     }
+    failedDownloads.delete(sess.session_id);
     showToast(`Synchronized remote results into ${res.analysis_root}.`);
     await refreshPipelineStatus();
     if (state.activeView === "step-train") await refreshTrainStep();
     else if (state.activeView === "step-track") await refreshTrackStep();
   } catch (err) {
-    showToast(`Pull results failed: ${err.message}`, true);
+    failedDownloads.add(sess.session_id);
+    showToast(`Download failed. ${err.message}`, true);
+  } finally {
+    queuedDownloads.delete(sess.session_id);
+    renderRemoteSessionsCards();
   }
 }
 
@@ -1346,6 +1342,32 @@ function renderBacklogRuns(runs) {
         }
       });
       tr.lastElementChild.appendChild(stopBtn);
+    } else if (["failed", "interrupted", "cancelled"].includes(r.status) && !r.dry_run) {
+      const settings = document.createElement("button");
+      settings.type = "button";
+      settings.className = "btn btn-secondary btn-sm";
+      settings.textContent = "Reuse Settings";
+      settings.addEventListener("click", async () => {
+        if (!await switchView("step-track") || r.config_path !== state.activeConfigPath) return;
+        const profile = document.getElementById("backlog-profile-select");
+        if (!Array.from(profile.options).some((option) => option.value === r.profile_id)) {
+          showToast("The recorded server is no longer available in this workspace.", true);
+          return;
+        }
+        profile.value = r.profile_id;
+        profile.dispatchEvent(new Event("change"));
+        const policy = document.getElementById("backlog-limit-mode");
+        policy.value = r.budget_gb != null ? "budget" : r.per_group != null ? "group" : "all";
+        policy.dispatchEvent(new Event("change"));
+        if (r.budget_gb != null) document.getElementById("backlog-budget-gb").value = r.budget_gb * 1e9 / (1024 ** 3);
+        if (r.per_group != null) document.getElementById("backlog-per-group").value = r.per_group;
+        document.getElementById("backlog-dry-run").checked = false;
+        document.getElementById("backlog-auto-cleanup").checked = false;
+        setTrackMode("hpc");
+        document.getElementById("modal-cluster-jobs").classList.add("hidden");
+        showToast(`Backlog settings loaded. Check the dataset and model before starting. Recorded model: ${r.model_tag}.`);
+      });
+      tr.lastElementChild.appendChild(settings);
     }
     tbody.appendChild(tr);
   }
@@ -1437,9 +1459,15 @@ function bindHpcEvents() {
   });
   document.getElementById("btn-train-manage-servers").addEventListener("click", openComputeProfilesModal);
 
-  document.getElementById("btn-train-refresh-sessions").addEventListener("click", () => {
-    const profId = document.getElementById("train-profile-select").value || "";
-    refreshRemoteSessions({ refreshRemote: true, profileId: trainRunOn === "remote" ? profId : "" });
+  document.getElementById("btn-train-refresh-sessions").addEventListener("click", openClusterJobs);
+  document.getElementById("btn-refresh-cluster-jobs").addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      await refreshRemoteSessions({ refreshRemote: true });
+    } finally {
+      button.disabled = false;
+    }
   });
 
   document.getElementById("btn-train-rebuild-lp").addEventListener("click", async () => {
@@ -1550,7 +1578,10 @@ function bindHpcEvents() {
 
   // Step 5: Track 3-way segmented controls, local runner, detached session & backlog loop
   document.querySelectorAll("[data-track-mode]").forEach((btn) => {
-    btn.addEventListener("click", () => setTrackMode(btn.dataset.trackMode));
+    btn.addEventListener("click", () => {
+      if (btn.id === "btn-track-cluster" && trackMode !== "local") return;
+      setTrackMode(btn.dataset.trackMode);
+    });
   });
 
   document.getElementById("track-session-profile-select").addEventListener("change", () => {
@@ -1572,15 +1603,7 @@ function bindHpcEvents() {
   });
   document.getElementById("btn-track-manage-servers").addEventListener("click", openComputeProfilesModal);
 
-  document.getElementById("btn-track-refresh-sessions").addEventListener("click", () => {
-    const profId =
-      trackMode === "remote_session"
-        ? document.getElementById("track-session-profile-select").value
-        : trackMode === "hpc"
-        ? document.getElementById("backlog-profile-select").value
-        : "";
-    refreshRemoteSessions({ refreshRemote: true, profileId: profId || "" });
-  });
+  document.getElementById("btn-track-refresh-sessions").addEventListener("click", openClusterJobs);
 
   document.getElementById("btn-submit-detached-track").addEventListener("click", async () => {
     if (!state.activeConfigPath) {

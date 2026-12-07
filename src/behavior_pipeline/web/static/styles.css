@@ -227,7 +227,7 @@ body {
 .stepper-track {
   flex: 1;
   display: grid;
-  grid-template-columns: repeat(8, minmax(0, 1fr));
+  grid-template-columns: repeat(9, minmax(0, 1fr));
   gap: 3px;
   padding: 3px;
   background: var(--bg-track);
@@ -373,6 +373,31 @@ body {
   }
 }
 
+@media (max-width: 760px) {
+  .hig-utility-row {
+    height: auto;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 8px 12px;
+  }
+
+  .utility-left,
+  .utility-right {
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .utility-right .hig-popover {
+    left: 0;
+    right: auto;
+    width: min(280px, calc(100vw - 24px));
+  }
+
+  #step-ingest .segmented-control {
+    flex-wrap: wrap;
+  }
+}
+
 /* ============================================================================
    Main Content Viewport & Cards
    ============================================================================ */
@@ -399,6 +424,104 @@ body {
 
 .step-panel.active {
   display: block;
+}
+
+.workflow-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 14px;
+  margin-bottom: 18px;
+}
+
+.workflow-option.hig-card {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  margin: 0;
+  padding: 22px;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+  color: var(--text-primary);
+}
+
+.workflow-option strong {
+  font-size: 16px;
+}
+
+.workflow-option span {
+  color: var(--text-secondary);
+}
+
+.workflow-option:hover,
+.workflow-option:focus-visible {
+  border-color: var(--accent-blue);
+}
+
+.workflow-steps,
+.run-context,
+.run-context-details {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+}
+
+.workflow-steps,
+.run-context {
+  margin-bottom: 16px;
+}
+
+.workflow-step[aria-current="step"] {
+  border-color: var(--accent-blue);
+  color: var(--accent-blue);
+  background: var(--accent-blue-tint);
+}
+
+.workflow-step-complete::before {
+  content: "";
+  width: 7px;
+  height: 4px;
+  border: solid var(--accent-green);
+  border-width: 0 0 2px 2px;
+  transform: rotate(-45deg);
+}
+
+.run-context {
+  justify-content: space-between;
+  border-bottom: 1px solid var(--border-hairline);
+  padding: 0 0 12px;
+}
+
+.run-context-details,
+.folder-path {
+  overflow-wrap: anywhere;
+}
+
+.run-context-details {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.run-context strong {
+  color: var(--text-primary);
+}
+
+.cluster-jobs-link {
+  margin: 0 0 18px;
+}
+
+#ingest-trials-card {
+  scroll-margin-top: 140px;
+}
+
+.diagnostics-panel > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.diagnostics-panel[open] > summary {
+  margin-bottom: 16px;
 }
 
 .step-header {

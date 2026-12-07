@@ -419,3 +419,91 @@ def test_progress_is_partial_and_reconnect_resynchronizes_jobs(workflow_browser,
         check(jobListRequests > 0, 'Reconnect only retrieved selected-job logs');
     """, record_socket=True)
 
+
+def test_workflow_converts_without_editing_workspace_and_keeps_saved_result(workflow_browser, tmp_path):
+    exercise, _ = workflow_browser
+    write_trial(tmp_path / "trial")
+    exercise("""
+        await wait(() => window.workflowSocket?.readyState === WebSocket.OPEN, 'Socket did not connect');
+        check(app.state.activeView === 'step-workflow', 'The workflow chooser did not open');
+        const writes = [];
+        window.fetch = (url, opts) => {
+            const path = pathOf(url);
+            if (['POST', 'PUT'].includes(opts?.method)) {
+                writes.push({path, body: JSON.parse(opts.body)});
+                return Promise.resolve(jsonResponse({job: {...stubJob().job, kind: 'ingest', status: 'queued'}}));
+            }
+            if (path === '/api/jobs/captured/logs') {
+                return Promise.resolve(jsonResponse({logs: []}));
+            }
+            return fetchActual(url, opts);
+        };
+        document.querySelector('[data-workflow="convert"]').click();
+        await wait(() => app.state.workflow === 'convert', 'The conversion workflow did not open');
+        check(get('ingest-sync-field').classList.contains('hidden'), 'Convert-only exposed synchronization settings');
+        check(get('stepper-progressbar').getAttribute('aria-valuemax') === '1', 'Progress included unrelated steps');
+        const inputFolder = get('ingest-source-dir');
+        inputFolder.value = input.root;
+        inputFolder.dispatchEvent(new Event('input'));
+        inputFolder.dispatchEvent(new Event('change'));
+        await wait(() => get('raw-preview-summary').textContent.includes('1 candidate trial folder'), 'Folder did not scan');
+
+        get('ingest-output-dir').value = input.output;
+        get('btn-launch-ingest').click();
+        await wait(() => writes.length === 1 && app.state.selectedJobId === 'captured', 'Conversion was not submitted');
+        check(writes[0].path === '/api/ingest' && writes[0].body.convert_only &&
+              writes[0].body.output_dir === input.output && !writes[0].body.smart_sync, 'Incorrect conversion request');
+
+        window.workflowSocket.dispatchEvent(new MessageEvent('message', {data: JSON.stringify({
+            type: 'job_update',
+            job: {...stubJob().job, kind: 'ingest', status: 'completed', summary: {ingest_result: {
+                output_dir: input.output, conversion: 'saved', audit: 'saved',
+                verification: 'skipped', activation: 'skipped'
+            }}}
+        })}));
+        await wait(() => get('ingest-result-title').textContent === 'Videos saved.', 'Saved result did not appear');
+        await app.switchView('step-workflow');
+        await app.switchView('step-ingest');
+        check(!get('ingest-result-card').classList.contains('hidden') &&
+              get('ingest-result-path').textContent === input.output, 'Saved folder was lost after navigation');
+        check(get('stepper-progress-label').textContent === '1 of 1 complete', 'Conversion progress did not complete');
+        check(writes.length === 1, 'Convert-only changed workspace state');
+    """, record_socket=True, root=str(tmp_path), output=str(tmp_path / "converted"))
+
+
+def test_track_and_train_share_cluster_jobs_and_retry_download(workflow_browser):
+    exercise, _ = workflow_browser
+    exercise("""
+        const configPath = app.state.activeConfigPath;
+        const session = {session_id: 'cluster:batch1', remote_job_id: '42', config_path: configPath,
+            profile_id: 'cluster', status: 'COMPLETED', steps: ['predict'], can_pull: true};
+        const memory = () => document.querySelector('#track-sessions-list .btn-sess-pull');
+        let pulls = 0;
+        window.fetch = (url, opts) => {
+            const path = pathOf(url);
+            if (path === '/api/compute/sessions') return Promise.resolve(jsonResponse({sessions: [session]}));
+            if (path === '/api/hpc/backlog') return Promise.resolve(jsonResponse({runs: []}));
+            if (decodeURIComponent(path) === '/api/compute/sessions/cluster:batch1/pull') {
+                pulls++;
+                const result = pulls === 1 ? {ok: false, error: 'Connection expired'} : {ok: true, analysis_root: '/saved'};
+                return Promise.resolve(jsonResponse(result));
+            }
+            return fetchActual(url, opts);
+        };
+        await app.switchView('step-train');
+        get('btn-train-refresh-sessions').click();
+        await wait(() => memory() && !get('modal-cluster-jobs').classList.contains('hidden'), 'Cluster jobs did not open');
+        memory().click();
+        await wait(() => memory()?.textContent === 'Retry Download', 'Failed download had no retry action');
+        memory().click();
+        await wait(() => pulls === 2 && memory()?.textContent === 'Download Results', 'Retry did not finish');
+        document.querySelector('[data-close-modal="modal-cluster-jobs"]').click();
+        await app.switchView('step-track');
+        get('btn-track-cluster').click();
+        check(!get('track-cluster-job-type').classList.contains('hidden'), 'Cluster job type was hidden');
+        document.querySelector('[data-track-mode="hpc"]').click();
+        check(!get('track-hpc-pane').classList.contains('hidden'), 'Backlog mode did not open');
+        get('btn-track-refresh-sessions').click();
+        await wait(() => memory() && !get('modal-cluster-jobs').classList.contains('hidden'), 'Track has no shared job list');
+    """)
+
