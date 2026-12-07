@@ -15,6 +15,8 @@ import uuid
 _locks = {}
 _locks_guard = threading.Lock()
 
+_POSIX_ACCESS_ACL = "system.posix_acl_access"
+
 
 @contextmanager
 def locked_path(path: Path, *, timeout: float | None = None):
@@ -64,7 +66,7 @@ def locked_path(path: Path, *, timeout: float | None = None):
 
 
 def preserve_access(source: Path, destination: Path) -> None:
-    """Keep the group and mode of an existing destination on POSIX mounts."""
+    """Keep the group, mode and access ACL on POSIX mounts that support them."""
     if os.name == "nt":
         return
     if not destination.exists():
@@ -78,6 +80,100 @@ def preserve_access(source: Path, destination: Path) -> None:
     mode = stat.S_IMODE(current.st_mode)
     if stat.S_IMODE(source.stat().st_mode) != mode:
         source.chmod(mode)
+    if hasattr(os, "getxattr"):
+        try:
+            acl = os.getxattr(destination, _POSIX_ACCESS_ACL)
+        except OSError as exc:
+            if exc.errno in (errno.ENOTSUP, errno.ENOSYS):
+                return
+            if exc.errno != errno.ENODATA:
+                raise
+            try:
+                os.removexattr(source, _POSIX_ACCESS_ACL)
+            except OSError as remove_error:
+                if remove_error.errno not in (errno.ENODATA, errno.ENOTSUP, errno.ENOSYS):
+                    raise
+        else:
+            os.setxattr(source, _POSIX_ACCESS_ACL, acl)
+
+
+def _preserve_windows_access(source: Path, destination: Path) -> None:
+    """Set the old file's DACL on the candidate before replacing the file."""
+    import ctypes
+    from ctypes import wintypes
+
+    dacl_information = 0x4
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    get_security = advapi.GetFileSecurityW
+    get_security.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPVOID,
+                             wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    get_security.restype = wintypes.BOOL
+
+    def native_path(path: Path) -> str:
+        value = str(path.absolute())
+        if value.startswith("\\\\?\\"):
+            return value
+        if value.startswith("\\\\"):
+            return "\\\\?\\UNC\\" + value[2:]
+        return "\\\\?\\" + value
+
+    def descriptor(path: Path):
+        size = wintypes.DWORD()
+        get_security(native_path(path), dacl_information, None, 0, ctypes.byref(size))
+        if not size.value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        data = ctypes.create_string_buffer(size.value)
+        if not get_security(native_path(path), dacl_information, data, size, ctypes.byref(size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return data
+
+    try:
+        current = descriptor(destination)
+    except OSError as exc:
+        if exc.winerror in (1, 50):  # ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED
+            return
+        raise
+    if current.raw == descriptor(source).raw:
+        return
+
+    get_control = advapi.GetSecurityDescriptorControl
+    get_control.argtypes = [wintypes.LPVOID, ctypes.POINTER(wintypes.WORD),
+                            ctypes.POINTER(wintypes.DWORD)]
+    get_control.restype = wintypes.BOOL
+    control, revision = wintypes.WORD(), wintypes.DWORD()
+    if not get_control(current, ctypes.byref(control), ctypes.byref(revision)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    get_dacl = advapi.GetSecurityDescriptorDacl
+    get_dacl.argtypes = [wintypes.LPVOID, ctypes.POINTER(wintypes.BOOL),
+                         ctypes.POINTER(wintypes.LPVOID), ctypes.POINTER(wintypes.BOOL)]
+    get_dacl.restype = wintypes.BOOL
+    present, dacl, defaulted = wintypes.BOOL(), wintypes.LPVOID(), wintypes.BOOL()
+    if not get_dacl(current, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    set_security = advapi.SetNamedSecurityInfoW
+    set_security.argtypes = [wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD] + [wintypes.LPVOID] * 4
+    set_security.restype = wintypes.DWORD
+    se_file_object = 1
+    se_dacl_protected = 0x1000
+    protected_dacl_information = 0x80000000
+    unprotected_dacl_information = 0x20000000
+    inheritance = (protected_dacl_information if control.value & se_dacl_protected
+                   else unprotected_dacl_information)
+    error = set_security(native_path(source), se_file_object, dacl_information | inheritance,
+                         None, None, dacl, None)
+    if error:
+        raise ctypes.WinError(error)
+
+
+def replace_preserving_access(source: Path, destination: Path) -> None:
+    """Replace a complete file while preserving the previous access settings."""
+    if os.name == "nt" and destination.is_file() and not destination.is_symlink():
+        _preserve_windows_access(source, destination)
+    else:
+        preserve_access(source, destination)
+    source.replace(destination)
 
 
 @contextmanager
@@ -88,8 +184,7 @@ def atomic_destination(path: Path):
     os.close(fd)
     try:
         yield staged
-        preserve_access(staged, path)
-        staged.replace(path)
+        replace_preserving_access(staged, path)
     finally:
         staged.unlink(missing_ok=True)
 
@@ -133,13 +228,13 @@ def publish_files(files: dict[Path, Path], directory: Path) -> None:
                     preserve_access(backup, target)
                     backups[target] = backup
             for target in files.values():
-                candidates[target].replace(target)
+                replace_preserving_access(candidates[target], target)
                 published.append(target)
         except OSError as exc:
             for target in reversed(published):
                 try:
                     if target in backups:
-                        backups[target].replace(target)
+                        replace_preserving_access(backups[target], target)
                     else:
                         target.unlink()
                 except OSError:

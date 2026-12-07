@@ -72,7 +72,7 @@ from behavior_pipeline.pipeline.ingest_adapters import (
 )
 
 from behavior_pipeline.utils.file_io import (
-    atomic_destination, file_digest, locked_path, preserve_access, publish_copy,
+    atomic_destination, file_digest, locked_path, publish_copy, replace_preserving_access,
 )
 
 logger = logging.getLogger(__name__)
@@ -690,8 +690,7 @@ def process_one_avi(
             raise RuntimeError(f"Encode contains {encoded_frames} frames, expected {expected}: {tmp_path}")
         try:
             try:
-                preserve_access(tmp_path, dst_mp4)
-                tmp_path.replace(dst_mp4)
+                replace_preserving_access(tmp_path, dst_mp4)
                 _tmp_to_clean = None
             except OSError:
                 # A cross-filesystem content copy still publishes from a sibling file.

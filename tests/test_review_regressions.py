@@ -1,6 +1,8 @@
 """Regression coverage for remaining workflow durability and scope issues."""
 import errno
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -13,7 +15,8 @@ from behavior_pipeline.core.provenance import freshness, input_identity, record_
 from behavior_pipeline.core.state import load_state, reconcile_hpc_state, record_steps
 from behavior_pipeline.pipeline import batch_convert, orchestrator, preflight
 from behavior_pipeline.pipeline.steps import anipose
-from behavior_pipeline.utils.file_io import publish_files
+from behavior_pipeline.utils import file_io
+from behavior_pipeline.utils.file_io import atomic_destination, publish_files
 from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
 
 
@@ -47,14 +50,14 @@ def test_prefixed_video_names_and_denied_preflight_marker(tmp_path, monkeypatch)
     preflight.verify_trial_sync(tmp_path, cfg)
     assert (tmp_path / ".preflight_ok").is_file()
     (tmp_path / ".preflight_failed").write_text("Previous failure")
-    replace = Path.replace
+    replace = file_io.replace_preserving_access
 
     def deny(self, target):
         if Path(target).name == ".preflight_ok":
             raise PermissionError("test marker denial")
         return replace(self, target)
 
-    monkeypatch.setattr(Path, "replace", deny)
+    monkeypatch.setattr(file_io, "replace_preserving_access", deny)
     with pytest.raises(OSError, match="Could not record preflight"):
         preflight.verify_trial_sync(tmp_path, cfg)
     assert (tmp_path / ".preflight_failed").read_text() == "Previous failure"
@@ -178,18 +181,80 @@ def test_enospc_keeps_existing_csv_and_provenance(tmp_path, monkeypatch):
     sidecar.write_bytes(b"new metadata")
     old.write_bytes(b"old")
     old_sidecar.write_bytes(b"old metadata")
-    replace = Path.replace
+    replace = file_io.replace_preserving_access
 
     def disk_full(self, target):
         if target == old:
             raise OSError(errno.ENOSPC, "test disk full")
         return replace(self, target)
 
-    monkeypatch.setattr(Path, "replace", disk_full)
+    monkeypatch.setattr(file_io, "replace_preserving_access", disk_full)
     with pytest.raises(OSError, match="disk full"):
         publish_files({sidecar: old_sidecar, source: old}, live)
     assert old.read_bytes() == b"old"
     assert old_sidecar.read_bytes() == b"old metadata"
+
+
+@pytest.mark.skipif(not hasattr(os, "getxattr") or not shutil.which("setfacl"),
+                    reason="requires POSIX access ACLs and setfacl")
+def test_atomic_replace_keeps_named_collaborator_acl(tmp_path):
+    target = tmp_path / "pipeline_state.json"
+    target.write_bytes(b"previous")
+    collaborator = 65534 if os.getuid() != 65534 else 1
+    subprocess.run(["setfacl", "-m", f"u:{collaborator}:rw", str(target)], check=True)
+    expected = os.getxattr(target, "system.posix_acl_access")
+
+    with atomic_destination(target) as staged:
+        staged.write_bytes(b"next")
+    assert target.read_bytes() == b"next"
+    assert os.getxattr(target, "system.posix_acl_access") == expected
+
+    with file_io.locked_path(target):
+        assert os.getxattr(tmp_path / "pipeline_state.json.lock", "system.posix_acl_access") == expected
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows file sharing semantics")
+def test_atomic_replace_keeps_previous_file_when_windows_denies_replacement(tmp_path):
+    target = tmp_path / "pipeline_state.json"
+    target.write_bytes(b"previous")
+    with target.open("rb") as held:
+        with pytest.raises(OSError):
+            with atomic_destination(target) as staged:
+                staged.write_bytes(b"blocked")
+        assert held.read() == b"previous"
+    assert target.read_bytes() == b"previous"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows access ACLs")
+@pytest.mark.parametrize("protected", [False, True])
+def test_atomic_replace_preserves_explicit_windows_acl(tmp_path, protected):
+    win32security = pytest.importorskip("win32security")
+    import ntsecuritycon
+    import win32api
+    import win32con
+
+    target = tmp_path / "pipeline_state.json"
+    target.write_bytes(b"previous")
+    access = win32security.DACL_SECURITY_INFORMATION
+    token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+    sid, _ = win32security.GetTokenInformation(token, win32security.TokenUser)
+    security = win32security.GetFileSecurity(str(target), access)
+    acl = security.GetSecurityDescriptorDacl()
+    acl.AddAccessAllowedAceEx(win32security.ACL_REVISION, 0, ntsecuritycon.FILE_GENERIC_READ, sid)
+    flags = access | win32security.PROTECTED_DACL_SECURITY_INFORMATION if protected else access
+    win32security.SetNamedSecurityInfo(str(target), win32security.SE_FILE_OBJECT, flags,
+                                      None, None, acl, None)
+
+    def dacl_as_sddl():
+        security = win32security.GetFileSecurity(str(target), access)
+        return win32security.ConvertSecurityDescriptorToStringSecurityDescriptor(security, 1, access)
+
+    expected = dacl_as_sddl()
+    with atomic_destination(target) as staged:
+        staged.write_bytes(b"next")
+    assert target.read_bytes() == b"next"
+    assert dacl_as_sddl() == expected
 
 
 def test_failed_calibration_reimport_keeps_previous_video_set(tmp_path, monkeypatch):

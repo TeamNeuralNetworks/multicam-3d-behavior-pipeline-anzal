@@ -1466,7 +1466,7 @@ def test_triangulate_force_keeps_previous_results_during_anipose(monkeypatch, tm
 
 
 def test_triangulation_publication_restores_previous_sidecar_when_csv_is_locked(tmp_path, monkeypatch):
-    from behavior_pipeline.utils.file_io import publish_files
+    from behavior_pipeline.utils import file_io
 
     trial = tmp_path / "pose-3d"
     trial.mkdir()
@@ -1478,16 +1478,16 @@ def test_triangulation_publication_restores_previous_sidecar_when_csv_is_locked(
     new_sidecar = tmp_path / live_sidecar.name
     new_csv.write_bytes(b"new coordinates")
     new_sidecar.write_bytes(b"new provenance")
-    replace = Path.replace
+    replace = file_io.replace_preserving_access
 
     def deny_csv_replacement(self, target):
         if target == live_csv:
             raise PermissionError("result is locked")
         return replace(self, target)
 
-    monkeypatch.setattr(Path, "replace", deny_csv_replacement)
+    monkeypatch.setattr(file_io, "replace_preserving_access", deny_csv_replacement)
     with pytest.raises(PermissionError, match="result is locked"):
-        publish_files({new_sidecar: live_sidecar, new_csv: live_csv}, trial)
+        file_io.publish_files({new_sidecar: live_sidecar, new_csv: live_csv}, trial)
     assert live_csv.read_bytes() == b"previous coordinates"
     assert live_sidecar.read_bytes() == b"previous provenance"
 
