@@ -158,3 +158,24 @@ def test_pip_packaging_excludes_repo_scripts_and_docs_while_git_clone_keeps_them
     # 3. Git clone workspace retains programmatic screenshot generator and HPC helpers
     assert (REPO_ROOT / "scripts" / "generate_ui_screenshots.py").is_file()
     assert (REPO_ROOT / "scripts" / "patch_dali_wsl2.py").is_file()
+
+
+def test_docs_enforce_wsl2_linux_only_and_conda_forge_ffmpeg() -> None:
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    envs_doc = (REPO_ROOT / "docs" / "environments.md").read_text(encoding="utf-8")
+    ui_guide = (REPO_ROOT / "docs" / "07_web_ui_and_hpc_sessions.md").read_text(encoding="utf-8")
+    known_doc = (REPO_ROOT / "docs" / "known_issues.md").read_text(encoding="utf-8")
+
+    assert "-c conda-forge" in readme and "ffmpeg" in readme
+    assert "--branch fix/web-hpc-workflow" not in readme
+    # WSL2 Step 0 setup and Windows drive mapping must appear BEFORE the first git clone block
+    assert readme.index("wsl --install -d Ubuntu") < readme.index("git clone ")
+    assert readme.index("/mnt/c/") < readme.index("git clone ")
+    assert "Miniforge3-Linux-x86_64.sh" in readme
+    assert "libgl1-mesa-glx" not in envs_doc
+    assert "libglib2.0-0t64" in envs_doc
+    assert "-c conda-forge" in envs_doc
+    assert "uses Windows for local jobs" not in ui_guide
+    assert "Native Windows execution is unsupported" in ui_guide
+    assert ui_guide.index("Native Windows execution is unsupported") < ui_guide.index("behavior-pipeline ui --host")
+    assert "ffprobe" in known_doc and "conda-forge" in known_doc

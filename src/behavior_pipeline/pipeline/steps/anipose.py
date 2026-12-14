@@ -454,8 +454,10 @@ def run_ingest_calibration(
                 continue
             encoded = staged_videos / dst.name
             logger.info("[calib-ingest] Converting %s to %s", src.name, dst.name)
+            from behavior_pipeline.pipeline.batch_convert import resolve_fftool
+
             result = subprocess.run(
-                ["ffmpeg", "-y", "-nostdin", "-i", str(src), "-c:v", "libx264",
+                [resolve_fftool("ffmpeg"), "-y", "-nostdin", "-i", str(src), "-c:v", "libx264",
                  "-pix_fmt", "yuv420p", "-crf", "15", "-an", str(encoded)],
                 capture_output=True, text=True,
             )

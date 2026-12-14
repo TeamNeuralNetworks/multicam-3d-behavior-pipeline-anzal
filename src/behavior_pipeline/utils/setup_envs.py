@@ -1,119 +1,146 @@
 #!/usr/bin/env python3
-import subprocess
 import json
+import subprocess
+import sys
 from pathlib import Path
-import sys
 
-import sys
+from behavior_pipeline.compute.env_manager import (
+    _detect_wsl2,
+    _discover_conda_envs,
+    _find_conda_executable,
+    set_wsl2_dali_patch,
+)
 
 ENV_REGISTRY = Path.home() / ".behavior_pipeline_envs.json"
 
+
 def get_conda_envs():
-    """Retrieve a list of all conda environments."""
+    """Retrieve a list of all discovered Conda environment prefix paths."""
+    conda_ok, discovered = _discover_conda_envs()
+    if conda_ok and discovered:
+        return [item["prefix"] for item in discovered if item.get("prefix")]
+    conda_bin = _find_conda_executable() or "conda"
     try:
-        result = subprocess.run(["conda", "env", "list", "--json"], capture_output=True, text=True, check=True)
-        envs = json.loads(result.stdout).get("envs", [])
-        return envs
+        result = subprocess.run([conda_bin, "env", "list", "--json"], capture_output=True, text=True, check=True)
+        return json.loads(result.stdout).get("envs", [])
     except Exception as e:
         print(f"Error querying Conda: {e}")
         return []
 
-def prompt_for_env(package_name, available_envs):
-    """Interactively map a package to a Conda environment."""
-    print(f"\n--- Select Conda Environment for {package_name} ---")
-    
+
+def prompt_for_env(package_name, available_envs, *, optional=False):
+    """Interactively map a package role to a Conda environment."""
+    opt_tag = " (Optional)" if optional else ""
+    print(f"\n--- Select Conda Environment for {package_name}{opt_tag} ---")
+
     env_names = []
     for i, env_path in enumerate(available_envs):
-        # Extract environment name from path
         env_name = Path(env_path).name
-        if env_path == available_envs[0] and "envs" not in env_path:
+        if i == 0 and "envs" not in Path(env_path).parts:
             env_name = "base"
         env_names.append(env_name)
         print(f"  [{i}] {env_name} ({env_path})")
-    print(f"  [n] Create a NEW environment via pip for {package_name}")
-    
+    print(f"  [n] Create a NEW environment via Conda + pip for {package_name}")
+    if optional:
+        print(f"  [s] Skip {package_name} (not required when labeling in 'behavior-pipeline ui')")
+
+    prompt_opts = f"0-{len(available_envs)-1}, n" + (", s" if optional else "")
     while True:
-        choice = input(f"Select environment for {package_name} (0-{len(available_envs)-1}, n): ").strip().lower()
-        if choice == 'n':
+        choice = input(f"Select environment for {package_name} ({prompt_opts}): ").strip().lower()
+        if optional and choice in ("s", "skip"):
+            print(f"Skipping optional {package_name} mapping.")
+            return None
+        if choice == "n":
             return create_new_env(package_name)
         try:
             idx = int(choice)
             if 0 <= idx < len(available_envs):
-                if sys.platform == "win32":
-                    py_path = Path(available_envs[idx]) / "python.exe"
-                else:
-                    py_path = Path(available_envs[idx]) / "bin" / "python"
-                return {"name": env_names[idx], "path": str(py_path)}
-            else:
-                print("Invalid index. Try again.")
+                py_path = Path(available_envs[idx]) / ("python.exe" if sys.platform == "win32" else "bin/python")
+                entry = {"name": env_names[idx], "path": str(py_path)}
+                _maybe_apply_wsl2_dali_patch(package_name, Path(available_envs[idx]))
+                return entry
+            print("Invalid index. Try again.")
         except ValueError:
             print("Invalid input. Try again.")
 
+
+def _maybe_apply_wsl2_dali_patch(package_name: str, env_prefix: Path) -> None:
+    if package_name.lower() not in ("lightning-pose-eks", "lightning-pose") or not _detect_wsl2():
+        return
+    candidates = sorted((env_prefix / "lib").glob("python*/site-packages/lightning_pose/data/dali.py"))
+    if not candidates:
+        return
+    res = set_wsl2_dali_patch(enable=True, dali_py_path=candidates[0])
+    if res.get("ok"):
+        print(f"WSL2 detected: automatically applied NVIDIA DALI CPU video reader patch ({candidates[0]}).")
+
+
 def create_new_env(package_name):
-    """Creates a fresh isolated Conda environment and pip installs dependencies."""
+    """Create a fresh isolated Conda environment and install role dependencies."""
     env_name = f"bp_{package_name.lower()}"
+    conda_bin = _find_conda_executable() or "conda"
     print(f"\nCreating new isolated Conda environment '{env_name}' (Python 3.10)...")
     try:
-        subprocess.run(["conda", "create", "-n", env_name, "python=3.10", "-y"], check=True)
+        subprocess.run([conda_bin, "create", "-n", env_name, "python=3.10", "-y"], check=True)
         print(f"\nEnvironment '{env_name}' created. Installing {package_name} via pip...")
-        
-        pip_cmd = ["conda", "run", "-n", env_name, "pip", "install"]
+
+        pip_cmd = [conda_bin, "run", "-n", env_name, "pip", "install"]
         if package_name.lower() == "deeplabcut":
             pip_cmd.extend(["deeplabcut[gui]", "tensorflow", "numpy<2.0.0"])
         elif package_name.lower() == "lightning-pose-eks":
             pip_cmd.extend(["lightning-pose", "ensemble-kalman-smoother", "numpy<2.0.0"])
         elif package_name.lower() == "anipose":
             pip_cmd.extend(["anipose", "tables", "numpy<2.0.0"])
-            
+
         subprocess.run(pip_cmd, check=True)
         print(f"\nSuccessfully created and provisioned {env_name}.")
-        
-        # Look up the new path
+
         envs = get_conda_envs()
         for env_path in envs:
             if Path(env_path).name == env_name:
-                if sys.platform == "win32":
-                    py_path = Path(env_path) / "python.exe"
-                else:
-                    py_path = Path(env_path) / "bin" / "python"
+                p_obj = Path(env_path)
+                py_path = p_obj / ("python.exe" if sys.platform == "win32" else "bin/python")
+                _maybe_apply_wsl2_dali_patch(package_name, p_obj)
                 return {"name": env_name, "path": str(py_path)}
-                
-        # Fallback if not found
-        return {"name": env_name, "path": f"conda run -n {env_name} python"}
+
+        return {"name": env_name, "path": f"{conda_bin} run -n {env_name} python"}
     except subprocess.CalledProcessError as e:
         print(f"\nFailed to create or provision environment {env_name}: {e}")
-        print("Please ensure conda is functioning correctly.")
+        print("Ensure Conda is installed inside your Linux / WSL2 environment.")
         sys.exit(1)
+
 
 def main():
     print("==============================================")
-    print(" Behavior Pipeline — Environment Setup Script")
+    print(" Behavior Pipeline - Environment Setup Script")
     print("==============================================")
-    
+
     envs = get_conda_envs()
     if not envs:
         print("Warning: Conda could not be found or returned no environments.")
+        print("Ensure a Linux Conda distribution (Miniforge / Miniconda) is installed.")
         sys.exit(1)
-        
-    print("\nMapping isolated environments for DeepLabCut, Lightning Pose + EKS, and Anipose.")
-    
-    dlc_env = prompt_for_env("DeepLabCut", envs)
-    lp_env = prompt_for_env("Lightning-Pose-EKS", envs)
-    anipose_env = prompt_for_env("Anipose", envs)
-    
+
+    print("\nMapping isolated environments for Lightning Pose + EKS, Anipose, and optional DeepLabCut.")
+
+    dlc_env = prompt_for_env("DeepLabCut", envs, optional=True)
+    lp_env = prompt_for_env("Lightning-Pose-EKS", envs, optional=False)
+    anipose_env = prompt_for_env("Anipose", envs, optional=False)
+
     registry = {
-        "DEEPLABCUT": dlc_env,
         "lightning-pose": lp_env,
-        "anipose": anipose_env
+        "anipose": anipose_env,
     }
-    
+    if dlc_env is not None:
+        registry["DEEPLABCUT"] = dlc_env
+
     ENV_REGISTRY.parent.mkdir(parents=True, exist_ok=True)
-    with ENV_REGISTRY.open('w', encoding='utf-8') as f:
+    with ENV_REGISTRY.open("w", encoding="utf-8") as f:
         json.dump(registry, f, indent=4)
-        
+
     print(f"\nSuccess! Environment mappings saved to {ENV_REGISTRY}")
-    print("Note: If you need to change these mappings in the future, you can directly edit this JSON file.")
-    
+    print("Note: You can also inspect or update these mappings anytime from 'System' in 'behavior-pipeline ui'.")
+
 
 if __name__ == "__main__":
     main()

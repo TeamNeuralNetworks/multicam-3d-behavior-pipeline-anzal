@@ -994,7 +994,10 @@ def auto_build_dlc(
             symlink_path = dlc_source_videos / unique_name
             if symlink_path.exists() or symlink_path.is_symlink():
                 symlink_path.unlink()
-            symlink_path.symlink_to(sec_video.resolve())
+            try:
+                symlink_path.symlink_to(sec_video.resolve())
+            except OSError:
+                shutil.copy2(sec_video.resolve(), symlink_path)
             sec_videos_to_symlink.append(str(symlink_path))
             
             # Map the reference folder to the unique symlink base name 

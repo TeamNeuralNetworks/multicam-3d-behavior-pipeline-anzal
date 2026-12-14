@@ -6,9 +6,12 @@ parsers, and flexible directory-depth trial discovery for heterogeneous
 acquisition rigs.
 
 Supported synchronization modes (``SyncSpec.mode``):
-  - ``"bonsai_tsv"``    : Headerless 3-column whitespace-delimited files named
-                          ``<Camera>-relative times.txt`` (Bonsai / Spinnaker).
-  - ``"generic_table"`` : Headered or headerless CSV/TSV sidecar tables with
+  - ``"aol_tsv"``       : Headerless 3-column tab/whitespace-delimited files named
+                          ``<Camera>-relative times.txt`` (AOL / Spinnaker rigs,
+                          ``DD-MM-YYYY;HH:MM:SS.ffff`` or numeric seconds).
+  - ``"bonsai_tsv"``    : Legacy alias for 3-column ``<Camera>-relative times.txt``
+                          timestamp sidecars.
+  - ``"generic_table"`` : Headered or headerless TXT/CSV/TSV sidecar tables with
                           configurable delimiter, frame column, timestamp column,
                           and physical time unit (``s``, ``ms``, ``us``, ``ns``).
   - ``"video_only"``    : Container frame-count verification without external
@@ -31,9 +34,17 @@ from behavior_pipeline.utils.path_utils import RESERVED_DIRECTORIES
 
 logger = logging.getLogger(__name__)
 
-VALID_SYNC_MODES: Tuple[str, ...] = ("bonsai_tsv", "generic_table", "video_only")
+VALID_SYNC_MODES: Tuple[str, ...] = ("aol_tsv", "bonsai_tsv", "generic_table", "video_only")
 DEFAULT_VIDEO_EXTENSIONS: Tuple[str, ...] = (".avi", ".mp4", ".mkv", ".mov")
 CANONICAL_SYNC_COLUMNS: List[str] = ["frame_index", "relative_time", "system_time"]
+IGNORED_SYNC_FILENAMES: frozenset[str] = frozenset(
+    {
+        "sync_drift_report.csv",
+        "conversion_ledger.csv",
+        "ssim_report.csv",
+        "collecteddata.csv",
+    }
+)
 
 TIME_UNIT_SCALES: Dict[str, float] = {
     "s": 1.0,
@@ -57,6 +68,8 @@ TIME_UNIT_SCALES: Dict[str, float] = {
 
 _DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _BONSAI_DT_RE = re.compile(r"^\d{2}-\d{2}-\d{4};\d{2}:\d{2}:\d{2}(?:\.\d+)?$")
+_BONSAI_DT_SUB_RE = re.compile(r"\d{2}-\d{2}-\d{4};\d{2}:\d{2}:\d{2}(?:\.\d+)?")
+_ISO_DT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$")
 _LEGACY_CAM_TOKEN_RE = re.compile(
     r"((?:Mirror)?(?:Side|Face|Front|Top|Bottom|Left|Right)Cam\d*|cam[-_]?\d+)",
     re.IGNORECASE,
@@ -304,7 +317,7 @@ def find_sync_sidecar(
                       if candidate.name not in ("sync_drift_report.csv", "conversion_ledger.csv")
                       and match_camera_from_stem(candidate.stem, names) == camera_name)
 
-    if spec.mode == "bonsai_tsv":
+    if spec.mode in ("aol_tsv", "bonsai_tsv"):
         exact = trial_path / f"{camera_name}-relative times.txt"
         if exact.is_file():
             return exact
@@ -397,8 +410,8 @@ def parse_sync_table(path: Path, spec: SyncSpec) -> pd.DataFrame:
     if spec.mode == "video_only":
         raise ValueError("parse_sync_table cannot be invoked when SyncSpec.mode is 'video_only'.")
 
-    if spec.mode == "bonsai_tsv":
-        sep = spec.delimiter if spec.delimiter is not None else r"\s+"
+    if spec.mode in ("aol_tsv", "bonsai_tsv") and spec.delimiter is None and spec.frame_col == 0 and spec.timestamp_col == 2:
+        sep = r"\s+"
         try:
             df = pd.read_csv(
                 file_path,
@@ -422,7 +435,22 @@ def parse_sync_table(path: Path, spec: SyncSpec) -> pd.DataFrame:
 
         scale = spec.unit_scale
         sys_sec = _convert_timestamp_series(df["system_time"], scale, file_path.name)
-        rel_sec = df["relative_time"].astype(float) * scale
+        rel_raw = df["relative_time"].astype(float)
+        rel_scale = scale
+        if (
+            spec.time_unit == "s"
+            and len(df) >= 2
+            and _BONSAI_DT_RE.match(str(df["system_time"].iloc[0]).strip())
+        ):
+            sys_diffs = np.diff(sys_sec.to_numpy(dtype=float))
+            rel_diffs = np.diff(rel_raw.to_numpy(dtype=float))
+            pos_sys = sys_diffs[sys_diffs > 0]
+            pos_rel = rel_diffs[rel_diffs > 0]
+            if len(pos_sys) > 0 and len(pos_rel) > 0:
+                ratio = float(np.median(pos_rel) / np.median(pos_sys))
+                if 500.0 <= ratio <= 2000.0:
+                    rel_scale = 1e-3
+        rel_sec = rel_raw * rel_scale
         if not np.isfinite(rel_sec.to_numpy(dtype=float)).all():
             raise ValueError(f"Non-finite relative_time values in '{file_path.name}'.")
 
@@ -445,13 +473,19 @@ def parse_sync_table(path: Path, spec: SyncSpec) -> pd.DataFrame:
         raise ValueError(f"Timestamp file is empty: {file_path}")
 
     first_line = data_lines[0]
+    masked_first = _BONSAI_DT_SUB_RE.sub("__AOL_DT__", first_line)
     if spec.delimiter is not None:
-        sep = spec.delimiter
-    elif "," in first_line:
+        if spec.delimiter in ("\\t", "tab"):
+            sep = "\t"
+        elif spec.delimiter in ("space", "whitespace", r"\s+"):
+            sep = r"\s+"
+        else:
+            sep = spec.delimiter
+    elif "," in masked_first:
         sep = ","
-    elif "\t" in first_line:
+    elif "\t" in masked_first:
         sep = "\t"
-    elif ";" in first_line and not _BONSAI_DT_RE.search(first_line):
+    elif ";" in masked_first:
         sep = ";"
     else:
         sep = r"\s+"
@@ -566,6 +600,584 @@ def parse_sync_table(path: Path, spec: SyncSpec) -> pd.DataFrame:
     )
 
 
+def _normalize_delimiter_choice(delimiter: Optional[str]) -> Tuple[Optional[str], str]:
+    """Normalize a user-supplied delimiter override into ``(sep, key)``."""
+    if delimiter is None:
+        return None, "auto"
+    raw = str(delimiter)
+    stripped = raw.strip().lower()
+    if stripped in ("", "auto"):
+        return None, "auto"
+    if raw == "\t" or stripped in ("\\t", "tab"):
+        return "\t", "tab"
+    if raw == "," or stripped == "comma":
+        return ",", "comma"
+    if raw == ";" or stripped == "semicolon":
+        return ";", "semicolon"
+    if raw == " " or stripped in ("space", "whitespace", r"\s+"):
+        return r"\s+", "space"
+    return raw, "custom"
+
+
+def _delimiter_human_label(delim_key: str, sep: str) -> str:
+    labels = {
+        "tab": "Tab (\\t)",
+        "comma": "Comma (,)",
+        "space": "Space / Whitespace",
+        "semicolon": "Semicolon (;)",
+    }
+    return labels.get(delim_key, f"Custom ({sep})")
+
+
+def _split_line_with_sep(line: str, sep: str) -> List[str]:
+    if sep == r"\s+":
+        parts = re.split(r"\s+", line.strip())
+    else:
+        parts = line.split(sep)
+    return [p.strip().strip('"').strip("'") for p in parts]
+
+
+def _infer_numeric_time_unit(values: Sequence[float]) -> Tuple[str, Optional[float]]:
+    """Infer physical time unit ('s', 'ms', 'us', 'ns') and FPS from numeric timestamps."""
+    if len(values) < 2:
+        return "s", None
+    arr = np.asarray(values, dtype=float)
+    diffs = np.diff(arr)
+    pos = diffs[np.isfinite(diffs) & (diffs > 0)]
+    if len(pos) == 0:
+        return "s", None
+    dt_raw = float(np.median(pos))
+    if dt_raw <= 0.5:
+        unit, scale = "s", 1.0
+    elif dt_raw <= 500.0:
+        unit, scale = "ms", 1e-3
+    elif dt_raw <= 500_000.0:
+        unit, scale = "us", 1e-6
+    else:
+        unit, scale = "ns", 1e-9
+    dt_s = dt_raw * scale
+    fps = round(1.0 / dt_s, 2) if dt_s > 0 else None
+    return unit, fps
+
+
+def detect_sync_file_format(
+    file_path: Union[Path, str],
+    *,
+    delimiter: Optional[str] = None,
+    frame_col: Union[int, str, None] = "auto",
+    timestamp_col: Union[int, str, None] = "auto",
+    time_unit: Optional[str] = None,
+    pattern: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Auto-detect delimiter, header, 1-based column layout, and timestamp format of a sample sidecar file."""
+    fpath = Path(file_path)
+    if not fpath.is_file():
+        raise FileNotFoundError(f"Timestamp file not found: {fpath}")
+
+    sample_lines: List[str] = []
+    with fpath.open("r", encoding="utf-8", errors="replace") as fh:
+        for _ in range(80):
+            line = fh.readline()
+            if not line:
+                break
+            clean = line.strip()
+            if clean and not clean.startswith("#"):
+                sample_lines.append(clean)
+            if len(sample_lines) >= 25:
+                break
+
+    if not sample_lines:
+        return {
+            "file_path": str(fpath),
+            "file_name": fpath.name,
+            "parse_ok": False,
+            "parse_error": "File is empty.",
+            "columns": [],
+            "preview_rows": [],
+        }
+
+    override_sep, override_key = _normalize_delimiter_choice(delimiter)
+    if override_sep is not None:
+        sep, delim_key = override_sep, override_key
+    else:
+        probe_lines = sample_lines[: min(10, len(sample_lines))]
+        masked_lines = [_BONSAI_DT_SUB_RE.sub("__AOL_DT__", ln) for ln in probe_lines]
+        sep, delim_key = r"\s+", "space"
+        for cand_sep, cand_key in (("\t", "tab"), (",", "comma"), (";", "semicolon"), (r"\s+", "space")):
+            if cand_key in ("tab", "comma", "semicolon"):
+                if not all(cand_sep in ml for ml in masked_lines):
+                    continue
+                counts = [len(ml.split(cand_sep)) for ml in masked_lines]
+            else:
+                counts = [len(re.split(r"\s+", ml.strip())) for ml in masked_lines]
+            if counts and counts[0] >= 2 and len(set(counts)) == 1:
+                sep, delim_key = cand_sep, cand_key
+                break
+        else:
+            if fpath.suffix.lower() == ".csv":
+                sep, delim_key = ",", "comma"
+            elif "\t" in masked_lines[0]:
+                sep, delim_key = "\t", "tab"
+
+    rows = [_split_line_with_sep(ln, sep) for ln in sample_lines]
+    ncols = max((len(r) for r in rows[:10]), default=1)
+    norm_rows = [r + [""] * (ncols - len(r)) if len(r) < ncols else r[:ncols] for r in rows]
+
+    has_header = False
+    if len(norm_rows) >= 2:
+        first_non_val = any(cell and not _is_value_token(cell) for cell in norm_rows[0])
+        second_has_val = any(_is_value_token(cell) for cell in norm_rows[1])
+        has_header = bool(first_non_val and second_has_val)
+
+    headers = norm_rows[0] if has_header else []
+    data_rows = norm_rows[1:] if has_header else norm_rows
+
+    columns_meta: List[Dict[str, Any]] = []
+    for idx in range(ncols):
+        col_vals = [r[idx] for r in data_rows if idx < len(r) and r[idx] != ""]
+        kind = "text"
+        starts_at: Optional[int] = None
+        if col_vals and all(_BONSAI_DT_RE.match(v) for v in col_vals):
+            kind = "aol_datetime"
+        elif col_vals and all(_ISO_DT_RE.match(v) for v in col_vals):
+            kind = "iso_datetime"
+        elif col_vals:
+            parsed_nums: List[float] = []
+            all_num = True
+            for v in col_vals:
+                try:
+                    num = float(v)
+                    if not np.isfinite(num):
+                        all_num = False
+                        break
+                    parsed_nums.append(num)
+                except ValueError:
+                    all_num = False
+                    break
+            if all_num and parsed_nums:
+                all_int = all(v >= 0 and float(v).is_integer() for v in parsed_nums)
+                diffs = np.diff(parsed_nums) if len(parsed_nums) >= 2 else np.array([1.0])
+                if (
+                    all_int
+                    and int(parsed_nums[0]) in (0, 1)
+                    and bool(np.all((diffs >= 1) & (diffs <= 5)))
+                ):
+                    kind = "frame_index"
+                    starts_at = int(parsed_nums[0])
+                else:
+                    kind = "numeric"
+
+        hdr = headers[idx] if has_header and idx < len(headers) and headers[idx] else None
+        columns_meta.append(
+            {
+                "index_0": idx,
+                "number_1": idx + 1,
+                "header": hdr,
+                "label": f"Column {idx + 1} ({hdr})" if hdr else f"Column {idx + 1}",
+                "sample_value": col_vals[0] if col_vals else "",
+                "kind": kind,
+                "starts_at": starts_at,
+            }
+        )
+
+    def _resolve_col_choice(choice: Union[int, str, None], allow_none: bool) -> Optional[int]:
+        if choice is None:
+            return None if allow_none else 0
+        if isinstance(choice, int):
+            return choice if 0 <= choice < ncols else None
+        s = str(choice).strip()
+        if s.lower() == "none" or s == "":
+            return None if allow_none else None
+        if s.lower() == "auto":
+            return None
+        if s.isdigit():
+            val = int(s)
+            return val if 0 <= val < ncols else None
+        for cm in columns_meta:
+            if cm["header"] and cm["header"].lower() == s.lower():
+                return int(cm["index_0"])
+        return None
+
+    # Auto-pick or resolve frame_col (0-based index or None)
+    fc_is_auto = isinstance(frame_col, str) and frame_col.strip().lower() == "auto"
+    fc_is_none = frame_col is None or (isinstance(frame_col, str) and frame_col.strip().lower() in ("none", ""))
+    if fc_is_none:
+        resolved_fc_idx: Optional[int] = None
+    elif not fc_is_auto:
+        resolved_fc_idx = _resolve_col_choice(frame_col, allow_none=True)
+    else:
+        resolved_fc_idx = None
+        if ncols >= 2:
+            for cm in columns_meta:
+                hdr_l = (cm["header"] or "").lower()
+                if hdr_l in ("frame", "frame_idx", "frame_id", "frame_index", "frame_number", "index", "idx") and cm["kind"] in ("frame_index", "numeric"):
+                    resolved_fc_idx = int(cm["index_0"])
+                    break
+            if resolved_fc_idx is None:
+                for cm in columns_meta:
+                    if cm["kind"] == "frame_index":
+                        resolved_fc_idx = int(cm["index_0"])
+                        break
+
+    # Auto-pick or resolve timestamp_col (0-based index)
+    ts_is_auto = timestamp_col is None or (isinstance(timestamp_col, str) and timestamp_col.strip().lower() in ("auto", ""))
+    resolved_ts_idx: Optional[int] = None if ts_is_auto else _resolve_col_choice(timestamp_col, allow_none=False)
+    if resolved_ts_idx is None:
+        for preferred_kind in ("aol_datetime", "iso_datetime"):
+            match_cm = next((cm for cm in columns_meta if cm["kind"] == preferred_kind), None)
+            if match_cm is not None:
+                resolved_ts_idx = int(match_cm["index_0"])
+                break
+    if resolved_ts_idx is None:
+        for cm in columns_meta:
+            if cm["index_0"] == resolved_fc_idx:
+                continue
+            hdr_l = (cm["header"] or "").lower()
+            if any(k in hdr_l for k in ("system_time", "timestamp", "time", "trigger", "ts", "clock")):
+                resolved_ts_idx = int(cm["index_0"])
+                break
+    if resolved_ts_idx is None:
+        numeric_candidates = [
+            int(cm["index_0"])
+            for cm in columns_meta
+            if cm["index_0"] != resolved_fc_idx and cm["kind"] in ("numeric", "frame_index")
+        ]
+        resolved_ts_idx = numeric_candidates[-1] if numeric_candidates else (ncols - 1)
+
+    ts_meta = columns_meta[resolved_ts_idx]
+    ts_vals = [r[resolved_ts_idx] for r in data_rows if resolved_ts_idx < len(r) and r[resolved_ts_idx] != ""]
+
+    is_datetime = ts_meta["kind"] in ("aol_datetime", "iso_datetime")
+    estimated_fps: Optional[float] = None
+    if ts_meta["kind"] == "aol_datetime":
+        timestamp_format = "AOL wall-clock (DD-MM-YYYY;HH:MM:SS.ffff)"
+        inferred_unit = "s"
+    elif ts_meta["kind"] == "iso_datetime":
+        timestamp_format = "ISO-8601 wall-clock datetime"
+        inferred_unit = "s"
+    elif ts_meta["kind"] in ("numeric", "frame_index"):
+        nums = [float(v) for v in ts_vals]
+        inferred_unit, estimated_fps = _infer_numeric_time_unit(nums)
+        unit_names = {"s": "seconds", "ms": "milliseconds", "us": "microseconds", "ns": "nanoseconds"}
+        timestamp_format = f"Numeric timestamp ({unit_names.get(inferred_unit, inferred_unit)})"
+    else:
+        inferred_unit = "s"
+        timestamp_format = "Unrecognized text column"
+
+    effective_unit = (
+        str(time_unit).strip().lower()
+        if time_unit and str(time_unit).strip().lower() in TIME_UNIT_SCALES and not is_datetime
+        else inferred_unit
+    )
+
+    eff_pattern = pattern or fpath.name
+    is_aol_layout = (
+        not has_header
+        and ncols == 3
+        and resolved_fc_idx == 0
+        and resolved_ts_idx == 2
+        and delim_key in ("tab", "space")
+        and (ts_meta["kind"] == "aol_datetime" or effective_unit == "s")
+    )
+    is_standard_aol_name = (
+        eff_pattern == "{camera}-relative times.txt"
+        or fpath.name.lower().endswith("-relative times.txt")
+    )
+    if is_aol_layout and is_standard_aol_name:
+        recommended_mode = "aol_tsv"
+        recommended_ui_preset = "aol_tsv"
+        preset_label = "AOL Rig Timestamp File ({camera}-relative times.txt)"
+    elif delim_key == "comma" and (ts_meta["kind"] == "iso_datetime" or has_header):
+        recommended_mode = "generic_table"
+        recommended_ui_preset = "bonsai_csv"
+        preset_label = "Bonsai / CSV Timestamp Table"
+    else:
+        recommended_mode = "generic_table"
+        recommended_ui_preset = "generic_table"
+        preset_label = "Custom Timestamp Table"
+
+    # Validate actual parsing on a temporary in-memory/sample parse over sample_lines
+    parse_ok = False
+    parse_error: Optional[str] = None
+    preview_rows: List[Dict[str, Any]] = []
+    try:
+        ts_series = pd.Series(ts_vals, dtype="object")
+        sys_sec = _convert_timestamp_series(ts_series, TIME_UNIT_SCALES[effective_unit], fpath.name)
+        sys_arr = sys_sec.to_numpy(dtype=float)
+        if len(sys_arr) >= 2:
+            span = float(sys_arr[-1] - sys_arr[0])
+            if span > 0:
+                estimated_fps = round((len(sys_arr) - 1) / span, 1)
+            else:
+                diffs = np.diff(sys_arr)
+                pos = diffs[diffs > 0]
+                if len(pos) > 0:
+                    estimated_fps = round(1.0 / float(np.median(pos)), 1)
+        if resolved_fc_idx is not None:
+            fc_vals = [r[resolved_fc_idx] for r in data_rows if resolved_fc_idx < len(r) and r[resolved_fc_idx] != ""]
+            fc_num = pd.to_numeric(pd.Series(fc_vals, dtype="object"), errors="coerce")
+            if fc_num.isna().any() or (fc_num < 0).any() or (fc_num % 1 != 0).any():
+                raise ValueError(f"Column {resolved_fc_idx + 1} does not contain non-negative integer frame numbers.")
+            parsed_frames = fc_num.astype(int).tolist()
+        else:
+            parsed_frames = list(range(1, len(sys_arr) + 1))
+
+        parse_ok = len(sys_arr) > 0
+        t0 = float(sys_arr[0]) if len(sys_arr) > 0 else 0.0
+        for row_i, raw_cells in enumerate(data_rows[:4]):
+            rel_ms = round((float(sys_arr[row_i]) - t0) * 1000.0, 3) if row_i < len(sys_arr) else None
+            preview_rows.append(
+                {
+                    "row_number": row_i + 1,
+                    "cells": raw_cells,
+                    "parsed_frame": parsed_frames[row_i] if row_i < len(parsed_frames) else row_i + 1,
+                    "parsed_offset_ms": rel_ms,
+                }
+            )
+    except Exception as exc:
+        parse_ok = False
+        parse_error = str(exc)
+        for row_i, raw_cells in enumerate(data_rows[:4]):
+            preview_rows.append(
+                {
+                    "row_number": row_i + 1,
+                    "cells": raw_cells,
+                    "parsed_frame": None,
+                    "parsed_offset_ms": None,
+                }
+            )
+
+    saved_delimiter = None if (recommended_mode == "aol_tsv" and override_sep is None) else (
+        "\t" if delim_key == "tab" else (r"\s+" if delim_key == "space" else sep)
+    )
+    fc_spec_val: Union[int, str, None] = (
+        None
+        if resolved_fc_idx is None
+        else (columns_meta[resolved_fc_idx]["header"] or resolved_fc_idx)
+    )
+    ts_spec_val: Union[int, str] = columns_meta[resolved_ts_idx]["header"] or resolved_ts_idx
+
+    return {
+        "file_path": str(fpath),
+        "file_name": fpath.name,
+        "pattern": eff_pattern,
+        "has_header": has_header,
+        "column_count": ncols,
+        "delimiter_key": delim_key,
+        "delimiter": saved_delimiter,
+        "delimiter_label": _delimiter_human_label(delim_key, sep),
+        "frame_col": fc_spec_val,
+        "frame_col_index_0": resolved_fc_idx,
+        "frame_col_1based": (resolved_fc_idx + 1) if resolved_fc_idx is not None else None,
+        "timestamp_col": ts_spec_val,
+        "timestamp_col_index_0": resolved_ts_idx,
+        "timestamp_col_1based": resolved_ts_idx + 1,
+        "timestamp_format": timestamp_format,
+        "is_datetime": is_datetime,
+        "time_unit": effective_unit,
+        "inferred_time_unit": inferred_unit,
+        "estimated_fps": estimated_fps,
+        "recommended_mode": recommended_mode,
+        "recommended_ui_preset": recommended_ui_preset,
+        "preset_label": preset_label,
+        "columns": columns_meta,
+        "preview_rows": preview_rows,
+        "parse_ok": parse_ok,
+        "parse_error": parse_error,
+    }
+
+
+def _pattern_for_camera_file(filename: str, camera_name: str) -> str:
+    """Build a ``{camera}`` filename pattern from *filename* and matched *camera_name*."""
+    p = Path(filename)
+    stem = p.stem
+    pat = re.compile(
+        rf"(?<![A-Za-z0-9]){re.escape(camera_name)}(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    )
+    m = pat.search(stem)
+    if m:
+        new_stem = f"{stem[:m.start()]}{{camera}}{stem[m.end():]}"
+        return f"{new_stem}{p.suffix}"
+    if stem.lower() == camera_name.lower():
+        return f"{{camera}}{p.suffix}"
+    return filename
+
+
+def inspect_sync_candidates(
+    source_root: Union[Path, str],
+    camera_names: Optional[Sequence[str]] = None,
+    *,
+    selected_pattern: Optional[str] = None,
+    selected_file: Optional[str] = None,
+    delimiter: Optional[str] = None,
+    frame_col: Union[int, str, None] = "auto",
+    timestamp_col: Union[int, str, None] = "auto",
+    time_unit: Optional[str] = None,
+    max_trials: int = 10,
+) -> Dict[str, Any]:
+    """Scan *source_root* for `.txt`, `.csv`, and `.tsv` timing candidates and auto-detect format."""
+    root = Path(source_root).resolve()
+    if not root.exists() or not root.is_dir():
+        return {
+            "root": str(root),
+            "trial_count": 0,
+            "cameras_detected": list(camera_names or []),
+            "candidates": [],
+            "selected_candidate": None,
+            "detection": None,
+        }
+
+    trials = discover_flexible_trials(root, camera_names=list(camera_names) if camera_names else None)
+    if not trials and camera_names:
+        trials = discover_flexible_trials(root, camera_names=None)
+
+    sample_dirs: List[Tuple[Path, str, List[str]]] = []
+    for t in trials[: max(1, int(max_trials))]:
+        tdir = Path(t["trial_dir"])
+        rel = t["relative_path"].as_posix() if isinstance(t["relative_path"], Path) else str(t["relative_path"])
+        cams_in_trial = sorted((t.get("cameras") or {}).keys())
+        sample_dirs.append((tdir, rel, cams_in_trial))
+
+    if not sample_dirs:
+        # Fallback: inspect root itself if the user pointed directly to a folder of text/table files
+        direct_tables = [
+            c for c in sorted(root.iterdir())
+            if c.is_file()
+            and c.suffix.lower() in (".txt", ".csv", ".tsv")
+            and c.name.lower() not in IGNORED_SYNC_FILENAMES
+            and not c.name.startswith(".")
+        ]
+        if direct_tables:
+            sample_dirs.append((root, ".", []))
+
+    discovered_cams: List[str] = list(dict.fromkeys([
+        *(str(c) for c in (camera_names or []) if c),
+        *(cam for _, _, t_cams in sample_dirs for cam in t_cams),
+    ]))
+
+    grouped: Dict[str, Dict[str, Any]] = {}
+    for tdir, rel_str, t_cams in sample_dirs:
+        active_cams = discovered_cams or t_cams
+        for child in sorted(tdir.iterdir()):
+            if (
+                not child.is_file()
+                or child.name.startswith(".")
+                or child.suffix.lower() not in (".txt", ".csv", ".tsv")
+                or child.name.lower() in IGNORED_SYNC_FILENAMES
+            ):
+                continue
+            matched_cam = match_camera_from_stem(child.stem, active_cams if active_cams else None)
+            if active_cams and matched_cam not in active_cams:
+                matched_cam = None
+            if not active_cams and matched_cam == child.stem and not _LEGACY_CAM_TOKEN_RE.search(child.stem):
+                matched_cam = None
+
+            if matched_cam:
+                cand_pattern = _pattern_for_camera_file(child.name, matched_cam)
+                is_cam = True
+            else:
+                cand_pattern = child.name
+                is_cam = False
+
+            entry = grouped.get(cand_pattern)
+            if entry is None:
+                entry = {
+                    "id": cand_pattern,
+                    "pattern": cand_pattern,
+                    "extension": child.suffix.lower(),
+                    "is_camera_sidecar": is_cam,
+                    "matched_cameras": set(),
+                    "sample_file": str(child.resolve()),
+                    "sample_file_name": child.name,
+                    "sample_trial": rel_str,
+                    "files_in_sample_trial": [],
+                    "trials_seen": set(),
+                }
+                grouped[cand_pattern] = entry
+            if matched_cam:
+                entry["matched_cameras"].add(matched_cam)
+            if rel_str == entry["sample_trial"] and child.name not in entry["files_in_sample_trial"]:
+                entry["files_in_sample_trial"].append(child.name)
+            entry["trials_seen"].add(rel_str)
+
+    def _rank_candidate(item: Dict[str, Any]) -> Tuple[int, int, int, str]:
+        pat_l = item["pattern"].lower()
+        is_aol = 1 if pat_l == "{camera}-relative times.txt" else 0
+        has_time_word = 1 if any(w in pat_l for w in ("time", "sync", "ts", "frame")) else 0
+        return (
+            0 if item["is_camera_sidecar"] else 1,
+            -len(item["matched_cameras"]),
+            -(is_aol * 2 + has_time_word),
+            pat_l,
+        )
+
+    candidates: List[Dict[str, Any]] = []
+    for raw_entry in sorted(grouped.values(), key=_rank_candidate):
+        cams_sorted = sorted(raw_entry["matched_cameras"])
+        candidates.append(
+            {
+                "id": raw_entry["id"],
+                "pattern": raw_entry["pattern"],
+                "extension": raw_entry["extension"],
+                "is_camera_sidecar": raw_entry["is_camera_sidecar"],
+                "matched_cameras": cams_sorted,
+                "matched_camera_count": len(cams_sorted),
+                "sample_file": raw_entry["sample_file"],
+                "sample_file_name": raw_entry["sample_file_name"],
+                "sample_trial": raw_entry["sample_trial"],
+                "files_in_sample_trial": raw_entry["files_in_sample_trial"],
+                "trial_coverage": len(raw_entry["trials_seen"]),
+            }
+        )
+
+    chosen_cand: Optional[Dict[str, Any]] = None
+    target_file_path: Optional[Path] = None
+    if selected_file:
+        cand_fp = Path(selected_file).expanduser().resolve()
+        try:
+            cand_fp.relative_to(root)
+            if cand_fp.is_file():
+                target_file_path = cand_fp
+                chosen_cand = next(
+                    (c for c in candidates if Path(c["sample_file"]).resolve() == cand_fp),
+                    None,
+                )
+        except ValueError:
+            target_file_path = None
+
+    if chosen_cand is None and selected_pattern:
+        chosen_cand = next(
+            (c for c in candidates if c["pattern"].lower() == selected_pattern.strip().lower()),
+            None,
+        )
+    if chosen_cand is None and candidates:
+        chosen_cand = candidates[0]
+
+    if target_file_path is None and chosen_cand is not None:
+        target_file_path = Path(chosen_cand["sample_file"])
+
+    detection: Optional[Dict[str, Any]] = None
+    if target_file_path is not None and target_file_path.is_file():
+        detection = detect_sync_file_format(
+            target_file_path,
+            delimiter=delimiter,
+            frame_col=frame_col,
+            timestamp_col=timestamp_col,
+            time_unit=time_unit,
+            pattern=(chosen_cand["pattern"] if chosen_cand else selected_pattern),
+        )
+
+    return {
+        "root": str(root),
+        "trial_count": len(trials),
+        "cameras_detected": discovered_cams,
+        "candidates": candidates,
+        "selected_candidate": chosen_cand,
+        "detection": detection,
+    }
+
+
 def load_camera_sync_table(
     trial_dir: Path,
     camera_name: str,
@@ -575,7 +1187,7 @@ def load_camera_sync_table(
     """Locate and parse the synchronization sidecar for *camera_name* in *trial_dir*."""
     sidecar = find_sync_sidecar(trial_dir, camera_name, spec, cameras=cameras)
     if sidecar is None:
-        if spec.mode == "bonsai_tsv" and not spec.pattern:
+        if spec.mode in ("aol_tsv", "bonsai_tsv") and not spec.pattern:
             expected = Path(trial_dir) / f"{camera_name}-relative times.txt"
             raise FileNotFoundError(
                 f"Timestamp file not found for camera '{camera_name}': {expected}"

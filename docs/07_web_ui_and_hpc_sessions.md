@@ -4,14 +4,16 @@ Use this guide to operate Behavior Pipeline in a browser and find out what each 
 
 ## Launch and choose a workflow
 
-Run the UI from the environment that should execute local jobs.
+> [!IMPORTANT]
+> **Native Windows execution is unsupported.** On Windows workstations, always run `behavior-pipeline ui` inside **Ubuntu on WSL2** (`user@pc:~$`, never PowerShell or Windows Anaconda Prompt) using a Linux Conda environment with `ffmpeg`, `ffprobe`, `ssh`, and `rsync` installed. WSL2 forwards `http://127.0.0.1:8765` to your Windows browser automatically, and Windows drives (`C:\...`, `D:\...`) appear inside the UI `Browse` folder picker under `/mnt/c/...` and `/mnt/d/...`.
+
+Run the UI from the Linux or WSL2 Conda environment that executes local jobs (pass `--config /path/to/experiment/config.yml` to open an existing workspace immediately):
 
 ```bash
+# Run inside Ubuntu (WSL2) or Linux terminal — NEVER Windows PowerShell / Anaconda Prompt:
 conda activate behavior-pipeline
 behavior-pipeline ui --host 127.0.0.1 --port 8765 --open-browser
 ```
-
-Pass `--config /path/to/experiment/config.yml` to open an existing workspace. On Windows, launch inside WSL for local jobs that use WSL Conda environments. A UI running natively uses Windows for local jobs and the default WSL distribution for remote SSH and rsync. Install SSH and rsync in that distribution and use a mounted Windows drive for transfers.
 
 ![Start screen with numbered workflow buttons](images/ui_start.png)
 
@@ -264,10 +266,10 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 
 | Action | What it does | Next |
 | --- | --- | --- |
-| **Browse**, camera and keypoint **Add**, and chip **×** | Set the working folder, add the case-sensitive camera/keypoint names, or remove entries from the draft. **Reference Camera** sets the sync anchor. | Check the video names and landmark list before saving. |
+| **Browse**, camera and keypoint **Add**, and chip **×** | Set **Workspace / Base Run Folder** (`config.yml` home and base directory for new `run_YYYYMMDD_HHMMSS` imports), add case-sensitive camera or keypoint names (single items, comma- or semicolon-separated lists, or pasted multi-line lists split into individual chips automatically), or remove entries from the draft. **Reference Camera** sets the sync anchor. | Check the camera identifiers and landmark list before saving. Any un-added text remaining in the camera or keypoint inputs is committed automatically when saving. |
 | **Skeleton Connections** and **Connect Landmarks** | Add pairs used for drawing the skeleton in the labeler and diagnostic plots. Remove a pair with its **×**. | Save the rig to apply the draft. |
-| **Custom Folder Overrides** | Set the raw recordings, training projects, calibration, or annotator name. | The raw folder becomes the default in Ingest. |
-| **Save Rig Configuration** | Creates or opens the workspace if needed, then saves cameras, landmarks, folders, and skeleton through `PUT /api/config`. | Go to Ingest or define virtual views first. |
+| **Storage Locations — Raw Data, Training Labels, Trained Models & Calibration** | Configure separate paths for **Raw Video Source Folder** (`paths.raw_root`), **Training Datasets & Labels Folder** (`paths.projects_root`), **Trained Models Folder** (`paths.model_dir`, allowing trained checkpoints `<model_dir>/<tag>/` to reside completely outside `run_YYYYMMDD_HHMMSS` trial folders and be shared across datasets), **Calibration Folder** (`paths.calibration_root`), and **Annotator Name**. The live **Resolved Folder Layout** box displays exact target paths as fields are edited, and Steps 4 (`Train`) and 5 (`Track`) surface the active model and run directories at the top of the page. | The raw folder pre-fills Step 2 (Ingest), while `paths.model_dir` decouples trained model checkpoints from individual run folders. |
+| **Save Rig Configuration** | Auto-commits pending camera/keypoint input text, creates or opens the workspace if needed, and saves cameras, landmarks, separated storage folders, and skeleton edges through `PUT /api/config`. | Go to Ingest or define virtual views first. |
 
 ![Virtual camera crop editor with numbered actions](images/ui_step1_virtual_cameras.png)
 
@@ -391,8 +393,8 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 
 | Action | What it does | Next |
 | --- | --- | --- |
-| **Import raw recordings**, **Browse**, **Scan** | Choose a source folder. The browser scans when a folder is selected or the path is committed, using `GET /api/trials?source_root=...`. Scan repeats the discovery. | Check the candidate trial count and choose a synchronization method. |
-| **Synchronization Method** | **Bonsai Timestamp File** reads distinct per-camera sidecars. **Custom CSV / TSV** uses the configured filename pattern, separator, column, and time unit. **Externally Synchronized Videos** checks container frame counts, frame rates, and relative presentation timelines, and exposes an explicit confirmation checkbox (`sync.externally_synchronized: true`) required before 3D triangulation. | Confirm the recording format before importing. Container timelines alone cannot prove acquisition start alignment without external hardware trigger confirmation. |
+| **Import raw recordings**, **Browse**, **Scan** | Choose a source folder. The browser scans trial directories (`GET /api/trials?source_root=...`) and inspects `.txt`, `.csv`, and `.tsv` timing candidates (`GET /api/sync/inspect`), listing camera sidecars (such as `{camera}-relative times.txt`) separately from non-camera logs (such as `encoder_log.txt`) alongside an auto-detected format summary and 3-row parsed preview table. | Click a discovered timing file candidate if multiple exist, verify the previewed columns and frame rate, or open **Customize Separator & Columns** to override. |
+| **Synchronization Template / Time Format** | Defaults to **AOL Rig Timestamp File (`{camera}-relative times.txt`)** (`aol_tsv`: Tab-separated 1-based Frame in Column 1, Relative ms in Column 2, and `DD-MM-YYYY;HH:MM:SS.ffff` wall-clock timestamp in Column 3). Also offers **Bonsai Timestamp CSV (`{camera}_timestamps.csv`)**, **Custom Timestamp Table (`.txt` / `.csv` / `.tsv`)**, **Spinnaker / Legacy Relative Times**, and **Externally Synchronized Videos** (which exposes `sync.externally_synchronized: true` required before 3D triangulation when no sidecar files exist). Manual controls support **Auto-detect**, **Tab (`\t`)**, **Comma (`,`)**, **Space / Whitespace**, **Semicolon (`;`)**, and **Custom** separators plus **1-based** **Frame Number Column** (`None` or `Column 1..N`) and **Timestamp Column** (`Column 1..N` or header name), translated automatically to 0-based indices in `config.yml`. | Confirm that the live 3-row preview highlights the intended `[Frame]` and `[Timestamp]` columns before importing. |
 | **Encoding & Sync Options** | Set video quality (CRF), keyframe interval, worker count, drift tolerance, dropped-frame repair, and re-import behavior. Timestamp-based repair requires usable timestamp data. | Keep the workspace settings unless the recordings need different values. |
 | **Import & Verify Videos** | `POST /api/ingest` launches FFmpeg conversion and scoped preflight. The pipeline saves a conversion ledger and activates the run after the applicable checks and config write succeed. | Read the import result and review the trial table. |
 | **Select All** and **Save Trial Selection** | Select eligible trial rows and persist the scope through `POST /api/config/active-run`. Failed trials are excluded automatically. | Confirm the selected and verified counts before Label or Track. |

@@ -887,12 +887,22 @@ async function pollSystemHealthDot() {
   if (!dot) return;
   try {
     const info = await apiGet("/api/environments");
-    const ok = Boolean(info.conda_available && info.ffmpeg_available);
+    const ffprobeOk = info.ffprobe_available !== false;
+    const ffmpegOk = Boolean(info.ffmpeg_available && ffprobeOk);
+    const ok = Boolean(info.conda_available && ffmpegOk);
     dot.className = `health-dot ${ok ? "dot-ok" : "dot-warn"}`;
+    const ingestWarn = document.getElementById("ingest-fftools-warning");
+    if (ingestWarn) {
+      ingestWarn.classList.toggle("hidden", ffmpegOk);
+    }
     if (sysBtn) {
+      const missing = [];
+      if (!info.conda_available) missing.push("Conda");
+      if (!info.ffmpeg_available) missing.push("ffmpeg");
+      if (!ffprobeOk) missing.push("ffprobe");
       sysBtn.title = ok
-        ? "System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs"
-        : "System attention needed (check Conda or FFmpeg) — click to inspect System & Environments";
+        ? "System ready (Conda, ffmpeg, and ffprobe detected) — click to manage Conda environments and GPUs"
+        : `System attention needed (missing ${missing.join(", ")} — run 'conda install -c conda-forge ffmpeg -y' if FFmpeg/ffprobe is missing) — click to inspect System & Environments`;
     }
   } catch (_e) {
     dot.className = "health-dot dot-warn";

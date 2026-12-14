@@ -4,6 +4,9 @@ This guide outlines the standard operational procedure for processing newly acqu
 
 Open the browser with `behavior-pipeline ui --config /data/experiment_root/config.yml --open-browser`. Choose **Track new recordings**, **Train a new model**, or **Convert videos only** from **Start**. The [browser UI guide](07_web_ui_and_hpc_sessions.md) explains every stage, outputs, and recovery steps. Open **What the numbers mean** below each screenshot to look up its controls. Use the exported `tracking_export/` bundle for playback in [avialsync](https://avialsync.readthedocs.io/en/stable/index.html).
 
+> [!IMPORTANT]
+> **Windows Workstations:** Run all terminal commands inside **Ubuntu on WSL2** (`user@pc:~$`), never Windows PowerShell or Windows Anaconda Prompt. Windows drives (`C:\...`, `D:\...`) are mounted at `/mnt/c/...` and `/mnt/d/...`, and `http://127.0.0.1:8765` opens directly in your Windows web browser.
+
 ---
 
 ## 1. Phase 1: Local Data Ingestion and Synchronization Check

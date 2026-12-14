@@ -212,8 +212,10 @@ def _build_ffmpeg_cmd(
 
     Project-wide default encoding: CRF 15, GOP 1 (all-keyframe), yuv420p.
     """
+    from behavior_pipeline.pipeline.batch_convert import resolve_fftool
+
     return [
-        "ffmpeg", "-y",
+        resolve_fftool("ffmpeg"), "-y",
         "-f",        "rawvideo",
         "-vcodec",   "rawvideo",
         "-pix_fmt",  "bgr24",

@@ -91,6 +91,9 @@ class UiServer(uvicorn.Server):
 def run_ui(
     default_config: Optional[Path], host: str, port: int, open_browser: Optional[bool], keep_alive: bool,
 ) -> None:
+    from behavior_pipeline.core.env import enforce_supported_platform
+
+    enforce_supported_platform()
     local = _is_loopback(host)
     if open_browser is None:
         open_browser = local

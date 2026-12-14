@@ -442,6 +442,22 @@ def _write_registry(registry_path: Path, data: dict[str, Any]) -> None:
         raise
 
 
+def _find_host_binary(name: str) -> str | None:
+    """Locate *name* on PATH or inside the active Conda/Python environment prefix."""
+    found = shutil.which(name)
+    if found:
+        return found
+    py_dir = Path(sys.executable).resolve().parent
+    conda_pref = os.environ.get("CONDA_PREFIX", "").strip()
+    candidates = [py_dir / name]
+    if conda_pref:
+        candidates.append(Path(conda_pref) / "bin" / name)
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
 def inspect_environments(registry_path: Path | None = None) -> dict[str, Any]:
     """
     Inspect local Conda environments, pipeline role mappings, FFmpeg binaries, and GPUs.
@@ -477,8 +493,10 @@ def inspect_environments(registry_path: Path | None = None) -> dict[str, Any]:
                 "valid": False,
             }
 
-    ffmpeg_path = shutil.which("ffmpeg")
-    ffprobe_path = shutil.which("ffprobe")
+    ffmpeg_path = _find_host_binary("ffmpeg")
+    ffprobe_path = _find_host_binary("ffprobe")
+    ssh_path = _find_host_binary("ssh")
+    rsync_path = _find_host_binary("rsync")
     gpus = _query_nvidia_gpus()
     is_wsl2 = _detect_wsl2()
 
@@ -490,6 +508,8 @@ def inspect_environments(registry_path: Path | None = None) -> dict[str, Any]:
         "mappings": mappings,
         "ffmpeg": {"available": ffmpeg_path is not None, "path": ffmpeg_path},
         "ffprobe": {"available": ffprobe_path is not None, "path": ffprobe_path},
+        "ssh": {"available": ssh_path is not None, "path": ssh_path},
+        "rsync": {"available": rsync_path is not None, "path": rsync_path},
         "gpus": gpus,
         "is_wsl2": is_wsl2,
         "host_platform": "wsl2" if is_wsl2 else sys.platform,
@@ -670,12 +690,28 @@ def provision_environment(
         registry_path=registry_path,
     )
     _emit_log(on_log, f"Registered '{canonical_role}' -> {resolved_py}.")
+
+    dali_patch_result: dict[str, Any] | None = None
+    if canonical_role == "lightning-pose" and _detect_wsl2():
+        dali_patch_result = set_wsl2_dali_patch(enable=True, registry_path=registry_path)
+        if dali_patch_result.get("ok"):
+            _emit_log(
+                on_log,
+                f"WSL2 detected: automatically applied NVIDIA DALI CPU video reader patch to '{target_env_name}'.",
+            )
+        elif dali_patch_result.get("error"):
+            _emit_log(
+                on_log,
+                f"WSL2 DALI patch note: {dali_patch_result['error']}",
+            )
+
     return {
         "ok": True,
         "role": canonical_role,
         "env_name": target_env_name,
         "python_path": resolved_py,
         "mapping": mapping,
+        "dali_patch": dali_patch_result,
         "commands": commands,
         "error": None,
     }

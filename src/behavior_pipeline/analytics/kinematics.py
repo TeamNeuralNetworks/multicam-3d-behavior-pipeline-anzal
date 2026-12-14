@@ -626,8 +626,10 @@ def _render_parallel(
     if out_vid.exists():
         out_vid.unlink()
 
+    from behavior_pipeline.pipeline.batch_convert import resolve_fftool
+
     cmd = [
-        "ffmpeg", "-y",
+        resolve_fftool("ffmpeg"), "-y",
         "-framerate", str(fps),
         "-i",         str(frames_dir / "frame_%05d.png"),
         *_FFMPEG_ENCODE_ARGS,

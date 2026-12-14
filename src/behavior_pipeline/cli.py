@@ -546,6 +546,9 @@ def main():
 
     # ── Dispatch ──────────────────────────────────────────────────────────────
     args = parser.parse_args()
+    from behavior_pipeline.core.env import enforce_supported_platform
+
+    enforce_supported_platform()
     REPO_ROOT = Path(__file__).resolve().parents[2]
 
     if args.command == "setup-envs":

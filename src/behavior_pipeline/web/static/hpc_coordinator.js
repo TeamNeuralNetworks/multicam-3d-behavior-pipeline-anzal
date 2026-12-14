@@ -59,13 +59,15 @@ function mountStep4Train() {
       </div>
     </div>
 
+    <div id="train-storage-strip" class="storage-context-strip hidden"></div>
+
     <div class="hig-card">
       <div class="form-field">
         <span class="field-title">Run On</span>
         <div>
           <div class="segmented-control" role="tablist" aria-label="Training target">
-            <button type="button" class="seg-btn active" data-train-runon="local">This Computer</button>
-            <button type="button" class="seg-btn" data-train-runon="remote">Cluster</button>
+            <button type="button" class="seg-btn active" data-train-runon="local" title="Train directly on this machine's local GPU">This Computer</button>
+            <button type="button" class="seg-btn" data-train-runon="remote" title="Stage training inputs over SSH and submit a detached Slurm or tmux job on a remote GPU server">Cluster</button>
           </div>
         </div>
       </div>
@@ -74,27 +76,27 @@ function mountStep4Train() {
         <div class="server-strip-top">
           <div class="server-strip-controls">
             <label for="train-profile-select" class="field-title" style="margin-right: 4px;">Target Server</label>
-            <select id="train-profile-select" aria-label="Training target server"></select>
-            <span id="train-conn-pill" class="hig-pill pill-neutral">
+            <select id="train-profile-select" aria-label="Training target server" title="Choose the configured SSH GPU server or HPC cluster profile"></select>
+            <span id="train-conn-pill" class="hig-pill pill-neutral" title="Current SSH connectivity status for the selected target server">
               <span class="health-dot dot-warn" aria-hidden="true"></span>
               <span>Checking</span>
             </span>
           </div>
           <div class="inline-row">
-            <button id="btn-train-connect" class="btn btn-secondary btn-sm" type="button">Connect</button>
-            <button id="btn-train-manage-servers" class="btn btn-secondary btn-sm" type="button">Manage Servers...</button>
+            <button id="btn-train-connect" class="btn btn-secondary btn-sm" type="button" title="Establish or verify the multiplexed SSH session to this server">Connect</button>
+            <button id="btn-train-manage-servers" class="btn btn-secondary btn-sm" type="button" title="Open Compute Server Profiles to add or edit SSH and Slurm settings">Manage Servers...</button>
           </div>
         </div>
         <div class="server-strip-top">
           <span class="persistence-note-pill">Survives closing browser &amp; UI via Slurm / detached tmux</span>
           <div class="inline-row">
-            <select id="train-session-mode" class="btn-sm" style="height: 30px; font-size: 12.5px;" aria-label="Session persistence mode">
+            <select id="train-session-mode" class="btn-sm" style="height: 30px; font-size: 12.5px;" aria-label="Session persistence mode" title="Choose how the remote training job stays alive when disconnected">
               <option value="">Profile Default Mode</option>
               <option value="slurm">Slurm Batch (sbatch)</option>
               <option value="tmux">Detached tmux Session</option>
             </select>
-            <label class="checkbox-row" style="font-size: 12.5px;">
-              <input type="checkbox" id="train-sync-before" checked />
+            <label class="checkbox-row" style="font-size: 12.5px;" title="Upload the local Lightning Pose training dataset and config.yml before submitting">
+              <input type="checkbox" id="train-sync-before" checked title="Toggle pre-submission upload of local training dataset" />
               <span>Upload local training inputs</span>
             </label>
           </div>
@@ -103,38 +105,44 @@ function mountStep4Train() {
 
       <div class="form-grid-2" style="align-items: end;">
         <div class="form-field">
-          <span class="field-title">Tracking Mode</span>
+          <span class="field-title">
+            Tracking Mode
+            <span class="help-tip" tabindex="0" data-tip="Multi-View trains a single multi-camera model using cross-view geometric consistency (_mv tag). Single-View trains an independent 2D network per camera (_sv tag).">?</span>
+          </span>
           <div>
             <div class="segmented-control" role="tablist" aria-label="Tracking architecture">
-              <button type="button" class="seg-btn active" data-train-viewmode="multiview">Multi-View</button>
-              <button type="button" class="seg-btn" data-train-viewmode="singleview">Single-View</button>
+              <button type="button" class="seg-btn active" data-train-viewmode="multiview" title="Joint multi-camera model leveraging cross-view geometric consistency (_mv)">Multi-View</button>
+              <button type="button" class="seg-btn" data-train-viewmode="singleview" title="Independent 2D network per camera view (_sv)">Single-View</button>
             </div>
           </div>
         </div>
 
         <div class="form-field">
-          <label for="train-ensemble-n">Ensemble Size (Models)</label>
-          <input id="train-ensemble-n" type="number" min="1" max="5" value="3" />
+          <label for="train-ensemble-n">
+            Ensemble Size (Models)
+            <span class="help-tip" tabindex="0" data-tip="Number of differently seeded model slots (model_0 .. model_N-1) trained so Ensemble Kalman Smoothing (EKS) can weight predictions by ensemble variance.">?</span>
+          </label>
+          <input id="train-ensemble-n" type="number" min="1" max="5" value="3" title="Number of independent random-seed models (1-5) to train for EKS smoothing (3+ recommended)" />
         </div>
       </div>
 
       <details class="hig-disclosure">
-        <summary>Advanced Training Options</summary>
+        <summary title="Expand to configure maximum epochs, ResNet/ViT backbone, input resolution, or individual model slots">Advanced Training Options</summary>
         <div class="disclosure-body">
           <div class="form-grid-3">
             <div class="form-field">
               <label for="cfg-lp-epochs">Maximum Epochs</label>
-              <input id="cfg-lp-epochs" type="number" min="1" value="300" />
+              <input id="cfg-lp-epochs" type="number" min="1" value="300" title="Upper bound on training epochs per model slot (early stopping halts sooner if validation plateaus)" />
             </div>
             <div class="form-field">
               <label for="cfg-lp-backbone">Backbone Network</label>
-              <input id="cfg-lp-backbone" type="text" value="resnet50_animal_ap10k" />
+              <input id="cfg-lp-backbone" type="text" value="resnet50_animal_ap10k" title="Pretrained Lightning Pose feature extractor (for example, resnet50_animal_ap10k or resnet50)" />
             </div>
             <div class="form-field">
               <label for="cfg-lp-h">Image Size (Height x Width)</label>
               <div class="input-action-row">
-                <input id="cfg-lp-h" type="number" min="64" step="32" value="256" />
-                <input id="cfg-lp-w" type="number" min="64" step="32" value="256" />
+                <input id="cfg-lp-h" type="number" min="64" step="32" value="256" title="Resized input frame height in pixels (multiple of 32)" />
+                <input id="cfg-lp-w" type="number" min="64" step="32" value="256" title="Resized input frame width in pixels (multiple of 32)" />
               </div>
             </div>
           </div>
@@ -142,17 +150,17 @@ function mountStep4Train() {
           <div class="inline-row" style="margin-top: 12px; justify-content: space-between;">
             <div class="inline-row">
               <span class="field-title">Model Slots:</span>
-              <label class="checkbox-row"><input type="checkbox" class="train-slot-cb" value="0" /> 0</label>
-              <label class="checkbox-row"><input type="checkbox" class="train-slot-cb" value="1" /> 1</label>
-              <label class="checkbox-row"><input type="checkbox" class="train-slot-cb" value="2" /> 2</label>
-              <label class="checkbox-row"><input type="checkbox" class="train-slot-cb" value="3" /> 3</label>
-              <label class="checkbox-row"><input type="checkbox" class="train-slot-cb" value="4" /> 4</label>
-              <label class="checkbox-row" style="margin-left: 8px;">
-                <input type="checkbox" id="train-force" />
+              <label class="checkbox-row" title="Target ensemble slot 0"><input type="checkbox" class="train-slot-cb" value="0" /> 0</label>
+              <label class="checkbox-row" title="Target ensemble slot 1"><input type="checkbox" class="train-slot-cb" value="1" /> 1</label>
+              <label class="checkbox-row" title="Target ensemble slot 2"><input type="checkbox" class="train-slot-cb" value="2" /> 2</label>
+              <label class="checkbox-row" title="Target ensemble slot 3"><input type="checkbox" class="train-slot-cb" value="3" /> 3</label>
+              <label class="checkbox-row" title="Target ensemble slot 4"><input type="checkbox" class="train-slot-cb" value="4" /> 4</label>
+              <label class="checkbox-row" style="margin-left: 8px;" title="Retrain slots even if a completed checkpoint already exists in the Trained Models Folder">
+                <input type="checkbox" id="train-force" title="Toggle forced model retraining" />
                 <span>Re-train completed models</span>
               </label>
             </div>
-            <button id="btn-train-rebuild-lp" class="btn btn-secondary btn-sm" type="button">Rebuild LP Dataset</button>
+            <button id="btn-train-rebuild-lp" class="btn btn-secondary btn-sm" type="button" title="Save modified architecture/image-size settings and regenerate the Lightning Pose training scaffold">Rebuild LP Dataset</button>
           </div>
           <p class="field-hint">Selecting model slots reruns those slots. With no slots selected, re-training uses the requested ensemble size.</p>
         </div>
@@ -160,11 +168,11 @@ function mountStep4Train() {
 
       <div class="cta-row">
         <span id="train-status-caption" class="subtle-caption">Trains ensemble members with distinct random seeds for uncertainty-weighted smoothing.</span>
-        <button id="btn-run-train" class="btn btn-primary" type="button">Train Pose Model</button>
+        <button id="btn-run-train" class="btn btn-primary" type="button" title="Start training the pose ensemble and save checkpoints into the Trained Models Folder">Train Pose Model</button>
       </div>
     </div>
 
-    <button id="btn-train-refresh-sessions" class="btn btn-secondary btn-sm cluster-jobs-link" type="button">Cluster Jobs</button>
+    <button id="btn-train-refresh-sessions" class="btn btn-secondary btn-sm cluster-jobs-link" type="button" title="View active and completed remote training and tracking jobs">Cluster Jobs</button>
 
     <!-- Training Convergence Card (Strictly hidden until metrics.csv exists) -->
     <div id="train-loss-card" class="hig-card hidden">
@@ -208,13 +216,15 @@ function mountStep5Track() {
       </div>
     </div>
 
+    <div id="track-storage-strip" class="storage-context-strip hidden"></div>
+
     <div class="hig-card">
       <div class="form-field">
         <span class="field-title">Where to run tracking</span>
         <div>
           <div class="segmented-control" role="group" aria-label="Tracking location">
-            <button type="button" class="seg-btn active" data-track-mode="local" aria-pressed="true">This Computer</button>
-            <button type="button" id="btn-track-cluster" class="seg-btn" data-track-mode="remote_session" aria-pressed="false">Cluster</button>
+            <button type="button" class="seg-btn active" data-track-mode="local" aria-pressed="true" title="Run 2D pose prediction and Kalman smoothing on this machine">This Computer</button>
+            <button type="button" id="btn-track-cluster" class="seg-btn" data-track-mode="remote_session" aria-pressed="false" title="Run detached batch tracking or quota-aware backlog streaming on a remote SSH/HPC server">Cluster</button>
           </div>
         </div>
       </div>
@@ -222,8 +232,8 @@ function mountStep5Track() {
         <span class="field-title">Cluster job type</span>
         <div>
           <div class="segmented-control" role="group" aria-label="Cluster job type">
-            <button type="button" class="seg-btn" data-track-mode="remote_session">One Job</button>
-            <button type="button" class="seg-btn" data-track-mode="hpc">Process a Backlog</button>
+            <button type="button" class="seg-btn" data-track-mode="remote_session" title="Submit a single detached Slurm or tmux tracking session for the active dataset">One Job</button>
+            <button type="button" class="seg-btn" data-track-mode="hpc" title="Automatically stream untracked trials in disk-quota-bounded batches, pull results, and optionally clean remote scratch">Process a Backlog</button>
           </div>
         </div>
       </div>
@@ -235,16 +245,19 @@ function mountStep5Track() {
         </p>
 
         <details class="hig-disclosure">
-          <summary>Run Individual Sub-steps &amp; Options</summary>
+          <summary title="Expand to adjust EKS smoothness, target individual model slots, or run a single sub-step">Run Individual Sub-steps &amp; Options</summary>
           <div class="disclosure-body">
             <div class="form-grid-2">
               <div class="form-field">
-                <label for="cfg-lp-smooth">Kalman Smoothness Parameter</label>
-                <input id="cfg-lp-smooth" type="number" step="any" value="10.0" />
+                <label for="cfg-lp-smooth">
+                  Kalman Smoothness Parameter
+                  <span class="help-tip" tabindex="0" data-tip="Ensemble Kalman Smoother (EKS) temporal smoothness strength. Higher values enforce stronger temporal continuity; lower values follow rapid movements more tightly.">?</span>
+                </label>
+                <input id="cfg-lp-smooth" type="number" step="any" value="10.0" title="Temporal smoothing strength passed to Ensemble Kalman Smoother (default 10.0)" />
               </div>
               <div class="form-field" style="justify-content: flex-end;">
-                <label class="checkbox-row">
-                  <input type="checkbox" id="track-force" />
+                <label class="checkbox-row" title="Recompute 2D predictions, EKS outputs, or formatted H5 poses even if already completed (--force)">
+                  <input type="checkbox" id="track-force" title="Toggle forced re-execution of completed tracking sub-steps" />
                   <span>Re-run completed sub-steps</span>
                 </label>
               </div>
@@ -252,26 +265,26 @@ function mountStep5Track() {
 
             <div class="inline-row" style="margin: 10px 0 14px;">
               <span class="field-title">Model Slots:</span>
-              <label class="checkbox-row"><input type="checkbox" class="track-slot-cb" value="0" /> 0</label>
-              <label class="checkbox-row"><input type="checkbox" class="track-slot-cb" value="1" /> 1</label>
-              <label class="checkbox-row"><input type="checkbox" class="track-slot-cb" value="2" /> 2</label>
-              <label class="checkbox-row"><input type="checkbox" class="track-slot-cb" value="3" /> 3</label>
-              <label class="checkbox-row"><input type="checkbox" class="track-slot-cb" value="4" /> 4</label>
+              <label class="checkbox-row" title="Target ensemble slot 0"><input type="checkbox" class="track-slot-cb" value="0" /> 0</label>
+              <label class="checkbox-row" title="Target ensemble slot 1"><input type="checkbox" class="track-slot-cb" value="1" /> 1</label>
+              <label class="checkbox-row" title="Target ensemble slot 2"><input type="checkbox" class="track-slot-cb" value="2" /> 2</label>
+              <label class="checkbox-row" title="Target ensemble slot 3"><input type="checkbox" class="track-slot-cb" value="3" /> 3</label>
+              <label class="checkbox-row" title="Target ensemble slot 4"><input type="checkbox" class="track-slot-cb" value="4" /> 4</label>
             </div>
             <p class="field-hint">Selecting model slots reruns prediction or smoothing for those slots.</p>
 
             <div class="inline-row">
-              <button type="button" class="btn btn-secondary btn-sm" data-track-substep="predict">Predict</button>
-              <button type="button" class="btn btn-secondary btn-sm" data-track-substep="eks">Smooth (EKS)</button>
-              <button type="button" class="btn btn-secondary btn-sm" data-track-substep="eks2anipose">Format 2D</button>
-              <button type="button" class="btn btn-secondary btn-sm" data-track-substep="label-videos">Render Labeled Videos</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-track-substep="predict" title="Run 2D keypoint inference only across selected trials">Predict</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-track-substep="eks" title="Run Ensemble Kalman Smoothing only on existing model predictions">Smooth (EKS)</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-track-substep="eks2anipose" title="Convert smoothed 2D CSVs into Anipose pose-2d H5 files ready for triangulation">Format 2D</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-track-substep="label-videos" title="Render 2D keypoint overlay MP4s for visual quality inspection">Render Labeled Videos</button>
             </div>
           </div>
         </details>
 
         <div class="cta-row">
           <span id="track-ready-caption" class="subtle-caption">0 verified trials queued</span>
-          <button id="btn-run-track-sequence" class="btn btn-primary" type="button">Track Selected Trials</button>
+          <button id="btn-run-track-sequence" class="btn btn-primary" type="button" title="Run Predict, Smooth (EKS), and Format 2D sequentially across all selected trials">Track Selected Trials</button>
         </div>
       </div>
 
@@ -288,20 +301,20 @@ function mountStep5Track() {
               </span>
             </div>
             <div class="inline-row">
-              <button id="btn-track-session-connect" class="btn btn-secondary btn-sm" type="button">Connect</button>
-              <button id="btn-track-session-manage-servers" class="btn btn-secondary btn-sm" type="button">Manage Servers...</button>
+              <button id="btn-track-session-connect" class="btn btn-secondary btn-sm" type="button" title="Establish or verify the multiplexed SSH connection to this server">Connect</button>
+              <button id="btn-track-session-manage-servers" class="btn btn-secondary btn-sm" type="button" title="Open Compute Server Profiles to add or edit remote SSH/HPC servers">Manage Servers...</button>
             </div>
           </div>
           <div class="server-strip-top">
             <span class="persistence-note-pill">Survives closing browser &amp; UI via Slurm / detached tmux</span>
             <div class="inline-row">
-              <select id="track-session-mode" class="btn-sm" style="height: 30px; font-size: 12.5px;" aria-label="Tracking session persistence mode">
+              <select id="track-session-mode" class="btn-sm" style="height: 30px; font-size: 12.5px;" aria-label="Tracking session persistence mode" title="Select how the remote tracking session persists when disconnected">
                 <option value="">Profile Default Mode</option>
                 <option value="slurm">Slurm Batch (sbatch)</option>
                 <option value="tmux">Detached tmux Session</option>
               </select>
-              <label class="checkbox-row" style="font-size: 12.5px;">
-                <input type="checkbox" id="track-session-sync" checked />
+              <label class="checkbox-row" style="font-size: 12.5px;" title="Upload selected local trial MP4s, trained model checkpoints, and calibration files before submitting">
+                <input type="checkbox" id="track-session-sync" checked title="Toggle pre-submission upload of local trials and model checkpoints" />
                 <span>Upload local trials and dependencies</span>
               </label>
             </div>
@@ -311,12 +324,12 @@ function mountStep5Track() {
         <div class="form-field">
           <span class="field-title">Pipeline Steps in Detached Session</span>
           <div class="inline-row" style="margin-top: 4px;">
-            <label class="checkbox-row"><input type="checkbox" class="track-remote-step-cb" value="predict" checked /> Predict</label>
-            <label class="checkbox-row"><input type="checkbox" class="track-remote-step-cb" value="eks" checked /> Smooth (EKS)</label>
-            <label class="checkbox-row"><input type="checkbox" class="track-remote-step-cb" value="eks2anipose" checked /> Format 2D</label>
-            <label class="checkbox-row"><input type="checkbox" class="track-remote-step-cb" value="triangulate" /> Triangulate 3D</label>
-            <label class="checkbox-row" style="margin-left: 8px;">
-              <input type="checkbox" id="track-remote-force" />
+            <label class="checkbox-row" title="Include 2D ensemble prediction"><input type="checkbox" class="track-remote-step-cb" value="predict" checked /> Predict</label>
+            <label class="checkbox-row" title="Include Ensemble Kalman Smoothing"><input type="checkbox" class="track-remote-step-cb" value="eks" checked /> Smooth (EKS)</label>
+            <label class="checkbox-row" title="Include conversion to Anipose 2D H5 format"><input type="checkbox" class="track-remote-step-cb" value="eks2anipose" checked /> Format 2D</label>
+            <label class="checkbox-row" title="Include 3D triangulation (requires calibrated cameras)"><input type="checkbox" class="track-remote-step-cb" value="triangulate" /> Triangulate 3D</label>
+            <label class="checkbox-row" style="margin-left: 8px;" title="Pass --force so completed remote outputs are recomputed">
+              <input type="checkbox" id="track-remote-force" title="Toggle forced remote re-execution" />
               <span>Force re-run</span>
             </label>
           </div>
@@ -324,7 +337,7 @@ function mountStep5Track() {
 
         <div class="cta-row">
           <span class="subtle-caption">Submits a detached cluster or tmux session; reconnect later to inspect logs or pull results.</span>
-          <button id="btn-submit-detached-track" class="btn btn-primary" type="button">Submit Tracking Job</button>
+          <button id="btn-submit-detached-track" class="btn btn-primary" type="button" title="Stage inputs and submit a disconnect-safe remote tracking job">Submit Tracking Job</button>
         </div>
       </div>
 
@@ -334,15 +347,15 @@ function mountStep5Track() {
           <div class="server-strip-top">
             <div class="server-strip-controls">
               <label for="backlog-profile-select" class="field-title" style="margin-right: 4px;">Target Server</label>
-              <select id="backlog-profile-select" aria-label="Backlog target server"></select>
-              <span id="backlog-conn-pill" class="hig-pill pill-neutral">
+              <select id="backlog-profile-select" aria-label="Backlog target server" title="Choose the remote HPC profile used to stream untracked trial batches"></select>
+              <span id="backlog-conn-pill" class="hig-pill pill-neutral" title="Current SSH connectivity status for the selected target server">
                 <span class="health-dot dot-warn" aria-hidden="true"></span>
                 <span>Checking</span>
               </span>
             </div>
             <div class="inline-row">
-              <button id="btn-backlog-connect" class="btn btn-secondary btn-sm" type="button">Connect</button>
-              <button id="btn-track-manage-servers" class="btn btn-secondary btn-sm" type="button">Manage Servers...</button>
+              <button id="btn-backlog-connect" class="btn btn-secondary btn-sm" type="button" title="Establish or verify the multiplexed SSH session to this server">Connect</button>
+              <button id="btn-track-manage-servers" class="btn btn-secondary btn-sm" type="button" title="Open Compute Server Profiles to add or edit remote SSH/HPC servers">Manage Servers...</button>
             </div>
           </div>
           <div class="server-strip-top">
@@ -353,8 +366,11 @@ function mountStep5Track() {
 
         <div class="form-grid-2" style="margin-top: 12px;">
           <div class="form-field">
-            <label for="backlog-limit-mode">Batch Policy</label>
-            <select id="backlog-limit-mode">
+            <label for="backlog-limit-mode">
+              Batch Policy
+              <span class="help-tip" tabindex="0" data-tip="Controls how untracked trials are grouped into batches so remote scratch storage never overflows.">?</span>
+            </label>
+            <select id="backlog-limit-mode" title="Choose how untracked trials are partitioned into upload batches">
               <option value="budget">Disk Quota Cap</option>
               <option value="group">Trials per Experiment</option>
               <option value="all">All Untracked Trials</option>
@@ -363,18 +379,18 @@ function mountStep5Track() {
 
           <div class="form-field" id="backlog-budget-row">
             <label for="backlog-budget-gb">Maximum Trial Upload per Batch (GiB)</label>
-            <input id="backlog-budget-gb" type="number" step="0.5" min="0.1" value="50.0" />
+            <input id="backlog-budget-gb" type="number" step="0.5" min="0.1" value="50.0" title="Maximum total MP4 size uploaded in a single HPC batch (GiB)" />
           </div>
 
           <div class="form-field hidden" id="backlog-group-row">
             <label for="backlog-per-group">Trials per Experiment</label>
-            <input id="backlog-per-group" type="number" min="1" value="5" />
+            <input id="backlog-per-group" type="number" min="1" value="5" title="Maximum number of untracked trials uploaded per experiment subfolder in each batch" />
           </div>
         </div>
 
         <div class="inline-row" style="margin: 10px 0;">
-          <label class="checkbox-row">
-            <input type="checkbox" id="backlog-dry-run" />
+          <label class="checkbox-row" title="Compute and inspect the planned batch manifest locally without opening an SSH connection">
+            <input type="checkbox" id="backlog-dry-run" title="Toggle local dry-run batch preview" />
             <span>Preview the first batch without connecting</span>
           </label>
         </div>
@@ -382,21 +398,21 @@ function mountStep5Track() {
         <div id="backlog-preview-box" class="field-hint hidden" style="margin: 8px 0;"></div>
 
         <details class="hig-disclosure">
-          <summary>Remote Disk Cleanup</summary>
+          <summary title="Expand to audit and delete remote raw MP4s only after verified 3D trajectories are saved locally">Remote Disk Cleanup</summary>
           <div class="disclosure-body">
             <p class="field-hint" style="margin-top: 0; margin-bottom: 10px;">
-              Audits remote trial folders that already have verified 3D trajectories on disk before allowing raw video deletion.
+              Audits remote trial folders that already have verified 3D trajectories on disk before allowing raw MP4 deletion.
             </p>
             <div class="inline-row">
               <label for="cleanup-session-select">Cleanup workspace</label>
-              <select id="cleanup-session-select"><option value="">Server data root</option></select>
-              <button id="btn-cleanup-dryrun" class="btn btn-secondary btn-sm" type="button">1. Run Cleanup Audit</button>
-              <button id="btn-cleanup-confirm" class="btn btn-danger-subtle btn-sm" type="button" disabled>2. Confirm Delete Verified Videos</button>
-              <button id="btn-cleanup-discard" class="btn btn-secondary btn-sm hidden" type="button">Discard Approval</button>
+              <select id="cleanup-session-select" title="Select the remote batch workspace or server data root to audit for cleanup"><option value="">Server data root</option></select>
+              <button id="btn-cleanup-dryrun" class="btn btn-secondary btn-sm" type="button" title="Step 1: Verify byte-for-byte local 3D trajectory provenance before approving any remote MP4 deletion">1. Run Cleanup Audit</button>
+              <button id="btn-cleanup-confirm" class="btn btn-danger-subtle btn-sm" type="button" disabled title="Step 2: Permanently delete only remote MP4s that passed the cleanup audit">2. Confirm Delete Verified Videos</button>
+              <button id="btn-cleanup-discard" class="btn btn-secondary btn-sm hidden" type="button" title="Cancel the pending cleanup approval without deleting remote files">Discard Approval</button>
             </div>
             <pre id="cleanup-output-box" class="code-block hidden" style="margin-top: 10px; max-height: 180px;"></pre>
-            <label class="checkbox-row">
-              <input type="checkbox" id="backlog-auto-cleanup" />
+            <label class="checkbox-row" title="Automatically delete staged remote MP4s after each batch's 3D trajectories are downloaded and locally verified">
+              <input type="checkbox" id="backlog-auto-cleanup" title="Toggle automatic post-verification remote MP4 cleanup" />
               <span>Allow this backlog to remove remote videos after local 3D verification</span>
             </label>
           </div>
@@ -405,14 +421,14 @@ function mountStep5Track() {
         <div class="cta-row">
           <span class="subtle-caption">A saved batch resumes when the dataset, model, and server match.</span>
           <div class="inline-row">
-            <button id="btn-backlog-preview" class="btn btn-secondary" type="button">Preview Batch</button>
-            <button id="btn-backlog-start" class="btn btn-primary" type="button">Start or Resume Backlog</button>
+            <button id="btn-backlog-preview" class="btn btn-secondary" type="button" title="Inspect which untracked trials and total GiB will be included in the next batch">Preview Batch</button>
+            <button id="btn-backlog-start" class="btn btn-primary" type="button" title="Start or resume automated quota-bounded batch upload, remote tracking, and result download">Start or Resume Backlog</button>
           </div>
         </div>
       </div>
     </div>
 
-    <button id="btn-track-refresh-sessions" class="btn btn-secondary btn-sm cluster-jobs-link" type="button">Cluster Jobs</button>
+    <button id="btn-track-refresh-sessions" class="btn btn-secondary btn-sm cluster-jobs-link" type="button" title="View active and completed remote training and tracking jobs">Cluster Jobs</button>
 
     ${renderStepFooter("step-ingest", "Import", "step-triangulate", "Reconstruct 3D")}
   `;
@@ -588,8 +604,11 @@ function mountComputeProfilesSheet() {
       <div class="disclosure-body">
         <div class="form-grid-2" style="margin-bottom: 12px;">
           <div class="form-field">
-            <label for="prof-modules">Environment Modules (one per line)</label>
-            <textarea id="prof-modules" rows="2" placeholder="cuda/12.1" title="Environment module names passed to 'module load' prior to Conda activation (one per line)"></textarea>
+            <label for="prof-modules">
+              Environment Modules (comma- or newline-separated)
+              <span class="help-tip" tabindex="0" data-tip="Enter HPC module names separated by commas, semicolons, or newlines (for example: cuda/12.1, gcc/11.4). Each module is loaded before activating Conda.">?</span>
+            </label>
+            <textarea id="prof-modules" rows="2" placeholder="cuda/12.1, gcc/11.4" title="Environment module names passed to 'module load' prior to Conda activation (separate with commas or newlines)"></textarea>
           </div>
           <div class="form-field">
             <label for="prof-directives">Extra Scheduler Directives</label>
@@ -624,6 +643,38 @@ function mountComputeProfilesSheet() {
 
 // -- Step & Modal Refreshers --------------------------------------------------
 
+function renderStorageContextStrips(snap) {
+  const resolved = (snap && snap.resolved_paths) || {};
+  const tag = (snap && snap.effective_model_tag) || "default";
+  const modelBase = resolved.model_dir || "";
+  const sep = modelBase.includes("\\") ? "\\" : "/";
+  const modelScoped = modelBase ? `${modelBase.replace(/[\\/]+$/, "")}${sep}${tag}` : tag;
+
+  const trainStrip = document.getElementById("train-storage-strip");
+  if (trainStrip) {
+    trainStrip.classList.toggle("hidden", !modelBase);
+    trainStrip.innerHTML = `
+      <div class="storage-context-items">
+        <span title="Trained Lightning Pose checkpoints are saved here and can be shared across run folders">Trained models saved to: <code>${escapeHtml(modelScoped)}</code></span>
+        <span title="Extracted frames and CollectedData CSVs used to train this model">Training dataset: <code>${escapeHtml(resolved.projects_root || "")}</code></span>
+      </div>
+      <button type="button" class="btn btn-secondary btn-sm" data-goto-step="step-setup" title="Open Step 1 (Rig) to change where trained models or training datasets are stored">Change Folders in Rig</button>
+    `;
+  }
+
+  const trackStrip = document.getElementById("track-storage-strip");
+  if (trackStrip) {
+    trackStrip.classList.toggle("hidden", !resolved.analysis_root && !modelBase);
+    trackStrip.innerHTML = `
+      <div class="storage-context-items">
+        <span title="Active trial dataset folder receiving 2D predictions and smoothed trajectories">Active run folder: <code>${escapeHtml(resolved.analysis_root || "")}</code></span>
+        <span title="Trained model checkpoint directory loaded for 2D inference">Using trained model: <code>${escapeHtml(modelScoped)}</code></span>
+      </div>
+      <button type="button" class="btn btn-secondary btn-sm" data-goto-step="step-setup" title="Open Step 1 (Rig) to inspect or separate the Trained Models Folder from the Run Folder">Folders</button>
+    `;
+  }
+}
+
 export async function refreshTrainStep() {
   const configPath = state.activeConfigPath;
   if (!configPath) return;
@@ -638,6 +689,7 @@ export async function refreshTrainStep() {
     ]);
     if (configPath !== state.activeConfigPath) return;
     state.configSnapshot = snap;
+    renderStorageContextStrips(snap);
     hpcProfiles = profResp.profiles || [];
     remoteSessions = sessResp.sessions || [];
     renderAllProfileDropdowns();
@@ -684,6 +736,7 @@ export async function refreshTrackStep() {
     ]);
     if (configPath !== state.activeConfigPath) return;
     state.configSnapshot = snap;
+    renderStorageContextStrips(snap);
     hpcProfiles = profResp.profiles || [];
     remoteSessions = sessResp.sessions || [];
     renderAllProfileDropdowns();
@@ -1064,11 +1117,15 @@ function readProfileForm() {
     cpus_per_task: Number(document.getElementById("prof-cpus").value) || 8,
     mem_gb: Number(document.getElementById("prof-mem").value) || 32,
     walltime: document.getElementById("prof-walltime").value.trim() || "24:00:00",
-    module_loads: document
-      .getElementById("prof-modules")
-      .value.split("\n")
-      .map((s) => s.trim())
-      .filter(Boolean),
+    module_loads: Array.from(
+      new Set(
+        document
+          .getElementById("prof-modules")
+          .value.split(/[,;\r\n]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      )
+    ),
     extra_directives: document
       .getElementById("prof-directives")
       .value.split("\n")

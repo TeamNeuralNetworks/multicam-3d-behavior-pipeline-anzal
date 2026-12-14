@@ -1,23 +1,88 @@
 # Multi-Camera 3D Animal Behavior Tracking Protocol Pipeline
 
-This repository provides `behavior-pipeline`, a command-line orchestration framework and browser-based control plane (`behavior-pipeline ui`) for synchronized multi-camera 3D animal behavior tracking. It transforms multi-view recordings (`.avi`, `.mp4`, `.mkv`, `.mov`) into calibrated 3D kinematic trajectories by coordinating FFmpeg transcoding, configurable hardware or container timestamp synchronization (`bonsai_tsv`, `generic_table`, `video_only`), declarative N-view virtual/mirror camera geometry, native browser-based or DeepLabCut (DLC) multi-camera keypoint annotation, Lightning Pose (LP) ensemble training and inference, Paninski Lab Ensemble Kalman Smoothing (EKS), local/SSH/Slurm HPC backlog execution, and Anipose 3D triangulation across isolated Conda environments. Interactive 2D/3D synchronized trajectory-video playback is delegated to `avialsync` via the generated `<analysis_root>/tracking_export/` bundle (consult https://avialsync.readthedocs.io/en/stable/index.html if needed).
+This repository provides `behavior-pipeline`, a command-line orchestration framework and browser-based control plane (`behavior-pipeline ui`) for synchronized multi-camera 3D animal behavior tracking. It transforms multi-view recordings (`.avi`, `.mp4`, `.mkv`, `.mov`) into calibrated 3D kinematic trajectories by coordinating FFmpeg transcoding, configurable hardware or container timestamp synchronization (`aol_tsv`, `bonsai_tsv`, `generic_table`, `video_only`), declarative N-view virtual/mirror camera geometry, native browser-based or DeepLabCut (DLC) multi-camera keypoint annotation, Lightning Pose (LP) ensemble training and inference, Paninski Lab Ensemble Kalman Smoothing (EKS), local/SSH/Slurm HPC backlog execution, and Anipose 3D triangulation across isolated Conda environments. Interactive 2D/3D synchronized trajectory-video playback is delegated to `avialsync` via the generated `<analysis_root>/tracking_export/` bundle (consult https://avialsync.readthedocs.io/en/stable/index.html if needed).
 
 ---
 
-## Install from a Git clone
+## Installation (Linux & Ubuntu on WSL2)
 
-You’ll need Git and Conda. On Windows, run these commands from Ubuntu in WSL for the WSL workflow. Install [FFmpeg and FFprobe](#system-prerequisites) on the same machine before importing or converting videos.
+> [!IMPORTANT]
+> **Linux & Ubuntu on WSL2 Only — Native Windows Is Not Supported.**
+> Do **not** run installation or pipeline commands in Windows PowerShell, Command Prompt, or Windows Anaconda/Miniconda Prompt (`behavior-pipeline` blocks native `win32` Python at startup). On a Windows workstation, every terminal command runs inside **Ubuntu on WSL2**, while the browser UI opens normally in your Windows web browser.
+
+| If you are on a Windows PC | How it works with Ubuntu on WSL2 |
+|---|---|
+| **Terminal for all commands** | Open the **Ubuntu (WSL2)** terminal (`user@pc:~$`), **never** PowerShell (`PS C:\>`) or Windows Anaconda Prompt (`(base) C:\>`) |
+| **Windows data drives (`C:\...`, `D:\...`)** | Accessible directly inside WSL2 and the UI `Browse` folder picker at `/mnt/c/...` and `/mnt/d/...` (clone the code repository itself inside Linux `~/` for fast I/O) |
+| **Browser UI (`behavior-pipeline ui`)** | Start the server inside Ubuntu (WSL2) and open `http://127.0.0.1:8765` in your regular **Windows Chrome, Edge, or Firefox** browser |
+
+### Step 0: One-Time Host Setup (Windows WSL2 vs. Native Linux / HPC)
+
+#### Option A — Windows Workstation (First-Time Ubuntu WSL2 + Linux Conda Setup)
+1. **Install Ubuntu on WSL2** *(skip if Ubuntu on WSL2 is already installed)*: Open Windows PowerShell **once** as Administrator, run the command below, restart Windows if prompted, and then launch the **Ubuntu** app from the Start Menu to finish creating your Linux user account. **Close PowerShell afterwards — every subsequent step runs inside Ubuntu (WSL2).**
+   ```powershell
+   # Run ONCE in Windows PowerShell (Administrator) only if Ubuntu WSL2 is not yet installed:
+   wsl --install -d Ubuntu
+   ```
+2. **Install Ubuntu OS packages and a Linux Conda distribution inside Ubuntu (WSL2)**: Windows Anaconda/Miniconda installations under `C:\...` cannot be used inside WSL2. Run the commands below inside your **Ubuntu (WSL2)** terminal (`user@pc:~$`):
+   ```bash
+   # Run inside Ubuntu (WSL2) terminal (user@pc:~$):
+   sudo apt update
+   sudo apt install -y git curl ffmpeg openssh-client rsync tmux libgl1 libglib2.0-0t64
+   # (On Ubuntu 22.04, substitute libglib2.0-0 for libglib2.0-0t64)
+
+   # Install Linux Miniforge inside Ubuntu if 'which conda' is empty or points to /mnt/c/...:
+   curl -fsSL -O https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh
+   bash Miniforge3-Linux-x86_64.sh -b -p "$HOME/miniforge3"
+   "$HOME/miniforge3/bin/conda" init bash
+   source ~/.bashrc
+
+   # Verify all binaries resolve to Linux paths (/home/... or /usr/bin/...), NEVER /mnt/c/...:
+   which conda python ffprobe
+   ```
+
+#### Option B — Native Linux Workstation or Rootless HPC Cluster
+- **Ubuntu 24.04 / 22.04 workstations (with `sudo`):** Run `sudo apt update && sudo apt install -y git ffmpeg openssh-client rsync tmux libgl1 libglib2.0-0t64` (`libglib2.0-0` on 22.04).
+- **Rootless Linux GPU servers & HPC clusters (no `sudo`):** Step 1 below installs `ffmpeg` and `ffprobe` (with GPL `libx264`) directly via `conda-forge`. If `rsync`, `openssh`, or `tmux` are missing on the host, append `rsync openssh tmux` to the `conda create` command in Step 1.
+
+### Step 1: Clone the Repository and Install the Base Environment
 
 ```bash
-git clone --branch fix/web-hpc-workflow https://github.com/TeamNeuralNetworks/multicam-3d-behavior-pipeline-anzal.git
+# Run inside Ubuntu (WSL2) or Linux terminal — NEVER Windows PowerShell / Anaconda Prompt:
+cd ~
+git clone https://github.com/TeamNeuralNetworks/multicam-3d-behavior-pipeline-anzal.git
 cd multicam-3d-behavior-pipeline-anzal
-conda create -n behavior-pipeline python=3.10 pip -y
+
+# '-c conda-forge ffmpeg' installs both ffmpeg (with GPL libx264) and ffprobe:
+conda create -n behavior-pipeline -c conda-forge python=3.10 pip ffmpeg -y
 conda activate behavior-pipeline
 python -m pip install -e .
 behavior-pipeline --help
 ```
 
-Once installed, [launch the browser UI](#browser-ui). Before running Lightning Pose or Anipose jobs, [map or create their Conda environments](#isolated-processing-environments).
+*(Always install Conda `ffmpeg` from `-c conda-forge` or OS `apt`; `pip install imageio-ffmpeg` does **not** include `ffprobe`.)*
+
+### Step 2: Map or Provision Processing Environments
+
+Skip this step if you only need standalone video conversion (`Convert videos only`). Before running Lightning Pose training/tracking or Anipose calibration/3D triangulation, map existing environments or create new ones either from the CLI or via the **System** button in the browser UI:
+
+```bash
+# Run inside Ubuntu (WSL2) or Linux terminal:
+conda activate behavior-pipeline
+behavior-pipeline setup-envs
+```
+
+On WSL2 hosts, provisioning `Lightning-Pose-EKS` automatically applies the WSL2 NVIDIA DALI CPU video-decode patch (see [Isolated Processing Environments](#isolated-processing-environments) and [`docs/environments.md`](docs/environments.md)).
+
+### Step 3: Launch the Browser UI
+
+```bash
+# Run inside Ubuntu (WSL2) or Linux terminal:
+conda activate behavior-pipeline
+behavior-pipeline ui --host 127.0.0.1 --port 8765 --open-browser
+```
+
+On Windows hosts, open `http://127.0.0.1:8765` in your regular Windows browser (if `--open-browser` does not open a tab automatically) and browse Windows drives under `/mnt/c/...`. See [Browser UI](#browser-ui) below for an overview of the workflow chooser.
 
 ---
 
@@ -64,7 +129,7 @@ conda activate behavior-pipeline
 behavior-pipeline ui --host 127.0.0.1 --port 8765 --open-browser
 ```
 
-Pass `--config /path/to/experiment/config.yml` to open an existing workspace. The UI runs in the browser without Node.js or Docker. On Windows, start it inside WSL if local jobs should use your WSL Conda environments.
+Pass `--config /path/to/experiment/config.yml` to open an existing workspace. The UI runs in the browser without Node.js or Docker. On Windows hosts, always launch `behavior-pipeline ui` inside Ubuntu WSL2; WSL2 forwards `http://127.0.0.1:8765` to your Windows browser automatically.
 
 ![Behavior Pipeline workflow chooser](docs/images/ui_preview_start.png)
 
@@ -179,26 +244,17 @@ To execute the same standalone conversion in the browser (`behavior-pipeline ui`
 
 ---
 
-## 3. Installation and Environment Setup
+## 3. Environment Architecture and WSL2 GPU Notes
 
-### System Prerequisites
-
-FFmpeg (`ffmpeg` and `ffprobe`) must be installed on the host operating system for video transcoding, stream probing, SSIM auditing, and overlay rendering.
-
-On Ubuntu 24.04, including WSL, install these FFmpeg and OpenCV packages.
-
-```bash
-sudo apt update
-sudo apt install ffmpeg libgl1 libglib2.0-0t64
-```
-
-On Ubuntu 22.04, use `libglib2.0-0` for the GLib package.
+Host prerequisites (`Ubuntu on WSL2` vs. native Linux / rootless HPC, `-c conda-forge ffmpeg`, `ssh`, `rsync`, `tmux`, and OpenGL libraries) and base installation are covered step-by-step at the top of this document under [Installation (Linux & Ubuntu on WSL2)](#installation-linux--ubuntu-on-wsl2).
 
 ### Isolated Processing Environments
 
-After installing the pipeline from the [Git clone](#install-from-a-git-clone), map or create separate environments for Lightning Pose, Anipose, and optional DeepLabCut. Run the setup command from the active `behavior-pipeline` environment or use **System** in the browser.
+After completing [Step 1](#step-1-clone-the-repository-and-install-the-base-environment), map or create separate Conda environments for Lightning Pose (`bp_lightning-pose-eks`), Anipose (`bp_anipose`), and optional DeepLabCut (`bp_deeplabcut`) via `behavior-pipeline setup-envs` or **System** in `behavior-pipeline ui`:
 
 ```bash
+# Run inside Ubuntu (WSL2) or Linux terminal:
+conda activate behavior-pipeline
 behavior-pipeline setup-envs
 ```
 
@@ -206,7 +262,7 @@ behavior-pipeline setup-envs
 
 ### WSL2 NVIDIA DALI Configuration (Local GPU Training/Prediction on Windows)
 
-WSL2 does not expose hardware NVDEC video decoding to NVIDIA DALI, causing Lightning Pose context/video readers to fail by default. If running `train` or `predict` on a local WSL2 GPU rather than native Linux/HPC, toggle the WSL2 DALI CPU-decode patch in `behavior-pipeline ui` (`System` sheet) or apply it via CLI inside `bp_lightning-pose-eks`:
+WSL2 does not expose hardware NVDEC video decoding to NVIDIA DALI, causing Lightning Pose's default GPU video reader to fail if unpatched. When `bp_lightning-pose-eks` is provisioned on a WSL2 host via `behavior-pipeline setup-envs` or `behavior-pipeline ui` (`System` sheet -> `Provision`), the WSL2 DALI CPU-decode patch is applied automatically. If mapping a pre-existing `bp_lightning-pose-eks` environment manually, toggle the patch in `behavior-pipeline ui` (`System` sheet) or apply it via CLI:
 
 ```bash
 conda activate bp_lightning-pose-eks

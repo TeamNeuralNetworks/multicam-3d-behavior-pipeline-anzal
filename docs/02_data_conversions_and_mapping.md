@@ -207,25 +207,33 @@ Both `ingest` (frame-drop resampling via `calculate_frame_mapping()`) and `step 
 
 ```yaml
 sync:
-  mode: bonsai_tsv                   # "bonsai_tsv" | "generic_table" | "video_only"
-  pattern: null                      # e.g. "{camera}_timestamps.csv" for generic_table
-  delimiter: null                    # e.g. "," or "\t" (auto-detected when null)
-  timestamp_col: 2                   # 0-based column index or header column name
+  mode: aol_tsv                      # "aol_tsv" | "bonsai_tsv" | "generic_table" | "video_only"
+  pattern: null                      # e.g. "{camera}-relative times.txt" or "{camera}_timestamps.csv"
+  delimiter: null                    # e.g. "\t", ",", ";", or "\\s+" (auto-detected when null)
+  timestamp_col: 2                   # 0-based column index or header column name (displayed 1-based in Web UI)
   frame_col: 0                       # 0-based column index, header name, or null (sequential 0..N-1)
   time_unit: s                       # "s" | "ms" | "us" | "ns"
   tolerance_ms: 2.0                  # Maximum permitted inter-camera drift in milliseconds
   externally_synchronized: false     # Required (true) before 3D triangulation in video_only mode
 ```
 
-### Supported Synchronization Modes
+### Supported Synchronization Modes and Automatic Format Detection
 
-1. **`bonsai_tsv` *(default)***:
-   - Reads headerless 3-column whitespace-delimited `<Cam>-relative times.txt` files (`[frame_index, relative_time, system_time]`), converting either numeric epoch seconds or Bonsai formatted timestamps (`DD-MM-YYYY;HH:MM:SS.ffffff`) into `float64` seconds.
-   - Verifies each published frame against the corresponding hardware timestamp from every physical recording.
-2. **`generic_table`**:
-   - Reads CSV or TSV sidecars located via `pattern`. It converts `timestamp_col` to seconds using `time_unit` and checks frame IDs in acquisition order.
+1. **`aol_tsv` *(Web UI default preset)* and `bonsai_tsv` *(legacy alias)***:
+   - Reads headerless 3-column tab- or whitespace-delimited `<Camera>-relative times.txt` files (`[frame_index, relative_time, system_time]`). In standard AOL rig recordings (e.g. `1\t0.000\t08-05-2026;09:35:26.3120`), Column 1 records 1-based frame counters, Column 2 records elapsed milliseconds, and Column 3 records wall-clock timestamps (`DD-MM-YYYY;HH:MM:SS.ffff`), which are converted directly into `float64` seconds (scaling Column 2 from milliseconds to seconds automatically when paired with `DD-MM-YYYY;HH:MM:SS.ffff` system timestamps).
+   - Verifies each published frame against the corresponding hardware timestamp from every physical recording, and falls back seamlessly to `generic_table` column/delimiter overrides whenever an operator customizes `delimiter`, `frame_col`, or `timestamp_col`.
+2. **`generic_table` *(including Bonsai CSV and custom `.txt` / `.csv` / `.tsv` sidecars)***:
+   - Reads headered or headerless `.txt`, `.csv`, or `.tsv` sidecars located via `pattern` (supporting `{camera}` placeholders). Converts `timestamp_col` into seconds from ISO-8601 strings, `DD-MM-YYYY;HH:MM:SS.ffff` strings, or numeric `s`, `ms`, `us`, or `ns`, and validates frame indices in acquisition order.
 3. **`video_only`**:
    - Validates container frame counts, frame rates, and relative presentation timestamps across cameras. Because matching MP4 playback timelines cannot prove that cameras started simultaneously at acquisition, `verify_trial_sync` records `acquisition_sync: "unverified"` unless `sync.externally_synchronized: true` is configured, and `step triangulate` refuses to reconstruct 3D coordinates until either acquisition timestamp sidecars or `sync.externally_synchronized: true` is provided.
+
+### Automatic Candidate Discovery and 1-Based Web UI Indexing
+
+When scanning or selecting a directory in `behavior-pipeline ui` Step 2 (`Ingest`), `inspect_sync_candidates()` (`GET /api/sync/inspect`) inspects trial folders for `.txt`, `.csv`, and `.tsv` files (excluding pipeline outputs such as `conversion_ledger.csv` and `sync_drift_report.csv`), groups per-camera `{camera}` sidecar patterns separately from non-camera auxiliary files (such as `encoder_log.txt`), and calls `detect_sync_file_format()` to infer:
+
+- Column separator (`\t`, `,`, `;`, or whitespace, masking semicolons embedded inside `DD-MM-YYYY;HH:MM:SS.ffff` timestamps).
+- Header row presence, 1-based column labels with sample values, frame index column, timestamp column, wall-clock format or numeric physical time unit (`s`, `ms`, `us`, `ns`), and estimated acquisition frame rate.
+- Note on column indexing: `config.yml` and `SyncSpec` store **0-based** integer indices (`0, 1, 2, ...`), whereas the browser UI displays **1-based** column numbers (`Column 1`, `Column 2`, `Column 3`, ...) and translates automatically between the two representations.
 
 
 ---
@@ -289,8 +297,8 @@ The pipeline deliberately separates label sources from training outputs:
 | `projects/<Cam>_DLC.../labeled-data/<trial>_<Cam>/CollectedData_*.csv` | Source DLC labels edited in the GUI | `dlc-label` |
 | `projects/LP_<Cam>_<tag>/CollectedData_<Cam>.csv` | Single-view LP training table | `build-lp --singleview` |
 | `projects/multiview/LP_Multiview_<tag>/CollectedData_<Cam>.csv` | Multiview LP training table | `build-lp --multiview` |
-| `outputs/<tag>/single/model_<slot>/<Cam>/CollectedData_<Cam>.csv` | A copy inside a previous training output | `train` |
-| `<trial>/predictions/<tag>/...` | Raw/EKS predictions | `predict` / `eks` |
+| `<model_dir>/<tag>/single/model_<slot>/<Cam>/CollectedData_<Cam>.csv` | A copy inside a trained model slot (`paths.model_dir`, defaulting to `<workspace>/outputs/`) | `train` |
+| `<trial>/predictions/<tag>/...` | Raw/EKS predictions inside the active run folder (`paths.analysis_root`) | `predict` / `eks` |
 | `<trial>/labeled_videos/...mp4` | Diagnostic overlay video | `label-videos` |
 
 `build-lp --force` refreshes the LP projects under `projects/`; it does not rewrite old training output folders, predictions, or rendered videos. If a corrected label appears unchanged, first check which copy you are viewing.

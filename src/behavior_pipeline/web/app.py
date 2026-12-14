@@ -393,6 +393,7 @@ def _resolve_cfg_paths_anchored(cfg: Dict[str, Any], config_path: Path) -> Dict[
 
     resolved = resolve_paths(cfg_copy)
     resolved["config_path"] = config_path.resolve()
+    resolved["workspace_dir"] = cfg_dir
     return resolved
 
 
@@ -402,6 +403,7 @@ def _default_config_skeleton(analysis_root: Path) -> Dict[str, Any]:
     cfg["paths"]["analysis_root"] = str(analysis_root.resolve())
     cfg["paths"]["projects_root"] = str((analysis_root.resolve() / "projects"))
     cfg["paths"].setdefault("active_model_tag", "default")
+    cfg.setdefault("sync", {"mode": "aol_tsv"})
     return cfg
 
 
@@ -433,10 +435,10 @@ def _validate_config_payload(cfg: Dict[str, Any]) -> None:
 
     sync = cfg.get("sync")
     if isinstance(sync, dict) and sync.get("mode"):
-        if sync["mode"] not in {"bonsai_tsv", "generic_table", "video_only"}:
+        if sync["mode"] not in {"aol_tsv", "bonsai_tsv", "generic_table", "video_only"}:
             raise HTTPException(
                 status_code=400,
-                detail="sync.mode must be 'bonsai_tsv', 'generic_table', or 'video_only'.",
+                detail="sync.mode must be 'aol_tsv', 'bonsai_tsv', 'generic_table', or 'video_only'.",
             )
 
 
@@ -920,6 +922,48 @@ def create_app(
             "configured_count": len(configured),
             "pose3d_ready_count": pose3d_ready_count,
         }
+
+    @app.get("/api/sync/inspect")
+    def inspect_sync_files(
+        source_root: Optional[str] = Query(default=None),
+        config_path: Optional[str] = Query(default=None),
+        pattern: Optional[str] = Query(default=None),
+        sample_file: Optional[str] = Query(default=None),
+        delimiter: Optional[str] = Query(default=None),
+        frame_col: Optional[str] = Query(default=None),
+        timestamp_col: Optional[str] = Query(default=None),
+        time_unit: Optional[str] = Query(default=None),
+    ) -> Dict[str, Any]:
+        cfg: Dict[str, Any] = {}
+        cfg_dir: Optional[Path] = None
+        paths_map: Dict[str, Path] = {}
+        try:
+            cfg_path = _resolve_active_config(config_path)
+            cfg = _read_yaml_config(cfg_path)
+            cfg_dir = cfg_path.parent
+            paths_map = _resolve_cfg_paths_anchored(cfg, cfg_path)
+        except HTTPException:
+            if config_path:
+                raise
+
+        if source_root:
+            src = robust_resolve(source_root, config_dir=cfg_dir) if cfg_dir else Path(source_root).expanduser().resolve()
+        elif paths_map.get("analysis_root"):
+            src = paths_map["analysis_root"]
+        else:
+            raise HTTPException(status_code=400, detail="Provide source_root or open a workspace configuration.")
+
+        cameras = list(cfg.get("cameras") or [])
+        return adapters.inspect_sync_directory(
+            src,
+            camera_names=cameras or None,
+            selected_pattern=pattern,
+            selected_file=sample_file,
+            delimiter=delimiter,
+            frame_col=frame_col if frame_col is not None else "auto",
+            timestamp_col=timestamp_col if timestamp_col is not None else "auto",
+            time_unit=time_unit,
+        )
 
     def _resolve_requested_video(
         video_path: Optional[str],

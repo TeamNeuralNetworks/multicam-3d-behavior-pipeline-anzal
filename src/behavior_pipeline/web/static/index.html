@@ -98,7 +98,7 @@
       <!-- Row 2: Chronological 8-Step Pipeline Stepper & Progress -->
       <div class="hig-stepper-row">
         <nav id="pipeline-stepper" class="stepper-track" aria-label="Pipeline steps">
-          <button id="btn-workflows" class="step-tab active" type="button" data-goto-step="step-workflow">Start</button>
+          <button id="btn-workflows" class="step-tab active" type="button" data-goto-step="step-workflow" title="Return to the workflow chooser">Start</button>
           <button class="step-tab" data-view="step-setup" data-step-num="1" type="button" title="Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions">
             <span class="step-badge" data-badge-for="step-setup">1</span>
             <span class="step-tab-label"><span class="step-num-inline">1.</span> Rig</span>
@@ -172,28 +172,28 @@
             <span id="context-trials"></span>
           </div>
           <div class="inline-row">
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-edit-run-context">Change Dataset or Model</button>
-            <button type="button" class="btn btn-secondary btn-sm" data-goto-step="step-ingest" id="btn-review-selected-trials">Review Trials</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-edit-run-context" title="Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode">Change Dataset or Model</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-goto-step="step-ingest" id="btn-review-selected-trials" title="Open Step 2 (Ingest) to inspect synchronization status and choose included trials">Review Trials</button>
           </div>
         </div>
 
         <section id="step-workflow" class="step-panel active" aria-labelledby="heading-workflow">
           <div class="step-header"><h1 id="heading-workflow">What would you like to do?</h1></div>
           <div class="workflow-options">
-            <button class="hig-card workflow-option" type="button" data-workflow="track">
+            <button class="hig-card workflow-option" type="button" data-workflow="track" title="Import or adopt recordings, run 2D tracking with an existing trained model, triangulate 3D coordinates, and export results">
               <strong>Track new recordings</strong>
-              <span>Import or reuse videos, then use an existing model to track them.</span>
+              <span>Import or reuse recordings, then use an existing model to track them.</span>
             </button>
-            <button class="hig-card workflow-option" type="button" data-workflow="train">
+            <button class="hig-card workflow-option" type="button" data-workflow="train" title="Configure your camera rig and folders, import recordings, label synchronized frames, and train a Lightning Pose ensemble">
               <strong>Train a new model</strong>
               <span>Set up the rig, label frames, and train a pose model.</span>
             </button>
-            <button class="hig-card workflow-option" type="button" data-workflow="convert">
+            <button class="hig-card workflow-option" type="button" data-workflow="convert" title="Transcode raw recordings to visually lossless H.264 MP4 files without requiring a project workspace or synchronization files">
               <strong>Convert videos only</strong>
               <span>Save MP4 copies to a folder, with no tracking setup needed.</span>
             </button>
           </div>
-          <button class="btn btn-secondary" type="button" id="btn-continue-tracking" data-goto-step="step-track" data-workflow="track" hidden>Continue with the current dataset</button>
+          <button class="btn btn-secondary" type="button" id="btn-continue-tracking" data-goto-step="step-track" data-workflow="track" title="Resume 2D tracking on the currently active dataset and trained model" hidden>Continue with the current dataset</button>
         </section>
 
         <!-- STEP 1: Rig -->
@@ -274,12 +274,15 @@
         </div>
 
         <div class="form-field">
-          <label for="modal-config-path">Workspace Folder or Configuration File</label>
+          <label for="modal-config-path">
+            Workspace Folder or <code>config.yml</code> File
+            <span class="help-tip" tabindex="0" data-tip="A Workspace Folder is the home directory for your experiment's config.yml. Imported recording batches default to run_YYYYMMDD_HHMMSS subfolders here, while Trained Models and Raw Data can live in separate folders configured in Step 1 (Rig).">?</span>
+          </label>
           <div class="input-action-row">
-            <input id="modal-config-path" type="text" placeholder="/path/to/experiment_workspace" title="Path to an experiment workspace directory or an existing config.yml file" />
+            <input id="modal-config-path" type="text" placeholder="/path/to/experiment_workspace" title="Path to an experiment workspace directory (home of config.yml) or an existing config.yml file" />
             <button id="btn-browse-for-project" class="btn btn-secondary" type="button" title="Browse local directories and config.yml files">Browse</button>
           </div>
-          <p class="field-hint">Choose an experiment folder to open or create <code>config.yml</code>, or select an existing <code>config.yml</code> file.</p>
+          <p class="field-hint">Home folder for <code>config.yml</code>. Imported trial runs, training labels, and trained models can be stored here or separated in Step 1 (Rig).</p>
         </div>
 
         <div class="form-field">
@@ -368,8 +371,8 @@
       <div class="sheet-header">
         <h3 id="cluster-jobs-title">Cluster Jobs</h3>
         <div class="inline-row">
-          <button id="btn-refresh-cluster-jobs" class="btn btn-secondary btn-sm" type="button">Refresh Jobs</button>
-          <button class="sheet-close" data-close-modal="modal-cluster-jobs" type="button" aria-label="Close">&times;</button>
+          <button id="btn-refresh-cluster-jobs" class="btn btn-secondary btn-sm" type="button" title="Query remote SSH and cluster profiles to update job states">Refresh Jobs</button>
+          <button class="sheet-close" data-close-modal="modal-cluster-jobs" type="button" aria-label="Close" title="Close modal (Esc)">&times;</button>
         </div>
       </div>
       <div class="sheet-body">

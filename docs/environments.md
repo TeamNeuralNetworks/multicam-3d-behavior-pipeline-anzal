@@ -4,14 +4,27 @@ DeepLabCut, Lightning Pose, and Anipose impose incompatible version constraints 
 
 ---
 
-## 1. Host System Prerequisites
+## 1. Host System Prerequisites (Linux & Ubuntu WSL2 Only)
 
-Install FFmpeg (`ffmpeg` and `ffprobe`) and OpenGL/GLib runtime libraries at the operating-system level prior to provisioning Conda environments:
+`behavior-pipeline` executes exclusively on **Linux workstations, Linux HPC servers, and Ubuntu on WSL2**. Native Windows Python/Conda (`win32`) is unsupported and rejected at startup.
+
+- **On Windows PCs:** Open Windows PowerShell **once** as Administrator to install Ubuntu if needed (`wsl --install -d Ubuntu`), then open the **Ubuntu (WSL2)** terminal (`user@pc:~$`) for every remaining command. Install a **Linux** Conda distribution (`Miniforge3-Linux-x86_64.sh` or `Miniconda3-latest-Linux-x86_64.sh`) inside Ubuntu — Windows Anaconda/Miniconda under `C:\...` cannot be reused. Verify that `which conda python ffprobe` resolves strictly to Linux paths (`/home/...`, `/opt/...`, or `/usr/bin/...`), never `/mnt/c/...`. Windows folders remain accessible at `/mnt/c/...` and `behavior-pipeline ui` opens normally in your Windows browser at `http://127.0.0.1:8765`.
+
+Install FFmpeg (`ffmpeg` with `libx264` and `ffprobe`), SSH/rsync utilities, and OpenGL/GLib runtime libraries prior to running pipeline stages:
 
 ```bash
-# Ubuntu / WSL2:
-sudo apt update && sudo apt install ffmpeg libgl1-mesa-glx libglib2.0-0 -y
+# Run inside Ubuntu (WSL2) or Linux terminal — NEVER Windows PowerShell / Anaconda Prompt:
+
+# Option A - Ubuntu 24.04 / WSL2 (with sudo):
+sudo apt update && sudo apt install -y git curl ffmpeg openssh-client rsync tmux libgl1 libglib2.0-0t64
+# (On Ubuntu 22.04, replace libglib2.0-0t64 with libglib2.0-0)
+
+# Option B - Rootless Linux GPU Servers & HPC Nodes (no sudo required):
+conda install -n behavior-pipeline -c conda-forge ffmpeg rsync openssh tmux -y
 ```
+
+> [!IMPORTANT]
+> Always install Conda FFmpeg from `-c conda-forge`. Default-channel builds frequently omit GPL `libx264`, and `pip install imageio-ffmpeg` does not include `ffprobe`.
 
 ---
 
@@ -31,7 +44,8 @@ sudo apt update && sudo apt install ffmpeg libgl1-mesa-glx libglib2.0-0 -y
 Create and activate the orchestrator environment first, install the repository in editable mode, and map or provision sub-environments either interactively via `setup-envs` or from the **`System & Environments`** sheet (`System` button in the top header of `behavior-pipeline ui`):
 
 ```bash
-conda create -n behavior-pipeline python=3.10 -y
+# Run inside Ubuntu (WSL2) or Linux terminal:
+conda create -n behavior-pipeline -c conda-forge python=3.10 pip ffmpeg -y
 conda activate behavior-pipeline
 pip install -e ".[dev]"
 
@@ -46,9 +60,10 @@ Opening **System** in `behavior-pipeline ui` exposes a segmented host selector (
 
 ### CLI Interactive Mapper (`setup-envs`)
 
-`setup-envs` enumerates all Conda environments discovered on the machine and prompts for each of the three backend keys (`DEEPLABCUT`, `lightning-pose`, `anipose`):
+`setup-envs` discovers Conda environments (even when `conda` is absent from `PATH`) and prompts for `Lightning-Pose-EKS`, `Anipose`, and optional `DeepLabCut`:
 - **Map an existing environment**: Enter its numeric index from the displayed list. No packages are modified.
-- **Create a new environment**: Enter `n` to provision a fresh Python 3.10 Conda environment and install the required packages via `pip`.
+- **Create a new environment**: Enter `n` to provision a fresh Python 3.10 Conda environment and install the required packages via `pip`. On WSL2 hosts, provisioning `Lightning-Pose-EKS` automatically applies the NVIDIA DALI CPU video reader patch.
+- **Skip optional DeepLabCut**: Enter `s` to skip `DeepLabCut` whenever keypoint annotation is performed in `behavior-pipeline ui`.
 
 > [!WARNING]
 > Selecting `n` when an environment with the default `bp_*` name already exists instructs Conda/pip to reinstall packages into that environment. Select the numeric index whenever mapping an already-working environment.

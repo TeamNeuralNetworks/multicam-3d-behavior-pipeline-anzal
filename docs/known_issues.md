@@ -234,3 +234,29 @@ This rewrites `project_path` to the current on-disk directory and reconstructs `
 ### Reconciling a legacy HPC state file
 
 Legacy pulls save remote step records in `pipeline_state.hpc.json`. To merge completed remote steps into pending local entries after reviewing the downloaded results, run `behavior-pipeline reconcile-hpc-state --analysis-root <workspace>`. Existing local results and the remote state file are preserved.
+
+---
+
+## 16. Accidental Native Windows Execution or Windows `conda.exe` Bleed in WSL2 (`'ffprobe' not found` / `C:\Users\...` Paths)
+
+**Symptom:**
+- `behavior-pipeline` exits at startup with `CRITICAL: Native Windows Python/Conda execution is not supported`, or
+- Logs display Windows drive paths (`C:\Users\...` instead of `/mnt/c/Users/...`) or fail during `ingest` with `'ffprobe' not found or not executable` or `compiled without the GPL 'libx264' H.264 encoder`.
+
+**Cause:**
+1. The command was executed in native Windows PowerShell/Anaconda Prompt, **or** inside a WSL2 shell where no Linux Conda distribution was installed — causing WSL2's Windows `PATH` interoperability to invoke `/mnt/c/.../conda.exe` or `/mnt/c/.../python.exe`.
+2. Either `ffmpeg`/`ffprobe` was never installed in the Linux/WSL2 environment, `pip install imageio-ffmpeg` was used (which omits `ffprobe`), or `ffmpeg` was installed from a non-`conda-forge` channel lacking GPL `libx264`.
+
+**Resolution:**
+1. Inside Ubuntu WSL2 (or your Linux server), verify that `conda` and `python` are Linux binaries:
+   ```bash
+   which conda python
+   # Expected: /home/<user>/miniforge3/... or /home/<user>/miniconda3/..., NEVER /mnt/c/...
+   ```
+2. Install complete `ffmpeg` (with `libx264`) and `ffprobe` inside the active `behavior-pipeline` Conda environment (works on both WSL2 and rootless Linux HPC servers):
+   ```bash
+   conda activate behavior-pipeline
+   conda install -c conda-forge ffmpeg -y
+   ffprobe -version
+   ffmpeg -hide_banner -encoders | grep libx264
+   ```

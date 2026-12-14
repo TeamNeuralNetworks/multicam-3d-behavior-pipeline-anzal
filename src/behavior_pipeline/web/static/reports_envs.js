@@ -49,25 +49,28 @@ function mountStep7Triangulate() {
       </div>
 
       <div class="form-field">
-        <label class="checkbox-row">
-          <input type="checkbox" id="triangulate-with-plots" checked />
+        <label class="checkbox-row" title="Render orthographic 3D trajectory overview figures immediately after triangulation completes">
+          <input type="checkbox" id="triangulate-with-plots" checked title="Toggle static 3D trajectory figure generation" />
           <span>Also generate static 3D trajectory plots</span>
         </label>
       </div>
 
       <details class="hig-disclosure">
-        <summary>Triangulation Options</summary>
+        <summary title="Expand to adjust minimum 2D keypoint confidence threshold, force re-triangulation, or render static 3D plots only">Triangulation Options</summary>
         <div class="disclosure-body">
           <div class="inline-row" style="justify-content: space-between;">
             <div class="inline-row">
-              <label for="triangulate-score-threshold" class="field-title">Confidence Threshold</label>
-              <input id="triangulate-score-threshold" type="number" class="input-sm" min="0" max="1" step="any" placeholder="0.50" />
-              <label class="checkbox-row" style="margin-left: 8px;">
-                <input type="checkbox" id="triangulate-force" />
+              <label for="triangulate-score-threshold" class="field-title">
+                Confidence Threshold
+                <span class="help-tip" tabindex="0" data-tip="Minimum 2D keypoint likelihood (0.0 to 1.0) required for a camera view to participate in 3D triangulation on a given frame.">?</span>
+              </label>
+              <input id="triangulate-score-threshold" type="number" class="input-sm" min="0" max="1" step="any" placeholder="0.50" title="Minimum 2D confidence score [0.0, 1.0] required to include a camera view in 3D triangulation" />
+              <label class="checkbox-row" style="margin-left: 8px;" title="Overwrite existing 3D CSVs and recompute triangulation across selected trials (--force)">
+                <input type="checkbox" id="triangulate-force" title="Toggle forced 3D re-triangulation" />
                 <span>Re-run completed trials</span>
               </label>
             </div>
-            <button id="btn-run-static-plots-only" class="btn btn-secondary btn-sm" type="button">Run Static Plots Only</button>
+            <button id="btn-run-static-plots-only" class="btn btn-secondary btn-sm" type="button" title="Regenerate static 3D orthographic figures from existing 3D CSVs without re-running triangulation">Run Static Plots Only</button>
           </div>
         </div>
       </details>
@@ -75,9 +78,9 @@ function mountStep7Triangulate() {
       <div class="cta-row">
         <span id="triangulate-next-hint" class="subtle-caption">Requires camera calibration and formatted 2D trajectories.</span>
         <div class="inline-row">
-          <button id="btn-triangulate-calibrate" class="btn btn-secondary hidden" type="button" data-goto-step="step-calibrate">Calibrate Cameras</button>
-          <button id="btn-triangulate-track" class="btn btn-secondary hidden" type="button" data-goto-step="step-track">Go to Tracking</button>
-          <button id="btn-run-triangulate" class="btn btn-primary" type="button">Reconstruct 3D</button>
+          <button id="btn-triangulate-calibrate" class="btn btn-secondary hidden" type="button" data-goto-step="step-calibrate" title="Open Step 6 (Calibrate) to solve camera intrinsics and extrinsics">Calibrate Cameras</button>
+          <button id="btn-triangulate-track" class="btn btn-secondary hidden" type="button" data-goto-step="step-track" title="Open Step 5 (Track) to predict and format 2D poses first">Go to Tracking</button>
+          <button id="btn-run-triangulate" class="btn btn-primary" type="button" title="Triangulate calibrated 3D world coordinates across all selected trials">Reconstruct 3D</button>
         </div>
       </div>
     </div>
@@ -99,26 +102,29 @@ function mountStep8Export() {
     <div class="hig-card">
       <div class="card-header-row">
         <div>
-          <h2>Export for avialsync</h2>
-          <p class="field-hint">Packages calibrated 3D trajectory CSVs and camera manifest metadata into <code>tracking_export/</code>. Interactive synchronized 2D/3D video playback is handled by <code>avialsync</code>.</p>
+          <h2>
+            Export for avialsync
+            <span class="help-tip" tabindex="0" data-tip="Writes verified 3D pose CSVs, camera manifests, and synchronization metadata into tracking_export/ inside your active run folder for synchronized multi-view 2D/3D inspection.">?</span>
+          </h2>
+          <p class="field-hint">Packages calibrated 3D trajectory CSVs and camera manifest metadata into <code>tracking_export/</code>. Interactive synchronized 2D/3D playback is handled by <code>avialsync</code>.</p>
         </div>
-        <span id="export-status-badge" class="hig-pill pill-neutral">Ready to Export</span>
+        <span id="export-status-badge" class="hig-pill pill-neutral" title="Export readiness for the active dataset and model tag">Ready to Export</span>
       </div>
 
       <div id="avialsync-export-result" class="hidden">
         <p id="avialsync-export-count" role="status"></p>
         <p id="avialsync-export-folder" class="mono-caption folder-path"></p>
-        <button id="btn-copy-export-folder" class="btn btn-secondary btn-sm" type="button">Copy Export Folder</button>
+        <button id="btn-copy-export-folder" class="btn btn-secondary btn-sm" type="button" title="Copy the tracking_export/ directory path to the clipboard">Copy Export Folder</button>
       </div>
 
       <div class="cta-row" style="margin-top: 14px;">
         <span id="export-ready-note" class="subtle-caption">Exports verified 3D trajectories for the active model tag.</span>
-        <button id="btn-export-avialsync" class="btn btn-primary" type="button">Export 3D Trajectories</button>
+        <button id="btn-export-avialsync" class="btn btn-primary" type="button" title="Validate and package current 3D trajectories and camera manifests into tracking_export/">Export 3D Trajectories</button>
       </div>
     </div>
 
     <details class="hig-card compact-card diagnostics-panel">
-      <summary>Diagnostics</summary>
+      <summary title="Expand to view 3D evaluation figures, conversion ledgers, and SSIM quality audit reports">Diagnostics</summary>
     <!-- Diagnostic Figures Gallery (Full card when plots > 0; quiet 1-line row when 0) -->
     <div id="export-plots-populated" class="hig-card hidden">
       <div class="card-header-row">
@@ -126,7 +132,7 @@ function mountStep8Export() {
           <h3>3D &amp; Evaluation Figures</h3>
           <span id="plots-count-badge" class="hig-pill pill-neutral">0 Figures</span>
         </div>
-        <button id="btn-run-evaluate-populated" class="btn btn-secondary btn-sm" type="button">Run Evaluation Plots</button>
+        <button id="btn-run-evaluate-populated" class="btn btn-secondary btn-sm" type="button" title="Generate 2D/3D tracking accuracy and smoothing diagnostic figures">Run Evaluation Plots</button>
       </div>
       <div id="reports-plot-gallery" class="plot-gallery"></div>
     </div>
@@ -134,18 +140,18 @@ function mountStep8Export() {
     <div id="export-plots-empty" class="hig-card compact-card">
       <div class="inline-row" style="justify-content: space-between;">
         <span class="subtle-caption">No static 3D or evaluation figures generated yet.</span>
-        <button id="btn-run-evaluate" class="btn btn-secondary btn-sm" type="button">Run Evaluation Plots</button>
+        <button id="btn-run-evaluate" class="btn btn-secondary btn-sm" type="button" title="Generate 2D/3D tracking accuracy and smoothing diagnostic figures">Run Evaluation Plots</button>
       </div>
     </div>
 
     <!-- Sync & Quality Ledgers Disclosure -->
     <div class="hig-card compact-card">
       <details class="hig-disclosure" style="margin-top: 0; border-top: none; padding-top: 0;">
-        <summary>Sync &amp; Quality Ledgers</summary>
+        <summary title="Expand to inspect per-file transcoding records and grayscale SSIM scores">Sync &amp; Quality Ledgers</summary>
         <div class="disclosure-body">
           <div class="card-header-row" style="margin-bottom: 10px;">
-            <h3>Video Conversion Ledger</h3>
-            <button id="btn-run-ssim" class="btn btn-secondary btn-sm" type="button">Run SSIM Quality Audit</button>
+            <h3>Conversion Ledger</h3>
+            <button id="btn-run-ssim" class="btn btn-secondary btn-sm" type="button" title="Compute Structural Similarity (SSIM >= 0.98 visually lossless) between raw source files and converted MP4s">Run SSIM Quality Audit</button>
           </div>
           <div id="ledger-table-wrap" style="margin-bottom: 16px;"></div>
 
@@ -793,15 +799,24 @@ export async function refreshEnvsView() {
     const isWsl = Boolean(info.is_wsl2 || info.host_platform === "wsl2");
     const hostDetail = document.getElementById("env-host-detail");
     hostDetail.classList.toggle("hidden", info.host_platform !== "win32");
-    hostDetail.textContent = "Local jobs and Conda run in Windows. Remote SSH and rsync use your default WSL distribution. Start the UI inside WSL to run local jobs there.";
+    hostDetail.textContent = "Unsupported native Windows runtime detected. Run behavior-pipeline inside Ubuntu on WSL2 or a Linux workstation/HPC server.";
+
+    const fftoolsReady = Boolean(info.ffmpeg_available && info.ffprobe_available !== false);
+    const fftoolsDetail = fftoolsReady
+      ? "ffmpeg and ffprobe ready"
+      : (!info.ffmpeg_available && info.ffprobe_available === false
+          ? "Run: conda install -c conda-forge ffmpeg -y"
+          : (!info.ffmpeg_available
+              ? "ffmpeg missing — run: conda install -c conda-forge ffmpeg -y"
+              : "ffprobe missing — run: conda install -c conda-forge ffmpeg -y"));
 
     healthCards.innerHTML =
       renderMiniHealthCard(
         "Conda",
         Boolean(info.conda_available || (info.discovered_envs || []).length > 0),
-        `${(info.discovered_envs || []).length} environment(s) on ${isWsl ? "WSL2" : "local"} host`
+        `${(info.discovered_envs || []).length} environment(s) on ${isWsl ? "WSL2" : "Linux"} host`
       ) +
-      renderMiniHealthCard("FFmpeg", info.ffmpeg_available && info.ffprobe_available, "Video transcoding & probing") +
+      renderMiniHealthCard("FFmpeg & FFprobe", fftoolsReady, fftoolsDetail) +
       renderMiniHealthCard("GPU Accelerator", gpus.length > 0, gpuSummary);
 
     const rolesContainer = document.getElementById("env-roles-container");

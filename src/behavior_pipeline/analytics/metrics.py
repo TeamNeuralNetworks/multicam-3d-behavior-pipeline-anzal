@@ -101,9 +101,11 @@ def _find_first_frame(
         root_dir = Path(root_path)
         if not root_dir.is_dir():
             continue
+        from behavior_pipeline.pipeline.batch_convert import resolve_fftool
+
         for mp4 in sorted(root_dir.rglob(f"{cam}.mp4")):
             cmd = [
-                "ffmpeg", "-y", "-i", str(mp4),
+                resolve_fftool("ffmpeg"), "-y", "-i", str(mp4),
                 "-vframes", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1",
             ]
             result = subprocess.run(cmd, capture_output=True)

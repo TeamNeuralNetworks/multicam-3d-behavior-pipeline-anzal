@@ -19,6 +19,8 @@ cameras:
 - SideCam
 reference_camera: SideCam
 strict_sync: true
+sync:
+  mode: aol_tsv
 annotation:
   num_frames: 250
   scorer: unknown_scorer

@@ -332,6 +332,7 @@ def extract_preview_frame_jpeg(
 
 def get_sync_spec_dict(cfg: dict) -> Dict[str, Any]:
     """Extract normalized synchronization adapter settings from `cfg`."""
+    has_explicit = bool((cfg or {}).get("sync") or ((cfg or {}).get("conversion") or {}).get("sync"))
     try:
         from behavior_pipeline.pipeline import ingest_adapters as _ia  # type: ignore
 
@@ -339,20 +340,51 @@ def get_sync_spec_dict(cfg: dict) -> Dict[str, Any]:
         if dataclasses.is_dataclass(spec):
             from behavior_pipeline.pipeline.preflight import externally_synchronized
 
-            return {**dataclasses.asdict(spec), "externally_synchronized": externally_synchronized(cfg)}
+            return {
+                **dataclasses.asdict(spec),
+                "externally_synchronized": externally_synchronized(cfg),
+                "has_explicit_sync": has_explicit,
+            }
     except (ImportError, AttributeError):
         pass
 
     sync_cfg = (cfg or {}).get("sync") or {}
     return {
-        "mode": str(sync_cfg.get("mode", "bonsai_tsv")),
+        "mode": str(sync_cfg.get("mode", "aol_tsv")),
         "pattern": sync_cfg.get("pattern"),
         "delimiter": sync_cfg.get("delimiter"),
         "timestamp_col": sync_cfg.get("timestamp_col", 2),
         "frame_col": sync_cfg.get("frame_col", 0),
         "time_unit": str(sync_cfg.get("time_unit", "s")),
         "tolerance_ms": float(sync_cfg.get("tolerance_ms", 2.0)),
+        "has_explicit_sync": has_explicit,
     }
+
+
+def inspect_sync_directory(
+    source_root: Path,
+    camera_names: Optional[Sequence[str]] = None,
+    *,
+    selected_pattern: Optional[str] = None,
+    selected_file: Optional[str] = None,
+    delimiter: Optional[str] = None,
+    frame_col: Optional[Any] = "auto",
+    timestamp_col: Optional[Any] = "auto",
+    time_unit: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Inspect *source_root* for `.txt`, `.csv`, and `.tsv` timestamp candidates and auto-detect format."""
+    from behavior_pipeline.pipeline import ingest_adapters as _ia
+
+    return _ia.inspect_sync_candidates(
+        source_root=Path(source_root).resolve(),
+        camera_names=camera_names,
+        selected_pattern=selected_pattern,
+        selected_file=selected_file,
+        delimiter=delimiter,
+        frame_col="auto" if frame_col is None else frame_col,
+        timestamp_col="auto" if timestamp_col is None else timestamp_col,
+        time_unit=time_unit,
+    )
 
 
 def discover_source_trials(
@@ -1662,6 +1694,10 @@ def _normalize_peer_env_inspection(raw: Dict[str, Any], reg: Path) -> Dict[str, 
     ffmpeg_ok = bool(ff_obj.get("available")) if isinstance(ff_obj, dict) else bool(raw.get("ffmpeg_available", shutil.which("ffmpeg")))
     fp_obj = raw.get("ffprobe")
     ffprobe_ok = bool(fp_obj.get("available")) if isinstance(fp_obj, dict) else bool(raw.get("ffprobe_available", shutil.which("ffprobe")))
+    ssh_obj = raw.get("ssh")
+    ssh_ok = bool(ssh_obj.get("available")) if isinstance(ssh_obj, dict) else bool(raw.get("ssh_available", shutil.which("ssh")))
+    rsync_obj = raw.get("rsync")
+    rsync_ok = bool(rsync_obj.get("available")) if isinstance(rsync_obj, dict) else bool(raw.get("rsync_available", shutil.which("rsync")))
     conda_ok = bool(raw.get("conda_available", bool(discovered) or bool(shutil.which("conda"))))
 
     live_gpus_by_idx = {str(g.get("index")): g for g in query_local_gpus().get("gpus", [])}
@@ -1697,6 +1733,8 @@ def _normalize_peer_env_inspection(raw: Dict[str, Any], reg: Path) -> Dict[str, 
         "conda_available": conda_ok,
         "ffmpeg_available": ffmpeg_ok,
         "ffprobe_available": ffprobe_ok,
+        "ssh_available": ssh_ok,
+        "rsync_available": rsync_ok,
         "is_wsl2": is_wsl2,
         "host_platform": host_platform,
         "discovered_envs": discovered,
@@ -1769,6 +1807,8 @@ def inspect_environments(registry_path: Optional[Path] = None) -> Dict[str, Any]
         "conda_available": bool(shutil.which("conda")),
         "ffmpeg_available": bool(shutil.which("ffmpeg")),
         "ffprobe_available": bool(shutil.which("ffprobe")),
+        "ssh_available": bool(shutil.which("ssh")),
+        "rsync_available": bool(shutil.which("rsync")),
         "is_wsl2": is_wsl2_fb,
         "host_platform": "wsl2" if is_wsl2_fb else sys.platform,
         "discovered_envs": discovered,

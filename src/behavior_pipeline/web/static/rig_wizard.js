@@ -24,17 +24,29 @@ let rigConfigPath = null;
 let rigDirty = false;
 let ingestMode = "ingest";
 let folderPreviewId = 0;
+let syncInspectId = 0;
+let syncInspectData = null;
+let manualSyncExpanded = false;
 let calibBoardType = "checkerboard"; // "checkerboard" | "charuco"
+
+function splitMultiTokens(raw) {
+  return String(raw || "")
+    .split(/[,;\r\n]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
 
 export function initRigWizard() {
   mountStep1Rig();
   mountStep2Ingest();
   mountStep6Calibrate();
+  populateSyncColumnPickers([], false);
   bindRigWizardEvents();
   populateSkeletonLandmarks();
   renderSkeleton();
   syncCropDrawerCameras(localCameras);
   syncStandaloneIngestControls();
+  renderResolvedFolderLayout();
 }
 
 function mountStep1Rig() {
@@ -44,51 +56,66 @@ function mountStep1Rig() {
       <div>
         <div class="step-eyebrow">Step 1 of 8</div>
         <h1 id="heading-step-setup">Configure Camera Rig &amp; Keypoints</h1>
-        <p class="step-subtitle">Define your working folder, synchronized camera views, and the anatomical landmarks tracked across every view.</p>
+        <p class="step-subtitle">Define your workspace and storage folders, synchronized camera views, and anatomical landmarks tracked across every view.</p>
       </div>
     </div>
 
     <div class="hig-card" id="rig-config-card">
       <div class="form-field">
-        <label for="cfg-analysis-root">Working Folder</label>
+        <label for="cfg-analysis-root">
+          Workspace / Base Run Folder
+          <span class="help-tip" tabindex="0" data-tip="Home directory for this experiment's config.yml and default base folder where imported batches are created as run_YYYYMMDD_HHMMSS subfolders. Switch between imported run folders anytime from the top Tag / Dataset pill.">?</span>
+        </label>
         <div class="input-action-row">
-          <input id="cfg-analysis-root" type="text" placeholder="/path/to/experiment_workspace" title="Root workspace directory storing config.yml, imported trial runs, and exported 3D trajectories" />
+          <input id="cfg-analysis-root" type="text" placeholder="/path/to/experiment_workspace" title="Root workspace directory storing config.yml, imported run_YYYYMMDD_HHMMSS trial folders, and exported 3D trajectories" />
           <button class="btn btn-secondary" data-browse-target="cfg-analysis-root" type="button" title="Browse for the workspace working folder">Browse</button>
         </div>
-        <p id="rig-working-folder-hint" class="field-hint">Base folder for new imports. The run selector controls the active trial folder.</p>
+        <p id="rig-working-folder-hint" class="field-hint">Home folder for <code>config.yml</code> and new <code>run_YYYYMMDD_HHMMSS</code> imports. The top Tag / Dataset pill selects which imported run is active.</p>
       </div>
 
       <div class="form-grid-2" style="align-items: start;">
         <div class="form-field">
-          <label for="rig-new-camera">Cameras</label>
+          <label for="rig-new-camera">
+            Cameras
+            <span class="help-tip" tabindex="0" data-tip="Enter camera view names matching your recording filenames (e.g. FaceCam, FrontCam, SideCam). Separate multiple names with commas, semicolons, or paste a list.">?</span>
+          </label>
           <div id="rig-cameras-chips" class="chip-list"></div>
           <div class="input-action-row">
-            <input id="rig-new-camera" type="text" placeholder="Add camera name (e.g. SideCam)" title="Type a camera view identifier matching your recording filenames and press Enter or click Add" />
-            <button id="btn-rig-add-camera" class="btn btn-secondary btn-sm" type="button" title="Add camera view identifier to the rig configuration">Add</button>
+            <input id="rig-new-camera" type="text" placeholder="Add camera(s), comma-separated (e.g. FaceCam, FrontCam, SideCam)" title="Type one or more camera identifiers (comma-separated or pasted) matching your recording filenames and press Enter or click Add" />
+            <button id="btn-rig-add-camera" class="btn btn-secondary btn-sm" type="button" title="Add camera view identifier(s) to the rig configuration">Add</button>
           </div>
-          <p class="field-hint">Match camera names in recording filenames (e.g., <code>SideCam</code>, <code>FrontCam</code>).</p>
+          <p class="field-hint">Match camera names in recording filenames. Comma-separated lists and pasted items split automatically.</p>
         </div>
 
         <div class="form-field">
-          <label for="cfg-ref-camera">Reference Camera</label>
+          <label for="cfg-ref-camera">
+            Reference Camera
+            <span class="help-tip" tabindex="0" data-tip="Primary physical camera whose timestamp timeline anchors inter-camera drift checks (<= 2.0 ms) and synchronized frame extraction.">?</span>
+          </label>
           <select id="cfg-ref-camera" title="Primary camera whose timestamps anchor multi-camera synchronization and synchronized frame sampling"></select>
-          <p class="field-hint">Primary camera used as the temporal synchronization anchor.</p>
+          <p class="field-hint">Master camera used as the temporal synchronization anchor across views.</p>
         </div>
       </div>
 
       <div class="form-field">
-        <label for="rig-new-bodypart">Keypoints</label>
+        <label for="rig-new-bodypart">
+          Keypoints
+          <span class="help-tip" tabindex="0" data-tip="Case-sensitive anatomical landmark names shared identically across every camera view. Enter or paste multiple landmarks separated by commas or semicolons.">?</span>
+        </label>
         <div id="rig-bodyparts-chips" class="chip-list"></div>
         <div class="input-action-row">
-          <input id="rig-new-bodypart" type="text" placeholder="Add landmark (e.g. head_bar, left_paw)" title="Type an anatomical landmark name (case-sensitive across all camera views) and press Enter or click Add" />
-          <button id="btn-rig-add-bodypart" class="btn btn-secondary btn-sm" type="button" title="Add anatomical landmark to the canonical keypoint list">Add</button>
+          <input id="rig-new-bodypart" type="text" placeholder="Add landmark(s), comma-separated (e.g. head_bar, left_paw, right_paw)" title="Type one or more anatomical landmark names (comma-separated or pasted, case-sensitive) and press Enter or click Add" />
+          <button id="btn-rig-add-bodypart" class="btn btn-secondary btn-sm" type="button" title="Add anatomical landmark(s) to the canonical keypoint list">Add</button>
         </div>
-        <p class="field-hint">Case-sensitive landmark names shared identically across every camera view.</p>
+        <p class="field-hint">Case-sensitive landmark names shared across all views. Comma-separated lists split automatically.</p>
       </div>
 
       <div class="switch-row" style="margin-top: 18px;">
         <div>
-          <div class="switch-row-title">Split a camera into virtual or mirror views</div>
+          <div class="switch-row-title">
+            Split a camera into virtual or mirror views
+            <span class="help-tip" tabindex="0" data-tip="Use when one physical camera captures both a direct view and a reflected mirror view in the same frame (e.g. SideCam + MirrorSideCam).">?</span>
+          </div>
           <div class="switch-row-desc">Enable when one physical sensor records both a direct view and a reflected mirror view.</div>
         </div>
         <label class="hig-switch" aria-label="Split a camera into virtual or mirror views" title="Open the interactive crop drawer to configure bounding boxes and mirror flips for derived camera views">
@@ -98,7 +125,7 @@ function mountStep1Rig() {
       </div>
 
       <details class="hig-disclosure">
-        <summary title="Expand to connect pairs of keypoints into skeletal edges for labeling and 3D plots">Skeleton Connections</summary>
+        <summary title="Expand to connect pairs of keypoints into skeletal edges for labeling overlays and 3D trajectory plots">Skeleton Connections</summary>
         <div class="disclosure-body">
           <div id="rig-skeleton-chips" class="chip-list"></div>
           <div class="input-action-row">
@@ -110,42 +137,77 @@ function mountStep1Rig() {
         </div>
       </details>
 
-      <details class="hig-disclosure">
-        <summary title="Expand to customize default directories for raw recordings, training projects, calibration, or scorer name">Custom Folder Overrides</summary>
+      <details class="hig-disclosure" open>
+        <summary title="Configure where raw recordings, training datasets/labels, trained model checkpoints, and camera calibration files are stored">Storage Locations — Raw Data, Training Labels, Trained Models &amp; Calibration</summary>
         <div class="disclosure-body">
           <div class="form-grid-2">
             <div class="form-field">
-              <label for="cfg-raw-root">Raw Video Source Folder</label>
+              <label for="cfg-raw-root">
+                Raw Video Source Folder
+                <span class="help-tip" tabindex="0" data-tip="Optional default folder where your raw camera recordings (.avi, .mp4, .mkv, .mov) and timestamp logs live. Read-only: original files are never modified.">?</span>
+              </label>
               <div class="input-action-row">
-                <input id="cfg-raw-root" type="text" placeholder="Optional default source folder" title="Optional default source directory pre-filled in Step 2 (Ingest)" />
-                <button class="btn btn-secondary btn-sm" data-browse-target="cfg-raw-root" type="button" title="Browse for default raw video source folder">Browse</button>
+                <input id="cfg-raw-root" type="text" placeholder="Optional default raw recordings folder" title="Optional default source directory pre-filled in Step 2 (Ingest); original recordings are never modified" />
+                <button class="btn btn-secondary btn-sm" data-browse-target="cfg-raw-root" type="button" title="Browse for default raw recordings source folder">Browse</button>
               </div>
+              <p class="field-hint">Pre-fills Step 2 (Ingest). Original source files remain untouched.</p>
             </div>
+
             <div class="form-field">
-              <label for="cfg-projects-root">Training Projects Folder</label>
+              <label for="cfg-projects-root">
+                Training Datasets &amp; Labels Folder
+                <span class="help-tip" tabindex="0" data-tip="Stores extracted synchronized PNG frames, CollectedData annotation CSVs, and compiled Lightning Pose training scaffolds (defaults to <workspace>/projects/).">?</span>
+              </label>
               <div class="input-action-row">
-                <input id="cfg-projects-root" type="text" placeholder="Defaults to projects/" title="Directory storing extracted annotation frames, CollectedData CSVs, and Lightning Pose datasets" />
-                <button class="btn btn-secondary btn-sm" data-browse-target="cfg-projects-root" type="button" title="Browse for training projects folder">Browse</button>
+                <input id="cfg-projects-root" type="text" placeholder="Defaults to <workspace>/projects" title="Directory storing extracted annotation frames, CollectedData CSVs, and Lightning Pose training datasets" />
+                <button class="btn btn-secondary btn-sm" data-browse-target="cfg-projects-root" type="button" title="Browse for training datasets and labels folder">Browse</button>
               </div>
+              <p class="field-hint">Holds extracted labeling PNGs and <code>CollectedData</code> annotation CSVs.</p>
             </div>
+
             <div class="form-field">
-              <label for="cfg-calib-root">Calibration Folder</label>
+              <label for="cfg-model-dir">
+                Trained Models Folder
+                <span class="help-tip" tabindex="0" data-tip="Stores trained Lightning Pose model checkpoints (<Trained Models Folder>/<model_tag>/). Set a separate folder outside your Run Folders to reuse trained models across multiple datasets or cohorts.">?</span>
+              </label>
               <div class="input-action-row">
-                <input id="cfg-calib-root" type="text" placeholder="Defaults to calibration/" title="Directory storing calibration videos, board config.toml, and solved calibration.toml" />
+                <input id="cfg-model-dir" type="text" placeholder="Defaults to <workspace>/outputs (separate from run folders)" title="Directory storing trained Lightning Pose checkpoints (<model_dir>/<model_tag>/); can be placed anywhere separate from trial run folders" />
+                <button class="btn btn-secondary btn-sm" data-browse-target="cfg-model-dir" type="button" title="Browse for a dedicated trained models folder">Browse</button>
+              </div>
+              <p class="field-hint">Separate from <code>run_YYYYMMDD_HHMMSS</code> trial folders so models can be reused across runs.</p>
+            </div>
+
+            <div class="form-field">
+              <label for="cfg-calib-root">
+                Calibration Folder
+                <span class="help-tip" tabindex="0" data-tip="Stores checkerboard or ChArUco recordings, board geometry config.toml, and solved multi-camera intrinsics/extrinsics calibration.toml.">?</span>
+              </label>
+              <div class="input-action-row">
+                <input id="cfg-calib-root" type="text" placeholder="Defaults to <workspace>/calibration" title="Directory storing calibration recordings, board config.toml, and solved calibration.toml" />
                 <button class="btn btn-secondary btn-sm" data-browse-target="cfg-calib-root" type="button" title="Browse for camera calibration folder">Browse</button>
               </div>
+              <p class="field-hint">Holds calibration target clips, <code>config.toml</code>, and <code>calibration.toml</code>.</p>
             </div>
-            <div class="form-field">
-              <label for="cfg-scorer">Annotator Name</label>
-              <input id="cfg-scorer" type="text" placeholder="researcher" title="Scorer label written into CollectedData_<scorer>.csv annotation headers" />
-            </div>
+          </div>
+
+          <div class="form-field" style="max-width: 320px; margin-top: 4px;">
+            <label for="cfg-scorer">
+              Annotator Name
+              <span class="help-tip" tabindex="0" data-tip="Researcher identifier recorded in CollectedData_<scorer>.csv annotation headers during Step 3 (Label).">?</span>
+            </label>
+            <input id="cfg-scorer" type="text" placeholder="researcher" title="Scorer label written into CollectedData_<scorer>.csv annotation headers" />
+          </div>
+
+          <div id="rig-resolved-layout" class="folder-layout-box">
+            <div class="folder-layout-title">Resolved Folder Layout (Where Files Are Stored)</div>
+            <div id="rig-resolved-layout-grid" class="folder-layout-grid"></div>
           </div>
         </div>
       </details>
 
       <div class="cta-row">
-        <span class="subtle-caption" id="rig-save-caption">Saves camera and landmark definitions to your workspace configuration.</span>
-        <button id="btn-save-full-config" class="btn btn-primary" type="button" title="Save workspace folders, camera list, reference camera, keypoints, and skeleton edges to config.yml">Save Rig Configuration</button>
+        <span class="subtle-caption" id="rig-save-caption">Saves workspace folders, separate model location, cameras, and keypoints to <code>config.yml</code>.</span>
+        <button id="btn-save-full-config" class="btn btn-primary" type="button" title="Save workspace folders, trained models folder, camera list, reference camera, keypoints, and skeleton edges to config.yml">Save Rig Configuration</button>
       </div>
     </div>
 
@@ -168,25 +230,32 @@ function mountStep2Ingest() {
       </div>
     </div>
 
+    <div id="ingest-fftools-warning" class="hig-toast toast-error hidden" role="alert">
+      <strong>FFmpeg / ffprobe missing in this environment:</strong> run <code>conda install -c conda-forge ffmpeg -y</code> (or <code>sudo apt install -y ffmpeg</code> on Ubuntu / WSL2) before converting or verifying recordings.
+    </div>
+
     <div class="hig-card">
       <div class="form-field">
         <span class="field-title">What do you want to do with these videos?</span>
         <div>
           <div class="segmented-control" role="group" aria-label="Video import mode">
-            <button type="button" class="seg-btn active" data-ingest-mode="ingest">Import raw recordings</button>
-            <button type="button" class="seg-btn" data-ingest-mode="adopt">Use existing MP4s</button>
-            <button type="button" class="seg-btn" data-ingest-mode="convert">Convert videos only</button>
+            <button type="button" class="seg-btn active" data-ingest-mode="ingest" title="Transcode raw recordings into a timestamped run_YYYYMMDD_HHMMSS folder and verify multi-camera synchronization">Import raw recordings</button>
+            <button type="button" class="seg-btn" data-ingest-mode="adopt" title="Verify synchronization on existing pre-converted MP4 trials in place without re-encoding">Use existing MP4s</button>
+            <button type="button" class="seg-btn" data-ingest-mode="convert" title="Transcode recordings into MP4s in a target folder without synchronization checks or workspace changes">Convert videos only</button>
           </div>
         </div>
         <p id="ingest-mode-hint" class="field-hint"></p>
       </div>
 
       <div id="ingest-raw-folder-field" class="form-field">
-        <label for="ingest-source-dir">Raw Recordings Folder</label>
+        <label for="ingest-source-dir">
+          Raw Recordings Folder
+          <span class="help-tip" tabindex="0" data-tip="Select the folder containing your session recordings (.avi, .mp4, .mkv, .mov) and per-camera timestamp files (.txt, .csv, .tsv) at any subfolder depth. Click Scan to auto-detect timing files and format.">?</span>
+        </label>
         <div class="input-action-row">
           <input id="ingest-source-dir" type="text" placeholder="/path/to/raw_recordings" title="Directory containing raw session recordings (.avi, .mp4, .mkv, or .mov at any folder depth)" />
           <button class="btn btn-secondary" data-browse-target="ingest-source-dir" type="button" title="Browse for raw session recordings folder">Browse</button>
-          <button id="btn-preview-raw-trials" class="btn btn-secondary" type="button" title="Scan the selected folder and count candidate trial directories before converting">Scan</button>
+          <button id="btn-preview-raw-trials" class="btn btn-secondary" type="button" title="Scan the selected folder, count candidate trials, and auto-detect camera timestamp files and format">Scan</button>
         </div>
         <div id="raw-preview-summary" class="field-hint" role="status"></div>
       </div>
@@ -197,52 +266,115 @@ function mountStep2Ingest() {
           <input id="ingest-output-dir" type="text" placeholder="/path/to/converted_output" title="Target folder where converted H.264 MP4 trials and conversion_ledger.csv will be written" />
           <button class="btn btn-secondary" data-browse-target="ingest-output-dir" type="button" title="Browse for destination output folder">Browse</button>
         </div>
-        <div class="field-hint">Converted videos go into a new run folder here.</div>
+        <div class="field-hint">Converted videos go into a new <code>run_YYYYMMDD_HHMMSS</code> folder here.</div>
       </div>
 
       <div id="ingest-adopt-folder-field" class="form-field hidden">
-        <label for="adopt-source-dir">Existing MP4 Trials Folder</label>
+        <label for="adopt-source-dir">
+          Existing MP4 Trials Folder
+          <span class="help-tip" tabindex="0" data-tip="Select a folder (such as an existing run_YYYYMMDD_HHMMSS directory) containing per-trial MP4 files and timestamp sidecars. Timing files and format are auto-detected automatically.">?</span>
+        </label>
         <div class="input-action-row">
           <input id="adopt-source-dir" type="text" placeholder="/path/to/preconverted_trials" title="Directory containing pre-converted per-trial MP4 files" />
           <button class="btn btn-secondary" data-browse-target="adopt-source-dir" type="button" title="Browse for pre-converted MP4 trials folder">Browse</button>
+          <button id="btn-preview-adopt-trials" class="btn btn-secondary" type="button" title="Scan the selected MP4 folder and auto-detect camera timestamp files and time format">Scan</button>
         </div>
         <div id="adopt-preview-summary" class="field-hint" role="status"></div>
       </div>
 
       <div id="ingest-sync-field" class="form-field">
-        <label for="cfg-sync-mode">Synchronization Method</label>
-        <select id="cfg-sync-mode" title="Choose how inter-camera frame alignment and temporal drift are validated">
-          <option value="bonsai_tsv">Bonsai Timestamp File</option>
-          <option value="generic_table">Custom CSV / TSV</option>
-          <option value="video_only">Externally Synchronized Videos</option>
-        </select>
-        <p id="sync-mode-hint" class="field-hint">Reads per-camera <code>*-relative times.txt</code> logs to repair dropped frames and enforce &lt;= 2.0 ms inter-camera drift.</p>
-        <label id="external-sync-field" class="checkbox-row hidden">
-          <input type="checkbox" id="cfg-external-sync"> I have independently verified that these recordings are synchronized.
+        <label for="cfg-sync-mode">
+          Synchronization Template / Time Format
+          <span class="help-tip" tabindex="0" data-tip="AOL Rig is the default preset ({camera}-relative times.txt: Tab-separated Frame, Relative ms, and DD-MM-YYYY;HH:MM:SS.ffff). When you select or scan a folder, candidate .txt/.csv/.tsv files and their exact time format are discovered automatically.">?</span>
         </label>
+        <select id="cfg-sync-mode" title="Choose how inter-camera frame alignment and timestamp files are parsed and validated">
+          <option value="aol_tsv">AOL Rig Timestamp File ({camera}-relative times.txt)</option>
+          <option value="bonsai_csv">Bonsai Timestamp CSV ({camera}_timestamps.csv)</option>
+          <option value="generic_table">Custom Timestamp Table (.txt / .csv / .tsv)</option>
+          <option value="bonsai_tsv">Spinnaker / Legacy Relative Times (.txt)</option>
+          <option value="video_only">Externally Synchronized Videos (No Timestamp Files)</option>
+        </select>
+        <p id="sync-mode-hint" class="field-hint">Reads per-camera <code>{camera}-relative times.txt</code> logs (Tab-separated: Column 1 = frame, Column 2 = relative ms, Column 3 = <code>DD-MM-YYYY;HH:MM:SS.ffff</code>) and enforces &lt;= 2.0 ms drift.</p>
+        <label id="external-sync-field" class="checkbox-row hidden" title="Confirm hardware or trigger synchronization was verified at acquisition when no sidecar timestamp files exist">
+          <input type="checkbox" id="cfg-external-sync" title="Confirm recordings were externally synchronized at acquisition"> I have independently verified that these recordings are synchronized.
+        </label>
+
+        <div id="sync-detection-panel" class="sync-detect-box hidden"></div>
       </div>
 
-      <div id="generic-sync-fields" class="form-grid-4 hidden" style="margin-top: 12px;">
-        <div class="form-field">
-          <label for="cfg-sync-pattern">Filename Pattern</label>
-          <input id="cfg-sync-pattern" type="text" placeholder="{camera}_timestamps.csv" title="Timestamp sidecar filename template using {camera} for the camera name" />
+      <div id="generic-sync-fields" class="manual-sync-panel hidden">
+        <div class="index-basis-note">
+          <span>
+            <strong>Column numbering starts at 1</strong> (<code>Column 1</code> = leftmost column in your file; header names are also accepted).
+            <span class="help-tip" tabindex="0" data-tip="Column 1 refers to the first (leftmost) column, Column 2 to the second, and Column 3 to the third. The UI converts 1-based column choices to 0-based indices in config.yml automatically.">?</span>
+          </span>
+          <span id="sync-manual-status-hint" class="mono-caption"></span>
         </div>
-        <div class="form-field">
-          <label for="cfg-sync-delimiter">Column Separator</label>
-          <input id="cfg-sync-delimiter" type="text" placeholder="," title="Column delimiter character in the timestamp file (for example ',' or '\\t')" />
+
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label for="cfg-sync-pattern">
+              Filename Pattern
+              <span class="help-tip" tabindex="0" data-tip="Template matching each camera's timestamp file inside a trial folder. {camera} is replaced by each camera name (e.g. {camera}-relative times.txt matches FaceCam-relative times.txt).">?</span>
+            </label>
+            <input id="cfg-sync-pattern" type="text" placeholder="{camera}-relative times.txt" title="Timestamp sidecar filename template using {camera} for the camera name (for example, {camera}-relative times.txt or {camera}_timestamps.csv)" />
+          </div>
+
+          <div class="form-field">
+            <label for="cfg-sync-delimiter-select">
+              Column Separator
+              <span class="help-tip" tabindex="0" data-tip="Character separating columns in your timestamp file. Auto-detect safely distinguishes tabs, commas, spaces, and semicolons (ignoring semicolons inside DD-MM-YYYY;HH:MM:SS.ffff timestamps).">?</span>
+            </label>
+            <div class="input-action-row">
+              <select id="cfg-sync-delimiter-select" title="Choose the column separator character or leave on Auto-detect">
+                <option value="">Auto-detect from file</option>
+                <option value="tab">Tab (\\t)</option>
+                <option value=",">Comma (,)</option>
+                <option value="space">Space / Whitespace</option>
+                <option value=";">Semicolon (;)</option>
+                <option value="custom">Custom character...</option>
+              </select>
+              <input id="cfg-sync-delimiter" type="text" class="input-xs hidden" placeholder="|" title="Custom column separator string (for example '|' or ',')" />
+            </div>
+          </div>
         </div>
-        <div class="form-field">
-          <label for="cfg-sync-tscol">Timestamp Column</label>
-          <input id="cfg-sync-tscol" type="text" value="2" title="Zero-based column index or column header name containing frame timestamps" />
-        </div>
-        <div class="form-field">
-          <label for="cfg-sync-unit">Time Unit</label>
-          <select id="cfg-sync-unit" title="Physical time unit of values recorded in the timestamp column">
-            <option value="s">Seconds</option>
-            <option value="ms">Milliseconds</option>
-            <option value="us">Microseconds</option>
-            <option value="ns">Nanoseconds</option>
-          </select>
+
+        <div class="form-grid-3" style="margin-top: 4px;">
+          <div class="form-field">
+            <label for="cfg-sync-framecol-picker">
+              Frame Number Column (1-based)
+              <span class="help-tip" tabindex="0" data-tip="1-based column containing integer frame indices (Column 1 = first column), or choose None if your file only lists timestamps without a frame index column.">?</span>
+            </label>
+            <div class="input-action-row">
+              <select id="cfg-sync-framecol-picker" title="Select which 1-based column holds frame numbers, or None to number rows sequentially 1..N"></select>
+              <input id="cfg-sync-framecol" type="text" class="input-sm hidden" placeholder="1 or frame_id" title="1-based column number (1 = leftmost column) or exact column header name for frame indices" />
+            </div>
+          </div>
+
+          <div class="form-field">
+            <label for="cfg-sync-tscol-picker">
+              Timestamp Column (1-based)
+              <span class="help-tip" tabindex="0" data-tip="1-based column containing wall-clock timestamps (e.g. DD-MM-YYYY;HH:MM:SS.ffff or ISO-8601) or numeric hardware timestamps. Column 1 = first column, Column 3 = third column.">?</span>
+            </label>
+            <div class="input-action-row">
+              <select id="cfg-sync-tscol-picker" title="Select which 1-based column holds frame timestamps (Column 1 = leftmost column)"></select>
+              <input id="cfg-sync-tscol" type="text" class="input-sm hidden" value="3" placeholder="3 or timestamp" title="1-based column number (1 = leftmost column) or exact column header name containing frame timestamps" />
+            </div>
+          </div>
+
+          <div class="form-field">
+            <label for="cfg-sync-unit">
+              Time Unit
+              <span class="help-tip" tabindex="0" data-tip="Physical unit for numeric timestamp columns. Wall-clock date/time strings (such as DD-MM-YYYY;HH:MM:SS.ffff or ISO-8601) are converted to seconds automatically.">?</span>
+            </label>
+            <select id="cfg-sync-unit" title="Physical time unit of numeric values recorded in the timestamp column">
+              <option value="s">Seconds (s)</option>
+              <option value="ms">Milliseconds (ms)</option>
+              <option value="us">Microseconds (us)</option>
+              <option value="ns">Nanoseconds (ns)</option>
+            </select>
+            <p id="cfg-sync-unit-hint" class="field-hint hidden">Date/time strings convert to seconds automatically.</p>
+          </div>
         </div>
       </div>
 
@@ -298,9 +430,9 @@ function mountStep2Ingest() {
       <h3 id="ingest-result-title" role="status"></h3>
       <p class="mono-caption folder-path" id="ingest-result-path"></p>
       <div class="inline-row">
-        <button id="btn-copy-ingest-path" type="button" class="btn btn-secondary btn-sm">Copy Output Path</button>
-        <button id="btn-view-ingest-logs" type="button" class="btn btn-secondary btn-sm">View Job Log</button>
-        <button id="btn-ingest-result-next" type="button" class="btn btn-primary btn-sm hidden" data-goto-step="step-track">Continue to Tracking</button>
+        <button id="btn-copy-ingest-path" type="button" class="btn btn-secondary btn-sm" title="Copy the output run folder path to the clipboard">Copy Output Path</button>
+        <button id="btn-view-ingest-logs" type="button" class="btn btn-secondary btn-sm" title="Open the Console drawer to view transcoding and synchronization logs">View Job Log</button>
+        <button id="btn-ingest-result-next" type="button" class="btn btn-primary btn-sm hidden" data-goto-step="step-track" title="Proceed directly to Step 5 (Track) with this verified dataset">Continue to Tracking</button>
       </div>
       <details class="hig-disclosure">
         <summary>Import details</summary>
@@ -449,14 +581,75 @@ function mountStep6Calibrate() {
 
 // -- Step Refreshers ----------------------------------------------------------
 
+function renderResolvedFolderLayout(snap = state.configSnapshot) {
+  const grid = document.getElementById("rig-resolved-layout-grid");
+  if (!grid) return;
+  const cfg = (snap && snap.config) || {};
+  const paths = cfg.paths || {};
+  const resolved = (snap && snap.resolved_paths) || {};
+  const tag = (snap && snap.effective_model_tag) || "default_mv";
+
+  const baseInput = document.getElementById("cfg-analysis-root")?.value.trim() || "";
+  const baseDir = baseInput || resolved.workspace_dir || resolved.analysis_root || "";
+  const sep = (baseDir || state.activeConfigPath || "").includes("\\") ? "\\" : "/";
+  const joinSub = (base, sub) => (base ? `${base.replace(/[\\/]+$/, "")}${sep}${sub}` : sub);
+
+  const cfgFile = state.activeConfigPath || (baseDir ? joinSub(baseDir, "config.yml") : "Select a Workspace / Base Run Folder above");
+  let runDesc = baseDir
+    ? `${baseDir} (new imports create ${joinSub(baseDir, "run_YYYYMMDD_HHMMSS")})`
+    : "Select a Workspace / Base Run Folder above";
+  if (
+    paths.active_analysis_root &&
+    resolved.analysis_root &&
+    (!baseInput || baseInput === (paths.analysis_root || ""))
+  ) {
+    runDesc = `${resolved.analysis_root} (active dataset: ${paths.active_analysis_root})`;
+  }
+
+  const projDir =
+    document.getElementById("cfg-projects-root")?.value.trim() ||
+    resolved.projects_root ||
+    (baseDir ? joinSub(baseDir, "projects") : "<workspace>/projects");
+  const modelBase =
+    document.getElementById("cfg-model-dir")?.value.trim() ||
+    paths.model_dir ||
+    resolved.model_dir ||
+    (baseDir ? joinSub(baseDir, "outputs") : "<workspace>/outputs");
+  const modelScoped = joinSub(modelBase, tag);
+  const calibDir =
+    document.getElementById("cfg-calib-root")?.value.trim() ||
+    resolved.calibration_root ||
+    (baseDir ? joinSub(baseDir, "calibration") : "<workspace>/calibration");
+
+  const rows = [
+    ["Workspace Config", cfgFile],
+    ["Active / Base Run Folder", runDesc],
+    ["Training Labels & Datasets", projDir],
+    ["Trained Models Folder", `${modelScoped} (independent of Run Folders)`],
+    ["Camera Calibration", calibDir],
+  ];
+  grid.innerHTML = rows
+    .map(
+      ([k, v]) =>
+        `<span class="folder-layout-key">${escapeHtml(k)}</span><span class="folder-layout-val">${escapeHtml(v)}</span>`
+    )
+    .join("");
+}
+
 export async function refreshSetupStep() {
-  if (!state.activeConfigPath) return;
+  if (!state.activeConfigPath) {
+    renderResolvedFolderLayout(null);
+    return;
+  }
   const configPath = state.activeConfigPath;
   try {
     const snap = await apiGet(`/api/config?config_path=${encodeURIComponent(configPath)}`);
     if (state.activeConfigPath !== configPath) return;
     state.configSnapshot = snap;
-    if (rigDirty && rigConfigPath === configPath) return;
+    if (rigDirty && rigConfigPath === configPath) {
+      renderResolvedFolderLayout(snap);
+      return;
+    }
     rigConfigPath = configPath;
     rigDirty = false;
     const cfg = snap.config || {};
@@ -466,10 +659,16 @@ export async function refreshSetupStep() {
     document.getElementById("cfg-raw-root").value = paths.raw_root || resolved.raw_root || "";
     document.getElementById("cfg-analysis-root").value = paths.analysis_root || resolved.analysis_root || "";
     document.getElementById("rig-working-folder-hint").textContent = paths.active_analysis_root
-      ? `Active trial folder: ${resolved.analysis_root}. Saving a different Working Folder switches to that folder.`
-      : "Base folder for new imports. The run selector controls the active trial folder.";
+      ? `Active trial folder: ${resolved.analysis_root} (${paths.active_analysis_root}). Saving a different Workspace / Base Run Folder switches back to that folder.`
+      : "Home folder for config.yml and new run_YYYYMMDD_HHMMSS imports. The top Tag / Dataset selector switches between imported runs.";
     document.getElementById("cfg-projects-root").value = paths.projects_root || resolved.projects_root || "";
+    const modelInput = document.getElementById("cfg-model-dir");
+    modelInput.value = paths.model_dir || "";
+    modelInput.placeholder = resolved.model_dir
+      ? `Default: ${resolved.model_dir}`
+      : "Defaults to <workspace>/outputs (separate from run folders)";
     document.getElementById("cfg-calib-root").value = paths.calibration_root || resolved.calibration_root || "";
+    renderResolvedFolderLayout(snap);
 
     localCameras = Array.isArray(cfg.cameras) ? [...cfg.cameras] : [];
     localBodyparts = Array.isArray(cfg.bodyparts) ? [...cfg.bodyparts] : [];
@@ -543,17 +742,39 @@ export async function refreshIngestStep() {
     }
 
     const sync = snap.sync || {};
-    document.getElementById("cfg-sync-mode").value = sync.mode || "bonsai_tsv";
+    const rawSyncCfg = cfg.sync || {};
+    let uiMode = "aol_tsv";
+    if (sync.has_explicit_sync) {
+      if (rawSyncCfg.ui_preset === "bonsai_csv" && sync.mode === "generic_table") {
+        uiMode = "bonsai_csv";
+      } else {
+        uiMode = sync.mode || "aol_tsv";
+      }
+    }
+    document.getElementById("cfg-sync-mode").value = uiMode;
     document.getElementById("cfg-external-sync").checked = sync.externally_synchronized === true;
     document.getElementById("cfg-sync-tolerance").value = sync.tolerance_ms ?? 2.0;
     document.getElementById("cfg-sync-pattern").value = sync.pattern || "";
-    document.getElementById("cfg-sync-delimiter").value = sync.delimiter || "";
-    document.getElementById("cfg-sync-tscol").value = sync.timestamp_col ?? 2;
+    setDelimiterControlsFromConfig(sync.delimiter);
+    populateSyncColumnPickers(syncInspectData?.detection?.columns || [], false);
+    setFrameColUIFromSpec(sync.frame_col !== undefined ? sync.frame_col : 0);
+    setTimestampColUIFromSpec(sync.timestamp_col ?? 2);
     document.getElementById("cfg-sync-unit").value = sync.time_unit || "s";
+    manualSyncExpanded = false;
     toggleGenericSyncFields();
 
     const trials = (status && status.trials) || [];
     renderIngestTrialsTable(trials);
+
+    const activeSource = activeIngestFolder();
+    if (ingestMode !== "convert" && uiMode !== "video_only" && activeSource) {
+      inspectSyncFolder(activeSource, {
+        applyDetectedSettings: !sync.has_explicit_sync,
+        useCurrentOverrides: Boolean(sync.has_explicit_sync),
+      });
+    } else {
+      clearSyncDetectionPanel();
+    }
   } catch (err) {
     showToast(`Could not refresh import step: ${err.message}`, true);
   }
@@ -639,8 +860,18 @@ export function setIngestMode(mode) {
     document.getElementById("ingest-trials-card").classList.add("hidden");
     document.getElementById("btn-verify-sync").classList.add("hidden");
     document.getElementById("ingest-empty-status").textContent = "";
+    clearSyncDetectionPanel();
   } else {
     renderIngestTrialsTable(state.pipelineStatus?.trials || []);
+    const activeSource = activeIngestFolder();
+    if (activeSource && document.getElementById("cfg-sync-mode")?.value !== "video_only") {
+      inspectSyncFolder(activeSource, {
+        applyDetectedSettings: false,
+        useCurrentOverrides: Boolean(state.configSnapshot?.sync?.has_explicit_sync),
+      });
+    } else {
+      clearSyncDetectionPanel();
+    }
   }
 }
 
@@ -824,18 +1055,475 @@ function renderSkeleton() {
   updateSkeletonControls();
 }
 
+function activeIngestFolder() {
+  const id = ingestMode === "adopt" ? "adopt-source-dir" : "ingest-source-dir";
+  return document.getElementById(id)?.value.trim() || "";
+}
+
+function truncateSampleValue(val, maxLen = 28) {
+  const s = String(val ?? "").trim();
+  if (!s) return "";
+  return s.length > maxLen ? `${s.slice(0, maxLen - 1)}...` : s;
+}
+
+function populateSyncColumnPickers(columnsMeta = [], preserveValues = true) {
+  const framePicker = document.getElementById("cfg-sync-framecol-picker");
+  const tsPicker = document.getElementById("cfg-sync-tscol-picker");
+  if (!framePicker || !tsPicker) return;
+
+  const prevFrame = preserveValues ? framePicker.value : "1";
+  const prevTs = preserveValues ? tsPicker.value : "3";
+  const maxCols = Math.max(5, Array.isArray(columnsMeta) ? columnsMeta.length : 0);
+
+  const buildColLabel = (colNum) => {
+    const cm = Array.isArray(columnsMeta) ? columnsMeta.find((c) => Number(c.number_1) === colNum) : null;
+    if (!cm) return `Column ${colNum}`;
+    const hdr = cm.header ? ` (${cm.header})` : "";
+    const sample = truncateSampleValue(cm.sample_value);
+    return sample ? `Column ${colNum}${hdr} — ${sample}` : `Column ${colNum}${hdr}`;
+  };
+
+  framePicker.innerHTML = "";
+  framePicker.appendChild(new Option("None — sequential 1..N", "none"));
+  for (let c = 1; c <= maxCols; c++) {
+    framePicker.appendChild(new Option(buildColLabel(c), String(c)));
+  }
+  framePicker.appendChild(new Option("Custom column # or header...", "custom"));
+
+  tsPicker.innerHTML = "";
+  for (let c = 1; c <= maxCols; c++) {
+    tsPicker.appendChild(new Option(buildColLabel(c), String(c)));
+  }
+  tsPicker.appendChild(new Option("Custom column # or header...", "custom"));
+
+  if (preserveValues) {
+    if (Array.from(framePicker.options).some((o) => o.value === prevFrame)) framePicker.value = prevFrame;
+    if (Array.from(tsPicker.options).some((o) => o.value === prevTs)) tsPicker.value = prevTs;
+  }
+}
+
+function setDelimiterControlsFromConfig(delim) {
+  const sel = document.getElementById("cfg-sync-delimiter-select");
+  const inp = document.getElementById("cfg-sync-delimiter");
+  if (!sel || !inp) return;
+  if (delim === null || delim === undefined || delim === "") {
+    sel.value = "";
+    inp.value = "";
+    inp.classList.add("hidden");
+  } else if (delim === "\t" || delim === "\\t" || delim === "tab") {
+    sel.value = "tab";
+    inp.value = "\\t";
+    inp.classList.add("hidden");
+  } else if (delim === "," || delim === "comma") {
+    sel.value = ",";
+    inp.value = ",";
+    inp.classList.add("hidden");
+  } else if (delim === " " || delim === "\\s+" || delim === "space" || delim === "whitespace") {
+    sel.value = "space";
+    inp.value = " ";
+    inp.classList.add("hidden");
+  } else if (delim === ";" || delim === "semicolon") {
+    sel.value = ";";
+    inp.value = ";";
+    inp.classList.add("hidden");
+  } else {
+    sel.value = "custom";
+    inp.value = String(delim);
+    inp.classList.remove("hidden");
+  }
+}
+
+function getDelimiterForConfig() {
+  const sel = document.getElementById("cfg-sync-delimiter-select");
+  const inp = document.getElementById("cfg-sync-delimiter");
+  if (!sel) return null;
+  if (sel.value === "") return null;
+  if (sel.value === "tab" || sel.value === "\\t") return "\t";
+  if (sel.value === ",") return ",";
+  if (sel.value === "space") return "\\s+";
+  if (sel.value === ";") return ";";
+  const custom = (inp?.value || "").trim();
+  return custom || (inp?.value === " " ? "\\s+" : null);
+}
+
+function setFrameColUIFromSpec(specCol) {
+  const picker = document.getElementById("cfg-sync-framecol-picker");
+  const customInp = document.getElementById("cfg-sync-framecol");
+  if (!picker || !customInp) return;
+  if (specCol === null || specCol === undefined || specCol === "" || String(specCol).toLowerCase() === "none") {
+    picker.value = "none";
+    customInp.value = "";
+    customInp.classList.add("hidden");
+    return;
+  }
+  const str = String(specCol).trim();
+  if (/^\d+$/.test(str)) {
+    const col1 = String(Number(str) + 1);
+    if (!Array.from(picker.options).some((o) => o.value === col1)) {
+      picker.insertBefore(new Option(`Column ${col1}`, col1), picker.lastElementChild);
+    }
+    picker.value = col1;
+    customInp.value = col1;
+    customInp.classList.add("hidden");
+  } else {
+    picker.value = "custom";
+    customInp.value = str;
+    customInp.classList.remove("hidden");
+  }
+}
+
+function setTimestampColUIFromSpec(specCol) {
+  const picker = document.getElementById("cfg-sync-tscol-picker");
+  const customInp = document.getElementById("cfg-sync-tscol");
+  if (!picker || !customInp) return;
+  const str = String(specCol ?? 2).trim();
+  if (/^\d+$/.test(str)) {
+    const col1 = String(Number(str) + 1);
+    if (!Array.from(picker.options).some((o) => o.value === col1)) {
+      picker.insertBefore(new Option(`Column ${col1}`, col1), picker.lastElementChild);
+    }
+    picker.value = col1;
+    customInp.value = col1;
+    customInp.classList.add("hidden");
+  } else {
+    picker.value = "custom";
+    customInp.value = str;
+    customInp.classList.remove("hidden");
+  }
+}
+
+function getFrameColForSpec() {
+  const picker = document.getElementById("cfg-sync-framecol-picker");
+  const customInp = document.getElementById("cfg-sync-framecol");
+  if (!picker || picker.value === "none") return null;
+  const raw = (picker.value === "custom" ? customInp?.value || "" : picker.value).trim();
+  if (!raw || raw.toLowerCase() === "none") return null;
+  if (/^\d+$/.test(raw)) {
+    const n = Number(raw);
+    if (n < 1) {
+      throw new Error("Frame Number Column starts at 1 (use Column 1 for the leftmost column, or select None).");
+    }
+    return n - 1;
+  }
+  return raw;
+}
+
+function getTimestampColForSpec() {
+  const picker = document.getElementById("cfg-sync-tscol-picker");
+  const customInp = document.getElementById("cfg-sync-tscol");
+  if (!picker) return 2;
+  const raw = (picker.value === "custom" ? customInp?.value || "" : picker.value).trim();
+  if (!raw) return 2;
+  if (/^\d+$/.test(raw)) {
+    const n = Number(raw);
+    if (n < 1) {
+      throw new Error("Timestamp Column starts at 1 (use Column 1 for the leftmost column).");
+    }
+    return n - 1;
+  }
+  return raw;
+}
+
+function clearSyncDetectionPanel() {
+  syncInspectData = null;
+  const panel = document.getElementById("sync-detection-panel");
+  if (panel) {
+    panel.innerHTML = "";
+    panel.classList.add("hidden");
+  }
+}
+
+function applyDetectionToSyncControls(det) {
+  if (!det) return;
+  const modeSel = document.getElementById("cfg-sync-mode");
+  if (modeSel && modeSel.value !== "video_only") {
+    const targetPreset = det.recommended_ui_preset || det.recommended_mode || "aol_tsv";
+    if (Array.from(modeSel.options).some((o) => o.value === targetPreset)) {
+      modeSel.value = targetPreset;
+    }
+  }
+  document.getElementById("cfg-sync-pattern").value = det.pattern || "";
+  if (det.recommended_mode === "aol_tsv") {
+    setDelimiterControlsFromConfig(null);
+  } else {
+    setDelimiterControlsFromConfig(det.delimiter_key === "space" ? "space" : det.delimiter || null);
+  }
+  populateSyncColumnPickers(det.columns || [], false);
+  setFrameColUIFromSpec(det.frame_col_index_0 !== undefined ? det.frame_col_index_0 : det.frame_col);
+  setTimestampColUIFromSpec(det.timestamp_col_index_0 !== undefined ? det.timestamp_col_index_0 : (det.timestamp_col ?? 2));
+  if (det.time_unit) {
+    document.getElementById("cfg-sync-unit").value = det.time_unit;
+  }
+  const unitHint = document.getElementById("cfg-sync-unit-hint");
+  if (unitHint) unitHint.classList.toggle("hidden", !det.is_datetime);
+  if (det.parse_ok === false) {
+    manualSyncExpanded = true;
+  }
+  toggleGenericSyncFields();
+}
+
+function renderSyncDetectionPanel(data) {
+  const panel = document.getElementById("sync-detection-panel");
+  if (!panel) return;
+  const mode = document.getElementById("cfg-sync-mode")?.value;
+  if (!data || ingestMode === "convert" || mode === "video_only") {
+    panel.classList.add("hidden");
+    panel.innerHTML = "";
+    return;
+  }
+
+  const candidates = data.candidates || [];
+  const selected = data.selected_candidate || null;
+  const det = data.detection || null;
+  panel.classList.remove("hidden");
+
+  if (candidates.length === 0) {
+    panel.innerHTML = `
+      <div class="sync-detect-header">
+        <strong style="font-size: 13px;">No <code>.txt</code>, <code>.csv</code>, or <code>.tsv</code> files found in scanned trial folders</strong>
+        <button type="button" id="btn-toggle-manual-sync" class="btn btn-secondary btn-sm" title="Configure manual filename pattern, column separator, and 1-based column numbers">${
+          manualSyncExpanded ? "Hide Manual Options" : "Manual Pattern & Columns"
+        }</button>
+      </div>
+      <div class="field-hint">If these recordings were hardware-synchronized without timestamp sidecar files, choose <strong>Externally Synchronized Videos</strong> above.</div>
+    `;
+    panel.querySelector("#btn-toggle-manual-sync")?.addEventListener("click", () => {
+      manualSyncExpanded = !manualSyncExpanded;
+      toggleGenericSyncFields();
+      renderSyncDetectionPanel(syncInspectData);
+    });
+    return;
+  }
+
+  const statusPill = det?.parse_ok
+    ? `<span class="hig-pill pill-done" title="Sample timestamp file parsed cleanly">Format Detected</span>`
+    : `<span class="hig-pill pill-failed" title="${escapeHtml(det?.parse_error || "Adjust separator or column numbers below")}">Needs Column Check</span>`;
+
+  const candButtons = candidates
+    .map((c) => {
+      const isSelected = selected && c.id === selected.id;
+      const meta = c.is_camera_sidecar
+        ? `${c.matched_camera_count} camera${c.matched_camera_count === 1 ? "" : "s"} (${c.matched_cameras.join(", ")})`
+        : "non-camera file";
+      const tip = c.is_camera_sidecar
+        ? `Use ${c.pattern} across cameras (sample: ${c.sample_file_name})`
+        : `Inspect ${c.sample_file_name} (does not match a camera name; use a {camera} sidecar for multi-camera sync)`;
+      return `
+        <button type="button" class="sync-candidate-btn ${isSelected ? "active" : ""}"
+          data-cand-pattern="${escapeHtml(c.pattern)}"
+          data-cand-file="${escapeHtml(c.sample_file)}"
+          title="${escapeHtml(tip)}">
+          <span>${escapeHtml(c.pattern)}</span>
+          <span class="sync-candidate-meta">· ${escapeHtml(meta)}</span>
+        </button>
+      `;
+    })
+    .join("");
+
+  let formatSummaryHtml = "";
+  let previewTableHtml = "";
+  if (det) {
+    const fcLabel = det.frame_col_1based ? `Column ${det.frame_col_1based}` : "Sequential (1..N)";
+    const tsLabel = det.timestamp_col_1based ? `Column ${det.timestamp_col_1based}` : String(det.timestamp_col);
+    const fpsPart = det.estimated_fps ? `<span>Rate: <strong>~${escapeHtml(det.estimated_fps)} Hz</strong></span>` : "";
+    formatSummaryHtml = `
+      <div class="sync-format-meta">
+        <span>Sample: <strong>${escapeHtml(det.file_name)}</strong></span>
+        <span>Time format: <strong>${escapeHtml(det.timestamp_format || "Unknown")}</strong></span>
+        <span>Separator: <strong>${escapeHtml(det.delimiter_label || "Auto")}</strong></span>
+        <span>Header: <strong>${det.has_header ? "Yes" : "No"}</strong></span>
+        <span>Frame: <strong>${escapeHtml(fcLabel)}</strong></span>
+        <span>Timestamp: <strong>${escapeHtml(tsLabel)}</strong></span>
+        ${fpsPart}
+      </div>
+      ${det.parse_error ? `<p class="field-hint" style="color: #c91b12; margin: 0 0 8px;">Parse check: ${escapeHtml(det.parse_error)}</p>` : ""}
+    `;
+
+    const cols = det.columns || [];
+    const rows = det.preview_rows || [];
+    if (cols.length > 0 && rows.length > 0) {
+      const ths = cols
+        .map((cm) => {
+          const isFc = det.frame_col_1based === cm.number_1;
+          const isTs = det.timestamp_col_1based === cm.number_1;
+          const cls = isTs ? "is-ts-col" : isFc ? "is-frame-col" : "";
+          const badge = isTs
+            ? `<span class="sync-col-role role-ts">Timestamp</span>`
+            : isFc
+            ? `<span class="sync-col-role role-frame">Frame</span>`
+            : "";
+          return `<th class="${cls}">${escapeHtml(cm.label)}${badge}</th>`;
+        })
+        .join("");
+      const trs = rows
+        .slice(0, 3)
+        .map((r) => {
+          const tds = cols
+            .map((cm, idx) => {
+              const isFc = det.frame_col_1based === cm.number_1;
+              const isTs = det.timestamp_col_1based === cm.number_1;
+              const cls = isTs ? "is-ts-col" : isFc ? "is-frame-col" : "";
+              return `<td class="${cls}">${escapeHtml(r.cells?.[idx] ?? "")}</td>`;
+            })
+            .join("");
+          const dtCell =
+            r.parsed_offset_ms !== null && r.parsed_offset_ms !== undefined
+              ? `${r.parsed_offset_ms} ms`
+              : "—";
+          return `<tr>${tds}<td>${escapeHtml(dtCell)}</td></tr>`;
+        })
+        .join("");
+      previewTableHtml = `
+        <div class="sync-preview-wrap" title="Live parsed preview of the first 3 rows using 1-based column numbering">
+          <table class="sync-preview-table">
+            <thead><tr>${ths}<th>Parsed Offset</th></tr></thead>
+            <tbody>${trs}</tbody>
+          </table>
+        </div>
+      `;
+    }
+  }
+
+  const showToggleBtn = mode === "aol_tsv" || mode === "bonsai_tsv";
+  panel.innerHTML = `
+    <div class="sync-detect-header">
+      <div class="inline-row">
+        <strong style="font-size: 13px;">Discovered Timing Files in Folder</strong>
+        ${statusPill}
+      </div>
+      ${
+        showToggleBtn
+          ? `<button type="button" id="btn-toggle-manual-sync" class="btn btn-secondary btn-sm" title="Manually choose comma/tab/space/semicolon separator or 1-based frame and timestamp column numbers">${
+              manualSyncExpanded ? "Hide Separator & Columns" : "Customize Separator & Columns"
+            }</button>`
+          : ""
+      }
+    </div>
+    <div class="sync-candidate-list" role="group" aria-label="Discovered timing files">${candButtons}</div>
+    ${formatSummaryHtml}
+    ${previewTableHtml}
+  `;
+
+  panel.querySelector("#btn-toggle-manual-sync")?.addEventListener("click", () => {
+    manualSyncExpanded = !manualSyncExpanded;
+    toggleGenericSyncFields();
+    renderSyncDetectionPanel(syncInspectData);
+  });
+
+  panel.querySelectorAll(".sync-candidate-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const folder = activeIngestFolder();
+      if (!folder) return;
+      inspectSyncFolder(folder, {
+        selectedPattern: btn.dataset.candPattern,
+        selectedFile: btn.dataset.candFile,
+        applyDetectedSettings: true,
+      });
+    });
+  });
+}
+
+async function inspectSyncFolder(
+  folder,
+  { selectedPattern = null, selectedFile = null, applyDetectedSettings = false, useCurrentOverrides = false } = {}
+) {
+  const cleanFolder = String(folder || "").trim();
+  const mode = document.getElementById("cfg-sync-mode")?.value;
+  if (!cleanFolder || ingestMode === "convert" || mode === "video_only") {
+    clearSyncDetectionPanel();
+    return;
+  }
+  const reqId = ++syncInspectId;
+  const cfgPath = state.activeConfigPath;
+  try {
+    const params = new URLSearchParams({ source_root: cleanFolder });
+    if (cfgPath) params.set("config_path", cfgPath);
+    const pat = selectedPattern || (useCurrentOverrides ? document.getElementById("cfg-sync-pattern").value.trim() : "");
+    if (pat) params.set("pattern", pat);
+    if (selectedFile) params.set("sample_file", selectedFile);
+
+    if (useCurrentOverrides) {
+      const delim = getDelimiterForConfig();
+      if (delim) params.set("delimiter", delim === "\t" ? "\\t" : delim);
+      try {
+        const fc = getFrameColForSpec();
+        params.set("frame_col", fc === null ? "none" : String(fc));
+      } catch (_e) {
+        // ignore transient invalid input during typing
+      }
+      try {
+        const tc = getTimestampColForSpec();
+        params.set("timestamp_col", String(tc));
+      } catch (_e) {
+        // ignore transient invalid input during typing
+      }
+      const unit = document.getElementById("cfg-sync-unit")?.value;
+      if (unit) params.set("time_unit", unit);
+    }
+
+    const data = await apiGet(`/api/sync/inspect?${params}`);
+    if (reqId !== syncInspectId || cfgPath !== state.activeConfigPath) return;
+    syncInspectData = data;
+
+    if (data.detection) {
+      if (applyDetectedSettings) {
+        applyDetectionToSyncControls(data.detection);
+      } else {
+        const curFc = (() => {
+          try { return getFrameColForSpec(); } catch (_e) { return 0; }
+        })();
+        const curTc = (() => {
+          try { return getTimestampColForSpec(); } catch (_e) { return 2; }
+        })();
+        populateSyncColumnPickers(data.detection.columns || [], false);
+        setFrameColUIFromSpec(curFc);
+        setTimestampColUIFromSpec(curTc);
+        const unitHint = document.getElementById("cfg-sync-unit-hint");
+        if (unitHint) unitHint.classList.toggle("hidden", !data.detection.is_datetime);
+      }
+    }
+    renderSyncDetectionPanel(data);
+  } catch (_err) {
+    if (reqId === syncInspectId) {
+      clearSyncDetectionPanel();
+    }
+  }
+}
+
 function toggleGenericSyncFields() {
   const mode = document.getElementById("cfg-sync-mode").value;
-  document.getElementById("external-sync-field").classList.toggle("hidden", mode !== "video_only" || ingestMode === "convert");
-  document.getElementById("generic-sync-fields").classList.toggle("hidden", mode !== "generic_table" || ingestMode === "convert");
+  const converting = ingestMode === "convert";
+  document.getElementById("external-sync-field").classList.toggle("hidden", mode !== "video_only" || converting);
+  const showManual =
+    !converting &&
+    mode !== "video_only" &&
+    (mode === "generic_table" || mode === "bonsai_csv" || manualSyncExpanded);
+  document.getElementById("generic-sync-fields").classList.toggle("hidden", !showManual);
+
+  const detPanel = document.getElementById("sync-detection-panel");
+  if (detPanel && (converting || mode === "video_only" || !syncInspectData)) {
+    detPanel.classList.add("hidden");
+  } else if (detPanel && syncInspectData) {
+    detPanel.classList.remove("hidden");
+  }
+
   const hintEl = document.getElementById("sync-mode-hint");
   if (!hintEl) return;
-  if (mode === "generic_table") {
-    hintEl.textContent = "Reads per-camera CSV or TSV timestamp files matching the filename pattern, column, and time unit below.";
+  if (mode === "aol_tsv") {
+    hintEl.innerHTML =
+      "Default AOL preset: reads per-camera <code>{camera}-relative times.txt</code> logs (Tab-separated: Column 1 = frame, Column 2 = relative ms, Column 3 = <code>DD-MM-YYYY;HH:MM:SS.ffff</code>) and enforces &lt;= 2.0 ms inter-camera drift.";
+  } else if (mode === "bonsai_csv") {
+    hintEl.innerHTML =
+      "Reads per-camera Bonsai CSV timestamp logs (comma-separated ISO-8601 or numeric timestamps) using the filename pattern and 1-based columns below.";
+  } else if (mode === "generic_table") {
+    hintEl.textContent =
+      "Reads per-camera .txt, .csv, or .tsv timestamp tables using the filename pattern, column separator, 1-based column numbers, and time unit below.";
   } else if (mode === "video_only") {
-    hintEl.textContent = "Compares playback timing. Triangulation requires independent confirmation of synchronization.";
+    hintEl.textContent =
+      "Compares MP4 playback timing without timestamp files. Triangulation requires confirming independent hardware synchronization.";
   } else {
-    hintEl.innerHTML = "Reads per-camera <code>*-relative times.txt</code> logs to repair dropped frames and enforce &lt;= 2.0 ms inter-camera drift.";
+    hintEl.innerHTML =
+      "Reads per-camera <code>*-relative times.txt</code> logs to repair dropped frames and enforce &lt;= 2.0 ms inter-camera drift.";
   }
 }
 
@@ -843,29 +1531,37 @@ async function saveSyncSettingsToConfig() {
   if (!state.activeConfigPath) return;
   const configPath = state.activeConfigPath;
   const { config: existing } = await getWorkspaceConfig(configPath);
-  const tsColRaw = document.getElementById("cfg-sync-tscol").value.trim();
-  const tsCol = /^\d+$/.test(tsColRaw) ? Number(tsColRaw) : tsColRaw;
+  const uiMode = document.getElementById("cfg-sync-mode").value;
+  const backendMode = uiMode === "bonsai_csv" ? "generic_table" : uiMode;
+  const frameCol = uiMode === "video_only" ? 0 : getFrameColForSpec();
+  const tsCol = uiMode === "video_only" ? 2 : getTimestampColForSpec();
   const tolerance = document.getElementById("cfg-sync-tolerance").valueAsNumber;
   const paths = Object.assign({}, existing.paths || {});
   const rawDir = document.getElementById("ingest-source-dir").value.trim();
   if (rawDir && ingestMode === "ingest") {
     paths.raw_root = rawDir;
   }
+  const nextSync = Object.assign({}, existing.sync || {}, {
+    mode: backendMode,
+    externally_synchronized: uiMode === "video_only" && document.getElementById("cfg-external-sync").checked,
+    tolerance_ms: Number.isFinite(tolerance) ? tolerance : 2.0,
+    pattern: document.getElementById("cfg-sync-pattern").value.trim() || null,
+    delimiter: getDelimiterForConfig(),
+    frame_col: frameCol,
+    timestamp_col: tsCol,
+    time_unit: document.getElementById("cfg-sync-unit").value,
+  });
+  if (uiMode === "bonsai_csv") {
+    nextSync.ui_preset = "bonsai_csv";
+  } else {
+    delete nextSync.ui_preset;
+  }
   await apiPut("/api/config", {
     config_path: configPath,
     baseline: existing,
     config: {
       paths,
-      sync: Object.assign({}, existing.sync || {}, {
-        mode: document.getElementById("cfg-sync-mode").value,
-        externally_synchronized: document.getElementById("cfg-sync-mode").value === "video_only" &&
-          document.getElementById("cfg-external-sync").checked,
-        tolerance_ms: Number.isFinite(tolerance) ? tolerance : 2.0,
-        pattern: document.getElementById("cfg-sync-pattern").value.trim() || null,
-        delimiter: document.getElementById("cfg-sync-delimiter").value || null,
-        timestamp_col: tsCol,
-        time_unit: document.getElementById("cfg-sync-unit").value,
-      }),
+      sync: nextSync,
     },
   });
 }
@@ -896,10 +1592,14 @@ async function previewIngestFolder(input, summary) {
   const request = ++folderPreviewId;
   if (!folder) {
     summary.textContent = "";
+    clearSyncDetectionPanel();
     return;
   }
   summary.textContent = "Scanning for trial folders…";
   const isCurrent = () => request === folderPreviewId && input.value.trim() === folder && configPath === state.activeConfigPath;
+  if (ingestMode !== "convert" && document.getElementById("cfg-sync-mode")?.value !== "video_only") {
+    inspectSyncFolder(folder, { applyDetectedSettings: true });
+  }
   try {
     const params = new URLSearchParams({ source_root: folder });
     if (configPath) params.set("config_path", configPath);
@@ -927,49 +1627,77 @@ function bindRigWizardEvents() {
     });
   });
 
-  // Step 1: Cameras, Keypoints, Skeleton & Virtual Mirror Toggle
-  document.getElementById("rig-config-card").addEventListener("input", () => {
+  // Step 1: Cameras, Keypoints, Skeleton, Folder Layout & Virtual Mirror Toggle
+  document.getElementById("rig-config-card").addEventListener("input", (ev) => {
     rigDirty = true;
+    if (ev.target && ev.target.matches("#cfg-analysis-root, #cfg-raw-root, #cfg-projects-root, #cfg-model-dir, #cfg-calib-root")) {
+      renderResolvedFolderLayout();
+    }
   });
-  const addCamera = () => {
-    const inp = document.getElementById("rig-new-camera");
-    const v = inp.value.trim();
-    if (v && !localCameras.includes(v)) {
-      localCameras.push(v);
+
+  const commitListInput = (inputId, targetList, { trailingOnly = false } = {}) => {
+    const inp = document.getElementById(inputId);
+    if (!inp) return 0;
+    let toParse = inp.value;
+    let remainder = "";
+    if (trailingOnly) {
+      if (!/[,;\r\n]/.test(toParse)) return 0;
+      const m = toParse.match(/^([\s\S]*[,;\r\n])([\s\S]*)$/);
+      if (!m) return 0;
+      toParse = m[1];
+      remainder = m[2].replace(/^\s+/, "");
+    }
+    const tokens = splitMultiTokens(toParse);
+    inp.value = remainder;
+    let added = 0;
+    for (const tok of tokens) {
+      if (!targetList.includes(tok)) {
+        targetList.push(tok);
+        added++;
+      }
+    }
+    if (added > 0) {
       rigDirty = true;
-      inp.value = "";
       renderTaxonomyLists();
     }
+    return added;
   };
+
+  const bindMultiTokenInput = (inputId, targetList) => {
+    const inp = document.getElementById(inputId);
+    inp.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        commitListInput(inputId, targetList);
+      }
+    });
+    inp.addEventListener("input", () => {
+      commitListInput(inputId, targetList, { trailingOnly: true });
+    });
+    inp.addEventListener("paste", (ev) => {
+      const text = ev.clipboardData?.getData("text") || "";
+      if (/[,;\r\n]/.test(text)) {
+        ev.preventDefault();
+        const start = inp.selectionStart ?? inp.value.length;
+        const end = inp.selectionEnd ?? inp.value.length;
+        inp.value = `${inp.value.slice(0, start)}${text}${inp.value.slice(end)}`;
+        commitListInput(inputId, targetList);
+      }
+    });
+  };
+
+  const addCamera = () => commitListInput("rig-new-camera", localCameras);
+  const addBodypart = () => commitListInput("rig-new-bodypart", localBodyparts);
+
   document.getElementById("btn-rig-add-camera").addEventListener("click", addCamera);
+  bindMultiTokenInput("rig-new-camera", localCameras);
   document.getElementById("cfg-ref-camera").addEventListener("change", (ev) => {
     rigDirty = true;
     syncCropDrawerCameras(localCameras, ev.target.value);
   });
-  document.getElementById("rig-new-camera").addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter") {
-      ev.preventDefault();
-      addCamera();
-    }
-  });
 
-  const addBodypart = () => {
-    const inp = document.getElementById("rig-new-bodypart");
-    const v = inp.value.trim();
-    if (v && !localBodyparts.includes(v)) {
-      localBodyparts.push(v);
-      rigDirty = true;
-      inp.value = "";
-      renderTaxonomyLists();
-    }
-  };
   document.getElementById("btn-rig-add-bodypart").addEventListener("click", addBodypart);
-  document.getElementById("rig-new-bodypart").addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter") {
-      ev.preventDefault();
-      addBodypart();
-    }
-  });
+  bindMultiTokenInput("rig-new-bodypart", localBodyparts);
 
   for (const id of ["rig-skel-a", "rig-skel-b"]) {
     document.getElementById(id).addEventListener("change", updateSkeletonControls);
@@ -990,6 +1718,8 @@ function bindRigWizardEvents() {
   });
 
   document.getElementById("btn-save-full-config").addEventListener("click", async () => {
+    addCamera();
+    addBodypart();
     const analysisRoot = document.getElementById("cfg-analysis-root").value.trim();
     let configPath = state.activeConfigPath;
     let existing = state.configSnapshot?.config || {};
@@ -1016,7 +1746,7 @@ function bindRigWizardEvents() {
       }
     }
     if (!configPath) {
-      showToast("Choose a Working Folder first.", true);
+      showToast("Choose a Workspace / Base Run Folder first.", true);
       return;
     }
 
@@ -1029,6 +1759,7 @@ function bindRigWizardEvents() {
     const paths = { ...existing.paths };
     const rawRoot = document.getElementById("cfg-raw-root").value.trim();
     const projRoot = document.getElementById("cfg-projects-root").value.trim();
+    const modelDir = document.getElementById("cfg-model-dir").value.trim();
     const calibRoot = document.getElementById("cfg-calib-root").value.trim();
     if (rawRoot) paths.raw_root = rawRoot;
     if (analysisRoot) {
@@ -1040,6 +1771,8 @@ function bindRigWizardEvents() {
       paths.analysis_root = analysisRoot;
     }
     if (projRoot) paths.projects_root = projRoot;
+    if (modelDir) paths.model_dir = modelDir;
+    else delete paths.model_dir;
     if (calibRoot) paths.calibration_root = calibRoot;
 
     const updated = {
@@ -1083,7 +1816,85 @@ function bindRigWizardEvents() {
     });
   });
 
-  document.getElementById("cfg-sync-mode").addEventListener("change", toggleGenericSyncFields);
+  document.getElementById("cfg-sync-mode").addEventListener("change", () => {
+    const mode = document.getElementById("cfg-sync-mode").value;
+    manualSyncExpanded = false;
+    if (mode === "bonsai_csv") {
+      const patInp = document.getElementById("cfg-sync-pattern");
+      if (!patInp.value.trim() || patInp.value.trim() === "{camera}-relative times.txt") {
+        patInp.value = "{camera}_timestamps.csv";
+      }
+      if (!getDelimiterForConfig()) {
+        setDelimiterControlsFromConfig(",");
+      }
+    } else if (mode === "aol_tsv" || mode === "bonsai_tsv") {
+      const patInp = document.getElementById("cfg-sync-pattern");
+      if (patInp.value.trim() === "{camera}_timestamps.csv") {
+        patInp.value = "";
+      }
+      setDelimiterControlsFromConfig(null);
+      setFrameColUIFromSpec(0);
+      setTimestampColUIFromSpec(2);
+    }
+    toggleGenericSyncFields();
+    const activeSource = activeIngestFolder();
+    if (mode !== "video_only" && activeSource && ingestMode !== "convert") {
+      inspectSyncFolder(activeSource, { applyDetectedSettings: false, useCurrentOverrides: true });
+    } else if (mode === "video_only") {
+      clearSyncDetectionPanel();
+    }
+  });
+
+  const refreshLiveManualPreview = () => {
+    const folder = activeIngestFolder();
+    if (!folder || ingestMode === "convert" || document.getElementById("cfg-sync-mode").value === "video_only") return;
+    inspectSyncFolder(folder, {
+      selectedFile: syncInspectData?.selected_candidate?.sample_file || null,
+      applyDetectedSettings: false,
+      useCurrentOverrides: true,
+    });
+  };
+
+  document.getElementById("cfg-sync-delimiter-select").addEventListener("change", (ev) => {
+    const customInp = document.getElementById("cfg-sync-delimiter");
+    const isCustom = ev.target.value === "custom";
+    customInp.classList.toggle("hidden", !isCustom);
+    if (!isCustom) {
+      customInp.value = ev.target.value === "space" ? " " : ev.target.value;
+    } else if (!customInp.value) {
+      customInp.focus();
+    }
+    refreshLiveManualPreview();
+  });
+  document.getElementById("cfg-sync-delimiter").addEventListener("change", refreshLiveManualPreview);
+
+  document.getElementById("cfg-sync-framecol-picker").addEventListener("change", (ev) => {
+    const customInp = document.getElementById("cfg-sync-framecol");
+    const isCustom = ev.target.value === "custom";
+    customInp.classList.toggle("hidden", !isCustom);
+    if (!isCustom) {
+      customInp.value = ev.target.value === "none" ? "" : ev.target.value;
+    } else {
+      customInp.focus();
+    }
+    refreshLiveManualPreview();
+  });
+  document.getElementById("cfg-sync-framecol").addEventListener("change", refreshLiveManualPreview);
+
+  document.getElementById("cfg-sync-tscol-picker").addEventListener("change", (ev) => {
+    const customInp = document.getElementById("cfg-sync-tscol");
+    const isCustom = ev.target.value === "custom";
+    customInp.classList.toggle("hidden", !isCustom);
+    if (!isCustom) {
+      customInp.value = ev.target.value;
+    } else {
+      customInp.focus();
+    }
+    refreshLiveManualPreview();
+  });
+  document.getElementById("cfg-sync-tscol").addEventListener("change", refreshLiveManualPreview);
+  document.getElementById("cfg-sync-unit").addEventListener("change", refreshLiveManualPreview);
+  document.getElementById("cfg-sync-pattern").addEventListener("change", refreshLiveManualPreview);
 
   document.getElementById("btn-preview-raw-trials").addEventListener("click", () => {
     const input = document.getElementById("ingest-source-dir");
@@ -1092,6 +1903,15 @@ function bindRigWizardEvents() {
       return;
     }
     previewIngestFolder(input, document.getElementById("raw-preview-summary"));
+  });
+
+  document.getElementById("btn-preview-adopt-trials").addEventListener("click", () => {
+    const input = document.getElementById("adopt-source-dir");
+    if (!input.value.trim()) {
+      showToast("Choose an Existing MP4 Trials Folder first.", true);
+      return;
+    }
+    previewIngestFolder(input, document.getElementById("adopt-preview-summary"));
   });
 
   document.getElementById("btn-launch-ingest").addEventListener("click", async () => {

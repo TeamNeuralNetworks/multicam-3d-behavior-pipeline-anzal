@@ -17,8 +17,10 @@ from behavior_pipeline.pipeline import batch_convert
 from behavior_pipeline.pipeline.ingest_adapters import (
     CANONICAL_SYNC_COLUMNS,
     SyncSpec,
+    detect_sync_file_format,
     discover_flexible_trials,
     find_sync_sidecar,
+    inspect_sync_candidates,
     match_camera_from_stem,
     parse_sync_table,
 )
@@ -369,3 +371,77 @@ def test_batch_convert_smart_sync_and_flexible_extensions(monkeypatch, tmp_path:
     # Generic CSV sidecars mirrored into converted trial directory
     assert (converted_trial / "Overhead_ts.csv").exists()
     assert (converted_trial / "Lateral_ts.csv").exists()
+
+
+def test_aol_tsv_preset_and_auto_detection_with_distractor_files(tmp_path: Path):
+    trial = tmp_path / "2026-05-08" / "experiment_1" / "09-35-24"
+    trial.mkdir(parents=True)
+    aol_rows = (
+        "1\t0.000\t08-05-2026;09:35:26.3120\n"
+        "2\t4.346\t08-05-2026;09:35:26.3160\n"
+        "3\t8.692\t08-05-2026;09:35:26.3200\n"
+        "4\t13.042\t08-05-2026;09:35:26.3250\n"
+    )
+    for cam in ("FaceCam", "FrontCam", "SideCam"):
+        (trial / f"{cam}.mp4").write_bytes(b"mp4")
+        (trial / f"{cam}-relative times.txt").write_text(aol_rows, encoding="utf-8")
+
+    # Non-camera auxiliary file + pipeline report (which must be ignored)
+    (trial / "encoder_log.txt").write_text(
+        "09:35:26:082 78602786502 46.2989 -0.0382\n"
+        "09:35:26:092 78602796518 46.2989 -0.0382\n",
+        encoding="utf-8",
+    )
+    (trial / "sync_drift_report.csv").write_text("camera,frame_index,drift_ms\n", encoding="utf-8")
+
+    report = inspect_sync_candidates(tmp_path, ["FaceCam", "FrontCam", "SideCam", "MirrorSideCam"])
+    assert report["trial_count"] == 1
+    patterns = [c["pattern"] for c in report["candidates"]]
+    assert patterns == ["{camera}-relative times.txt", "encoder_log.txt"]
+    assert report["candidates"][0]["is_camera_sidecar"] is True
+    assert report["candidates"][0]["matched_cameras"] == ["FaceCam", "FrontCam", "SideCam"]
+    assert report["candidates"][1]["is_camera_sidecar"] is False
+
+    det = report["detection"]
+    assert det is not None
+    assert det["parse_ok"] is True
+    assert det["recommended_mode"] == "aol_tsv"
+    assert det["delimiter_key"] == "tab"
+    assert det["has_header"] is False
+    assert det["frame_col_1based"] == 1
+    assert det["timestamp_col_1based"] == 3
+    assert det["is_datetime"] is True
+    assert 220.0 <= det["estimated_fps"] <= 250.0
+
+    # Parse via SyncSpec(mode="aol_tsv") and verify relative_time ms -> seconds scaling
+    spec = SyncSpec(mode="aol_tsv")
+    parsed = parse_sync_table(trial / "FaceCam-relative times.txt", spec)
+    assert parsed["frame_index"].tolist() == [1, 2, 3, 4]
+    assert parsed["relative_time"].iloc[1] == pytest.approx(0.004346, abs=1e-7)
+    assert (parsed["system_time"].iloc[1] - parsed["system_time"].iloc[0]) == pytest.approx(0.004, abs=1e-6)
+
+
+def test_detect_sync_file_format_separators_and_manual_overrides(tmp_path: Path):
+    semi_file = tmp_path / "CamA_sync.txt"
+    semi_file.write_text("1;5000.0;10000.0\n2;5005.0;10005.0\n3;5010.0;10010.0\n", encoding="utf-8")
+    det_semi = detect_sync_file_format(semi_file)
+    assert det_semi["delimiter_key"] == "semicolon"
+    assert det_semi["frame_col_1based"] == 1
+    assert det_semi["timestamp_col_1based"] == 3
+    assert det_semi["inferred_time_unit"] == "ms"
+    assert det_semi["estimated_fps"] == pytest.approx(200.0, abs=1.0)
+
+    # Override timestamp_col to 0-based col 1 (Column 2) and frame_col to None
+    det_override = detect_sync_file_format(semi_file, delimiter=";", frame_col="none", timestamp_col=1, time_unit="ms")
+    assert det_override["frame_col"] is None
+    assert det_override["frame_col_1based"] is None
+    assert det_override["timestamp_col_1based"] == 2
+    assert det_override["parse_ok"] is True
+
+    # Manual column override on aol_tsv falls back cleanly to flexible column parsing
+    df_override = parse_sync_table(
+        semi_file,
+        SyncSpec(mode="aol_tsv", delimiter=";", frame_col=None, timestamp_col=1, time_unit="ms"),
+    )
+    assert df_override["frame_index"].tolist() == [0, 1, 2]
+    assert np.allclose(df_override["system_time"], [5.0, 5.005, 5.010])

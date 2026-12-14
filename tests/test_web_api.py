@@ -1626,3 +1626,65 @@ def test_manual_cleanup_selects_isolated_session_and_resumes_after_restart(web_e
     result = restarted.post("/api/hpc/cleanup", json={**payload, "confirm_delete": True,
                                                         "audit_id": recovered["audit_id"]}).json()
     assert result["ok"] and journal_ids == [initial["audit_id"]] * 2
+
+
+def test_sync_inspect_api_and_separate_model_dir_resolution(web_env):
+    client: TestClient = web_env["client"]
+    tmp_path: Path = web_env["tmp_path"]
+    cfg_path: Path = web_env["cfg_path"]
+
+    # Set up an AOL-formatted raw trial directory alongside a non-camera log and outside file
+    raw_src = tmp_path / "aol_raw"
+    trial_dir = raw_src / "2026-05-08" / "exp_1" / "09-35-24"
+    trial_dir.mkdir(parents=True)
+    outside_secret = tmp_path / "outside_times.txt"
+    outside_secret.write_text("1\t0.0\t08-05-2026;09:35:26.3120\n", encoding="utf-8")
+
+    for cam in ("SideCam", "FaceCam"):
+        _write_synthetic_mp4(trial_dir / f"{cam}.mp4", width=64, height=64, frames=4)
+        (trial_dir / f"{cam}-relative times.txt").write_text(
+            "1\t0.000\t08-05-2026;09:35:26.3120\n"
+            "2\t4.346\t08-05-2026;09:35:26.3160\n"
+            "3\t8.692\t08-05-2026;09:35:26.3200\n",
+            encoding="utf-8",
+        )
+    (trial_dir / "encoder_log.txt").write_text("09:35:26:082 78602786502 46.29 -0.03\n", encoding="utf-8")
+
+    resp = client.get("/api/sync/inspect", params={"source_root": str(raw_src), "config_path": str(cfg_path)})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["selected_candidate"]["pattern"] == "{camera}-relative times.txt"
+    assert any(c["pattern"] == "encoder_log.txt" and not c["is_camera_sidecar"] for c in body["candidates"])
+    assert body["detection"]["recommended_mode"] == "aol_tsv"
+    assert body["detection"]["frame_col_1based"] == 1
+    assert body["detection"]["timestamp_col_1based"] == 3
+
+    # Path outside source_root must not be opened as sample_file
+    blocked = client.get(
+        "/api/sync/inspect",
+        params={"source_root": str(raw_src), "sample_file": str(outside_secret)},
+    )
+    assert blocked.status_code == 200
+    assert blocked.json()["detection"]["file_path"] != str(outside_secret.resolve())
+
+    # Separate model_dir outside workspace / run folder + aol_tsv persistence
+    shared_models = tmp_path / "shared_lab_models"
+    snap0 = client.get("/api/config", params={"config_path": str(cfg_path)}).json()
+    base_cfg = snap0["config"]
+    put_resp = client.put(
+        "/api/config",
+        json={
+            "config_path": str(cfg_path),
+            "baseline": base_cfg,
+            "config": {
+                "paths": {**base_cfg["paths"], "model_dir": str(shared_models)},
+                "sync": {"mode": "aol_tsv", "frame_col": 0, "timestamp_col": 2, "tolerance_ms": 2.0},
+            },
+        },
+    )
+    assert put_resp.status_code == 200
+    updated_snap = put_resp.json()
+    assert Path(updated_snap["resolved_paths"]["model_dir"]).resolve() == shared_models.resolve()
+    assert Path(updated_snap["resolved_paths"]["analysis_root"]).resolve() == web_env["workspace"].resolve()
+    assert Path(updated_snap["resolved_paths"]["workspace_dir"]).resolve() == cfg_path.parent.resolve()
+    assert updated_snap["sync"]["mode"] == "aol_tsv"

@@ -120,29 +120,43 @@ if sys.platform == "win32":
 
 def _find_tool(name: str) -> str:
     """
-    Locate *name* (``"ffmpeg"`` or ``"ffprobe"``) using a two-step search:
-
-    1. System PATH  – works on any OS when FFmpeg is globally installed or the
-       conda environment has been activated.
-    2. imageio-ffmpeg bundle  – many DLC / Anipose conda environments ship a
-       self-contained FFmpeg binary via ``pip install imageio-ffmpeg``.
+    Locate *name* (``"ffmpeg"`` or ``"ffprobe"``) across PATH, the active Conda
+    environment prefix, ``imageio-ffmpeg`` (``ffmpeg`` only), and HPC modules.
 
     Returns the resolved executable path, or *name* as a last-resort fallback
     (subprocess will raise FileNotFoundError if the tool is genuinely absent).
     """
     # Step 1 – check PATH
-    if shutil.which(name):
-        return name
+    found_on_path = shutil.which(name)
+    if found_on_path:
+        return found_on_path
+
+    # Step 1b – check active Python / Conda environment bin directories
+    # (critical when behavior-pipeline is invoked directly by interpreter path
+    # inside Slurm, systemd, or non-interactive SSH shells without conda activate)
+    py_dir = Path(sys.executable).resolve().parent
+    conda_pref = os.environ.get("CONDA_PREFIX", "").strip()
+    candidate_dirs = [py_dir, py_dir / "Library" / "bin"]
+    if conda_pref:
+        cp = Path(conda_pref)
+        candidate_dirs.extend([cp / "bin", cp / "Library" / "bin"])
+    suffixes = ("", ".exe") if os.name == "nt" else ("",)
+    for cdir in candidate_dirs:
+        for sfx in suffixes:
+            cand = cdir / f"{name}{sfx}"
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
 
     # Step 2 – imageio-ffmpeg bundle (ships ffmpeg only, NOT ffprobe)
-    try:
-        import imageio_ffmpeg  # type: ignore
-        ffmpeg_path = imageio_ffmpeg.get_ffmpeg_exe()
-        if name == "ffmpeg":
-            return ffmpeg_path
-        # ffprobe is not bundled with imageio-ffmpeg; fall through to Step 3.
-    except Exception:
-        pass
+    if name == "ffmpeg":
+        try:
+            import imageio_ffmpeg  # type: ignore
+
+            ffmpeg_path = imageio_ffmpeg.get_ffmpeg_exe()
+            if ffmpeg_path and Path(ffmpeg_path).is_file():
+                return ffmpeg_path
+        except Exception:
+            pass
 
     # Step 3 – HPC environment-modules install path
     # Covers systems where `module load ffmpeg` places the binary under
@@ -155,6 +169,7 @@ def _find_tool(name: str) -> str:
     return name
 
 
+resolve_fftool = _find_tool
 FFMPEG:  str = _find_tool("ffmpeg")
 FFPROBE: str = _find_tool("ffprobe")
 
@@ -1114,7 +1129,13 @@ def discover_trial_tasks(
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _check_fftools() -> None:
-    """Verify that ffmpeg and ffprobe are accessible; exit immediately if not."""
+    """Verify that ffmpeg (with libx264) and ffprobe are accessible; exit immediately if not."""
+    global FFMPEG, FFPROBE
+    if FFMPEG == "ffmpeg" or not Path(FFMPEG).is_file():
+        FFMPEG = _find_tool("ffmpeg")
+    if FFPROBE == "ffprobe" or not Path(FFPROBE).is_file():
+        FFPROBE = _find_tool("ffprobe")
+
     for tool_name, tool_path in (("ffmpeg", FFMPEG), ("ffprobe", FFPROBE)):
         try:
             subprocess.run(
@@ -1126,14 +1147,40 @@ def _check_fftools() -> None:
         except (FileNotFoundError, subprocess.CalledProcessError):
             logger.critical(
                 "'%s' not found or not executable.\n"
-                "  Resolution options:\n"
-                "    conda install -c conda-forge ffmpeg\n"
-                "    pip install imageio-ffmpeg",
+                "  Install both ffmpeg and ffprobe (with libx264) inside your Linux / WSL2 environment:\n"
+                "    Conda (Linux / HPC / WSL2, no sudo required): conda install -c conda-forge ffmpeg -y\n"
+                "    Ubuntu / WSL2 (system-wide):                  sudo apt update && sudo apt install -y ffmpeg\n"
+                "    HPC cluster environment module:               module load ffmpeg\n"
+                "  (Note: 'pip install imageio-ffmpeg' does NOT include ffprobe and is not sufficient.)",
                 tool_name,
             )
             sys.exit(1)
-    logger.info("ffmpeg  → %s", FFMPEG)
-    logger.info("ffprobe → %s", FFPROBE)
+
+    try:
+        enc_proc = subprocess.run(
+            [FFMPEG, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            check=False,
+            **_POPEN_FLAGS,
+        )
+        if (
+            enc_proc.returncode == 0
+            and "Encoders:" in (enc_proc.stdout or "")
+            and "libx264" not in (enc_proc.stdout or "")
+        ):
+            logger.critical(
+                "'ffmpeg' at '%s' was compiled without the GPL 'libx264' H.264 encoder.\n"
+                "  Reinstall FFmpeg from conda-forge:\n"
+                "    conda install -c conda-forge ffmpeg -y",
+                FFMPEG,
+            )
+            sys.exit(1)
+    except OSError:
+        pass
+
+    logger.info("ffmpeg  -> %s", FFMPEG)
+    logger.info("ffprobe -> %s", FFPROBE)
 
 
 # ══════════════════════════════════════════════════════════════════════════════

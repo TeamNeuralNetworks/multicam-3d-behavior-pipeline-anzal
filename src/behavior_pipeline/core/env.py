@@ -2,9 +2,57 @@ import json
 import logging
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+
+def enforce_supported_platform() -> None:
+    """Abort execution on native Windows Python/Conda unless explicitly overridden for tests."""
+    if sys.platform != "win32" or os.environ.get("BEHAVIOR_ALLOW_NATIVE_WINDOWS") == "1":
+        return
+    msg = (
+        "Native Windows Python/Conda execution is not supported by behavior-pipeline.\n"
+        "  Supported environments: Ubuntu on WSL2 (for Windows workstations) or Linux servers/HPC.\n"
+        "  How to run on a Windows machine:\n"
+        "    1. Open an Ubuntu WSL2 terminal ('wsl -d Ubuntu').\n"
+        "    2. Use a Linux Conda install inside WSL ('which python' must point to /home/... or /opt/...,\n"
+        "       NOT /mnt/c/... Windows python.exe or conda.exe).\n"
+        "    3. Install with: conda create -n behavior-pipeline -c conda-forge python=3.10 pip ffmpeg -y\n"
+        "    4. Access Windows files via /mnt/c/Users/... and open http://127.0.0.1:8765 in your browser."
+    )
+    sys.stderr.write(f"CRITICAL: {msg}\n")
+    raise SystemExit(1)
+
+
+def _isolated_package_pythonpath(pkg_root: Path) -> str:
+    """Return a PYTHONPATH entry exposing strictly `behavior_pipeline` without leaking `site-packages`."""
+    pkg_dir = pkg_root / "behavior_pipeline"
+    is_shared_site = pkg_root.name in {"site-packages", "dist-packages"} or any(
+        p.name.endswith(".dist-info") and not p.name.lower().startswith("behavior_pipeline")
+        for p in pkg_root.glob("*.dist-info")
+    )
+    if not is_shared_site or not pkg_dir.is_dir():
+        return str(pkg_root)
+
+    uid = str(os.getuid()) if hasattr(os, "getuid") else "user"
+    bridge_dir = Path(tempfile.gettempdir()) / f"behavior_pipeline_bridge_{uid}"
+    try:
+        bridge_dir.mkdir(parents=True, exist_ok=True)
+        link = bridge_dir / "behavior_pipeline"
+        if link.is_symlink() or link.exists():
+            try:
+                if link.resolve() == pkg_dir.resolve():
+                    return str(bridge_dir)
+            except OSError:
+                pass
+            if link.is_symlink() or link.is_file():
+                link.unlink()
+        link.symlink_to(pkg_dir.resolve(), target_is_directory=True)
+        return str(bridge_dir)
+    except OSError:
+        return str(pkg_root)
 
 def _build_env_command(module_name: str, step: str, env_pkg_name: str, registry_path=None) -> tuple[str, list[str], dict]:
     if registry_path is None:
@@ -49,8 +97,8 @@ def _build_env_command(module_name: str, step: str, env_pkg_name: str, registry_
         current_ld = env.get("LD_LIBRARY_PATH", "")
         env["LD_LIBRARY_PATH"] = f"{env_lib}{os.pathsep}{current_ld}" if current_ld else env_lib
     
-    # Inject PYTHONPATH so behavior_pipeline is available without pip installation
-    src_dir = str(Path(__file__).resolve().parents[2])
+    # Inject PYTHONPATH exposing strictly behavior_pipeline without leaking base site-packages
+    src_dir = _isolated_package_pythonpath(Path(__file__).resolve().parents[2])
     current_pythonpath = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{current_pythonpath}" if current_pythonpath else src_dir
     

@@ -65,25 +65,31 @@ export function initAnnotator() {
       </div>
 
       <div class="form-field" style="max-width: 240px;">
-        <label for="ann-empty-num-frames">Number of Frames</label>
-        <input id="ann-empty-num-frames" type="number" min="2" value="40" />
+        <label for="ann-empty-num-frames">
+          Number of Frames
+          <span class="help-tip" tabindex="0" data-tip="Total synchronized frame sets sampled across your active trials. Each frame set extracts the exact same timepoint from every camera view.">?</span>
+        </label>
+        <input id="ann-empty-num-frames" type="number" min="2" value="40" title="Total number of synchronized multi-camera frame sets to extract for manual labeling" />
       </div>
 
       <details class="hig-disclosure">
-        <summary>Sampling Options</summary>
+        <summary title="Expand to select K-Means diversity, uniform temporal sampling, or forced re-extraction">Sampling Options</summary>
         <div class="disclosure-body">
           <div class="form-grid-2">
             <div class="form-field">
-              <label for="ann-empty-mode">Sampling Strategy</label>
-              <select id="ann-empty-mode">
+              <label for="ann-empty-mode">
+                Sampling Strategy
+                <span class="help-tip" tabindex="0" data-tip="Mixed combines K-Means visual posture diversity with uniform timeline coverage so rare postures and full session dynamics are both represented.">?</span>
+              </label>
+              <select id="ann-empty-mode" title="Choose how candidate frames are sampled across trial timelines">
                 <option value="mixed">Mixed K-Means + Uniform</option>
                 <option value="kmean">K-Means Diversity</option>
                 <option value="uniform">Uniform Temporal</option>
               </select>
             </div>
             <div class="form-field" style="justify-content: flex-end;">
-              <label class="checkbox-row">
-                <input type="checkbox" id="ann-empty-force" />
+              <label class="checkbox-row" title="Overwrite previously extracted PNG frames in existing annotation sessions">
+                <input type="checkbox" id="ann-empty-force" title="Toggle forced frame re-extraction" />
                 <span>Re-extract existing frames</span>
               </label>
             </div>
@@ -93,7 +99,7 @@ export function initAnnotator() {
 
       <div class="cta-row">
         <span class="subtle-caption">Frames are extracted natively without requiring an external desktop GUI.</span>
-        <button id="btn-ann-empty-extract" class="btn btn-primary" type="button">Extract Frames</button>
+        <button id="btn-ann-empty-extract" class="btn btn-primary" type="button" title="Sample synchronized frames across all camera views into the Training Datasets &amp; Labels folder">Extract Frames</button>
       </div>
     </div>
 
@@ -102,22 +108,22 @@ export function initAnnotator() {
       <div class="hig-card studio-toolbar">
         <div class="inline-row">
           <label for="ann-session-select" class="field-title">Session</label>
-          <select id="ann-session-select" style="min-width: 210px;"></select>
+          <select id="ann-session-select" style="min-width: 210px;" title="Select a trial annotation session to inspect or label"></select>
 
           <button id="btn-ann-prev" class="btn btn-secondary btn-sm" type="button" title="Previous frame ([)">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"></polyline></svg>
           </button>
-          <select id="ann-frame-select" style="min-width: 120px;" aria-label="Active frame"></select>
-          <span id="ann-frame-counter" class="hig-pill pill-neutral">0 / 0</span>
+          <select id="ann-frame-select" style="min-width: 120px;" aria-label="Active frame" title="Jump directly to a specific extracted frame in this session"></select>
+          <span id="ann-frame-counter" class="hig-pill pill-neutral" title="Current frame position within the active session">0 / 0</span>
           <button id="btn-ann-next" class="btn btn-secondary btn-sm" type="button" title="Next frame (])">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
           </button>
         </div>
 
         <div class="inline-row">
-          <span id="ann-dirty-badge" class="hig-pill pill-done">Saved</span>
-          <button id="btn-ann-save" class="btn btn-secondary btn-sm" type="button">Save</button>
-          <button id="btn-ann-build-lp" class="btn btn-primary btn-sm" type="button">Prepare Training Dataset</button>
+          <span id="ann-dirty-badge" class="hig-pill pill-done" title="Indicates whether all placed keypoints on the current frame have been written to CollectedData CSV">Saved</span>
+          <button id="btn-ann-save" class="btn btn-secondary btn-sm" type="button" title="Save annotations on the current frame to CollectedData CSV (Ctrl+S)">Save</button>
+          <button id="btn-ann-build-lp" class="btn btn-primary btn-sm" type="button" title="Compile all labeled frames across sessions into a Lightning Pose training dataset ready for Step 4 (Train)">Prepare Training Dataset</button>
         </div>
       </div>
 
@@ -125,56 +131,56 @@ export function initAnnotator() {
         <div class="hig-card compact-card">
           <div class="card-header-row" style="margin-bottom: 12px;">
             <h3>Keypoints</h3>
-            <button id="btn-ann-occlude" class="btn btn-secondary btn-sm" type="button" title="Mark active keypoint occluded in active view">Occlude</button>
+            <button id="btn-ann-occlude" class="btn btn-secondary btn-sm" type="button" title="Mark the selected keypoint as occluded (NaN) in the active camera view (Right-click or Delete)">Occlude</button>
           </div>
 
           <div id="ann-bp-palette" class="bp-palette"></div>
 
           <details class="hig-disclosure">
-            <summary>Image Adjustments</summary>
+            <summary title="Expand to adjust display brightness, contrast, skeleton overlay, or session filter">Image Adjustments</summary>
             <div class="disclosure-body">
               <div class="form-field">
                 <label for="ann-brightness">Brightness</label>
-                <input id="ann-brightness" type="range" min="50" max="300" value="100" />
+                <input id="ann-brightness" type="range" min="50" max="300" value="100" title="Adjust canvas preview brightness (display only; does not alter stored PNGs)" />
               </div>
               <div class="form-field">
                 <label for="ann-contrast">Contrast</label>
-                <input id="ann-contrast" type="range" min="50" max="300" value="100" />
+                <input id="ann-contrast" type="range" min="50" max="300" value="100" title="Adjust canvas preview contrast (display only; does not alter stored PNGs)" />
               </div>
               <div class="form-field">
                 <label for="ann-session-filter">Session Filter</label>
-                <select id="ann-session-filter">
+                <select id="ann-session-filter" title="Show all annotation sessions or filter to active-learning outlier sessions only">
                   <option value="all">All Sessions</option>
                   <option value="outliers">Outlier Sessions Only</option>
                 </select>
               </div>
               <div class="form-field">
-                <label class="checkbox-row">
-                  <input type="checkbox" id="ann-show-skeleton" checked />
+                <label class="checkbox-row" title="Draw skeleton connection edges defined in Step 1 (Rig) between placed keypoints">
+                  <input type="checkbox" id="ann-show-skeleton" checked title="Toggle skeleton edge overlay" />
                   <span>Show skeleton lines</span>
                 </label>
-                <label class="checkbox-row">
-                  <input type="checkbox" id="ann-auto-advance" />
+                <label class="checkbox-row" title="Automatically advance selection to the next keypoint after clicking a camera canvas">
+                  <input type="checkbox" id="ann-auto-advance" title="Toggle automatic keypoint advancement after placement" />
                   <span>Auto-advance keypoint</span>
                 </label>
               </div>
-              <button id="btn-ann-reset-view" class="btn btn-secondary btn-sm" type="button" style="width: 100%;">Reset Zoom &amp; Pan</button>
+              <button id="btn-ann-reset-view" class="btn btn-secondary btn-sm" type="button" style="width: 100%;" title="Reset zoom and pan across all camera canvases to fit frame bounds">Reset Zoom &amp; Pan</button>
             </div>
           </details>
 
           <details class="hig-disclosure">
-            <summary>Extract More / Outlier Frames</summary>
+            <summary title="Expand to sample additional frames or run active-learning outlier extraction from model predictions">Extract More / Outlier Frames</summary>
             <div class="disclosure-body">
               <div class="form-field">
                 <label for="ann-add-frames">Add Frames per Trial</label>
                 <div class="input-action-row">
-                  <input id="ann-add-frames" type="number" min="1" value="10" />
-                  <button id="btn-ann-extract" class="btn btn-secondary btn-sm" type="button">Add</button>
+                  <input id="ann-add-frames" type="number" min="1" value="10" title="Number of additional synchronized frame sets to append per trial" />
+                  <button id="btn-ann-extract" class="btn btn-secondary btn-sm" type="button" title="Extract additional synchronized frames into the current labeling workspace">Add</button>
                 </div>
               </div>
               <div class="form-field">
                 <label for="ann-extract-mode">Sampling</label>
-                <select id="ann-extract-mode">
+                <select id="ann-extract-mode" title="Frame sampling strategy for newly added frames">
                   <option value="mixed">Mixed K-Means + Uniform</option>
                   <option value="kmean">K-Means Diversity</option>
                   <option value="uniform">Uniform Temporal</option>
@@ -183,15 +189,21 @@ export function initAnnotator() {
               <hr class="card-section-divider" />
               <div class="form-grid-2">
                 <div class="form-field">
-                  <label for="ann-outlier-thresh">Confidence &lt;</label>
-                  <input id="ann-outlier-thresh" type="number" step="0.05" min="0.05" max="0.99" value="0.60" />
+                  <label for="ann-outlier-thresh">
+                    Confidence &lt;
+                    <span class="help-tip" tabindex="0" data-tip="Flags frames where 2D prediction confidence falls below this threshold for active-learning relabeling.">?</span>
+                  </label>
+                  <input id="ann-outlier-thresh" type="number" step="0.05" min="0.05" max="0.99" value="0.60" title="Likelihood threshold below which predicted frames are flagged as low-confidence outliers" />
                 </div>
                 <div class="form-field">
-                  <label for="ann-outlier-jump">Jump (px) &gt;</label>
-                  <input id="ann-outlier-jump" type="number" min="5" value="50" />
+                  <label for="ann-outlier-jump">
+                    Jump (px) &gt;
+                    <span class="help-tip" tabindex="0" data-tip="Flags frames with sudden frame-to-frame pixel jumps exceeding this displacement, catching high-confidence tracking glitches.">?</span>
+                  </label>
+                  <input id="ann-outlier-jump" type="number" min="5" value="50" title="Frame-to-frame pixel displacement threshold above which kinematic jumps are flagged as outliers" />
                 </div>
               </div>
-              <button id="btn-ann-outliers" class="btn btn-secondary btn-sm" type="button" style="width: 100%; margin-top: 8px;">Extract Outlier Frames</button>
+              <button id="btn-ann-outliers" class="btn btn-secondary btn-sm" type="button" style="width: 100%; margin-top: 8px;" title="Scan existing 2D predictions using low-confidence, kinematic-jump, and K-Means diversity criteria to extract outlier frames">Extract Outlier Frames</button>
             </div>
           </details>
 
