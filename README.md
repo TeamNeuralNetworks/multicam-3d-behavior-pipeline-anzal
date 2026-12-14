@@ -45,6 +45,16 @@ This repository provides `behavior-pipeline`, a command-line orchestration frame
 - **Ubuntu 24.04 / 22.04 workstations (with `sudo`):** Run `sudo apt update && sudo apt install -y git ffmpeg openssh-client rsync tmux libgl1 libglib2.0-0t64` (`libglib2.0-0` on 22.04).
 - **Rootless Linux GPU servers & HPC clusters (no `sudo`):** Step 1 below installs `ffmpeg` and `ffprobe` (with GPL `libx264`) directly via `conda-forge`. If `rsync`, `openssh`, or `tmux` are missing on the host, append `rsync openssh tmux` to the `conda create` command in Step 1.
 
+#### Why OS Packages (`apt`), Conda Binaries (`conda-forge`), and Python Packages (`pip`) Are Separate
+
+`pip` (`python -m pip install -e .`) installs strictly Python libraries inside a single virtual environment's `site-packages/`; it cannot install standalone system programs (`ssh`, `rsync`, `ffprobe`, `tmux`) or Linux shared C libraries (`libGL.so.1`) linked by precompiled Python wheels:
+
+| Layer | Installed via | Scope | Packages & what fails if omitted |
+|---|---|---|---|
+| **1. OS Libraries & System Utilities** | `sudo apt install ...` | System-wide (`/usr/lib`, `/usr/bin`) across **all 4** Conda environments | **`libgl1`, `libglib2.0-0t64`**: Shared Linux OpenGL/GLib C libraries (`libGL.so.1`, `libgthread-2.0.so.0`) dynamically linked by `opencv-python` (`cv2`); without them on a fresh Ubuntu WSL2 install, `import cv2` fails across `behavior-pipeline`, `bp_lightning-pose-eks`, and `bp_anipose`.<br>**`openssh-client` (`ssh`) & `rsync`**: Standalone executables spawned by `behavior-pipeline ui` (`Cluster Jobs`, `BacklogCoordinator`) and `scripts/sync_*.sh` for SSH multiplexing, 2FA sessions, and incremental video/checkpoint transfers.<br>**`tmux`**: Keeps background training/tracking processes alive on non-Slurm SSH GPU servers across network disconnects.<br>**`git`, `curl`**: Bootstrap tools to fetch Linux Miniforge and clone the repository.<br>**`ffmpeg` (`ffmpeg` + `ffprobe`)**: System-wide H.264 encoder and stream probe accessible inside every sub-environment (including `bp_anipose` virtual-camera calibration splitting). |
+| **2. User-Space Compiled Binaries** | `conda install -c conda-forge ...` | Single Conda environment (`<env>/bin`) — **no `sudo` required** | **`ffmpeg` (GPL `libx264` + `ffprobe`)**, plus optional `rsync openssh tmux`: Packages compiled non-Python executables into user space, allowing rootless HPC users (where cluster administrators already provide OS `libGL` libraries) to install required binaries without `sudo`. |
+| **3. Python Libraries & Extensions** | `pip install ...` (`pyproject.toml`) | Single Conda environment (`site-packages/`) | **`behavior-pipeline`, `fastapi`, `pandas`, `opencv-python`, `lightning-pose`, `anipose`**: Pure Python modules and Python wheel extensions (`pip install imageio-ffmpeg` ships only a bare `ffmpeg` binary for `imageio` without `ffprobe`, and cannot replace OS or `conda-forge` FFmpeg). |
+
 ### Step 1: Clone the Repository and Install the Base Environment
 
 ```bash

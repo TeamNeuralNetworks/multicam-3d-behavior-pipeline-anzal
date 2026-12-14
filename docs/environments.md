@@ -26,6 +26,16 @@ conda install -n behavior-pipeline -c conda-forge ffmpeg rsync openssh tmux -y
 > [!IMPORTANT]
 > Always install Conda FFmpeg from `-c conda-forge`. Default-channel builds frequently omit GPL `libx264`, and `pip install imageio-ffmpeg` does not include `ffprobe`.
 
+### Why OS Packages (`apt`), Conda Binaries (`conda-forge`), and Python Packages (`pip`) Are Separate
+
+`pip` (`pip install -e .`) installs Python wheels inside a single environment's `site-packages/` and cannot supply standalone system executables (`ffprobe`, `ssh`, `rsync`, `tmux`) or OS shared C libraries (`libGL.so.1`) expected by precompiled wheels:
+
+| Layer | Installed via | Scope | Purpose in `behavior-pipeline` |
+|---|---|---|---|
+| **OS Libraries & System Utilities** | `sudo apt install ...` | System-wide (`/usr/lib`, `/usr/bin`) — shared by all 4 Conda environments | **`libgl1`, `libglib2.0-0t64`**: Linux OpenGL/GLib C libraries (`libGL.so.1`, `libgthread-2.0.so.0`) required at `import cv2` time by PyPI `opencv-python` across `behavior-pipeline`, `bp_lightning-pose-eks`, and `bp_anipose`.<br>**`openssh-client` (`ssh`) & `rsync`**: Subprocess binaries for multiplexed SSH connections, 2FA sessions, and incremental dataset/model transfers.<br>**`tmux`**: Detached session persistence on non-Slurm SSH GPU hosts.<br>**`git`, `curl`**: Repository cloning and Miniforge bootstrap.<br>**`ffmpeg`**: System-wide `ffmpeg` (`libx264`) and `ffprobe` accessible across all sub-environments. |
+| **User-Space Compiled Binaries** | `conda install -c conda-forge ...` | Per Conda environment (`<env>/bin`) — no `sudo` required | **`ffmpeg` (with `libx264` and `ffprobe`)**, plus optional `rsync openssh tmux` on rootless Linux/HPC servers where administrators already provide OS `libGL` libraries. |
+| **Python Libraries & Extensions** | `pip install ...` (`pyproject.toml`) | Per Conda environment (`site-packages/`) | **`behavior-pipeline`, `fastapi`, `pandas`, `opencv-python`, `lightning-pose`, `anipose`** (`pip install imageio-ffmpeg` omits `ffprobe` and cannot substitute for OS or `conda-forge` FFmpeg). |
+
 ---
 
 ## 2. Four-Environment Architecture
