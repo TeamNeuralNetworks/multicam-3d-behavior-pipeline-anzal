@@ -57,48 +57,125 @@ def _popen_flags() -> dict:
     return _POPEN_FLAGS
 
 
+def _certified_raw_slice(
+    mp4_path: Path,
+    n_raw: int,
+    n_conv: int,
+) -> Tuple[Tuple[int, int] | None, str | None]:
+    """Return ``((start, end), None)`` for certified sync slices or ``(None, status)``."""
+    import json
+
+    marker = mp4_path.parent / ".smart_sync_applied"
+    if marker.is_file():
+        try:
+            record = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            record = {}
+        for entry in (record.get("cameras") or {}).values():
+            if not isinstance(entry, dict) or entry.get("video") != mp4_path.name:
+                continue
+            mapping = entry.get("frame_mapping")
+            if isinstance(mapping, list):
+                if len(mapping) != n_conv:
+                    return None, "FRAME_COUNT_MISMATCH"
+                start = int(mapping[0]) if mapping else 0
+                if (
+                    0 <= start
+                    and start + n_conv <= n_raw
+                    and [int(x) for x in mapping] == list(range(start, start + n_conv))
+                ):
+                    return (start, start + n_conv), None
+                return None, "REMAPPED_FRAMES"
+
+    if n_raw == n_conv:
+        return (0, n_raw), None
+
+    if n_conv > n_raw:
+        return None, "FRAME_COUNT_MISMATCH"
+
+    preflight_marker = mp4_path.parent / ".preflight_ok"
+    if preflight_marker.is_file():
+        try:
+            pf_record = json.loads(preflight_marker.read_text(encoding="utf-8"))
+            if int(pf_record.get("frames") or -1) == n_conv:
+                return (0, n_conv), None
+        except (OSError, ValueError, TypeError):
+            pass
+
+    anc = mp4_path.parent
+    for _ in range(5):
+        for rel_ledger in (
+            Path("outputs") / "hardware_analysis" / "conversion_ledger.csv",
+            Path("conversion_ledger.csv"),
+        ):
+            ledger = anc / rel_ledger
+            if not ledger.is_file():
+                continue
+            try:
+                with ledger.open("r", encoding="utf-8") as fh:
+                    for row in csv.DictReader(fh):
+                        row_mp4 = str(row.get("MP4_Path") or row.get("Destination_MP4") or "")
+                        if row_mp4 and Path(row_mp4).resolve() == mp4_path.resolve():
+                            cropped = int(float(row.get("Cropped_Frames") or 0))
+                            if cropped == (n_raw - n_conv):
+                                return (0, n_conv), None
+            except (OSError, ValueError, TypeError):
+                pass
+        if anc.parent == anc:
+            break
+        anc = anc.parent
+
+    return None, "FRAME_COUNT_MISMATCH"
+
+
 def compute_ssim(avi_path: Path, mp4_path: Path) -> Tuple[float, str]:
     """
     Compute SSIM between *avi_path* (source) and *mp4_path* (converted).
 
     Uses FFmpeg's ssim lavfi filter with both streams forced to grayscale.
-
-    Returns
-    -------
-    (ssim_value, status)
-        ssim_value is the 0-1 ``All:`` score, or -1.0 on failure.
-        status is one of ``"OK"``, ``"FRAME_COUNT_MISMATCH"``,
-        ``"REMAPPED_FRAMES"``, ``"PRESENTATION_TIMING_MISMATCH"``,
-        ``"ERROR"``, or ``"TIMEOUT"``.
     """
-    import json
     import numpy as np
     from behavior_pipeline.pipeline.batch_convert import probe_video_timeline
 
-    cmd = [
-        _ffmpeg(), "-y",
-        "-i", str(avi_path),
-        "-i", str(mp4_path),
-        "-lavfi", "[0:v]format=gray,setpts=PTS-STARTPTS[ref];"
-                  "[1:v]format=gray,setpts=PTS-STARTPTS[dist];"
-                  "[ref][dist]ssim=shortest=1:repeatlast=0",
-        "-f", "null", "-",
-    ]
     try:
         raw_times, _ = probe_video_timeline(avi_path)
         converted_times, _ = probe_video_timeline(mp4_path)
         if len(raw_times) == 0 or len(converted_times) == 0:
             return -1.0, "ERROR"
-        if len(raw_times) != len(converted_times):
-            return -1.0, "FRAME_COUNT_MISMATCH"
-        marker = mp4_path.parent / ".smart_sync_applied"
-        if marker.is_file():
-            record = json.loads(marker.read_text(encoding="utf-8"))
-            for entry in record["cameras"].values():
-                if entry["video"] == mp4_path.name and entry["frame_mapping"] != list(range(len(raw_times))):
-                    return -1.0, "REMAPPED_FRAMES"
-        if not np.allclose(raw_times - raw_times[0], converted_times - converted_times[0], rtol=0, atol=0.002):
+        raw_slice, reject_status = _certified_raw_slice(
+            mp4_path,
+            len(raw_times),
+            len(converted_times),
+        )
+        if raw_slice is None:
+            return -1.0, str(reject_status or "FRAME_COUNT_MISMATCH")
+
+        start_idx, end_idx = raw_slice
+        raw_win = raw_times[start_idx:end_idx]
+        if len(raw_win) != len(converted_times) or not np.allclose(
+            raw_win - raw_win[0],
+            converted_times - converted_times[0],
+            rtol=0,
+            atol=0.002,
+        ):
             return -1.0, "PRESENTATION_TIMING_MISMATCH"
+
+        if (start_idx, end_idx) == (0, len(raw_times)):
+            ref_filter = "[0:v]format=gray,setpts=PTS-STARTPTS[ref]"
+        else:
+            ref_filter = (
+                f"[0:v]trim=start_frame={start_idx}:end_frame={end_idx},"
+                "setpts=PTS-STARTPTS,format=gray[ref]"
+            )
+        cmd = [
+            _ffmpeg(), "-y",
+            "-i", str(avi_path),
+            "-i", str(mp4_path),
+            "-lavfi", f"{ref_filter};"
+                      "[1:v]format=gray,setpts=PTS-STARTPTS[dist];"
+                      "[ref][dist]ssim=shortest=1:repeatlast=0",
+            "-f", "null", "-",
+        ]
         result = subprocess.run(
             cmd,
             capture_output=True,
@@ -121,6 +198,27 @@ def compute_ssim(avi_path: Path, mp4_path: Path) -> Tuple[float, str]:
         return -1.0, "ERROR"
 
 
+def _active_run_root_from_config(analysis_root: Path) -> Path | None:
+    cfg_file = analysis_root / "config.yml"
+    if not cfg_file.is_file():
+        return None
+    try:
+        import yaml
+        from behavior_pipeline.utils.path_utils import robust_resolve
+
+        cfg = yaml.safe_load(cfg_file.read_text(encoding="utf-8")) or {}
+        paths_cfg = cfg.get("paths") or {}
+        active_key = paths_cfg.get("active_analysis_root")
+        roots_map = paths_cfg.get("analysis_roots") or {}
+        if active_key and active_key in roots_map:
+            return robust_resolve(str(roots_map[active_key]), config_dir=analysis_root)
+        if active_key and (analysis_root / str(active_key)).is_dir():
+            return (analysis_root / str(active_key)).resolve()
+    except Exception:
+        return None
+    return None
+
+
 def _find_pairs(raw_root: Path, analysis_root: Path):
     """
     Walk *raw_root* for .avi files and match each to a .mp4 in *analysis_root*
@@ -131,6 +229,7 @@ def _find_pairs(raw_root: Path, analysis_root: Path):
     pairs: List[Tuple[Path, Path]] = []
     missing = []
     roots = [analysis_root, *sorted(path for path in analysis_root.glob("run_*") if path.is_dir())]
+    active_run_dir = _active_run_root_from_config(analysis_root)
 
     for avi in sorted(raw_root.rglob("*.avi")):
         try:
@@ -139,9 +238,18 @@ def _find_pairs(raw_root: Path, analysis_root: Path):
             continue
         relative = rel.with_suffix(".mp4")
         candidates = [root / relative for root in roots]
-        if len(roots) > 1:
-            candidates.extend(root / raw_root.name / relative for root in roots[1:])
+        candidates.extend(root / raw_root.name / relative for root in roots)
         matches = [path for path in dict.fromkeys(candidates) if path.is_file()]
+        if len(matches) > 1 and active_run_dir is not None:
+            active_matches = []
+            for cand in matches:
+                try:
+                    cand.resolve().relative_to(active_run_dir.resolve())
+                    active_matches.append(cand)
+                except ValueError:
+                    continue
+            if len(active_matches) == 1:
+                matches = active_matches
         if len(matches) == 1:
             pairs.append((avi, matches[0]))
         else:

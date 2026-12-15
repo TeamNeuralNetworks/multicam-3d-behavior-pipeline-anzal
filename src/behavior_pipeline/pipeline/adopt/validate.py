@@ -21,32 +21,22 @@ def validate_trial(
     probe_results: Dict[str, Tuple[int, float]],
     ref_cam: str,
     force: bool = False,
+    expected_cameras: List[str] | None = None,
 ) -> Tuple[bool, List[str]]:
     """
     Validate one trial's MP4s and write / clear the .preflight_failed sentinel.
-
-    Parameters
-    ----------
-    trial_dir:
-        The trial directory being validated.
-    cam_mp4s:
-        Mapping of camera name → MP4 path for this trial.
-    probe_results:
-        Pre-computed probe output: {camera: (frame_count, size_mb)}.
-        frame_count == -1 means the probe failed (corrupt/unreadable file).
-    ref_cam:
-        Reference camera name (used only for delta computation in reporting).
-    force:
-        When True, clears any existing .preflight_failed before re-validating.
-
-    Returns
-    -------
-    ok : bool
-        True when no issues were found and the trial is safe to use.
-    issues : list[str]
-        Human-readable descriptions of every problem detected.
     """
     issues: List[str] = []
+
+    if expected_cameras:
+        missing_cams = [
+            cam
+            for cam in expected_cameras
+            if cam not in cam_mp4s and not (cam == "MirrorSideCam" and "SideCam" in cam_mp4s)
+        ]
+        if missing_cams:
+            issues.append(f"missing expected camera video(s): {', '.join(missing_cams)}")
+            logger.warning("  [MISSING]  %s — missing %s", trial_dir.name, missing_cams)
 
     # ── Corrupt / unreadable check ────────────────────────────────────────────
     for cam in cam_mp4s:

@@ -40,7 +40,9 @@ const annState = {
   brightness: 100,
   contrast: 100,
   showSkeleton: true,
-  autoAdvance: false,
+  clickMode: "next_label",
+  undoStack: [],
+  redoStack: [],
   camerasData: {},
 };
 
@@ -110,18 +112,19 @@ export function initAnnotator() {
           <label for="ann-session-select" class="field-title">Session</label>
           <select id="ann-session-select" style="min-width: 210px;" title="Select a trial annotation session to inspect or label"></select>
 
-          <button id="btn-ann-prev" class="btn btn-secondary btn-sm" type="button" title="Previous frame ([)">
+          <button id="btn-ann-prev" class="btn btn-secondary btn-sm" type="button" title="Previous frame (Left Arrow or [)">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"></polyline></svg>
           </button>
           <select id="ann-frame-select" style="min-width: 120px;" aria-label="Active frame" title="Jump directly to a specific extracted frame in this session"></select>
           <span id="ann-frame-counter" class="hig-pill pill-neutral" title="Current frame position within the active session">0 / 0</span>
-          <button id="btn-ann-next" class="btn btn-secondary btn-sm" type="button" title="Next frame (])">
+          <button id="btn-ann-next" class="btn btn-secondary btn-sm" type="button" title="Next frame (Right Arrow or ])">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
           </button>
         </div>
 
         <div class="inline-row">
           <span id="ann-dirty-badge" class="hig-pill pill-done" title="Indicates whether all placed keypoints on the current frame have been written to CollectedData CSV">Saved</span>
+          <button id="btn-ann-undo" class="btn btn-secondary btn-sm" type="button" disabled title="Undo last keypoint placement or occlusion (Ctrl+Z)">Undo</button>
           <button id="btn-ann-save" class="btn btn-secondary btn-sm" type="button" title="Save annotations on the current frame to CollectedData CSV (Ctrl+S)">Save</button>
           <button id="btn-ann-build-lp" class="btn btn-primary btn-sm" type="button" title="Compile all labeled frames across sessions into a Lightning Pose training dataset ready for Step 4 (Train)">Prepare Training Dataset</button>
         </div>
@@ -129,9 +132,22 @@ export function initAnnotator() {
 
       <div class="annotator-layout">
         <div class="hig-card compact-card">
-          <div class="card-header-row" style="margin-bottom: 12px;">
+          <div class="card-header-row" style="margin-bottom: 10px;">
             <h3>Keypoints</h3>
             <button id="btn-ann-occlude" class="btn btn-secondary btn-sm" type="button" title="Mark the selected keypoint as occluded (NaN) in the active camera view (Right-click or Delete)">Occlude</button>
+          </div>
+
+          <div class="ann-mode-box">
+            <label for="ann-click-mode">
+              <span>Click Mode</span>
+              <span class="help-tip" tabindex="0" data-tip="Next Label (default) moves to the next unlabeled landmark after each click. Next Frame keeps the same landmark selected and jumps to the next frame on every click (DLC rapid single-keypoint sweep). Stay on Label keeps both the current landmark and frame selected for fine-tuning.">?</span>
+            </label>
+            <select id="ann-click-mode" title="Choose whether clicking a landmark advances to the next label, advances to the next frame, or stays on the current label">
+              <option value="next_label" selected>Next Label on Click</option>
+              <option value="next_frame">Next Frame on Click</option>
+              <option value="stay">Stay on Current Label</option>
+            </select>
+            <p id="ann-click-mode-hint" class="ann-mode-hint">Advances to the next unlabeled landmark in the clicked camera.</p>
           </div>
 
           <div id="ann-bp-palette" class="bp-palette"></div>
@@ -158,10 +174,6 @@ export function initAnnotator() {
                 <label class="checkbox-row" title="Draw skeleton connection edges defined in Step 1 (Rig) between placed keypoints">
                   <input type="checkbox" id="ann-show-skeleton" checked title="Toggle skeleton edge overlay" />
                   <span>Show skeleton lines</span>
-                </label>
-                <label class="checkbox-row" title="Automatically advance selection to the next keypoint after clicking a camera canvas">
-                  <input type="checkbox" id="ann-auto-advance" title="Toggle automatic keypoint advancement after placement" />
-                  <span>Auto-advance keypoint</span>
                 </label>
               </div>
               <button id="btn-ann-reset-view" class="btn btn-secondary btn-sm" type="button" style="width: 100%;" title="Reset zoom and pan across all camera canvases to fit frame bounds">Reset Zoom &amp; Pan</button>
@@ -208,14 +220,15 @@ export function initAnnotator() {
           </details>
 
           <details class="hig-disclosure">
-            <summary>Keyboard Shortcuts</summary>
+            <summary title="Expand to view mouse and keyboard shortcuts for faster multi-camera labeling">Keyboard Shortcuts</summary>
             <div class="disclosure-body" style="font-size: 12px; color: var(--text-secondary); line-height: 1.6;">
               <div><strong>Click</strong>: Place selected keypoint</div>
               <div><strong>Right-click / Delete</strong>: Mark occluded</div>
-              <div><strong>Scroll wheel</strong>: Zoom canvas</div>
-              <div><strong>Shift + Drag</strong>: Pan canvas</div>
-              <div><strong>1 – 9</strong>: Select keypoint</div>
-              <div><strong>[ / ]</strong>: Previous / next frame</div>
+              <div><strong>Scroll wheel</strong>: Zoom at cursor</div>
+              <div><strong>Middle-drag / Shift + Drag</strong>: Pan canvas</div>
+              <div><strong>Left / Right Arrow</strong> (or <strong>[ / ]</strong>): Previous / next frame</div>
+              <div><strong>Up / Down Arrow</strong> (or <strong>1 – 9</strong>): Select keypoint</div>
+              <div><strong>Ctrl + Z</strong> (<strong>Ctrl + Y</strong>): Undo / redo last action</div>
               <div><strong>Ctrl + S</strong>: Save annotations</div>
             </div>
           </details>
@@ -242,7 +255,12 @@ export async function refreshAnnotator() {
     const data = await apiGet(`/api/annotator/sessions?config_path=${encodeURIComponent(configPath)}`);
     if (configPath !== state.activeConfigPath || annState.dirty || annState.navigating) return;
     const sameWorkspace = annState.configPath === configPath;
-    if (!sameWorkspace) annState.activeSessionId = "";
+    if (!sameWorkspace) {
+      annState.activeSessionId = "";
+      annState.undoStack = [];
+      annState.redoStack = [];
+      updateUndoUI();
+    }
     annState.configPath = configPath;
     annState.sessions = data.sessions || [];
     annState.bodyparts = data.bodyparts || [];
@@ -261,6 +279,26 @@ function setStudioMode(hasSessions) {
   document.getElementById("ann-empty-state").classList.toggle("hidden", isStudio);
   document.getElementById("ann-studio-state").classList.toggle("hidden", !isStudio);
   setWideStudio("label", isStudio);
+}
+
+function formatSessionOptionText(s) {
+  const prefix = s.is_outlier ? "Outliers · " : "";
+  const camSummary = Object.entries(s.labeled_frames_by_camera || {})
+    .map(([c, n]) => `${c} ${n}/${s.total_frames}`)
+    .join(" · ");
+  return `${prefix}${s.session_id} (${camSummary || `${s.total_frames} frames`})`;
+}
+
+function rebuildSessionSelectOptions() {
+  const sel = document.getElementById("ann-session-select");
+  if (!sel) return;
+  sel.innerHTML = "";
+  for (const s of annState.filteredSessions) {
+    const opt = document.createElement("option");
+    opt.value = s.session_id;
+    opt.textContent = formatSessionOptionText(s);
+    sel.appendChild(opt);
+  }
 }
 
 async function applySessionFilter(frameIndex = 0) {
@@ -284,16 +322,7 @@ async function applySessionFilter(frameIndex = 0) {
     return;
   }
 
-  for (const s of annState.filteredSessions) {
-    const opt = document.createElement("option");
-    opt.value = s.session_id;
-    const prefix = s.is_outlier ? "Outliers · " : "";
-    const camSummary = Object.entries(s.labeled_frames_by_camera || {})
-      .map(([c, n]) => `${c} ${n}/${s.total_frames}`)
-      .join(" · ");
-    opt.textContent = `${prefix}${s.session_id} (${camSummary || `${s.total_frames} frames`})`;
-    sel.appendChild(opt);
-  }
+  rebuildSessionSelectOptions();
 
   const active = annState.filteredSessions.find((session) => session.session_id === annState.activeSessionId);
   const sessionId = active?.session_id || annState.filteredSessions[0].session_id;
@@ -301,10 +330,33 @@ async function applySessionFilter(frameIndex = 0) {
   return selectSession(sessionId, active ? frameIndex : 0);
 }
 
-async function selectSession(sessionId, frameIdx = 0) {
-  const sess = annState.filteredSessions.find((s) => s.session_id === sessionId);
+async function selectSession(sessionId, frameIdx = 0, targetFrameName = "") {
+  let sess = annState.filteredSessions.find((s) => s.session_id === sessionId);
+  if (!sess) {
+    const unfiltered = annState.sessions.find((s) => s.session_id === sessionId);
+    if (!unfiltered) {
+      const selEl = document.getElementById("ann-session-select");
+      const frameEl = document.getElementById("ann-frame-select");
+      if (selEl) selEl.value = annState.activeSessionId;
+      if (frameEl) frameEl.value = String(annState.frameIndex);
+      return false;
+    }
+    const filterEl = document.getElementById("ann-session-filter");
+    if (filterEl) {
+      filterEl.value = "all";
+      filterEl.dataset.applied = "all";
+    }
+    annState.filteredSessions = [...annState.sessions];
+    rebuildSessionSelectOptions();
+    sess = unfiltered;
+  }
   const frames = sess?.frames || [];
-  const index = Math.max(0, Math.min(frameIdx, frames.length - 1));
+  let resolvedIdx = frameIdx;
+  if (targetFrameName) {
+    const namedIdx = frames.indexOf(targetFrameName);
+    if (namedIdx >= 0) resolvedIdx = namedIdx;
+  }
+  const index = frames.length > 0 ? Math.max(0, Math.min(resolvedIdx, frames.length - 1)) : 0;
   if (frames.length && !await loadSynchronizedFrame(sessionId, frames[index])) {
     document.getElementById("ann-session-select").value = annState.activeSessionId;
     document.getElementById("ann-frame-select").value = String(annState.frameIndex);
@@ -313,6 +365,8 @@ async function selectSession(sessionId, frameIdx = 0) {
   annState.activeSessionId = sessionId;
   annState.frames = frames;
   annState.frameIndex = index;
+  const sessSel = document.getElementById("ann-session-select");
+  if (sessSel) sessSel.value = sessionId;
 
   const frameSel = document.getElementById("ann-frame-select");
   frameSel.innerHTML = "";
@@ -528,8 +582,169 @@ function redrawAllCanvases() {
   }
 }
 
+function clonePoint(pt) {
+  if (!pt || pt.x == null || pt.y == null) return { x: null, y: null };
+  return { x: pt.x, y: pt.y };
+}
+
+function pointsEqual(a, b) {
+  const ax = a && a.x != null ? a.x : null;
+  const ay = a && a.y != null ? a.y : null;
+  const bx = b && b.x != null ? b.x : null;
+  const by = b && b.y != null ? b.y : null;
+  return ax === bx && ay === by;
+}
+
+function updateUndoUI() {
+  const btn = document.getElementById("btn-ann-undo");
+  if (!btn) return;
+  const count = annState.undoStack.length;
+  btn.disabled = count === 0;
+  btn.title = count > 0
+    ? `Undo last keypoint action (${count} available, Ctrl+Z)`
+    : "Undo last keypoint placement or occlusion (Ctrl+Z)";
+}
+
+function recordKeypointMutation(changes, prevBpIndex, prevCamera) {
+  if (!changes || changes.length === 0) return;
+  annState.undoStack.push({
+    sessionId: annState.activeSessionId,
+    frameIndex: annState.frameIndex,
+    frameName: annState.frames[annState.frameIndex] || "",
+    prevBpIndex,
+    nextBpIndex: annState.activeBpIndex,
+    prevCamera,
+    nextCamera: annState.activeCamera,
+    changes,
+  });
+  if (annState.undoStack.length > 100) {
+    annState.undoStack.shift();
+  }
+  annState.redoStack = [];
+  updateUndoUI();
+}
+
+function selectNextLabelForCamera(cameraName) {
+  const total = annState.bodyparts.length;
+  if (total <= 1) return;
+  const camView = annState.camerasData[cameraName];
+  if (camView && camView.keypoints) {
+    for (let offset = 1; offset < total; offset += 1) {
+      const candidateIdx = (annState.activeBpIndex + offset) % total;
+      const bp = annState.bodyparts[candidateIdx];
+      const pt = camView.keypoints[bp];
+      if (!pt || pt.x == null || pt.y == null) {
+        annState.activeBpIndex = candidateIdx;
+        return;
+      }
+    }
+  }
+  annState.activeBpIndex = (annState.activeBpIndex + 1) % total;
+}
+
+function handlePostPlacementAdvance(cameraName) {
+  if (annState.clickMode === "next_label") {
+    selectNextLabelForCamera(cameraName);
+    redrawAllCanvases();
+    renderBodypartPalette();
+    return;
+  }
+  if (annState.clickMode === "next_frame") {
+    renderBodypartPalette();
+    if (annState.frameIndex < annState.frames.length - 1) {
+      stepFrame(1);
+    } else {
+      saveCurrentFrameAnnotations(true);
+    }
+    return;
+  }
+  renderBodypartPalette();
+}
+
+export async function undoLastAnnotation() {
+  if (annState.navigating || annState.saving || annState.undoStack.length === 0) return false;
+  const entry = annState.undoStack.pop();
+  updateUndoUI();
+
+  const currentFrameName = annState.frames[annState.frameIndex] || "";
+  const onTargetFrame =
+    entry.sessionId === annState.activeSessionId &&
+    (entry.frameName ? entry.frameName === currentFrameName : entry.frameIndex === annState.frameIndex);
+  if (!onTargetFrame) {
+    const ok = await navigateAnnotation(() => selectSession(entry.sessionId, entry.frameIndex, entry.frameName));
+    if (!ok) {
+      annState.undoStack.push(entry);
+      updateUndoUI();
+      return false;
+    }
+  }
+
+  for (const ch of entry.changes) {
+    const view = annState.camerasData[ch.camera];
+    if (view) {
+      view.keypoints[ch.bodypart] = clonePoint(ch.prevPoint);
+    }
+  }
+  if (entry.prevBpIndex >= 0 && entry.prevBpIndex < annState.bodyparts.length) {
+    annState.activeBpIndex = entry.prevBpIndex;
+  }
+  if (entry.prevCamera && annState.camerasData[entry.prevCamera]) {
+    annState.activeCamera = entry.prevCamera;
+  }
+  setDirty(true);
+  redrawAllCanvases();
+  renderBodypartPalette();
+  annState.redoStack.push(entry);
+  if (!onTargetFrame) {
+    await saveCurrentFrameAnnotations(true);
+  }
+  return true;
+}
+
+export async function redoLastAnnotation() {
+  if (annState.navigating || annState.saving || annState.redoStack.length === 0) return false;
+  const entry = annState.redoStack.pop();
+
+  const currentFrameName = annState.frames[annState.frameIndex] || "";
+  const onTargetFrame =
+    entry.sessionId === annState.activeSessionId &&
+    (entry.frameName ? entry.frameName === currentFrameName : entry.frameIndex === annState.frameIndex);
+  if (!onTargetFrame) {
+    const ok = await navigateAnnotation(() => selectSession(entry.sessionId, entry.frameIndex, entry.frameName));
+    if (!ok) {
+      annState.redoStack.push(entry);
+      return false;
+    }
+  }
+
+  for (const ch of entry.changes) {
+    const view = annState.camerasData[ch.camera];
+    if (view) {
+      view.keypoints[ch.bodypart] = clonePoint(ch.nextPoint);
+    }
+  }
+  if (entry.nextBpIndex >= 0 && entry.nextBpIndex < annState.bodyparts.length) {
+    annState.activeBpIndex = entry.nextBpIndex;
+  }
+  if (entry.nextCamera && annState.camerasData[entry.nextCamera]) {
+    annState.activeCamera = entry.nextCamera;
+  }
+  setDirty(true);
+  redrawAllCanvases();
+  renderBodypartPalette();
+  annState.undoStack.push(entry);
+  updateUndoUI();
+  if (!onTargetFrame) {
+    await saveCurrentFrameAnnotations(true);
+  }
+  return true;
+}
+
 function attachCanvasInteractions(canvas, viewEntry) {
   canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
+  canvas.addEventListener("auxclick", (ev) => {
+    if (ev.button === 1) ev.preventDefault();
+  });
 
   const screenToImage = (ev) => {
     const rect = canvas.getBoundingClientRect();
@@ -542,11 +757,18 @@ function attachCanvasInteractions(canvas, viewEntry) {
   };
 
   canvas.addEventListener("mousedown", (ev) => {
+    if (ev.button === 1) {
+      ev.preventDefault();
+    }
     if (annState.navigating || annState.saving) return;
+    const prevCamera = annState.activeCamera;
+    const prevBpIndex = annState.activeBpIndex;
     annState.activeCamera = viewEntry.camera;
     if (ev.button === 1 || (ev.button === 0 && (ev.shiftKey || ev.altKey))) {
+      ev.preventDefault();
       viewEntry.panning = true;
       viewEntry.panOrigin = { x: ev.clientX - viewEntry.panX, y: ev.clientY - viewEntry.panY };
+      canvas.classList.add("is-panning");
       return;
     }
 
@@ -554,27 +776,57 @@ function attachCanvasInteractions(canvas, viewEntry) {
     if (!activeBp) return;
 
     if (ev.button === 2) {
-      viewEntry.keypoints[activeBp] = { x: null, y: null };
-      setDirty(true);
+      ev.preventDefault();
+      const prevPoint = clonePoint(viewEntry.keypoints[activeBp]);
+      const nextPoint = { x: null, y: null };
+      const mutated = !pointsEqual(prevPoint, nextPoint);
+      viewEntry.keypoints[activeBp] = nextPoint;
+      if (mutated) {
+        setDirty(true);
+      }
       drawCameraCanvas(viewEntry);
-      renderBodypartPalette();
+      const shouldAdvanceFrame = annState.clickMode === "next_frame";
+      if (!shouldAdvanceFrame) {
+        handlePostPlacementAdvance(viewEntry.camera);
+      }
+      if (mutated) {
+        recordKeypointMutation(
+          [{ camera: viewEntry.camera, bodypart: activeBp, prevPoint, nextPoint }],
+          prevBpIndex,
+          prevCamera
+        );
+      }
+      if (shouldAdvanceFrame) {
+        handlePostPlacementAdvance(viewEntry.camera);
+      }
       return;
     }
 
     if (ev.button === 0) {
       const { ix, iy } = screenToImage(ev);
       if (ix < 0 || iy < 0 || ix > viewEntry.width || iy > viewEntry.height) return;
-      viewEntry.keypoints[activeBp] = {
+      const prevPoint = clonePoint(viewEntry.keypoints[activeBp]);
+      const nextPoint = {
         x: Math.round(ix * 100) / 100,
         y: Math.round(iy * 100) / 100,
       };
+      viewEntry.keypoints[activeBp] = nextPoint;
       setDirty(true);
       drawCameraCanvas(viewEntry);
-      if (annState.autoAdvance && annState.activeBpIndex < annState.bodyparts.length - 1) {
-        annState.activeBpIndex += 1;
-        redrawAllCanvases();
+      const shouldAdvanceFrame = annState.clickMode === "next_frame";
+      if (!shouldAdvanceFrame) {
+        handlePostPlacementAdvance(viewEntry.camera);
       }
-      renderBodypartPalette();
+      if (!pointsEqual(prevPoint, nextPoint)) {
+        recordKeypointMutation(
+          [{ camera: viewEntry.camera, bodypart: activeBp, prevPoint, nextPoint }],
+          prevBpIndex,
+          prevCamera
+        );
+      }
+      if (shouldAdvanceFrame) {
+        handlePostPlacementAdvance(viewEntry.camera);
+      }
     }
   });
 
@@ -585,6 +837,7 @@ function attachCanvasInteractions(canvas, viewEntry) {
       labelEl.textContent = `${ix.toFixed(1)}, ${iy.toFixed(1)} · ${viewEntry.zoom.toFixed(1)}x`;
     }
     if (viewEntry.panning && viewEntry.panOrigin) {
+      ev.preventDefault();
       viewEntry.panX = ev.clientX - viewEntry.panOrigin.x;
       viewEntry.panY = ev.clientY - viewEntry.panOrigin.y;
       drawCameraCanvas(viewEntry);
@@ -592,16 +845,32 @@ function attachCanvasInteractions(canvas, viewEntry) {
   });
 
   window.addEventListener("mouseup", () => {
-    viewEntry.panning = false;
-    viewEntry.panOrigin = null;
+    if (viewEntry.panning) {
+      viewEntry.panning = false;
+      viewEntry.panOrigin = null;
+      canvas.classList.remove("is-panning");
+    }
   });
 
   canvas.addEventListener(
     "wheel",
     (ev) => {
       ev.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const cx = ev.clientX - rect.left;
+      const cy = ev.clientY - rect.top;
+      const before = getBaseFitTransform(canvas, viewEntry);
+      const ix = (cx - before.offsetX) / before.effScale;
+      const iy = (cy - before.offsetY) / before.effScale;
+
       const factor = ev.deltaY < 0 ? 1.15 : 1 / 1.15;
-      viewEntry.zoom = Math.max(0.5, Math.min(8.0, viewEntry.zoom * factor));
+      const nextZoom = Math.max(0.5, Math.min(12.0, viewEntry.zoom * factor));
+      const baseScale = Math.min(before.cw / viewEntry.width, before.ch / viewEntry.height);
+      const nextEffScale = baseScale * nextZoom;
+
+      viewEntry.zoom = nextZoom;
+      viewEntry.panX = cx - ix * nextEffScale - (before.cw - viewEntry.width * nextEffScale) / 2;
+      viewEntry.panY = cy - iy * nextEffScale - (before.ch - viewEntry.height * nextEffScale) / 2;
       drawCameraCanvas(viewEntry);
     },
     { passive: false }
@@ -646,13 +915,31 @@ export async function saveCurrentFrameAnnotations(silent = false) {
   for (const [cam, v] of Object.entries(annState.camerasData)) {
     annotationsByCam[cam] = v.keypoints;
   }
+  const targetSessionId = annState.activeSessionId;
   annState.saving = apiPost("/api/annotator/frame", {
     config_path: annState.configPath,
-    session_id: annState.activeSessionId,
+    session_id: targetSessionId,
     frame_name: frameName,
     annotations_by_camera: annotationsByCam,
-  }).then(() => {
+  }).then((res) => {
     setDirty(false);
+    if (res && res.labeled_frames_by_camera) {
+      for (const list of [annState.sessions, annState.filteredSessions]) {
+        const match = list.find((s) => s.session_id === targetSessionId);
+        if (match) {
+          match.labeled_frames_by_camera = {
+            ...(match.labeled_frames_by_camera || {}),
+            ...res.labeled_frames_by_camera,
+          };
+        }
+      }
+      const sessSel = document.getElementById("ann-session-select");
+      const updatedSess = annState.sessions.find((s) => s.session_id === targetSessionId);
+      if (sessSel && updatedSess) {
+        const opt = Array.from(sessSel.options).find((o) => o.value === targetSessionId);
+        if (opt) opt.textContent = formatSessionOptionText(updatedSess);
+      }
+    }
     if (!silent) showToast(`Saved annotations for ${frameName}.`);
     return true;
   }).catch((err) => {
@@ -680,6 +967,8 @@ async function stepFrame(delta) {
   const next = Math.max(0, Math.min(annState.frames.length - 1, annState.frameIndex + delta));
   if (next !== annState.frameIndex) {
     await navigateAnnotation(() => selectSession(annState.activeSessionId, next));
+  } else if (annState.dirty) {
+    await saveCurrentFrameAnnotations(true);
   }
 }
 
@@ -687,15 +976,33 @@ function occludeActiveKeypoint(allCameras = false) {
   if (annState.navigating || annState.saving) return;
   const activeBp = annState.bodyparts[annState.activeBpIndex];
   if (!activeBp) return;
+  const prevBpIndex = annState.activeBpIndex;
+  const prevCamera = annState.activeCamera;
   const targets = allCameras
     ? Object.values(annState.camerasData)
     : [annState.camerasData[annState.activeCamera] || Object.values(annState.camerasData)[0]].filter(Boolean);
+  const changes = [];
   for (const v of targets) {
-    v.keypoints[activeBp] = { x: null, y: null };
+    const prevPoint = clonePoint(v.keypoints[activeBp]);
+    const nextPoint = { x: null, y: null };
+    v.keypoints[activeBp] = nextPoint;
+    if (!pointsEqual(prevPoint, nextPoint)) {
+      changes.push({ camera: v.camera, bodypart: activeBp, prevPoint, nextPoint });
+    }
   }
-  setDirty(true);
+  if (changes.length > 0) {
+    setDirty(true);
+  }
   redrawAllCanvases();
-  renderBodypartPalette();
+  const targetCam = (targets[0] && targets[0].camera) || annState.activeCamera;
+  const shouldAdvanceFrame = annState.clickMode === "next_frame";
+  if (!shouldAdvanceFrame) {
+    handlePostPlacementAdvance(targetCam);
+  }
+  recordKeypointMutation(changes, prevBpIndex, prevCamera);
+  if (shouldAdvanceFrame) {
+    handlePostPlacementAdvance(targetCam);
+  }
 }
 
 function bindAnnotatorEvents() {
@@ -714,10 +1021,14 @@ function bindAnnotatorEvents() {
         add_frames: 0,
         force: document.getElementById("ann-empty-force").checked,
       });
+      annState.configPath = state.activeConfigPath;
+      annState.undoStack = [];
+      annState.redoStack = [];
+      updateUndoUI();
       annState.sessions = res.sessions || [];
       setStudioMode(annState.sessions.length > 0);
       if (annState.sessions.length > 0) {
-        applySessionFilter();
+        await navigateAnnotation(() => applySessionFilter());
       }
       await refreshPipelineStatus();
       showToast("Frames ready for labeling.");
@@ -727,27 +1038,46 @@ function bindAnnotatorEvents() {
   });
 
   // Studio controls
-  document.getElementById("btn-ann-save").addEventListener("click", () => saveCurrentFrameAnnotations(false));
+  document.getElementById("btn-ann-undo").addEventListener("click", (ev) => {
+    ev.currentTarget.blur();
+    undoLastAnnotation();
+  });
+  document.getElementById("btn-ann-save").addEventListener("click", (ev) => {
+    ev.currentTarget.blur();
+    saveCurrentFrameAnnotations(false);
+  });
   document.getElementById("ann-session-filter").addEventListener("change", async (ev) => {
-    const previous = ev.target.dataset.applied || "all";
-    if (await navigateAnnotation(() => applySessionFilter())) ev.target.dataset.applied = ev.target.value;
-    else ev.target.value = previous;
+    const selEl = ev.target;
+    const previous = selEl.dataset.applied || "all";
+    if (await navigateAnnotation(() => applySessionFilter())) selEl.dataset.applied = selEl.value;
+    else selEl.value = previous;
+    selEl.blur();
   });
 
   document.getElementById("ann-session-select").addEventListener("change", async (ev) => {
-    const sessionId = ev.target.value;
-    if (!await navigateAnnotation(() => selectSession(sessionId))) ev.target.value = annState.activeSessionId;
+    const selEl = ev.target;
+    const sessionId = selEl.value;
+    if (!await navigateAnnotation(() => selectSession(sessionId))) selEl.value = annState.activeSessionId;
+    selEl.blur();
   });
 
   document.getElementById("ann-frame-select").addEventListener("change", async (ev) => {
-    const index = Number(ev.target.value);
+    const selEl = ev.target;
+    const index = Number(selEl.value);
     if (!await navigateAnnotation(() => selectSession(annState.activeSessionId, index))) {
-      ev.target.value = String(annState.frameIndex);
+      selEl.value = String(annState.frameIndex);
     }
+    selEl.blur();
   });
 
-  document.getElementById("btn-ann-prev").addEventListener("click", () => stepFrame(-1));
-  document.getElementById("btn-ann-next").addEventListener("click", () => stepFrame(1));
+  document.getElementById("btn-ann-prev").addEventListener("click", (ev) => {
+    ev.currentTarget.blur();
+    stepFrame(-1);
+  });
+  document.getElementById("btn-ann-next").addEventListener("click", (ev) => {
+    ev.currentTarget.blur();
+    stepFrame(1);
+  });
 
   document.getElementById("ann-brightness").addEventListener("input", (ev) => {
     annState.brightness = Number(ev.target.value);
@@ -759,13 +1089,27 @@ function bindAnnotatorEvents() {
   });
   document.getElementById("ann-show-skeleton").addEventListener("change", (ev) => {
     annState.showSkeleton = ev.target.checked;
+    ev.target.blur();
     redrawAllCanvases();
   });
-  document.getElementById("ann-auto-advance").addEventListener("change", (ev) => {
-    annState.autoAdvance = ev.target.checked;
+  document.getElementById("ann-click-mode").addEventListener("change", (ev) => {
+    const mode = ev.target.value;
+    annState.clickMode = mode;
+    const hint = document.getElementById("ann-click-mode-hint");
+    if (hint) {
+      if (mode === "next_frame") {
+        hint.textContent = "Keeps the active landmark locked, auto-saves, and advances to the next frame on click.";
+      } else if (mode === "stay") {
+        hint.textContent = "Stays on the active landmark and frame so you can adjust coordinates repeatedly.";
+      } else {
+        hint.textContent = "Advances to the next unlabeled landmark in the clicked camera.";
+      }
+    }
+    ev.target.blur();
   });
 
-  document.getElementById("btn-ann-reset-view").addEventListener("click", () => {
+  document.getElementById("btn-ann-reset-view").addEventListener("click", (ev) => {
+    ev.currentTarget.blur();
     for (const v of Object.values(annState.camerasData)) {
       v.zoom = 1.0;
       v.panX = 0;
@@ -775,6 +1119,7 @@ function bindAnnotatorEvents() {
   });
 
   document.getElementById("btn-ann-occlude").addEventListener("click", (ev) => {
+    ev.currentTarget.blur();
     occludeActiveKeypoint(ev.shiftKey);
   });
 
@@ -789,6 +1134,10 @@ function bindAnnotatorEvents() {
         add_frames: Number(document.getElementById("ann-add-frames").value) || 10,
         force: false,
       });
+      annState.configPath = state.activeConfigPath;
+      annState.undoStack = [];
+      annState.redoStack = [];
+      updateUndoUI();
       annState.sessions = res.sessions || [];
       await navigateAnnotation(() => applySessionFilter());
       await refreshPipelineStatus();
@@ -832,12 +1181,33 @@ function bindAnnotatorEvents() {
   window.addEventListener("keydown", (ev) => {
     if (state.activeView !== "step-label" || annState.sessions.length === 0) return;
     const tag = (ev.target && ev.target.tagName) || "";
-    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
-      ev.preventDefault();
-      saveCurrentFrameAnnotations(false);
-      return;
+    const inputType = tag === "INPUT" ? String(ev.target.type || "").toLowerCase() : "";
+    const isEditableTarget =
+      tag === "TEXTAREA" ||
+      tag === "SELECT" ||
+      Boolean(ev.target && ev.target.isContentEditable) ||
+      (tag === "INPUT" && inputType !== "checkbox" && inputType !== "button");
+
+    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey) {
+      const keyLower = ev.key.toLowerCase();
+      if (keyLower === "s") {
+        ev.preventDefault();
+        saveCurrentFrameAnnotations(false);
+        return;
+      }
+      if (!isEditableTarget && keyLower === "z" && !ev.shiftKey) {
+        ev.preventDefault();
+        undoLastAnnotation();
+        return;
+      }
+      if (!isEditableTarget && (keyLower === "y" || (keyLower === "z" && ev.shiftKey))) {
+        ev.preventDefault();
+        redoLastAnnotation();
+        return;
+      }
     }
-    if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return;
+
+    if (isEditableTarget || ev.ctrlKey || ev.metaKey || ev.altKey) return;
 
     if (ev.key >= "1" && ev.key <= "9") {
       const idx = Number(ev.key) - 1;
@@ -846,12 +1216,23 @@ function bindAnnotatorEvents() {
         renderBodypartPalette();
         redrawAllCanvases();
       }
-    } else if (ev.key === "[") {
+    } else if (ev.key === "ArrowLeft" || ev.key === "[") {
       ev.preventDefault();
       stepFrame(-1);
-    } else if (ev.key === "]") {
+    } else if (ev.key === "ArrowRight" || ev.key === "]") {
       ev.preventDefault();
       stepFrame(1);
+    } else if (ev.key === "ArrowUp" && annState.bodyparts.length > 0) {
+      ev.preventDefault();
+      annState.activeBpIndex =
+        (annState.activeBpIndex - 1 + annState.bodyparts.length) % annState.bodyparts.length;
+      renderBodypartPalette();
+      redrawAllCanvases();
+    } else if (ev.key === "ArrowDown" && annState.bodyparts.length > 0) {
+      ev.preventDefault();
+      annState.activeBpIndex = (annState.activeBpIndex + 1) % annState.bodyparts.length;
+      renderBodypartPalette();
+      redrawAllCanvases();
     } else if (ev.key === "Delete" || ev.key === "Backspace") {
       ev.preventDefault();
       occludeActiveKeypoint(ev.shiftKey);

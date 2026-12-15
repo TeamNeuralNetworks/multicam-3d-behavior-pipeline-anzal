@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+import hashlib
+import json
 import logging
 from pathlib import Path
 import re
@@ -35,6 +37,83 @@ logger = logging.getLogger(__name__)
 _FRAME_RE = re.compile(r"^img(\d+)\.(?:png|jpg|jpeg)$", re.IGNORECASE)
 _DOWNSAMPLE_DIM: Tuple[int, int] = (64, 64)
 _DEFAULT_MAX_KMEANS_CANDIDATES: int = 500
+
+CANONICAL_DLC_CONFIG_DEFAULTS: Dict[str, object] = {
+    "multianimalproject": False,
+    "cropping": False,
+    "x1": 0,
+    "x2": 640,
+    "y1": 0,
+    "y2": 480,
+    "start": 0,
+    "stop": 1,
+    "numframes2pick": 250,
+    "skeleton_color": "black",
+    "pcutoff": 0.6,
+    "dotsize": 8,
+    "alphavalue": 0.7,
+    "colormap": "rainbow",
+    "TrainingFraction": [0.95],
+    "iteration": 0,
+    "default_net_type": "resnet_50",
+    "default_augmenter": "default",
+    "snapshotindex": -1,
+    "detector_snapshotindex": -1,
+    "batch_size": 8,
+    "detector_batch_size": 1,
+    "corner2move2": [50, 50],
+    "move2corner": True,
+}
+
+
+def ensure_canonical_dlc_config(
+    dlc_cfg: Optional[dict],
+    *,
+    task: Optional[str] = None,
+    scorer: Optional[str] = None,
+    date_str: Optional[str] = None,
+    project_dir: Optional[Path] = None,
+    video_sets: Optional[dict] = None,
+    bodyparts: Optional[Sequence[str]] = None,
+    skeleton: Optional[Sequence[Sequence[str]]] = None,
+    numframes2pick: Optional[int] = None,
+) -> dict:
+    """Populate a single-animal DeepLabCut/napari-deeplabcut config dictionary with all required keys."""
+    out = dict(dlc_cfg or {})
+    if task is not None:
+        out["Task"] = str(task)
+    else:
+        out.setdefault("Task", "DLC")
+    if scorer is not None:
+        out["scorer"] = str(scorer)
+    else:
+        out.setdefault("scorer", "scorer")
+    if date_str is not None:
+        out["date"] = str(date_str)
+    else:
+        out.setdefault("date", datetime.now().strftime("%Y-%m-%d"))
+    out["multianimalproject"] = bool(out.get("multianimalproject", False))
+    if project_dir is not None:
+        out["project_path"] = str(project_dir)
+    if video_sets is not None:
+        out["video_sets"] = video_sets
+    else:
+        out.setdefault("video_sets", {})
+    if bodyparts is not None:
+        out["bodyparts"] = [str(bp) for bp in bodyparts]
+    else:
+        out.setdefault("bodyparts", [])
+    if skeleton is not None:
+        out["skeleton"] = [list(edge) for edge in skeleton]
+    else:
+        out.setdefault("skeleton", [])
+    if numframes2pick is not None:
+        out["numframes2pick"] = int(numframes2pick)
+
+    for key, val in CANONICAL_DLC_CONFIG_DEFAULTS.items():
+        if key not in out or out[key] is None:
+            out[key] = list(val) if isinstance(val, list) else val
+    return out
 
 
 def _normalize_frame_selection(mode: Optional[str]) -> str:
@@ -459,6 +538,8 @@ def _extract_frames_to_dir(
     output_dir: Path,
     *,
     force: bool = False,
+    frame_name_map: Optional[Dict[int, str]] = None,
+    pad_width: int = 5,
 ) -> List[str]:
     """Decode *frame_indices* from *video_path* and write ``img{idx:05d}.png`` files."""
     import cv2  # type: ignore
@@ -468,10 +549,11 @@ def _extract_frames_to_dir(
     if not unique_sorted:
         return []
 
+    width = max(1, int(pad_width or 5))
     to_write: List[Tuple[int, Path]] = []
     written_names: List[str] = []
     for idx in unique_sorted:
-        fname = f"img{idx:05d}.png"
+        fname = (frame_name_map or {}).get(idx) or f"img{idx:0{width}d}.png"
         dest = output_dir / fname
         if dest.exists() and not force:
             written_names.append(fname)
@@ -583,8 +665,98 @@ def _clean_broken_project_dirs(projects_root: Path, camera: str) -> None:
             shutil.rmtree(directory)
 
 
+def _disambiguated_trial_labels(
+    trial_dirs: Sequence[Path],
+    analysis_root: Optional[Path] = None,
+) -> Dict[Path, str]:
+    """Return unique folder-safe labels for *trial_dirs*, preserving leaf names unless duplicate."""
+    from behavior_pipeline.core.utils import _relative_path_slug
+
+    resolved_root = analysis_root.resolve() if analysis_root is not None else None
+    counts: Dict[str, int] = {}
+    for td in trial_dirs:
+        counts[td.name] = counts.get(td.name, 0) + 1
+
+    labels: Dict[Path, str] = {}
+    used: Set[str] = set()
+    for td in trial_dirs:
+        resolved_td = td.resolve()
+        if counts.get(td.name, 0) <= 1 and td.name not in used:
+            label = td.name
+        else:
+            slug = ""
+            if resolved_root is not None:
+                try:
+                    slug = _relative_path_slug(resolved_td, resolved_root)
+                except ValueError:
+                    slug = ""
+            if not slug or slug in used:
+                digest = hashlib.sha1(str(resolved_td).encode("utf-8")).hexdigest()[:8]
+                slug = f"{slug or td.name}_{digest}"
+            label = slug
+        used.add(label)
+        labels[td] = label
+        labels[resolved_td] = label
+    return labels
+
+
+def _write_trial_record(
+    frame_dir: Path,
+    trial_dir: Path,
+    analysis_root: Optional[Path],
+    camera: str,
+) -> None:
+    """Persist ``trial.json`` inside *frame_dir* for unambiguous multi-date trial provenance."""
+    frame_dir.mkdir(parents=True, exist_ok=True)
+    resolved_td = trial_dir.resolve()
+    trial_ref = str(resolved_td)
+    if analysis_root is not None:
+        try:
+            trial_ref = resolved_td.relative_to(analysis_root.resolve()).as_posix()
+        except ValueError:
+            trial_ref = str(resolved_td)
+    payload = {"trial": trial_ref, "camera": str(camera)}
+    (frame_dir / "trial.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _read_trial_record(
+    frame_dir: Optional[Path],
+    all_trial_dirs: Sequence[Path],
+    analysis_root: Optional[Path] = None,
+) -> Optional[Path]:
+    """Resolve ``trial.json`` in *frame_dir* against *all_trial_dirs* when present."""
+    if frame_dir is None:
+        return None
+    record_file = frame_dir / "trial.json"
+    if not record_file.is_file():
+        return None
+    try:
+        payload = json.loads(record_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    raw_trial = payload.get("trial") or payload.get("trial_dir")
+    if not raw_trial:
+        return None
+    candidate = Path(str(raw_trial))
+    if not candidate.is_absolute() and analysis_root is not None:
+        candidate = analysis_root / candidate
+    try:
+        resolved_cand = candidate.resolve()
+    except OSError:
+        return None
+    for td in all_trial_dirs:
+        if td.resolve() == resolved_cand:
+            return td
+    if not Path(str(raw_trial)).is_absolute():
+        rel_norm = Path(str(raw_trial)).as_posix().strip("/")
+        for td in all_trial_dirs:
+            if td.as_posix().endswith(f"/{rel_norm}") or td.name == rel_norm:
+                return td
+    return None
+
+
 def _frame_indices_from_csv_files(frame_dir: Path) -> Set[int]:
-    """Return all integer frame indices referenced in ``CollectedData_*.csv`` files."""
+    """Return integer frame indices with at least one finite coordinate in CollectedData files."""
     import pandas as pd
 
     indices: Set[int] = set()
@@ -601,12 +773,89 @@ def _frame_indices_from_csv_files(frame_dir: Path) -> Set[int]:
             logger.warning("Could not parse %s while scanning frame indices: %s", csv_path, exc)
             continue
 
-        for row_idx in df.index:
+        if df.empty:
+            continue
+        labeled_df = df.loc[df.apply(pd.to_numeric, errors="coerce").notna().any(axis=1)]
+        for row_idx in labeled_df.index:
+            leaf = row_idx[-1] if isinstance(row_idx, tuple) else Path(str(row_idx)).name
+            match = _FRAME_RE.match(Path(str(leaf)).name)
+            if match:
+                indices.add(int(match.group(1)))
+
+    for h5_path in sorted(frame_dir.glob("CollectedData_*.h5")):
+        try:
+            df_h5 = pd.read_hdf(h5_path)
+        except Exception:
+            continue
+        if df_h5.empty:
+            continue
+        labeled_h5 = df_h5.loc[df_h5.apply(pd.to_numeric, errors="coerce").notna().any(axis=1)]
+        for row_idx in labeled_h5.index:
             leaf = row_idx[-1] if isinstance(row_idx, tuple) else Path(str(row_idx)).name
             match = _FRAME_RE.match(Path(str(leaf)).name)
             if match:
                 indices.add(int(match.group(1)))
     return indices
+
+
+def _frame_name_map_in_dir(frame_dir: Path) -> Tuple[Dict[int, str], int]:
+    """Return ``(index_to_filename_map, pad_width)`` observed in *frame_dir*."""
+    import pandas as pd
+
+    name_map: Dict[int, str] = {}
+    widths: List[int] = []
+    if not frame_dir.is_dir():
+        return name_map, 5
+
+    def _record_leaf(leaf_name: str, *, prefer: bool = False) -> None:
+        base = Path(str(leaf_name)).name
+        match = _FRAME_RE.match(base)
+        if not match:
+            return
+        digits = match.group(1)
+        idx = int(digits)
+        widths.append(len(digits))
+        ext = Path(base).suffix.lower()
+        canonical_png = f"img{digits}.png" if ext != ".png" else base
+        if prefer or idx not in name_map:
+            name_map[idx] = canonical_png
+
+    for csv_path in sorted(frame_dir.glob("CollectedData_*.csv")):
+        try:
+            df = pd.read_csv(csv_path, header=[0, 1, 2], index_col=0)
+            cols = list(df.columns)
+            if len(cols) >= 2 and all(
+                all(str(lv).startswith("Unnamed:") for lv in col)
+                for col in cols[:2]
+            ):
+                df = pd.read_csv(csv_path, header=[0, 1, 2], index_col=[0, 1, 2])
+        except Exception:
+            continue
+        if df.empty:
+            continue
+        labeled_df = df.loc[df.apply(pd.to_numeric, errors="coerce").notna().any(axis=1)]
+        for row_idx in labeled_df.index:
+            leaf = row_idx[-1] if isinstance(row_idx, tuple) else Path(str(row_idx)).name
+            _record_leaf(str(leaf), prefer=False)
+
+    for h5_path in sorted(frame_dir.glob("CollectedData_*.h5")):
+        try:
+            df_h5 = pd.read_hdf(h5_path)
+        except Exception:
+            continue
+        if df_h5.empty:
+            continue
+        labeled_h5 = df_h5.loc[df_h5.apply(pd.to_numeric, errors="coerce").notna().any(axis=1)]
+        for row_idx in labeled_h5.index:
+            leaf = row_idx[-1] if isinstance(row_idx, tuple) else Path(str(row_idx)).name
+            _record_leaf(str(leaf), prefer=False)
+
+    for entry in sorted(frame_dir.iterdir()):
+        if entry.is_file():
+            _record_leaf(entry.name, prefer=True)
+
+    pad_width = max(set(widths), key=widths.count) if widths else 5
+    return name_map, pad_width
 
 
 def _frame_indices_in_dir(frame_dir: Path) -> Set[int]:
@@ -685,13 +934,17 @@ def scaffold_and_extract_reference(
     dlc_source_videos = projects_root / "dlc_source_videos"
     dlc_source_videos.mkdir(parents=True, exist_ok=True)
 
+    all_trial_dirs = get_trial_dirs(analysis_root)
+    trial_labels = _disambiguated_trial_labels(all_trial_dirs or trial_dirs, analysis_root)
+
     trial_records: List[Tuple[Path, Path, str, str]] = []
     for tdir in trial_dirs:
         vpath, _ = resolve_camera_video_path(tdir, ref_cam, cfg)
         if vpath is not None and vpath.exists():
-            unique_name = f"{tdir.name}_{ref_cam}.mp4"
+            tlabel = trial_labels.get(tdir) or trial_labels.get(tdir.resolve()) or tdir.name
+            unique_name = f"{tlabel}_{ref_cam}.mp4"
             video_entry = _create_or_fallback_video_link(dlc_source_videos, unique_name, vpath)
-            trial_records.append((tdir, vpath, video_entry, f"{tdir.name}_{ref_cam}"))
+            trial_records.append((tdir, vpath, video_entry, f"{tlabel}_{ref_cam}"))
 
     if not trial_records:
         raise FileNotFoundError(
@@ -732,19 +985,16 @@ def scaffold_and_extract_reference(
             dlc_cfg = yaml.safe_load(fh) or {}
         scorer = str(dlc_cfg.get("scorer") or scorer)
         date_str = str(dlc_cfg.get("date") or date_str)
-        dlc_cfg.update(
-            {
-                "Task": f"{ref_cam}_DLC",
-                "scorer": scorer,
-                "date": date_str,
-                "multianimalproject": False,
-                "project_path": str(project_dir),
-                "video_sets": video_sets,
-                "bodyparts": bodyparts,
-                "skeleton": skeleton,
-                "numframes2pick": int(frames_per_video),
-                "dotsize": 8,
-            }
+        dlc_cfg = ensure_canonical_dlc_config(
+            dlc_cfg,
+            task=f"{ref_cam}_DLC",
+            scorer=scorer,
+            date_str=date_str,
+            project_dir=project_dir,
+            video_sets=video_sets,
+            bodyparts=bodyparts,
+            skeleton=skeleton,
+            numframes2pick=int(frames_per_video),
         )
     else:
         project_dir = projects_root / f"{ref_cam}_DLC-{scorer}-{date_str}"
@@ -752,18 +1002,17 @@ def scaffold_and_extract_reference(
         (project_dir / "labeled-data").mkdir(parents=True, exist_ok=True)
         (project_dir / "videos").mkdir(parents=True, exist_ok=True)
         config_path = project_dir / "config.yaml"
-        dlc_cfg = {
-            "Task": f"{ref_cam}_DLC",
-            "scorer": scorer,
-            "date": date_str,
-            "multianimalproject": False,
-            "project_path": str(project_dir),
-            "video_sets": video_sets,
-            "bodyparts": bodyparts,
-            "skeleton": skeleton,
-            "numframes2pick": int(frames_per_video),
-            "dotsize": 8,
-        }
+        dlc_cfg = ensure_canonical_dlc_config(
+            None,
+            task=f"{ref_cam}_DLC",
+            scorer=scorer,
+            date_str=date_str,
+            project_dir=project_dir,
+            video_sets=video_sets,
+            bodyparts=bodyparts,
+            skeleton=skeleton,
+            numframes2pick=int(frames_per_video),
+        )
 
     with config_path.open("w", encoding="utf-8") as fh:
         yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
@@ -771,9 +1020,10 @@ def scaffold_and_extract_reference(
     extracted_by_trial: Dict[str, List[str]] = {}
     total_extracted = 0
 
-    for _tdir, vpath, _video_entry, folder_name in trial_records:
+    for tdir, vpath, _video_entry, folder_name in trial_records:
         frame_dir = project_dir / "labeled-data" / folder_name
         frame_dir.mkdir(parents=True, exist_ok=True)
+        _write_trial_record(frame_dir, tdir, analysis_root, ref_cam)
 
         existing_png_indices = {
             int(m.group(1))
@@ -864,12 +1114,19 @@ def _match_ref_folder_to_trial(
     ref_dlc_cfg: dict,
     *,
     strict: bool = False,
+    ref_folder_dir: Optional[Path] = None,
+    analysis_root: Optional[Path] = None,
 ) -> Tuple[Path, bool]:
     """Map a reference ``labeled-data/<folder>`` directory to its source trial directory.
 
     Returns ``(trial_dir, is_outlier)``.
     """
     is_outlier = ref_folder_name.lower().startswith("outliers")
+
+    # 0. Explicit trial.json provenance record inside the labeled-data folder.
+    recorded = _read_trial_record(ref_folder_dir, all_trial_dirs, analysis_root)
+    if recorded is not None:
+        return recorded, is_outlier
 
     # 1. Exact stem match against video_sets entries in reference config.yaml.
     video_set_keys = list((ref_dlc_cfg.get("video_sets") or {}).keys())
@@ -888,11 +1145,36 @@ def _match_ref_folder_to_trial(
             # If symlink pointed to dlc_source_videos/<trial>_<cam>.mp4 and target moved,
             # fall through to trial-name matching below.
 
-    # 2. Strip trailing _<ref_cam> and match against discovered trial directory names.
+    # 2. Strip trailing _<ref_cam> and match against disambiguated labels or trial directory names.
     stripped = ref_folder_name
     suffix = f"_{ref_cam}"
     if stripped.endswith(suffix):
         stripped = stripped[: -len(suffix)]
+
+    if analysis_root is not None:
+        trial_labels = _disambiguated_trial_labels(all_trial_dirs, analysis_root)
+        by_label = [td for td in all_trial_dirs if trial_labels.get(td) == stripped]
+        if len(by_label) == 1:
+            return by_label[0], is_outlier
+
+        if is_outlier:
+            from behavior_pipeline.core.utils import _relative_path_slug
+
+            slug_matches: List[Tuple[int, Path]] = []
+            for td in all_trial_dirs:
+                try:
+                    slug = _relative_path_slug(td.resolve(), analysis_root.resolve())
+                except ValueError:
+                    continue
+                prefix = f"outliers_{slug}_"
+                if slug and (ref_folder_name.startswith(prefix) or ref_folder_name == f"outliers_{slug}"):
+                    slug_matches.append((len(slug), td))
+            if slug_matches:
+                slug_matches.sort(key=lambda item: item[0], reverse=True)
+                top_len = slug_matches[0][0]
+                best = [td for slen, td in slug_matches if slen == top_len]
+                if len(best) == 1 or not strict:
+                    return best[0], True
 
     named = [td for td in all_trial_dirs if td.name == stripped]
     if len(named) == 1 or (named and not strict):
@@ -930,6 +1212,7 @@ def _secondary_target_folder_name(
     ref_cam: str,
     sec_cam: str,
     is_outlier: bool,
+    trial_label: Optional[str] = None,
 ) -> str:
     """Return destination folder name under ``labeled-data/`` for *sec_cam*."""
     if is_outlier:
@@ -937,7 +1220,8 @@ def _secondary_target_folder_name(
         if ref_folder_name.endswith(ref_suffix):
             return f"{ref_folder_name[: -len(ref_suffix)]}_{sec_cam}"
         return ref_folder_name
-    return f"{trial_dir.name}_{sec_cam}"
+    base_label = trial_label or trial_dir.name
+    return f"{base_label}_{sec_cam}"
 
 
 def scaffold_and_extract_secondary(
@@ -1014,28 +1298,39 @@ def scaffold_and_extract_secondary(
         )
 
     all_trial_dirs = get_trial_dirs(analysis_root)
+    trial_labels = _disambiguated_trial_labels(all_trial_dirs, analysis_root)
 
-    # Collect (ref_dir, trial_dir, is_outlier, sorted_frame_indices) across all ref subfolders.
-    ref_batches: List[Tuple[Path, Path, bool, List[int]]] = []
+    # Collect (ref_dir, trial_dir, is_outlier, sorted_frame_indices, name_map, pad_width) across all ref subfolders.
+    ref_batches: List[Tuple[Path, Path, bool, List[int], Dict[int, str], int]] = []
     for sub in sorted(ref_labeled_root.iterdir()):
         if not sub.is_dir() or sub.name.startswith("."):
             continue
         indices = sorted(_frame_indices_in_dir(sub))
         if not indices:
             continue
+        ref_name_map, ref_pad_width = _frame_name_map_in_dir(sub)
         matched_trial, is_outlier = _match_ref_folder_to_trial(
             sub.name,
             ref_cam,
             all_trial_dirs,
             ref_dlc_cfg,
+            ref_folder_dir=sub,
+            analysis_root=analysis_root,
         )
         if matched_trial not in eligible_trials:
             continue
         # Ensure any CSV-only reference frames are also restored as PNGs if video exists.
         ref_video, _ = resolve_camera_video_path(matched_trial, ref_cam, cfg)
         if ref_video is not None and ref_video.exists():
-            _extract_frames_to_dir(ref_video, indices, sub, force=False)
-        ref_batches.append((sub, matched_trial, is_outlier, indices))
+            _extract_frames_to_dir(
+                ref_video,
+                indices,
+                sub,
+                force=False,
+                frame_name_map=ref_name_map,
+                pad_width=ref_pad_width,
+            )
+        ref_batches.append((sub, matched_trial, is_outlier, indices, ref_name_map, ref_pad_width))
 
     if not ref_batches:
         raise FileNotFoundError(
@@ -1046,16 +1341,16 @@ def scaffold_and_extract_secondary(
     dlc_source_videos.mkdir(parents=True, exist_ok=True)
 
     # Prepare secondary projects and extraction tasks.
-    extraction_jobs: List[Tuple[str, Path, Path, List[int]]] = []
+    extraction_jobs: List[Tuple[str, Path, Path, List[int], Dict[int, str], int]] = []
     projects_info: Dict[str, dict] = {}
 
     for sec_cam in secondary_cameras:
         _clean_broken_project_dirs(projects_root, sec_cam)
 
         video_sets: Dict[str, Dict[str, str]] = {}
-        cam_jobs: List[Tuple[str, Path, str, List[int]]] = []
+        cam_jobs: List[Tuple[str, Path, str, List[int], Path, Dict[int, str], int]] = []
 
-        for ref_sub, trial_dir, is_outlier, indices in ref_batches:
+        for ref_sub, trial_dir, is_outlier, indices, ref_name_map, ref_pad_width in ref_batches:
             sec_video, _ = resolve_camera_video_path(trial_dir, sec_cam, cfg)
             if sec_video is None or not sec_video.exists():
                 logger.warning(
@@ -1065,7 +1360,8 @@ def scaffold_and_extract_secondary(
                 )
                 continue
 
-            unique_name = f"{trial_dir.name}_{sec_cam}.mp4"
+            tlabel = trial_labels.get(trial_dir) or trial_labels.get(trial_dir.resolve()) or trial_dir.name
+            unique_name = f"{tlabel}_{sec_cam}.mp4"
             video_entry = _create_or_fallback_video_link(
                 dlc_source_videos,
                 unique_name,
@@ -1085,8 +1381,9 @@ def scaffold_and_extract_secondary(
                 ref_cam,
                 sec_cam,
                 is_outlier,
+                trial_label=tlabel,
             )
-            cam_jobs.append((sec_cam, sec_video, target_folder, indices))
+            cam_jobs.append((sec_cam, sec_video, target_folder, indices, trial_dir, ref_name_map, ref_pad_width))
 
         if not cam_jobs:
             logger.warning(
@@ -1104,19 +1401,16 @@ def scaffold_and_extract_secondary(
             cam_scorer = str(sec_dlc_cfg.get("scorer") or scorer)
             cam_date = str(sec_dlc_cfg.get("date") or date_str)
             cam_task = str(sec_dlc_cfg.get("Task") or f"{sec_cam}_DLC")
-            sec_dlc_cfg.update(
-                {
-                    "Task": cam_task,
-                    "scorer": cam_scorer,
-                    "date": cam_date,
-                    "multianimalproject": False,
-                    "project_path": str(sec_project_dir),
-                    "video_sets": video_sets,
-                    "bodyparts": bodyparts,
-                    "skeleton": skeleton,
-                    "numframes2pick": numframes2pick,
-                    "dotsize": 8,
-                }
+            sec_dlc_cfg = ensure_canonical_dlc_config(
+                sec_dlc_cfg,
+                task=cam_task,
+                scorer=cam_scorer,
+                date_str=cam_date,
+                project_dir=sec_project_dir,
+                video_sets=video_sets,
+                bodyparts=bodyparts,
+                skeleton=skeleton,
+                numframes2pick=numframes2pick,
             )
         else:
             sec_project_dir = projects_root / f"{sec_cam}_DLC-{scorer}-{date_str}"
@@ -1124,18 +1418,17 @@ def scaffold_and_extract_secondary(
             (sec_project_dir / "labeled-data").mkdir(parents=True, exist_ok=True)
             (sec_project_dir / "videos").mkdir(parents=True, exist_ok=True)
             sec_cfg_path = sec_project_dir / "config.yaml"
-            sec_dlc_cfg = {
-                "Task": f"{sec_cam}_DLC",
-                "scorer": scorer,
-                "date": date_str,
-                "multianimalproject": False,
-                "project_path": str(sec_project_dir),
-                "video_sets": video_sets,
-                "bodyparts": bodyparts,
-                "skeleton": skeleton,
-                "numframes2pick": numframes2pick,
-                "dotsize": 8,
-            }
+            sec_dlc_cfg = ensure_canonical_dlc_config(
+                None,
+                task=f"{sec_cam}_DLC",
+                scorer=scorer,
+                date_str=date_str,
+                project_dir=sec_project_dir,
+                video_sets=video_sets,
+                bodyparts=bodyparts,
+                skeleton=skeleton,
+                numframes2pick=numframes2pick,
+            )
 
         with sec_cfg_path.open("w", encoding="utf-8") as fh:
             yaml.dump(sec_dlc_cfg, fh, default_flow_style=False, sort_keys=False)
@@ -1146,18 +1439,26 @@ def scaffold_and_extract_secondary(
             "folders": {},
         }
 
-        for _cam, sec_video, rel_target_folder, indices in cam_jobs:
+        for _cam, sec_video, rel_target_folder, indices, trial_dir, ref_name_map, ref_pad_width in cam_jobs:
             out_dir = sec_project_dir / "labeled-data" / rel_target_folder
+            _write_trial_record(out_dir, trial_dir, analysis_root, sec_cam)
             # Prune stale unlabeled orphan frames that are no longer in reference indices.
             if out_dir.exists():
-                expected_names = {f"img{idx:05d}.png" for idx in indices}
+                expected_names = {
+                    ref_name_map.get(idx) or f"img{idx:0{ref_pad_width}d}.png"
+                    for idx in indices
+                }
                 preserved_csv_indices = _frame_indices_from_csv_files(out_dir)
-                preserved_names = {f"img{idx:05d}.png" for idx in preserved_csv_indices}
+                sec_name_map, _ = _frame_name_map_in_dir(out_dir)
+                preserved_names = {
+                    sec_name_map.get(idx) or ref_name_map.get(idx) or f"img{idx:0{ref_pad_width}d}.png"
+                    for idx in preserved_csv_indices
+                }
                 for existing_png in list(out_dir.glob("img*.png")):
                     if existing_png.name not in expected_names and existing_png.name not in preserved_names:
                         existing_png.unlink()
 
-            extraction_jobs.append((sec_cam, sec_video, out_dir, indices))
+            extraction_jobs.append((sec_cam, sec_video, out_dir, indices, ref_name_map, ref_pad_width))
 
     if not projects_info:
         raise RuntimeError(
@@ -1179,8 +1480,10 @@ def scaffold_and_extract_secondary(
                 indices,
                 out_dir,
                 force=force,
+                frame_name_map=ref_name_map,
+                pad_width=ref_pad_width,
             ): (sec_cam, out_dir)
-            for sec_cam, sec_video, out_dir, indices in extraction_jobs
+            for sec_cam, sec_video, out_dir, indices, ref_name_map, ref_pad_width in extraction_jobs
         }
         for future in as_completed(future_map):
             sec_cam, out_dir = future_map[future]

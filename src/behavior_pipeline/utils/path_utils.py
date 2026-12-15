@@ -59,11 +59,16 @@ def get_trial_dirs(analysis_root: Path) -> List[Path]:
     for root, dirs, files in os.walk(analysis_root):
         root_path = Path(root)
         
-        # Modify dirs in-place to prune reserved directories
-        dirs[:] = [d for d in dirs if d not in RESERVED_DIRECTORIES]
+        # Modify dirs in-place to prune reserved and hidden dot-directories
+        dirs[:] = [d for d in dirs if d not in RESERVED_DIRECTORIES and not d.startswith(".")]
         
-        # Check if the current directory contains any videos natively
-        has_videos = any(Path(f).suffix.lower() in {".mp4", ".avi", ".mkv", ".mov"} for f in files)
+        # Check if the current directory contains any non-hidden videos natively
+        has_videos = any(
+            not f.startswith(".")
+            and not f.startswith("bp_conv_")
+            and Path(f).suffix.lower() in {".mp4", ".avi", ".mkv", ".mov"}
+            for f in files
+        )
         if has_videos:
             trial_dirs.append(root_path)
             
@@ -72,16 +77,23 @@ def get_trial_dirs(analysis_root: Path) -> List[Path]:
 def _as_trial_selector_list(value) -> List[str]:
     if value is None or value == "":
         return []
-    if isinstance(value, (str, Path)):
+    if isinstance(value, Path):
+        norm = str(value).strip()
+        return [norm] if norm else []
+    if isinstance(value, str):
         return [
             item.strip()
-            for item in str(value).replace(";", ",").split(",")
+            for item in value.replace(";", ",").split(",")
             if item.strip()
         ]
     if isinstance(value, Iterable):
         selectors: List[str] = []
         for item in value:
-            selectors.extend(_as_trial_selector_list(item))
+            if item is None:
+                continue
+            text = str(item).strip()
+            if text:
+                selectors.append(text)
         return selectors
     return [str(value)]
 
@@ -93,8 +105,8 @@ def configured_trial_selectors(cfg: dict | None) -> List[str]:
     selectors: List[str] = []
     ann = cfg.get("annotation", {}) or {}
     paths = cfg.get("paths", {}) or {}
-    explicit = _as_trial_selector_list(paths.get("selected_trials"))
-    if explicit:
+    if "selected_trials" in paths and paths.get("selected_trials") is not None:
+        explicit = _as_trial_selector_list(paths.get("selected_trials"))
         return list(dict.fromkeys(explicit))
 
     # When all three legacy path components are present (labeling_date +
@@ -172,15 +184,19 @@ def get_configured_trial_dirs(
         return by_name, by_relative, by_absolute
 
     def _lookup(selector, by_name, by_relative, by_absolute):
-        selector_path = Path(selector).expanduser()
+        cleaned = str(selector).strip()
+        # Normalize Windows backslash relative paths when running on Linux/WSL
+        normalized_rel = cleaned.replace("\\", "/").strip("/")
+        selector_path = Path(cleaned).expanduser()
         if selector_path.is_absolute():
             match = by_absolute.get(str(selector_path.resolve()))
             return [match] if match is not None else []
-        norm = selector_path.as_posix().strip("/")
-        if norm in by_relative:
-            return [by_relative[norm]]
-        if selector in by_name:
-            return by_name[selector]
+        if normalized_rel in by_relative:
+            return [by_relative[normalized_rel]]
+        if normalized_rel in by_name:
+            return by_name[normalized_rel]
+        if cleaned in by_name:
+            return by_name[cleaned]
         if runtime_scope is None and not _as_trial_selector_list(((cfg or {}).get("paths") or {}).get("selected_trials")) and selector == legacy_path:
             # Older projects can use a root already inside the date/experiment tree.
             suffix = Path(legacy_path).parts

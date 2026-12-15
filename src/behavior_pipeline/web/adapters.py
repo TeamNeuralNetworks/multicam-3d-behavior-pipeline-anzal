@@ -2265,7 +2265,16 @@ def launch_detached_remote_session(
             raise ValueError("Remote paths are resolved from the workspace. Use workspace settings to change them.")
         local_root = local_analysis_root.resolve()
         allowed_trials = get_configured_trial_dirs(local_root, config_dict, strict=False)
-        trial_steps = {"build-lp", "predict", "eks", "eks2anipose", "triangulate", "label-videos", "visualize-3d"}
+        trial_steps = {
+            "build-lp",
+            "extract-outliers",
+            "predict",
+            "eks",
+            "eks2anipose",
+            "triangulate",
+            "label-videos",
+            "visualize-3d",
+        }
         trial_dirs = []
         if trial_rel_paths is not None:
             allowed_by_path = {trial.resolve().relative_to(local_root).as_posix(): trial for trial in allowed_trials}

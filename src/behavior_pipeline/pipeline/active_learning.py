@@ -172,9 +172,11 @@ def extract_diverse_outliers(
             if vid_path is None:
                 raise RuntimeError(f"No video for {cam} in {trial_dir}.")
 
-            # Locate the actual DLC project directory (name includes scorer + date suffix).
+            # Locate the actual DLC project directory without camera-prefix collisions.
+            from behavior_pipeline.pipeline.native_extractor import _find_camera_dlc_config
+
             projects_root = paths["projects_root"]
-            dlc_cfg_path = next(projects_root.glob(f"{cam}*/config.yaml"), None)
+            dlc_cfg_path = _find_camera_dlc_config(projects_root, cam)
             if dlc_cfg_path is None:
                 logger.warning(
                     "  No DLC project found for camera '%s' under %s — skipping outlier deposit.",

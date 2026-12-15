@@ -53,9 +53,13 @@ def record_steps(repo_root: Path, *, scopes: dict[str, list[str]] | None = None,
     path = _state_path(repo_root).resolve()
     with locked_path(path):
         if path.exists():
-            state = json.loads(path.read_text(encoding="utf-8"))
-            if state.get("version") != STATE_VERSION or not isinstance(state.get("steps"), dict):
-                raise ValueError(f"Unrecognized pipeline state format at {path}")
+            try:
+                state = json.loads(path.read_text(encoding="utf-8"))
+                if state.get("version") != STATE_VERSION or not isinstance(state.get("steps"), dict):
+                    raise ValueError(f"Unrecognized pipeline state format at {path}")
+            except (json.JSONDecodeError, ValueError) as exc:
+                logger.warning("Reinitializing unreadable pipeline state at %s (%s).", path, exc)
+                state = _blank_state()
         else:
             state = _blank_state()
         for step, status in statuses.items():

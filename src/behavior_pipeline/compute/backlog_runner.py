@@ -1344,13 +1344,19 @@ class BacklogCoordinator:
                         else:
                             _emit_log(self.on_log, f"Remote quota has {quota_free:,} bytes available.")
 
-                        input_bytes = (
-                            selection["selected_bytes"]
-                            + _directory_size_bytes(workspace_paths["calibration_root"])
-                            + _directory_size_bytes(workspace_paths["model_dir"] / self.model_tag)
-                            + (_directory_size_bytes(workspace_paths["projects_root"])
-                               if set(steps) & {"train", "build-lp"} else 0)
+                        calib_bytes = (
+                            _directory_size_bytes(workspace_paths["calibration_root"])
+                            if set(steps) & {"calibrate", "triangulate"} else 0
                         )
+                        model_bytes = (
+                            _directory_size_bytes(workspace_paths["model_dir"] / self.model_tag)
+                            if set(steps) & {"train", "predict"} else 0
+                        )
+                        proj_bytes = (
+                            _directory_size_bytes(workspace_paths["projects_root"])
+                            if set(steps) & {"train", "build-lp", "extract-outliers"} else 0
+                        )
+                        input_bytes = selection["selected_bytes"] + calib_bytes + model_bytes + proj_bytes
                         staged = ssh_exec(execution_profile, f"du -sk {root}")
                         staged_fields = staged["stdout"].split()
                         staged_bytes = (

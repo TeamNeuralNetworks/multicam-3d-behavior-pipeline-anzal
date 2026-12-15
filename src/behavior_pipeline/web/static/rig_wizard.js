@@ -930,7 +930,8 @@ function renderIngestTrialsTable(trials) {
         drift_override: "Drift Override",
       }[verification.status] || "Sync Inputs Available";
       const missing = (verification.missing_timestamp_cameras || []).join(", ");
-      syncPill = `<span class="hig-pill pill-neutral" title="${escapeHtml(missing ? `Missing timestamps for ${missing}` : "")}">${label}</span>`;
+      const pillCls = m.preflight === "ready" ? "pill-done" : "pill-neutral";
+      syncPill = `<span class="hig-pill ${pillCls}" title="${escapeHtml(missing ? `Missing timestamps for ${missing}` : "")}">${label}</span>`;
     }
 
     const cbTitle = t.preflight_failed
@@ -1438,6 +1439,7 @@ async function inspectSyncFolder(
   try {
     const params = new URLSearchParams({ source_root: cleanFolder });
     if (cfgPath) params.set("config_path", cfgPath);
+    if (localCameras.length > 0) params.set("cameras", localCameras.join(","));
     const pat = selectedPattern || (useCurrentOverrides ? document.getElementById("cfg-sync-pattern").value.trim() : "");
     if (pat) params.set("pattern", pat);
     if (selectedFile) params.set("sample_file", selectedFile);

@@ -320,11 +320,17 @@ def _collect_slot_errors(
             continue
         df_ens, _ = parsed_ens
 
-        slot_dirs = sorted(
-            (d for d in pred_dir.glob("model_*")
-             if d.is_dir() and d.name.rsplit("_", 1)[-1].isdigit()),
-            key=lambda d: int(d.name.rsplit("_", 1)[-1]),
-        )
+        from behavior_pipeline.pipeline.steps.eks import _eks_used_slot_labels
+
+        used_slot_labels = _eks_used_slot_labels(pred_dir, cam)
+        if used_slot_labels:
+            slot_dirs = [pred_dir / lbl for lbl in used_slot_labels if (pred_dir / lbl).is_dir()]
+        else:
+            slot_dirs = sorted(
+                (d for d in pred_dir.glob("model_*")
+                 if d.is_dir() and d.name.rsplit("_", 1)[-1].isdigit()),
+                key=lambda d: int(d.name.rsplit("_", 1)[-1]),
+            )
         if not slot_dirs:
             continue
 
@@ -396,17 +402,21 @@ class CompressionEvaluator:
         mode: str = "singleview",
         baseline: str = "test_raw",
         outdir: Path = Path("outputs/evaluation"),
+        cfg_override: Optional[dict] = None,
     ) -> None:
         self.config_path = Path(config_path)
         self.mode        = mode
         self.baseline    = baseline
         self.outdir      = Path(outdir)
 
-        if not self.config_path.exists():
-            raise FileNotFoundError(f"Config not found: {self.config_path}")
-
-        with open(self.config_path) as fh:
-            self._cfg = yaml.safe_load(fh)
+        if cfg_override is not None:
+            from copy import deepcopy
+            self._cfg = deepcopy(cfg_override)
+        else:
+            if not self.config_path.exists():
+                raise FileNotFoundError(f"Config not found: {self.config_path}")
+            with open(self.config_path) as fh:
+                self._cfg = yaml.safe_load(fh) or {}
 
         self.cameras = self._cfg.get("cameras", ["FaceCam", "FrontCam", "SideCam", "MirrorSideCam"])
         self.bodyparts = self._cfg.get("bodyparts") or self._cfg.get("annotation", {}).get("bodyparts", [])
@@ -414,8 +424,11 @@ class CompressionEvaluator:
         from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, robust_resolve
 
         paths = self._cfg.setdefault("paths", {})
-        paths["config_path"] = str(self.config_path.resolve())
-        anchor = self.config_path.resolve().parent
+        if self.config_path.exists():
+            paths["config_path"] = str(self.config_path.resolve())
+            anchor = self.config_path.resolve().parent
+        else:
+            anchor = Path.cwd()
         self.analysis_root = resolve_paths(self._cfg)["analysis_root"]
         self.analysis_roots = {
             name: robust_resolve(path, config_dir=anchor)
@@ -697,8 +710,12 @@ class CompressionEvaluator:
         plot_labels  = self._effective_plot_labels(compare_mode)
         cmap         = plt.get_cmap("tab10")
         model_colors = {q: cmap(i) for i, q in enumerate(plot_labels)}
-        cam_markers  = dict(zip(self.cameras, ["o", "s", "^", "D"]))
-        n_cam        = len(self.cameras)
+        marker_cycle = ["o", "s", "^", "D", "v", "P", "X", "*"]
+        cam_markers  = {
+            cam: marker_cycle[idx % len(marker_cycle)]
+            for idx, cam in enumerate(self.cameras)
+        }
+        n_cam        = max(1, len(self.cameras))
         offsets      = np.linspace(-0.25, 0.25, n_cam)
         smoothings   = [("raw", ""), ("smoothed (EKS)", "_eks")]
         nrows        = len(self.bodyparts)
@@ -814,7 +831,15 @@ class CompressionEvaluator:
     def _plot_slot_comparison(self) -> None:
         """Raincloud showing per-slot prediction spread vs ensemble mean per camera."""
         from behavior_pipeline.core.utils import _prediction_dir_name_from_cfg
-        pred_dir_name = _prediction_dir_name_from_cfg(self._cfg)
+
+        mode_cfg = {
+            **self._cfg,
+            "lightning_pose": {
+                **(self._cfg.get("lightning_pose") or {}),
+                "multiview": self.mode == "multiview",
+            },
+        }
+        pred_dir_name = _prediction_dir_name_from_cfg(mode_cfg)
 
         for cam in self.cameras:
             err_df = _collect_slot_errors(
@@ -969,8 +994,8 @@ def generate_static_gradient_plot(
         Body-part names to plot.  Defaults to ["head_bar", "left_paw", "right_paw"].
     """
     from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
+    from behavior_pipeline.analytics.kinematics import _available_bodyparts
 
-    _bps    = bodyparts or ["head_bar", "left_paw", "right_paw"]
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -979,6 +1004,14 @@ def generate_static_gradient_plot(
     except pd.errors.EmptyDataError:
         print(f"Warning: Input CSV is empty: {input_csv}")
         return
+
+    available_bps = _available_bodyparts(df)
+    if bodyparts:
+        _bps = [bp for bp in bodyparts if bp in available_bps] or list(bodyparts)
+    else:
+        preferred = [bp for bp in ("head_bar", "left_paw", "right_paw") if bp in available_bps]
+        extras = [bp for bp in available_bps if bp not in preferred]
+        _bps = (preferred + extras) or ["head_bar", "left_paw", "right_paw"]
 
     num_frames = len(df)
 

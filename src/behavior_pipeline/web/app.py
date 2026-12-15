@@ -41,7 +41,7 @@ from behavior_pipeline.core.config import (
     edit_config,
     load_config_template,
 )
-from behavior_pipeline.core.state import load_state
+from behavior_pipeline.core.state import load_state, record_steps
 from behavior_pipeline.core.provenance import freshness, load_workspace_locations
 from behavior_pipeline.utils.file_io import atomic_destination
 from behavior_pipeline.utils.path_utils import (
@@ -388,8 +388,6 @@ def _resolve_cfg_paths_anchored(cfg: Dict[str, Any], config_path: Path) -> Dict[
         }
     if not p.get("analysis_root") and not p.get("analysis_roots"):
         p["analysis_root"] = str(cfg_dir)
-    if not p.get("projects_root"):
-        p["projects_root"] = str((Path(p.get("analysis_root", cfg_dir)) / "projects").resolve())
 
     resolved = resolve_paths(cfg_copy)
     resolved["config_path"] = config_path.resolve()
@@ -520,12 +518,13 @@ def create_app(
     STATIC_DIR.mkdir(parents=True, exist_ok=True)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-    def _resolve_active_config(explicit: Optional[str] = None) -> Path:
+    def _resolve_active_config(explicit: Optional[str] = None, *, mutate_active: bool = False) -> Path:
         if explicit:
             p = Path(explicit).expanduser().resolve()
             if not p.exists():
                 raise HTTPException(status_code=404, detail=f"config.yml not found: {p}")
-            app_state["active_config"] = p
+            if mutate_active or app_state["active_config"] is None or not app_state["active_config"].exists():
+                app_state["active_config"] = p
             return p
         if app_state["active_config"] and app_state["active_config"].exists():
             return app_state["active_config"]
@@ -787,7 +786,10 @@ def create_app(
         with edit_config(cfg_path) as cfg:
             cfg.setdefault("paths", {})
             if req.active_analysis_root is not None:
-                cfg["paths"]["active_analysis_root"] = req.active_analysis_root
+                if str(req.active_analysis_root).strip():
+                    cfg["paths"]["active_analysis_root"] = str(req.active_analysis_root).strip()
+                else:
+                    cfg["paths"].pop("active_analysis_root", None)
             if req.active_model_tag is not None:
                 cfg["paths"]["active_model_tag"] = _strip_view_suffix(req.active_model_tag)
                 cfg["paths"].pop("model_tag", None)
@@ -871,12 +873,24 @@ def create_app(
                 cam_videos[cam] = str(vp) if vp else None
 
             pred_dir = trial_pred_dir(tdir, tag)
-            has_preds = pred_dir.exists() and (
-                any(pred_dir.glob("model_*/*.csv")) or any(f for f in pred_dir.glob("*.csv") if not f.name.endswith("_eks.csv"))
-            )
-            has_eks = pred_dir.exists() and any(pred_dir.glob("*_eks.csv"))
             p2d = trial_pose2d_dir(tdir, tag)
-            has_p2d = p2d.exists() and any(p2d.glob("*.h5"))
+            has_p2d_any = p2d.exists() and any(p2d.glob("*.h5"))
+            if cameras:
+                has_preds = pred_dir.exists() and all(
+                    (pred_dir / f"{c}.csv").is_file() or any(pred_dir.glob(f"model_*/{c}.csv"))
+                    for c in cameras
+                )
+                has_eks = pred_dir.exists() and all((pred_dir / f"{c}_eks.csv").is_file() for c in cameras)
+                has_p2d = p2d.exists() and all(
+                    (p2d / f"{c}_eks.h5").is_file() or (p2d / f"{c}.h5").is_file()
+                    for c in cameras
+                )
+            else:
+                has_preds = pred_dir.exists() and (
+                    any(pred_dir.glob("model_*/*.csv")) or any(f for f in pred_dir.glob("*.csv") if not f.name.endswith("_eks.csv"))
+                )
+                has_eks = pred_dir.exists() and any(pred_dir.glob("*_eks.csv"))
+                has_p2d = has_p2d_any
             p3d = trial_pose3d_dir(tdir, tag)
             pose3d_files = [file for file in sorted(p3d.glob("*.csv")) if file.is_file() and file.stat().st_size > 0]
             from behavior_pipeline.compute.ssh_sync import has_valid_pose3d_csv
@@ -909,6 +923,7 @@ def create_app(
                         "predictions": bool(has_preds),
                         "eks": bool(has_eks),
                         "pose_2d": bool(has_p2d),
+                        "pose_2d_partial": bool(has_p2d_any),
                         "pose_3d": bool(has_p3d),
                     },
                 }
@@ -927,6 +942,7 @@ def create_app(
     def inspect_sync_files(
         source_root: Optional[str] = Query(default=None),
         config_path: Optional[str] = Query(default=None),
+        cameras: Optional[str] = Query(default=None),
         pattern: Optional[str] = Query(default=None),
         sample_file: Optional[str] = Query(default=None),
         delimiter: Optional[str] = Query(default=None),
@@ -953,10 +969,13 @@ def create_app(
         else:
             raise HTTPException(status_code=400, detail="Provide source_root or open a workspace configuration.")
 
-        cameras = list(cfg.get("cameras") or [])
+        if cameras is not None:
+            cam_list = [c.strip() for c in re.split(r"[,;\r\n]+", cameras) if c.strip()]
+        else:
+            cam_list = list(cfg.get("cameras") or [])
         return adapters.inspect_sync_directory(
             src,
-            camera_names=cameras or None,
+            camera_names=cam_list or None,
             selected_pattern=pattern,
             selected_file=sample_file,
             delimiter=delimiter,
@@ -1443,7 +1462,39 @@ def create_app(
 
         export_dir = analysis_root / "tracking_export"
         exported_csvs_count = len(_current_export_files(export_dir, tag))
-        has_trained_model = any((paths_map["model_dir"] / tag).rglob("*.ckpt"))
+        from behavior_pipeline.core import hardware as _hw
+
+        is_mv = bool((cfg.get("lightning_pose") or {}).get("multiview", False))
+        max_ep = int((cfg.get("lightning_pose") or {}).get("max_epochs", 300))
+        model_tag_dir = paths_map["model_dir"] / tag
+        if is_mv:
+            mv_dir = model_tag_dir / "multiview"
+            has_trained_model = mv_dir.exists() and any(
+                _hw._is_training_complete(slot_dir, max_epochs=max_ep)
+                for slot_dir in sorted(mv_dir.glob("model_*"))
+                if slot_dir.is_dir()
+            )
+        else:
+            cams_cfg = list(cfg.get("cameras") or [])
+            sv_dir = model_tag_dir / "single"
+            if cams_cfg and sv_dir.exists():
+                has_trained_model = all(
+                    (sv_dir / cam).exists()
+                    and any(
+                        _hw._is_training_complete(slot_dir, max_epochs=max_ep)
+                        for slot_dir in sorted((sv_dir / cam).glob("model_*"))
+                        if slot_dir.is_dir()
+                    )
+                    for cam in cams_cfg
+                )
+            else:
+                has_trained_model = model_tag_dir.exists() and any(
+                    _hw._is_training_complete(slot_dir, max_epochs=max_ep)
+                    for slot_dir in sorted(model_tag_dir.rglob("model_*"))
+                    if slot_dir.is_dir()
+                )
+        if not has_trained_model and model_tag_dir.exists() and not any(model_tag_dir.rglob("model_*")):
+            has_trained_model = any(model_tag_dir.rglob("*.ckpt"))
 
         return {
             "config_path": str(cfg_path),
@@ -1463,6 +1514,12 @@ def create_app(
             "recent_jobs": db.list_jobs(limit=15),
         }
 
+    def _resolve_requested_analysis_root(raw_root_arg: str, cfg: Dict[str, Any], cfg_path: Path) -> Path:
+        roots_map = (cfg.get("paths") or {}).get("analysis_roots") or {}
+        if isinstance(roots_map, dict) and raw_root_arg in roots_map:
+            return robust_resolve(str(roots_map[raw_root_arg]), config_dir=cfg_path.parent)
+        return robust_resolve(str(raw_root_arg), config_dir=cfg_path.parent)
+
     @app.post("/api/pipeline/run")
     def run_pipeline_command(req: PipelineRunRequest) -> Dict[str, Any]:
         cfg_path = _resolve_active_config(req.config_path)
@@ -1477,7 +1534,8 @@ def create_app(
                 raise HTTPException(status_code=400, detail="target_name is required for step/phase execution.")
             cli_args = [req.target_type, req.target_name, "--config", str(cfg_path)]
             if req.analysis_root:
-                cli_args.extend(["--analysis-root", str(Path(req.analysis_root).expanduser().resolve())])
+                resolved_ar = _resolve_requested_analysis_root(req.analysis_root, cfg, cfg_path)
+                cli_args.extend(["--analysis-root", str(resolved_ar)])
             if req.multiview is True:
                 cli_args.append("--multiview")
             elif req.multiview is False:
@@ -1577,7 +1635,7 @@ def create_app(
                         args.extend([flag, str(value)])
             args_by_step.append(args)
         if req.analysis_root:
-            paths_map["analysis_root"] = Path(req.analysis_root).expanduser().resolve()
+            paths_map["analysis_root"] = _resolve_requested_analysis_root(req.analysis_root, cfg, cfg_path)
         return _launch_workspace_session(
             cfg_path, cfg, paths_map, profile, steps,
             job_name=f"bp_{req.target_name}", step_cli_args=args_by_step,
@@ -1586,30 +1644,40 @@ def create_app(
     @app.post("/api/pipeline/run-sequence")
     def run_pipeline_sequence(req: PipelineSequenceRequest) -> Dict[str, Any]:
         cfg_path = _resolve_active_config(req.config_path)
+        cfg = _read_yaml_config(cfg_path)
         cleaned_steps = [str(s).strip() for s in (req.steps or []) if str(s).strip()]
         if not cleaned_steps:
             raise HTTPException(status_code=400, detail="steps must contain at least one step name.")
 
+        resolved_req_ar = (
+            _resolve_requested_analysis_root(req.analysis_root, cfg, cfg_path)
+            if req.analysis_root
+            else None
+        )
         cli_commands: List[List[str]] = []
+        remote_step_args: List[List[str]] = []
         for step_name in cleaned_steps:
             cmd = ["step", step_name, "--config", str(cfg_path)]
-            if req.analysis_root:
-                cmd.extend(["--analysis-root", str(Path(req.analysis_root).expanduser().resolve())])
+            if resolved_req_ar is not None:
+                cmd.extend(["--analysis-root", str(resolved_req_ar)])
+            step_args: List[str] = []
             if req.multiview is True:
-                cmd.append("--multiview")
+                step_args.append("--multiview")
             elif req.multiview is False:
-                cmd.append("--singleview")
+                step_args.append("--singleview")
             if req.model_tag:
-                cmd.extend(["--model-tag", req.model_tag])
+                step_args.extend(["--model-tag", req.model_tag])
             if req.score_threshold is not None and step_name == "triangulate":
-                cmd.extend(["--score-threshold", str(req.score_threshold)])
+                step_args.extend(["--score-threshold", str(req.score_threshold)])
             if req.static_only and step_name == "visualize-3d":
-                cmd.append("--static-only")
+                step_args.append("--static-only")
             if req.force or req.slots:
-                cmd.append("--force")
+                step_args.append("--force")
                 if req.slots and step_name in REPEATABLE_STEPS:
-                    cmd.append(",".join(str(int(s)) for s in req.slots))
+                    step_args.append(",".join(str(int(s)) for s in req.slots))
+            cmd.extend(step_args)
             cli_commands.append(cmd)
+            remote_step_args.append(step_args)
 
         profiles = {p["id"]: p for p in adapters.load_compute_profiles(cfg_path)}
         profile = profiles.get(req.profile_id)
@@ -1628,14 +1696,13 @@ def create_app(
             )
             return {"job": job}
 
-        cfg = _read_yaml_config(cfg_path)
         paths_map = _resolve_cfg_paths_anchored(cfg, cfg_path)
-        if req.analysis_root:
-            paths_map["analysis_root"] = Path(req.analysis_root).expanduser().resolve()
+        if resolved_req_ar is not None:
+            paths_map["analysis_root"] = resolved_req_ar
         return _launch_workspace_session(
             cfg_path, cfg, paths_map, profile, cleaned_steps,
             job_name=f"bp_{cleaned_steps[0]}",
-            step_cli_args=[[arg for arg in command[4:] if arg] for command in cli_commands],
+            step_cli_args=remote_step_args,
         )
 
     @app.get("/api/jobs")
@@ -1741,12 +1808,13 @@ def create_app(
     def test_profile_endpoint(req: TestProfileRequest) -> Dict[str, Any]:
         return adapters.test_compute_profile(req.profile)
 
-    def _optional_active_config(explicit: Optional[str] = None) -> Optional[Path]:
+    def _optional_active_config(explicit: Optional[str] = None, *, mutate_active: bool = False) -> Optional[Path]:
         if explicit:
             p = Path(explicit).expanduser().resolve()
             if not p.exists():
                 raise HTTPException(status_code=404, detail=f"config.yml not found: {p}")
-            app_state["active_config"] = p
+            if mutate_active or app_state["active_config"] is None or not app_state["active_config"].exists():
+                app_state["active_config"] = p
             return p
         if app_state["active_config"] and app_state["active_config"].exists():
             return app_state["active_config"]
@@ -2044,7 +2112,7 @@ def create_app(
         trial_rel_paths: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         steps = [str(step).strip() for step in steps if str(step).strip()]
-        remote_steps = set(PHASE_STEPS["hpc"]) | set(PHASE_STEPS["3d"]) | {"build-lp"}
+        remote_steps = set(PHASE_STEPS["hpc"]) | set(PHASE_STEPS["3d"]) | {"build-lp", "extract-outliers"}
         if not steps or not set(steps) <= remote_steps:
             raise HTTPException(status_code=400, detail="Choose supported, headless pipeline steps for remote execution.")
 
@@ -2075,6 +2143,21 @@ def create_app(
         if not launch_res.get("ok"):
             raise HTTPException(status_code=400, detail=launch_res.get("error") or "Detached remote session launch failed.")
 
+        recorded_result_paths = {
+            key: str(paths_map[key])
+            for key in ("analysis_root", "projects_root", "dlc_projects_root", "calibration_root", "model_dir")
+            if paths_map.get(key) is not None
+        }
+        if trial_rel_paths is not None:
+            recorded_scope = sorted(dict.fromkeys(str(item) for item in trial_rel_paths))
+        elif paths_map["analysis_root"].exists():
+            recorded_scope = sorted(
+                t.resolve().relative_to(paths_map["analysis_root"].resolve()).as_posix()
+                for t in get_configured_trial_dirs(paths_map["analysis_root"], launch_cfg, strict=False)
+            )
+        else:
+            recorded_scope = None
+
         saved = db.upsert_remote_session(
             launch_res["session_id"],
             profile_id=profile["id"],
@@ -2092,8 +2175,8 @@ def create_app(
                 "tmux_attach_cmd": launch_res.get("tmux_attach_cmd"),
                 "remote_exit_path": launch_res.get("remote_exit_path"),
                 "workspace_profile": launch_res.get("workspace_profile"),
-                "result_paths": {key: str(paths_map[key]) for key in
-                                 ("analysis_root", "projects_root", "calibration_root", "model_dir")},
+                "result_paths": recorded_result_paths,
+                "trial_scope": recorded_scope,
             },
         )
         session = _enrich_remote_session_dict(saved, {profile["id"]: profile})
@@ -2210,6 +2293,24 @@ def create_app(
         paths = {name: Path(path) for name, path in result_paths.items()}
         result = adapters.pull_remote_session_results(profile, paths, session["model_tag"], session["steps"])
         if result.get("ok"):
+            session_tag = str(session.get("model_tag") or "").strip()
+            session_steps = [str(s).strip() for s in (session.get("steps") or []) if str(s).strip()]
+            analysis_dir = paths.get("analysis_root")
+            if session_steps and analysis_dir is not None and analysis_dir.is_dir():
+                scoped_statuses = {
+                    (f"{step}:{session_tag}" if step in TAG_STEPS and session_tag else step): "done"
+                    for step in session_steps
+                }
+                trial_scope = summary.get("trial_scope")
+                scopes = (
+                    {k: sorted(str(item) for item in trial_scope) for k in scoped_statuses}
+                    if isinstance(trial_scope, list)
+                    else None
+                )
+                try:
+                    record_steps(analysis_dir, scopes=scopes, **scoped_statuses)
+                except OSError:
+                    pass
             hub.publish({"type": "step_state", "source": "remote_pull", "session_id": session_id})
         return {"session_id": session_id, "analysis_root": str(paths["analysis_root"]), **result}
 
@@ -2597,11 +2698,22 @@ def create_app(
         cfg = _read_yaml_config(cfg_path)
         paths_map = _resolve_cfg_paths_anchored(cfg, cfg_path)
 
+        tag = _effective_prediction_tag(cfg)
+        is_mv = bool((cfg.get("lightning_pose") or {}).get("multiview", False))
+        scoped_model_root = paths_map["model_dir"] / tag / ("multiview" if is_mv else "single")
+
         search_roots = []
-        for key in ("model_dir", "projects_root", "analysis_root"):
-            cand = paths_map.get(key)
-            if cand and Path(cand).exists() and Path(cand) not in search_roots:
-                search_roots.append(Path(cand))
+        if scoped_model_root.exists() and any(scoped_model_root.rglob("metrics.csv")):
+            search_roots.append(scoped_model_root)
+        else:
+            tag_model_root = paths_map["model_dir"] / tag
+            if tag_model_root.exists() and any(tag_model_root.rglob("metrics.csv")):
+                search_roots.append(tag_model_root)
+            else:
+                for key in ("model_dir", "projects_root", "analysis_root"):
+                    cand = paths_map.get(key)
+                    if cand and Path(cand).exists() and Path(cand) not in search_roots:
+                        search_roots.append(Path(cand))
 
         curves: List[Dict[str, Any]] = []
         seen_files: set[Path] = set()

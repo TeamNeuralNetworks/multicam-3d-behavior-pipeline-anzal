@@ -16,6 +16,18 @@ def setup_logging(log_file: Path | None = None) -> None:
     """
     global _file_handler
 
+    for noisy_logger in (
+        "matplotlib",
+        "matplotlib.font_manager",
+        "matplotlib.pyplot",
+        "PIL",
+        "urllib3",
+        "multipart",
+        "python_multipart",
+        "asyncio",
+    ):
+        logging.getLogger(noisy_logger).setLevel(logging.WARNING)
+
     root = logging.getLogger()
     if root.hasHandlers():
         return

@@ -130,11 +130,14 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
         if not held_out or not held_out < set(trial_dirs):
             raise ValueError("holdout_trials must select a nonempty proper subset of the training project trials.")
     training_trials = [trial for trial in trial_dirs if trial not in held_out]
+    from behavior_pipeline.pipeline.annotation_store import _select_collected_csv
+    from behavior_pipeline.pipeline.native_extractor import _find_camera_dlc_config
+
     holdout_folders = {}
     camera_labels = {}
     explicit = bool(configured_trial_selectors(cfg)) or (cfg.get("paths") or {}).get("trial_scope") is not None
     for cam in cameras:
-        dlc_cfg_path = next(dlc_root.glob(f"{cam}*/config.yaml"), None)
+        dlc_cfg_path = _find_camera_dlc_config(dlc_root, cam)
         if dlc_cfg_path:
             folders = _lp.dlc_label_folders(dlc_cfg_path, trial_dirs, paths["analysis_root"], explicit=explicit)
             camera_labels[cam] = (dlc_cfg_path, folders)
@@ -143,8 +146,28 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
                                                           explicit=True)
                 if not holdout_folders[cam] or not (set(folders) - set(holdout_folders[cam])):
                     raise ValueError(f"{cam} needs labels in both training and held-out trials.")
-    all_label_csvs = [next(iter(sorted(folder.glob("CollectedData_*.csv"))))
-                     for _, folders in camera_labels.values() for folder in folders]
+
+    if not canonical_bodyparts:
+        ordered_lookup = ([ref_cam] if ref_cam in camera_labels else []) + [
+            c for c in cameras if c in camera_labels and c != ref_cam
+        ]
+        for cam in ordered_lookup:
+            cand_cfg_path = camera_labels[cam][0]
+            try:
+                with cand_cfg_path.open("r", encoding="utf-8") as fh:
+                    dlc_parsed = yaml.safe_load(fh) or {}
+                if dlc_parsed.get("bodyparts"):
+                    canonical_bodyparts = [str(bp) for bp in dlc_parsed["bodyparts"]]
+                    break
+            except Exception:
+                continue
+
+    all_label_csvs = [
+        selected_csv
+        for _, folders in camera_labels.values()
+        for folder in folders
+        if (selected_csv := _select_collected_csv(folder, None)) is not None
+    ]
     active_bodyparts_list = None
     dropped_bodyparts: set = set()
     if canonical_bodyparts:
@@ -213,6 +236,8 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
             active_bodyparts   = active_bodyparts_list,
             force              = force,
             holdout_sessions   = [folder.name for folder in holdout_folders.get(cam, ())],
+            camera_name        = cam,
+            cfg                = cfg,
         )
         lp_projects_built += 1
     if held_out and lp_projects_built != len(cameras):
@@ -311,6 +336,7 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
                 ref_camera=ref_cam,
                 training_overrides = lp_cfg.get("multiview_overrides", {}),
                 force=force,
+                cfg=cfg,
             )
     return True
 
@@ -469,12 +495,22 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
         lp_pattern  = f"LP_*_{root_to_use}/config.yaml" if root_to_use else "LP_*/config.yaml"
         all_found = sorted(projects_root.glob(lp_pattern))
         if not root_to_use:
-            all_found = [p for p in all_found if len(p.parent.name.split("_")) == 2]
+            expected_untagged = {f"LP_{c}" for c in cameras}
+            all_found = [
+                p for p in all_found
+                if (p.parent.name in expected_untagged if expected_untagged else len(p.parent.name.split("_")) == 2)
+            ]
         model_root = paths.get("model_dir", projects_root.parent / "outputs") / tag / "single"
         lp_projects = []
         base_model_dirs = []
+        suffix_str = f"_{root_to_use}" if root_to_use else ""
         for lp_cfg_path in all_found:
-            cam = lp_cfg_path.parent.name.replace("LP_", "").replace(f"_{root_to_use}", "").rstrip("_")
+            dir_name = lp_cfg_path.parent.name
+            matched_cam = next(
+                (c for c in sorted(cameras, key=len, reverse=True) if dir_name == f"LP_{c}{suffix_str}"),
+                None,
+            )
+            cam = matched_cam or dir_name.removeprefix("LP_").removesuffix(suffix_str).rstrip("_")
             if views_filter and cam not in views_filter:
                 logger.info("[train] Skipping camera '%s' (not in --views filter).", cam)
                 continue
@@ -496,15 +532,32 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
 
     lp_cfg = cfg.get("lightning_pose", {})
     max_vram_wait_s = lp_cfg.get("max_vram_wait_minutes", 30) * 60
+    max_slots = max(int(getattr(orchestrator, "MAX_MODEL_SLOTS", 5)), int(cfg.get("ensemble_size", 5) or 5))
 
-    selected_slots = orchestrator._parse_model_slots(force, orchestrator.MAX_MODEL_SLOTS)
-    explicit_slot_selection = selected_slots is not None
+    if force is True or force == []:
+        explicit_slot_selection = True
+        if train_n is not None:
+            if train_n < 1 or train_n > max_slots:
+                raise ValueError(f"--n must be between 1 and {max_slots}.")
+            selected_slots = list(range(train_n))
+        else:
+            existing_slots = sorted({
+                slot
+                for base in base_model_dirs
+                for slot in range(max_slots)
+                if orchestrator._model_slot_dir(base, slot).exists()
+            })
+            selected_slots = existing_slots or [0]
+    else:
+        selected_slots = orchestrator._parse_model_slots(force, max_slots)
+        explicit_slot_selection = selected_slots is not None
+
     if selected_slots is None:
         target_count = train_n if train_n is not None else 1
-        selected_slots = orchestrator._select_training_slots_for_count(base_model_dirs, target_count, orchestrator.MAX_MODEL_SLOTS)
+        selected_slots = orchestrator._select_training_slots_for_count(base_model_dirs, target_count, max_slots)
         if not selected_slots:
             completed_count = len(
-                orchestrator._complete_training_slots(base_model_dirs, orchestrator.MAX_MODEL_SLOTS)
+                orchestrator._complete_training_slots(base_model_dirs, max_slots)
             )
             if completed_count >= target_count:
                 logger.info(
@@ -516,7 +569,7 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
             logger.info(
                 "[SKIP] train — all %d model slots are complete. "
                 "Use --force <slot-list> to retrain selected slots.",
-                orchestrator.MAX_MODEL_SLOTS,
+                max_slots,
             )
             return True
 
@@ -675,7 +728,13 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
                 f"training.rng_seed_model_pt={training_seeds['rng_seed_model_pt']}",
             ]
             if batch_size_divisor > 1:
-                cmd.append(f"training.train_batch_size={4 // batch_size_divisor}")
+                configured_bs = 4
+                try:
+                    with open(lp_cfg_path, "r", encoding="utf-8") as _bs_fh:
+                        configured_bs = int((yaml.safe_load(_bs_fh) or {}).get("training", {}).get("train_batch_size", 4))
+                except Exception:
+                    configured_bs = 4
+                cmd.append(f"training.train_batch_size={max(1, configured_bs // batch_size_divisor)}")
             if max_epochs is not None:
                 cmd.append(f"training.max_epochs={max_epochs}")
                 logger.info("  max_epochs overridden to %d for this run.", max_epochs)
@@ -742,7 +801,7 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
     import shutil
     from behavior_pipeline.core.utils import _relative_path_slug
 
-    max_slots = cfg.get("ensemble_size", 5)
+    max_slots = max(int(getattr(orchestrator, "MAX_MODEL_SLOTS", 5)), int(cfg.get("ensemble_size", 5) or 5))
     pred_dir_name = _prediction_dir_name_from_cfg(cfg)
     # root_to_use drives model-directory lookup (falls back to "" not "generic")
     root_to_use = cfg.get("paths", {}).get("model_tag") or cfg.get("paths", {}).get("active_analysis_root", "")
@@ -764,7 +823,7 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
     from behavior_pipeline.pipeline.batch_convert import probe_frames_fast
     from behavior_pipeline.pipeline.format_utils import validate_pose_frames
     from behavior_pipeline.pipeline.eks_smoother import _load_prediction_csv
-    from behavior_pipeline.pipeline.lp_builder import _multiview_view_name
+    from behavior_pipeline.pipeline.lp_builder import _multiview_view_names_map
     from behavior_pipeline.utils.file_io import file_digest, publish_files
 
     multiview = tracking_mode == "multiview"
@@ -791,13 +850,36 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
 
     selected_slots = None if force is True or force == [] else orchestrator._parse_model_slots(force, max_slots)
     base_model_dirs = [(model_root, None)] if multiview else [(model_root, cam) for cam in cameras_list]
-    slots = selected_slots if selected_slots is not None else sorted({
-        slot for model_dir in base_model_dirs for slot in orchestrator._available_model_slots(model_dir, max_slots)
-    })
+    if selected_slots is not None:
+        slots = selected_slots
+    else:
+        slots = orchestrator._complete_training_slots(base_model_dirs, max_slots)
+        union_slots = sorted({
+            slot for model_dir in base_model_dirs for slot in orchestrator._available_model_slots(model_dir, max_slots)
+        })
+        extra_unshared = sorted(set(union_slots) - set(slots))
+        if extra_unshared:
+            logger.warning(
+                "[predict] Skipping unshared ensemble slot(s) %s not yet completed across all cameras.",
+                [orchestrator._model_slot_label(s) for s in extra_unshared],
+            )
     if not slots:
         raise RuntimeError(f"No completed model slots for {tag} in {model_root}. Run train first.")
 
-    view_names = [_multiview_view_name(camera) for camera in cameras_list] if multiview else []
+    view_name_map = _multiview_view_names_map(cameras_list) if multiview else {}
+    ordered_mv_cameras = list(cameras_list)
+    if multiview and slots:
+        first_mv_cfg_path = orchestrator._model_slot_dir(base_model_dirs[0], slots[0]) / "config.yaml"
+        if first_mv_cfg_path.is_file():
+            try:
+                trained_mv_cfg = yaml.safe_load(first_mv_cfg_path.read_text(encoding="utf-8")) or {}
+                trained_views = list((trained_mv_cfg.get("data") or {}).get("view_names") or [])
+                if trained_views and set(trained_views) == set(view_name_map.values()):
+                    inv_view_map = {v: c for c, v in view_name_map.items()}
+                    ordered_mv_cameras = [inv_view_map[v] for v in trained_views]
+            except Exception:
+                pass
+    view_names = [view_name_map[camera] for camera in ordered_mv_cameras] if multiview else []
     if len(set(view_names)) != len(view_names):
         raise ValueError("Camera names map to duplicate Lightning Pose view names.")
     tasks = []
@@ -809,7 +891,8 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                     or not (outputs_root / "config.yaml").is_file()):
                 raise RuntimeError(f"Incomplete model for {camera or 'multiview'} slot {slot}: {outputs_root}")
             for trial, videos in trial_videos.items():
-                tasks.append((camera, slot, trial, videos if multiview else {camera: videos[camera]}, outputs_root))
+                ordered_videos = {c: videos[c] for c in ordered_mv_cameras} if multiview else {camera: videos[camera]}
+                tasks.append((camera, slot, trial, ordered_videos, outputs_root))
 
     try:
         max_concurrent_predictions = int(lp_cfg.get("max_concurrent_predictions", 16))
@@ -934,7 +1017,7 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                 trial_slug = _relative_path_slug(trial_dir, analysis_root)
                 unique_vid_preds = outputs_root / f"video_preds_{trial_slug}_{cam}_{uuid.uuid4().hex[:8]}"
                 scratch_dirs.append(unique_vid_preds)
-                results = {camera: f"prediction_{_multiview_view_name(camera)}" if multiview else video.stem
+                results = {camera: f"prediction_{view_name_map[camera]}" if multiview else video.stem
                            for camera, video in videos.items()}
                 trial_infos.append((trial_dir, unique_vid_preds, results))
                 video_files.extend(videos.values())

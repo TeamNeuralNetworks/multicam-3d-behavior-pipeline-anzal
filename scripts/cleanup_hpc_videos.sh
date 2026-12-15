@@ -43,6 +43,8 @@ if delete and preview["ok"] and preview["files"]:
     for candidate in (local / "config.yml", local.parent / "config.yml"):
         if candidate.is_file():
             cfg = load_config(candidate)
+            if isinstance(cfg, dict):
+                cfg.setdefault("paths", {})["config_path"] = str(candidate.resolve())
             workspace_paths = resolve_paths(cfg)
             break
     verified = verify_cleanup_download(

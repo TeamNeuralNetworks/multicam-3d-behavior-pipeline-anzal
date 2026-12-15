@@ -207,7 +207,11 @@ def test_failed_annotation_save_keeps_frame_and_blocks_dataset_build(workflow_br
     exercise("""
         await app.apiPost('/api/annotator/extract', {frame_selection: 'uniform', num_frames: 3});
         await app.switchView('step-label');
-        await wait(() => get('ann-multicam-grid').querySelector('canvas'), 'Labeling canvas did not load');
+        await wait(() => get('ann-multicam-grid').querySelector('canvas') &&
+                         document.querySelectorAll('#ann-bp-palette .bp-item').length > 0 &&
+                         get('ann-dirty-badge').textContent === 'Saved',
+                   'Labeling canvas and palette did not finish loading');
+        await new Promise(resolve => setTimeout(resolve, 30));
         let fail = true;
         let saveCount = 0;
         let buildCount = 0;
@@ -510,4 +514,182 @@ def test_track_and_train_share_cluster_jobs_and_retry_download(workflow_browser)
         get('btn-track-refresh-sessions').click();
         await wait(() => memory() && !get('modal-cluster-jobs').classList.contains('hidden'), 'Track has no shared job list');
     """)
+
+
+def test_labeling_studio_click_modes_arrow_keys_pan_and_cross_frame_undo(workflow_browser, tmp_path):
+    exercise, config = workflow_browser
+    cfg = yaml.safe_load(config.read_text(encoding="utf-8"))
+    cfg["bodyparts"] = ["nose", "left_paw", "right_paw"]
+    config.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    write_trial(tmp_path / "trial")
+
+    exercise("""
+        await app.apiPost('/api/annotator/extract', {frame_selection: 'uniform', num_frames: 3});
+        await app.switchView('step-label');
+        await wait(() => get('ann-multicam-grid').querySelector('canvas') &&
+                         document.querySelectorAll('#ann-bp-palette .bp-item').length > 0 &&
+                         get('ann-dirty-badge').textContent === 'Saved',
+                   'Labeling canvas and palette did not finish loading');
+        await new Promise(resolve => setTimeout(resolve, 30));
+
+        check(get('ann-click-mode').value === 'next_label', 'Default click mode must be next_label');
+        check(get('btn-ann-undo').disabled, 'Undo button should start disabled');
+
+        const canvas = get('ann-multicam-grid').querySelector('canvas');
+        const rect = canvas.getBoundingClientRect();
+
+        // 1. Middle-mouse pan prevents browser page autoscroll and applies is-panning cursor state.
+        const midDown = new MouseEvent('mousedown', {
+            button: 1, clientX: rect.left + 12, clientY: rect.top + 12, bubbles: true, cancelable: true
+        });
+        canvas.dispatchEvent(midDown);
+        check(midDown.defaultPrevented, 'Middle-mouse mousedown did not prevent browser autoscroll');
+        check(canvas.classList.contains('is-panning'), 'Panning cursor class was not added');
+        window.dispatchEvent(new MouseEvent('mouseup', {button: 1, bubbles: true}));
+        check(!canvas.classList.contains('is-panning'), 'Panning cursor class was not cleared on mouseup');
+        const auxEvt = new MouseEvent('auxclick', {button: 1, bubbles: true, cancelable: true});
+        canvas.dispatchEvent(auxEvt);
+        check(auxEvt.defaultPrevented, 'Middle-mouse auxclick did not prevent browser autoscroll');
+
+        // 2. Wheel zoom zooms toward cursor and reset restores 1.0x.
+        const wheelEvt = new WheelEvent('wheel', {
+            deltaY: -120, clientX: rect.left + rect.width * 0.5, clientY: rect.top + rect.height * 0.5, bubbles: true, cancelable: true
+        });
+        canvas.dispatchEvent(wheelEvt);
+        canvas.dispatchEvent(new MouseEvent('mousemove', {
+            clientX: rect.left + rect.width * 0.5, clientY: rect.top + rect.height * 0.5, bubbles: true
+        }));
+        check(wheelEvt.defaultPrevented && get('cam-coords-Left').textContent.includes('1.1x'),
+              'Wheel zoom did not apply: ' + get('cam-coords-Left').textContent);
+        get('btn-ann-reset-view').click();
+        canvas.dispatchEvent(new MouseEvent('mousemove', {
+            clientX: rect.left + rect.width * 0.5, clientY: rect.top + rect.height * 0.5, bubbles: true
+        }));
+        check(get('cam-coords-Left').textContent.includes('1.0x'), 'Zoom reset failed');
+
+        // 3. Default Next Label on Click advances nose -> left_paw -> right_paw.
+        const activeBpText = () => document.querySelector('#ann-bp-palette .bp-item.active')?.textContent || '';
+        check(activeBpText().includes('nose'), 'Initial active keypoint was not nose');
+        canvas.dispatchEvent(new MouseEvent('mousedown', {
+            button: 0, clientX: rect.left + rect.width * 0.25, clientY: rect.top + rect.height * 0.25, bubbles: true
+        }));
+        check(activeBpText().includes('left_paw'), 'Next Label on Click did not advance to left_paw');
+        check(!get('btn-ann-undo').disabled, 'Undo button did not enable after point placement');
+
+        canvas.dispatchEvent(new MouseEvent('mousedown', {
+            button: 0, clientX: rect.left + rect.width * 0.5, clientY: rect.top + rect.height * 0.5, bubbles: true
+        }));
+        check(activeBpText().includes('right_paw'), 'Next Label on Click did not advance to right_paw');
+
+        // 4. Ctrl+Z undo and Ctrl+Y redo on current frame.
+        window.dispatchEvent(new KeyboardEvent('keydown', {key: 'z', ctrlKey: true, bubbles: true, cancelable: true}));
+        check(activeBpText().includes('left_paw'), 'Ctrl+Z did not restore left_paw as active keypoint');
+        window.dispatchEvent(new KeyboardEvent('keydown', {key: 'y', ctrlKey: true, bubbles: true, cancelable: true}));
+        check(activeBpText().includes('right_paw'), 'Ctrl+Y did not redo left_paw placement');
+
+        // 5. ArrowRight / ArrowLeft navigate frames while preserving toolbar controls.
+        const firstCounter = get('ann-frame-counter').textContent;
+        window.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', bubbles: true, cancelable: true}));
+        await wait(() => get('ann-frame-counter').textContent !== firstCounter, 'ArrowRight did not advance frame');
+        window.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowLeft', bubbles: true, cancelable: true}));
+        await wait(() => get('ann-frame-counter').textContent === firstCounter, 'ArrowLeft did not return to previous frame');
+
+        // 6. Next Frame on Click locks keypoint across frames, auto-saves, and supports cross-frame Ctrl+Z undo.
+        get('ann-click-mode').value = 'next_frame';
+        get('ann-click-mode').dispatchEvent(new Event('change'));
+        document.querySelectorAll('#ann-bp-palette .bp-item')[2].click();
+        check(activeBpText().includes('right_paw'), 'Could not select right_paw');
+
+        const freshCanvas = get('ann-multicam-grid').querySelector('canvas');
+        const freshRect = freshCanvas.getBoundingClientRect();
+        const firstFrameName = get('ann-frame-select').selectedOptions[0].textContent;
+        freshCanvas.dispatchEvent(new MouseEvent('mousedown', {
+            button: 0, clientX: freshRect.left + freshRect.width * 0.75, clientY: freshRect.top + freshRect.height * 0.75, bubbles: true
+        }));
+        await wait(() => get('ann-frame-counter').textContent !== firstCounter, 'Next Frame on Click did not advance to next frame');
+        check(activeBpText().includes('right_paw'), 'Next Frame on Click changed locked keypoint');
+
+        // Cross-frame Ctrl+Z steps back to frame 1, clears right_paw, and saves the reverted frame to disk.
+        window.dispatchEvent(new KeyboardEvent('keydown', {key: 'z', ctrlKey: true, bubbles: true, cancelable: true}));
+        await wait(() => get('ann-frame-counter').textContent === firstCounter && get('ann-dirty-badge').textContent === 'Saved',
+                   'Cross-frame Ctrl+Z did not step back and persist reverted frame');
+        const reloaded = await app.apiGet('/api/annotator/frame?' + new URLSearchParams({
+            session_id: get('ann-session-select').value,
+            frame_name: firstFrameName,
+        }));
+        check(reloaded.cameras.Left.keypoints.right_paw.x === null, 'Cross-frame undo did not revert right_paw on disk');
+        check(Number.isFinite(reloaded.cameras.Left.keypoints.nose.x), 'Cross-frame undo disturbed earlier keypoints');
+    """)
+
+
+def test_labeling_studio_empty_extract_boundary_save_right_click_undo_and_outlier_filter(workflow_browser, tmp_path):
+    exercise, config = workflow_browser
+    cfg = yaml.safe_load(config.read_text(encoding="utf-8"))
+    cfg["bodyparts"] = ["nose", "left_paw"]
+    config.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    write_trial(tmp_path / "trial")
+
+    exercise("""
+        // 1. Extract directly from the empty-state UI and verify immediate save works without switching views
+        await app.switchView('step-label');
+        await wait(() => !get('ann-empty-state').classList.contains('hidden'), 'Empty state was not shown');
+        get('ann-empty-num-frames').value = '2';
+        get('ann-empty-mode').value = 'uniform';
+        get('btn-ann-empty-extract').click();
+        await wait(() => get('ann-multicam-grid').querySelector('canvas') &&
+                         get('ann-dirty-badge').textContent === 'Saved',
+                   'Empty-state extraction did not load studio canvas');
+        await new Promise(resolve => setTimeout(resolve, 40));
+
+        // 2. Right-click occlusion in next_frame mode records undo on frame 1 before advancing to frame 2
+        get('ann-click-mode').value = 'stay';
+        get('ann-click-mode').dispatchEvent(new Event('change'));
+        const c1 = get('ann-multicam-grid').querySelector('canvas');
+        const r1 = c1.getBoundingClientRect();
+        c1.dispatchEvent(new MouseEvent('mousedown', {
+            button: 0, clientX: r1.left + r1.width * 0.4, clientY: r1.top + r1.height * 0.4, bubbles: true
+        }));
+        check(get('ann-dirty-badge').textContent === 'Unsaved', 'Initial point placement did not mark dirty');
+
+        get('ann-click-mode').value = 'next_frame';
+        get('ann-click-mode').dispatchEvent(new Event('change'));
+        c1.dispatchEvent(new MouseEvent('mousedown', {
+            button: 2, clientX: r1.left + r1.width * 0.4, clientY: r1.top + r1.height * 0.4, bubbles: true, cancelable: true
+        }));
+        await wait(() => get('ann-frame-counter').textContent.includes('2 / 2'), 'Right-click in next_frame did not advance');
+
+        // Undo restores the coordinate on frame 1 (not frame 2)
+        window.dispatchEvent(new KeyboardEvent('keydown', {key: 'z', ctrlKey: true, bubbles: true, cancelable: true}));
+        await wait(() => get('ann-frame-counter').textContent.includes('1 / 2') &&
+                         get('ann-dirty-badge').textContent === 'Saved',
+                   'Right-click cross-frame undo did not return to frame 1 and save');
+
+        // 3. Boundary last-frame edit auto-saves on ArrowRight
+        window.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', bubbles: true, cancelable: true}));
+        await wait(() => get('ann-frame-counter').textContent.includes('2 / 2'), 'Did not reach frame 2 / 2');
+        await new Promise(resolve => setTimeout(resolve, 30));
+        get('ann-click-mode').value = 'stay';
+        get('ann-click-mode').dispatchEvent(new Event('change'));
+        const c2 = get('ann-multicam-grid').querySelector('canvas');
+        const r2 = c2.getBoundingClientRect();
+        c2.dispatchEvent(new MouseEvent('mousedown', {
+            button: 0, clientX: r2.left + r2.width * 0.5, clientY: r2.top + r2.height * 0.5, bubbles: true
+        }));
+        check(get('ann-dirty-badge').textContent === 'Unsaved', 'Last-frame click did not mark dirty');
+        window.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', bubbles: true, cancelable: true}));
+        await wait(() => get('ann-dirty-badge').textContent === 'Saved', 'ArrowRight on last frame did not auto-save');
+
+        // 4. Switching to outliers filter and pressing Ctrl+Z unfolds back to All Sessions without locking UI navigation
+        get('ann-session-filter').value = 'outliers';
+        get('ann-session-filter').dispatchEvent(new Event('change'));
+        await new Promise(resolve => setTimeout(resolve, 50));
+        window.dispatchEvent(new KeyboardEvent('keydown', {key: 'z', ctrlKey: true, bubbles: true, cancelable: true}));
+        await wait(() => get('ann-session-filter').value === 'all' &&
+                         get('ann-dirty-badge').textContent === 'Saved',
+                   'Undo under outlier filter did not restore session cleanly');
+        await app.switchView('step-setup');
+        check(app.state.activeView === 'step-setup', 'Navigation out of Step 3 remained locked');
+    """)
+
+
 

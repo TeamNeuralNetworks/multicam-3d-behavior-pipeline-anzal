@@ -184,10 +184,12 @@ def get_virtual_cameras(cfg: dict | None) -> dict[str, VirtualViewSpec]:
             f"cfg['virtual_cameras'] must be a dict or list of dicts; got {type(raw_vc).__name__}."
         )
 
-    cameras = cfg.get("cameras") or []
+    cameras = list(cfg.get("cameras") or [])
+    has_explicit_cameras = len(cameras) > 0
     pre = cfg.get("preprocess")
     has_preprocess = isinstance(pre, dict) and len(pre) > 0
     has_mirror_side = "MirrorSideCam" in cameras
+    has_side_cam = "SideCam" in cameras
 
     if not has_mirror_side and not has_preprocess:
         return {}
@@ -196,7 +198,15 @@ def get_virtual_cameras(cfg: dict | None) -> dict[str, VirtualViewSpec]:
     synthesized: dict[str, VirtualViewSpec] = {}
 
     direct_raw = pre_dict.get("direct_crop")
-    if direct_raw is not None:
+    mirror_raw = pre_dict.get("mirror_crop")
+    allow_direct_side = (not has_explicit_cameras) or (
+        has_side_cam and (has_mirror_side or mirror_raw is None)
+    )
+    allow_mirror_side = (not has_explicit_cameras) or has_mirror_side
+
+    if direct_raw is not None and allow_direct_side:
+        if not isinstance(direct_raw, (list, tuple)) or len(direct_raw) < 4:
+            raise ValueError("preprocess.direct_crop must contain 4 integers [x1, y1, x2, y2].")
         direct_crop = tuple(int(v) for v in direct_raw[:4])
         synthesized["SideCam"] = VirtualViewSpec(
             name="SideCam",
@@ -206,10 +216,11 @@ def get_virtual_cameras(cfg: dict | None) -> dict[str, VirtualViewSpec]:
             flip_vertical=False,
         )
 
-    mirror_raw = pre_dict.get("mirror_crop")
-    if has_mirror_side or mirror_raw is not None:
+    if allow_mirror_side and (has_mirror_side or mirror_raw is not None):
         mirror_crop: tuple[int, int, int, int] | None = None
         if mirror_raw is not None:
+            if not isinstance(mirror_raw, (list, tuple)) or len(mirror_raw) < 4:
+                raise ValueError("preprocess.mirror_crop must contain 4 integers [x1, y1, x2, y2].")
             mc = tuple(int(v) for v in mirror_raw[:4])
             mirror_crop = (mc[0], mc[1], mc[2], mc[3])
         flip_h = bool(pre_dict.get("mirror_flip", True)) if (has_preprocess or mirror_crop is not None) else False
@@ -241,7 +252,7 @@ def resolve_physical_camera_mp4(trial_dir: Path, camera: str, cameras: list[str]
         return exact
     names = list(dict.fromkeys([*(cameras or []), camera]))
     matches = [path for path in trial_dir.iterdir()
-               if path.suffix.lower() == ".mp4" and path.is_file()
+               if not path.name.startswith(".") and path.suffix.lower() == ".mp4" and path.is_file()
                and match_camera_from_stem(path.stem, names) == camera] if trial_dir.is_dir() else []
     if len(matches) > 1:
         raise ValueError(f"Multiple MP4s match camera {camera!r} in {trial_dir}: "
@@ -477,15 +488,16 @@ def split_virtual_calibration_videos(
     list[Path]
         Paths to all newly generated or updated calibration video files.
     """
-    from behavior_pipeline.utils.file_io import publish_copy
+    from behavior_pipeline.utils.file_io import file_digest, publish_copy
 
     calib_path = Path(calib_root).resolve()
     if not calib_path.exists() or not calib_path.is_dir():
         return []
 
-    candidate_dirs: List[Path] = [calib_path] + [
-        child for child in sorted(calib_path.iterdir()) if child.is_dir()
-    ]
+    candidate_dirs: List[Path] = [calib_path]
+    calib_subdir = calib_path / "calibration"
+    if calib_subdir.is_dir():
+        candidate_dirs.append(calib_subdir)
 
     written_outputs: List[Path] = []
 
@@ -495,6 +507,19 @@ def split_virtual_calibration_videos(
         if spec.crop is not None or spec.flip_horizontal or spec.flip_vertical:
             by_source.setdefault(spec.source_camera, []).append(spec)
 
+    def _video_wh(video_file: Path) -> Tuple[int, int]:
+        try:
+            import cv2  # type: ignore
+        except ImportError:
+            return (0, 0)
+        cap_probe = cv2.VideoCapture(str(video_file))
+        if not cap_probe.isOpened():
+            return (0, 0)
+        w = int(cap_probe.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        h = int(cap_probe.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        cap_probe.release()
+        return (w, h)
+
     if refresh_combined or force:
         for vid_dir in candidate_dirs:
             for combined_backup in sorted(vid_dir.glob("*_combined.mp4")):
@@ -502,8 +527,24 @@ def split_virtual_calibration_videos(
                 group_specs = by_source.get(source_cam, [])
                 if not any(s.name == source_cam for s in group_specs):
                     source_vid = vid_dir / f"{source_cam}.mp4"
-                    publish_copy(combined_backup, source_vid)
-                    written_outputs.append(source_vid)
+                    min_req_w = max((s.crop[2] for s in group_specs if s.crop is not None), default=0)
+                    min_req_h = max((s.crop[3] for s in group_specs if s.crop is not None), default=0)
+                    comb_w, comb_h = _video_wh(combined_backup)
+                    if source_vid.exists():
+                        src_w, src_h = _video_wh(source_vid)
+                        is_new_full_frame = (
+                            (src_w, src_h) != (0, 0)
+                            and src_w >= max(min_req_w, comb_w)
+                            and src_h >= max(min_req_h, comb_h)
+                            and file_digest(source_vid) != file_digest(combined_backup)
+                        )
+                        if is_new_full_frame:
+                            publish_copy(source_vid, combined_backup)
+                            written_outputs.append(combined_backup)
+                            continue
+                    if not source_vid.exists() or file_digest(source_vid) != file_digest(combined_backup):
+                        publish_copy(combined_backup, source_vid)
+                        written_outputs.append(source_vid)
 
     if not by_source:
         return written_outputs
@@ -511,6 +552,14 @@ def split_virtual_calibration_videos(
     for source_cam, group_specs in sorted(by_source.items()):
         direct_spec = next((s for s in group_specs if s.name == source_cam), None)
         derived_specs = [s for s in group_specs if s.name != source_cam]
+        expected_direct_wh: Optional[Tuple[int, int]] = None
+        if direct_spec is not None and direct_spec.crop is not None:
+            expected_direct_wh = (
+                direct_spec.crop[2] - direct_spec.crop[0],
+                direct_spec.crop[3] - direct_spec.crop[1],
+            )
+        min_full_w = max((s.crop[2] for s in group_specs if s.crop is not None), default=0)
+        min_full_h = max((s.crop[3] for s in group_specs if s.crop is not None), default=0)
 
         for vid_dir in candidate_dirs:
             source_vid = vid_dir / f"{source_cam}.mp4"
@@ -518,11 +567,48 @@ def split_virtual_calibration_videos(
             if not source_vid.exists() and not combined_backup.exists():
                 continue
 
-            rebuild = force or refresh_combined
+            # Detect when the operator placed a fresh full-frame <SourceCam>.mp4 on disk while an
+            # older <SourceCam>_combined.mp4 backup still existed from a prior calibration session.
+            source_replaced = False
+            source_is_uncropped = False
+            if source_vid.exists():
+                src_w, src_h = _video_wh(source_vid)
+                comb_w, comb_h = _video_wh(combined_backup) if combined_backup.exists() else (0, 0)
+                if (
+                    expected_direct_wh is not None
+                    and (src_w, src_h) != (0, 0)
+                    and (src_w, src_h) != expected_direct_wh
+                    and src_w >= max(min_full_w, comb_w)
+                    and src_h >= max(min_full_h, comb_h)
+                ):
+                    source_is_uncropped = True
+                if combined_backup.exists():
+                    if source_is_uncropped:
+                        if file_digest(source_vid) != file_digest(combined_backup):
+                            publish_copy(source_vid, combined_backup)
+                            written_outputs.append(combined_backup)
+                            source_replaced = True
+                    elif (
+                        direct_spec is None
+                        and (src_w, src_h) != (0, 0)
+                        and src_w >= max(min_full_w, comb_w)
+                        and src_h >= max(min_full_h, comb_h)
+                    ):
+                        if file_digest(source_vid) != file_digest(combined_backup):
+                            publish_copy(source_vid, combined_backup)
+                            written_outputs.append(combined_backup)
+                            source_replaced = True
+
+            rebuild = force or refresh_combined or source_replaced
             missing_derived = [
                 s for s in derived_specs if rebuild or not (vid_dir / f"{s.name}.mp4").exists()
             ]
-            needs_direct = direct_spec is not None and (rebuild or not combined_backup.exists() or not source_vid.exists())
+            needs_direct = direct_spec is not None and (
+                rebuild
+                or not combined_backup.exists()
+                or not source_vid.exists()
+                or source_is_uncropped
+            )
 
             if not missing_derived and not needs_direct:
                 continue

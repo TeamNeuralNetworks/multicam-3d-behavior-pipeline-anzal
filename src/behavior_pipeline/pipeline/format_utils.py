@@ -67,29 +67,60 @@ def _ensure_parent(path: Path) -> None:
 
 
 def _read_dlc_csv(csv_path: Path) -> pd.DataFrame:
-    """Read a standard DeepLabCut output CSV (3 header rows).
+    """Read a standard DeepLabCut output CSV (3 header rows, 1-col or 3-col index).
 
-    Returns a DataFrame with a 3-level MultiIndex column:
-    ``(scorer, bodyparts, coords)``.
-
-    Raises
-    ------
-    DataIntegrityError
-        If the 3-row MultiIndex header cannot be parsed.  This usually means
-        the file was opened and re-saved in Excel, which flattens the header.
-    ValueError
-        If the file does not contain exactly 3 header rows after parsing.
+    Returns a DataFrame with a 3-level MultiIndex column ``(scorer, bodyparts, coords)``
+    and a 3-level MultiIndex row index ``('labeled-data', '<folder>', 'imgNNNNN.png')``
+    whenever rows represent labeled-data frame paths.
     """
     try:
-        df = pd.read_csv(csv_path, header=[0, 1, 2], index_col=[0, 1, 2])
+        df1 = pd.read_csv(csv_path, header=[0, 1, 2], index_col=0)
     except pd.errors.EmptyDataError as exc:
         raise DataIntegrityError(f"File is completely empty: {csv_path}") from exc
-    except (KeyError, IndexError, ValueError) as exc:
+    except (KeyError, IndexError, ValueError, TypeError) as exc:
         raise DataIntegrityError(
             "MultiIndex header corrupted. This usually happens if the CSV was "
             "opened and saved in Excel. Please re-export the raw labels from "
             f"DeepLabCut.  (Original error: {exc})"
         ) from exc
+
+    cols = list(df1.columns)
+    has_split_3col_index = (
+        len(cols) >= 2
+        and all(
+            isinstance(c, tuple) and all(str(level).startswith("Unnamed:") for level in c)
+            for c in cols[:2]
+        )
+    )
+    if has_split_3col_index:
+        try:
+            df = pd.read_csv(csv_path, header=[0, 1, 2], index_col=[0, 1, 2])
+        except (KeyError, IndexError, ValueError) as exc:
+            raise DataIntegrityError(
+                "MultiIndex header corrupted. This usually happens if the CSV was "
+                "opened and saved in Excel. Please re-export the raw labels from "
+                f"DeepLabCut.  (Original error: {exc})"
+            ) from exc
+    else:
+        df = df1
+        # Normalize 1-column relative image paths ("labeled-data/<folder>/<img.png>")
+        # into DLC's canonical 3-level tuple MultiIndex so downstream .get_level_values(-1) works.
+        if not isinstance(df.index, pd.MultiIndex) and len(df.index) > 0:
+            sample_vals = [str(v).replace("\\", "/") for v in df.index]
+            if any("/" in v or v.lower().endswith((".png", ".jpg", ".jpeg")) for v in sample_vals):
+                default_folder = csv_path.parent.name
+                tuples = []
+                for val in sample_vals:
+                    parts = [p for p in val.split("/") if p]
+                    if len(parts) >= 3:
+                        tuples.append((parts[-3], parts[-2], parts[-1]))
+                    elif len(parts) == 2:
+                        tuples.append(("labeled-data", parts[0], parts[1]))
+                    elif len(parts) == 1:
+                        tuples.append(("labeled-data", default_folder, parts[0]))
+                    else:
+                        tuples.append(("labeled-data", default_folder, val))
+                df.index = pd.MultiIndex.from_tuples(tuples)
 
     if df.columns.nlevels != 3:
         raise ValueError(
@@ -434,57 +465,101 @@ def process_trial_eks2anipose(trial_dir: Path, scorer: str = "EKS", cfg: Optiona
     import shutil
     import tempfile
 
-    from behavior_pipeline.core.provenance import freshness, input_identity
+    from behavior_pipeline.core.provenance import freshness, input_identity, load_workspace_locations
     from behavior_pipeline.core.virtual_cameras import (
         get_virtual_cameras,
         resolve_camera_video,
         resolve_physical_camera_mp4,
     )
     from behavior_pipeline.pipeline.batch_convert import probe_frames_fast
+    from behavior_pipeline.pipeline.native_extractor import _probe_video_metadata
     from behavior_pipeline.utils.file_io import file_digest, publish_files
 
     trial_dir = trial_dir.resolve()
     cfg = cfg or {}
     tag = _prediction_dir_name_from_cfg(cfg)
     pred_dir = trial_pred_dir(trial_dir, tag)
-    cameras = cfg.get("cameras") or sorted({csv.stem.removesuffix("_eks") for csv in pred_dir.glob("*.csv")})
+    slot_dirs = sorted(d for d in pred_dir.glob("model_*") if d.is_dir()) if pred_dir.is_dir() else []
+    cameras = cfg.get("cameras") or sorted(
+        {csv.stem.removesuffix("_eks") for csv in pred_dir.glob("*.csv")}
+        | ({csv.stem for csv in slot_dirs[0].glob("*.csv")} if len(slot_dirs) == 1 else set())
+    )
     if not cameras:
         raise DataIntegrityError(f"No camera predictions found in {pred_dir}.")
     smoothing = any((pred_dir / f"{camera}_eks.csv").is_file() for camera in cameras)
     suffix = "_eks" if smoothing else ""
-    sources = {camera: pred_dir / f"{camera}{suffix}.csv" for camera in cameras}
+    sources = {}
+    for camera in cameras:
+        top_candidate = pred_dir / f"{camera}{suffix}.csv"
+        if top_candidate.is_file():
+            sources[camera] = top_candidate
+        elif not smoothing and len(slot_dirs) == 1 and (slot_dirs[0] / f"{camera}.csv").is_file():
+            sources[camera] = slot_dirs[0] / f"{camera}.csv"
+        else:
+            sources[camera] = top_candidate
     missing = [camera for camera, source in sources.items() if not source.is_file()]
     if missing:
         raise DataIntegrityError(f"Missing {'smoothed' if smoothing else 'raw'} predictions for {missing} in {pred_dir}.")
+
+    raw_ar = (cfg.get("paths") or {}).get("analysis_root")
+    locations = load_workspace_locations(Path(raw_ar)) if raw_ar and Path(raw_ar).is_dir() else {}
 
     destination = trial_pose2d_dir(trial_dir, tag)
     specs = get_virtual_cameras(cfg)
     with tempfile.TemporaryDirectory(prefix="bp-pose2d-") as workdir:
         staging = Path(workdir)
         snapshots = {}
-        for source in sources.values():
-            if freshness(source, cfg) == "stale":
+        for camera, source in sources.items():
+            if freshness(source, cfg, locations=locations) == "stale":
                 raise DataIntegrityError(f"Stale prediction {source}. Re-run predict and EKS.")
-            snapshot = staging / source.name
+            snap_name = f"{camera}{suffix}.csv"
+            snapshot = staging / snap_name
             shutil.copyfile(source, snapshot)
             snapshots[source] = snapshot
         inputs = [input_identity(source, snapshot=snapshot) for source, snapshot in snapshots.items()]
         files = {}
         output_paths = []
         expected_count = None
+        expected_bps = None
         for camera, source in sources.items():
             video = resolve_camera_video(trial_dir, camera, cfg)
             if cfg.get("cameras") and video is None:
                 raise DataIntegrityError(f"No video for {camera} in {trial_dir}.")
             video_count = probe_frames_fast(video) if video else None
             spec = specs.get(camera)
-            already_in_view = bool(spec and spec.source_camera != camera
-                                   and resolve_physical_camera_mp4(trial_dir, camera, cameras) == video)
-            output = eks_to_anipose_h5(snapshots[source], staging / f"{source.stem}.h5", scorer, cfg,
+            already_in_view = bool(
+                spec
+                and spec.source_camera != camera
+                and resolve_physical_camera_mp4(trial_dir, camera, cameras) == video
+            )
+            if not already_in_view and spec is not None and spec.source_camera == camera and spec.crop and video:
+                _, vw, vh = _probe_video_metadata(video)
+                cw, ch = spec.crop[2] - spec.crop[0], spec.crop[3] - spec.crop[1]
+                has_pre_split_sibling = any(
+                    other.source_camera == camera
+                    and other.name != camera
+                    and resolve_physical_camera_mp4(trial_dir, other.name, cameras) is not None
+                    for other in specs.values()
+                )
+                if (vw, vh) == (cw, ch) and (
+                    spec.crop[0] > 0
+                    or spec.crop[1] > 0
+                    or (trial_dir / f"{camera}_combined.mp4").is_file()
+                    or has_pre_split_sibling
+                ):
+                    already_in_view = True
+            out_stem = f"{camera}{suffix}"
+            output = eks_to_anipose_h5(snapshots[source], staging / f"{out_stem}.h5", scorer, cfg,
                                        video_path=video, view_coordinates=already_in_view)
             frame = pd.read_hdf(output, key="df_with_missing")
             validate_pose_frames(frame, source, video_count)
             validate_pose_frames(frame, source, expected_count)
+            cam_bps = tuple(frame.columns.get_level_values("bodyparts").unique())
+            if expected_bps is not None and cam_bps != expected_bps:
+                raise DataIntegrityError(
+                    f"Bodypart schema mismatch across cameras in {trial_dir}: expected {expected_bps}, got {cam_bps} for {camera}."
+                )
+            expected_bps = cam_bps
             expected_count = len(frame)
             sidecar = output.with_suffix(".metadata.json")
             sidecar.write_text(json.dumps({

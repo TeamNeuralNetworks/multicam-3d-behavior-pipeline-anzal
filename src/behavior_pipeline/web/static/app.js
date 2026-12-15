@@ -240,6 +240,7 @@ export function updateStepperAndProgress() {
 
   const readyTrials = trials.filter((t) => t.matrix?.preflight === "ready").length;
   const pose2dCount = trials.filter((t) => t.matrix?.pose_2d).length;
+  const pose2dAnyCount = trials.filter((t) => t.matrix?.pose_2d || t.matrix?.pose_2d_partial).length;
   const pose3dCount = status.pose3d_ready_trials || 0;
   const report = state.reportsSummary;
   const exportedCount = report && report.model_tag === status.model_tag && report.analysis_root === status.analysis_root
@@ -261,7 +262,7 @@ export function updateStepperAndProgress() {
     "step-ingest": !completionMap["step-ingest"] && readyTrials >= 1,
     "step-label": !completionMap["step-label"] && (status.annotation_sessions_count || 0) > 0,
     "step-train": !completionMap["step-train"] && Boolean(status.has_trained_model),
-    "step-track": !completionMap["step-track"] && pose2dCount > 0,
+    "step-track": !completionMap["step-track"] && pose2dAnyCount > 0,
     "step-triangulate": !completionMap["step-triangulate"] && pose3dCount > 0,
     "step-export": !completionMap["step-export"] && exportedCount > 0,
   };
@@ -552,13 +553,18 @@ function latestIngestJob({ conversionOnly = false } = {}) {
 }
 
 function formatIngestResult(result) {
-  if (result.conversion !== "saved") {
+  if (result.conversion !== "saved" && result.conversion !== "partial") {
     return result.published ? `Saved ${result.published} videos before conversion stopped.`
       : "Video conversion did not finish. Check the job log for details.";
   }
   if (result.verification === "failed") return "Videos saved. Synchronization could not be verified.";
   if (result.audit === "failed") return "Videos saved. The conversion record is incomplete.";
   if (result.activation === "failed") return "Videos saved and verified. Could not switch to this dataset.";
+  if (result.verification === "partial" && result.activation === "activated") {
+    const okCount = result.verified_trials ?? 0;
+    const flagCount = result.quarantined_trials ?? 0;
+    return `Videos saved and dataset activated (${okCount} trial(s) verified, ${flagCount} quarantined for sync review).`;
+  }
   if (result.activation === "activated") return "Videos saved, verified, and activated.";
   return "Videos saved.";
 }

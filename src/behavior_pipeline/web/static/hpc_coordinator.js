@@ -379,7 +379,7 @@ function mountStep5Track() {
 
           <div class="form-field" id="backlog-budget-row">
             <label for="backlog-budget-gb">Maximum Trial Upload per Batch (GiB)</label>
-            <input id="backlog-budget-gb" type="number" step="0.5" min="0.1" value="50.0" title="Maximum total MP4 size uploaded in a single HPC batch (GiB)" />
+            <input id="backlog-budget-gb" type="number" step="0.1" min="0.1" value="50.0" title="Maximum total MP4 size uploaded in a single HPC batch (GiB)" />
           </div>
 
           <div class="form-field hidden" id="backlog-group-row">
@@ -1416,7 +1416,10 @@ function renderBacklogRuns(runs) {
         const policy = document.getElementById("backlog-limit-mode");
         policy.value = r.budget_gb != null ? "budget" : r.per_group != null ? "group" : "all";
         policy.dispatchEvent(new Event("change"));
-        if (r.budget_gb != null) document.getElementById("backlog-budget-gb").value = r.budget_gb * 1e9 / (1024 ** 3);
+        if (r.budget_gb != null) {
+          const gibVal = (r.budget_gb * 1e9) / (1024 ** 3);
+          document.getElementById("backlog-budget-gb").value = String(Math.max(0.1, Math.round(gibVal * 10) / 10));
+        }
         if (r.per_group != null) document.getElementById("backlog-per-group").value = r.per_group;
         document.getElementById("backlog-dry-run").checked = false;
         document.getElementById("backlog-auto-cleanup").checked = false;

@@ -319,17 +319,6 @@ def run_step(
     return success
 
 
-def _write_metadata_sidecar(target_filepath: Path, metadata: dict) -> None:
-    """Write a JSON metadata sidecar next to the target file."""
-    sidecar_path = target_filepath.with_name(f"{target_filepath.stem}.metadata.json")
-    try:
-        import json
-        with sidecar_path.open("w", encoding="utf-8") as fh:
-            json.dump(metadata, fh, indent=4)
-    except Exception as e:
-        logger.warning("Failed to write metadata sidecar %s: %s", sidecar_path, e)
-
-
 def _dispatch(
     step: str,
     cfg: dict,

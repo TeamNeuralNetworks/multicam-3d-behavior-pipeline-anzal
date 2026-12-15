@@ -27,14 +27,21 @@ def export_trajectories(cfg: dict, paths_map: dict, tag: str) -> dict:
     export_dir = (analysis_root / "tracking_export").resolve()
     cameras = list(cfg.get("cameras") or [])
     locations = load_workspace_locations(analysis_root)
+    from behavior_pipeline.utils.path_utils import configured_trial_selectors
+
+    explicit_selectors = bool(configured_trial_selectors(cfg))
     items = []
     rejected = []
+    quarantined_skipped = []
     trial_dirs = get_configured_trial_dirs(analysis_root, cfg, include_failed=True)
     for trial in trial_dirs:
         sources = sorted(trial_pose3d_dir(trial, tag).glob("*.csv"))
         relative = trial.relative_to(analysis_root)
         if (trial / ".preflight_failed").exists():
-            rejected.append(f"{relative}: preflight failed")
+            if explicit_selectors:
+                rejected.append(f"{relative}: preflight failed")
+            else:
+                quarantined_skipped.append(relative.as_posix())
             continue
         if not sources:
             rejected.append(f"{relative}: no trajectories for {tag}")
@@ -102,6 +109,7 @@ def export_trajectories(cfg: dict, paths_map: dict, tag: str) -> dict:
         "calibration_toml": str(calib_toml.resolve()) if calib_toml else None,
         "bodyparts": list(cfg.get("bodyparts") or []),
         "cameras": cameras,
+        "quarantined_trials_skipped": quarantined_skipped,
         "trials": exported_items,
     }
     manifest_path = export_dir / "avialsync_manifest.json"
@@ -127,5 +135,6 @@ def export_trajectories(cfg: dict, paths_map: dict, tag: str) -> dict:
         "tracking_export_dir": str(export_dir),
         "manifest_path": str(manifest_path),
         "exported_count": len(exported_items),
+        "quarantined_trials_skipped": quarantined_skipped,
         "trials": exported_items,
     }

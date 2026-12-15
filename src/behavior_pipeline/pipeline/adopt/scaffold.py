@@ -119,11 +119,19 @@ def bootstrap_config(
         logger.info("[adopt] Preserving existing config.yml at %s.", config_path)
         return False
 
+    has_any_tsv = any(input_root.rglob("*-relative times.txt"))
     with edit_config(config_path, initial=load_config_template(repo_root)) as cfg_data:
         cfg_data["cameras"] = cameras
         cfg_data["reference_camera"] = ref_cam
-        cfg_data.setdefault("paths", {})["analysis_root"] = str(input_root)
-        cfg_data["paths"]["config_path"] = str(config_path)
+        if "MirrorSideCam" not in cameras:
+            cfg_data["preprocess"] = {}
+            cfg_data.pop("virtual_cameras", None)
+        if not has_any_tsv:
+            cfg_data.setdefault("sync", {})["mode"] = "video_only"
+        paths_block = cfg_data.setdefault("paths", {})
+        paths_block["analysis_root"] = str(input_root)
+        paths_block.pop("active_analysis_root", None)
+        paths_block["config_path"] = str(config_path)
 
     logger.info("[adopt] Wrote config.yml → %s", config_path)
     return True

@@ -505,7 +505,7 @@ def _render_static_plot(
                 color=color, alpha=0.35, s=2, edgecolors="none",
             )
             ax.plot([], [], [], "o", color=color, label=bp)
-        ax.zaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{x/10:.0f}"))
+        ax.zaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{x:.0f}"))
         ax.set_title(label, fontsize=9)
         ax.view_init(elev=elev, azim=azim)
         if idx == 1:

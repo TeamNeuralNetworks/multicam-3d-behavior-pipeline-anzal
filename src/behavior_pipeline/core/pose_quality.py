@@ -54,9 +54,18 @@ def pose3d_quality(
                     previous_time = time
                 for name, columns in triples.items():
                     try:
-                        finite = all(math.isfinite(float(row[column])) for column in columns)
+                        vals = [
+                            math.nan if (raw := row[column]) is None or str(raw).strip() == "" else float(str(raw).strip())
+                            for column in columns
+                        ]
                     except (TypeError, ValueError):
-                        finite = False
+                        return 0, f"non-numeric 3D coordinate for {name} at frame {index}"
+                    if any(math.isinf(v) for v in vals):
+                        return 0, f"infinite 3D coordinate for {name} at frame {index}"
+                    nan_count = sum(math.isnan(v) for v in vals)
+                    if 0 < nan_count < len(vals):
+                        return 0, f"partial NaN 3D coordinate for {name} at frame {index}"
+                    finite = nan_count == 0
                     if finite and maximum_error is not None:
                         diagnostic = [float(row[column]) for column in diagnostics[name]]
                         if not supported_observation(*diagnostic, maximum_error):
@@ -88,7 +97,7 @@ def verified_pose3d_record(path: Path, tag: str, *, quality: dict | None = None)
         raise ValueError(f"{path.name} has incomplete triangulation or timing provenance")
     if metadata.get("output_sha256") != file_digest(path):
         raise ValueError(f"{path.name} differs from its recorded checksum")
-    settings = metadata if quality is None else quality
+    settings = metadata if quality is None else {**metadata, **quality}
     valid, reason = pose3d_quality(
         path, expected_frames=metadata["frames"], bodyparts=metadata["bodyparts"],
         minimum_coverage=float(settings.get("min_pose3d_coverage", 0.5)),

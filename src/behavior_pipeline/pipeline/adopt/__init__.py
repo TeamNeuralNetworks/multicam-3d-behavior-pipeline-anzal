@@ -134,7 +134,14 @@ def run_adopt(
             if frames <= 0:
                 stats["mp4s_corrupt"] += 1
 
-        ok, _ = validate_trial(trial_dir, cam_mp4s, probe_results, ref_cam, force=force)
+        ok, _ = validate_trial(
+            trial_dir,
+            cam_mp4s,
+            probe_results,
+            ref_cam,
+            force=force,
+            expected_cameras=all_cameras,
+        )
         if ok:
             stats["trials_ok"] += 1
         else:

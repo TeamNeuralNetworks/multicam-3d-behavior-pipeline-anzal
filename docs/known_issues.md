@@ -260,3 +260,32 @@ Legacy pulls save remote step records in `pipeline_state.hpc.json`. To merge com
    ffprobe -version
    ffmpeg -hide_banner -encoders | grep libx264
    ```
+
+---
+
+## 17. Napari `dlc-label` Interoperability With Natively Extracted or Web-Labeled Projects (`KeyError: 'pcutoff'` / `.h5` Sync)
+
+**Symptom:**
+- Launching `behavior-pipeline step dlc-label` on an older natively extracted project fails inside `napari_deeplabcut/core/io.py` with `KeyError: 'pcutoff'` (or `KeyError: 'colormap'`), or
+- Switching between the browser **Step 3: Label** studio and desktop Napari (`step dlc-label`) previously showed blank keypoints or duplicate layers.
+
+**Cause:**
+1. `napari-deeplabcut` indexes `config.yaml` directly for visualization defaults (`pcutoff`, `colormap`, `alphavalue`, `dotsize`, `skeleton_color`) and expects `CollectedData_<scorer>.h5` (`key="df_with_missing"`).
+2. Calling `deeplabcut.label_frames()` on a folder that already has `CollectedData_<scorer>.h5` passes both `[config.yaml, folder]` to `launch_napari`, creating duplicate Napari layers and triggering Qt shutdown aborts on some Linux OpenGL stacks.
+
+**Resolution:**
+`native_extractor.py`, `annotation_store.py`, `dlc_builder.py`, and `steps/dlc.py` now automatically populate and heal the full canonical single-animal DeepLabCut `config.yaml` schema, persist and synchronize `CollectedData_<scorer>.csv` and `CollectedData_<scorer>.h5` bi-directionally, and launch `launch_napari(files=[folder])` directly whenever `.h5` annotations already exist. Running `behavior-pipeline step dlc-label` or saving any frame in `behavior-pipeline ui` heals legacy project folders automatically.
+
+---
+
+## 18. Asynchronous Camera Start/Stop Overhang During `ingest --smart-sync`
+
+**Symptom:**
+In multi-camera high-speed recordings (for example, 200+ fps AOL trials), one camera records 5-20 extra buffered frames at recording start or stop after sibling cameras finish, previously causing `Smart-sync residual exceeds 2 ms (maximum ~50 ms)` before FFmpeg ran.
+
+**Cause:**
+Software stop triggers reach independent camera acquisition threads asynchronously, leaving leading or trailing frames on one camera outside the sibling camera's active recording interval.
+
+**Resolution:**
+`calculate_frame_mapping()` (`batch_convert.py`) automatically trims the master timeline to the shared inter-camera temporal overlap `[max_start_t - tolerance_s, min_end_t + tolerance_s]`, clamps minor stop-flush row differences (`<= max(5, 1%)` trailing rows), and omits isolated mid-trial dropped hardware pulses (`<= 5%` of a `>= 20`-frame overlap, max streak `<= 10`) synchronously across all views so every retained frame satisfies `<= tolerance_ms`. If a trial still exhibits genuine clock drift, `ingest` converts its videos via standard FFmpeg fallback and quarantines only that trial with `.preflight_failed` while activating healthy sibling trials in the batch.
+

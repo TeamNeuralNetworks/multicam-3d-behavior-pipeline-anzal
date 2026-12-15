@@ -857,6 +857,7 @@ def sync_trials_to_remote(
     *,
     include_metadata: bool = True,
     exclude_pose3d: bool = False,
+    workspace_paths: Mapping[str, Path] | None = None,
 ) -> dict[str, Any]:
     """
     Upload selected trial directories and optional project artifacts to a remote host.
@@ -923,7 +924,11 @@ def sync_trials_to_remote(
                 pass
 
     if include_projects:
-        projects_dir = local_root / "projects"
+        projects_dir = (
+            Path(workspace_paths["projects_root"]).resolve()
+            if workspace_paths and workspace_paths.get("projects_root")
+            else (local_root / "projects")
+        )
         if projects_dir.is_dir():
             cmd_projects = [
                 *rsync_base,
@@ -939,7 +944,11 @@ def sync_trials_to_remote(
                 errors.append(res["stderr"])
 
     if include_calibration:
-        calib_dir = local_root / "calibration"
+        calib_dir = (
+            Path(workspace_paths["calibration_root"]).resolve()
+            if workspace_paths and workspace_paths.get("calibration_root")
+            else (local_root / "calibration")
+        )
         if calib_dir.is_dir():
             cmd_calib = [
                 *rsync_base,
@@ -999,7 +1008,7 @@ def stage_remote_workspace(
     root = validate_remote_data_root(profile.remote_data_root)
     local_root = paths["analysis_root"].resolve()
     tag = validate_model_tag(model_tag)
-    includes_projects = any(step in {"train", "build-lp"} for step in steps)
+    includes_projects = any(step in {"train", "build-lp", "extract-outliers"} for step in steps)
     includes_calibration = any(step in {"calibrate", "triangulate"} for step in steps)
     includes_models = any(step in {"train", "predict"} for step in steps)
     relative_trials = [trial.resolve().relative_to(local_root).as_posix() for trial in trial_dirs]
@@ -1076,40 +1085,84 @@ def stage_remote_workspace(
     if includes_projects:
         source = Path("projects") if reuse_remote_root else paths["projects_root"]
         transfer(source, "projects", exclusions=("dlc_source_videos/",))
-        if "build-lp" in steps and separate_dlc_projects:
+        if ("build-lp" in steps or "extract-outliers" in steps) and separate_dlc_projects:
             transfer(dlc_projects, "dlc_projects", exclusions=("dlc_source_videos/",))
         if "train" in steps and not reuse_remote_root:
             checkpoint_dir = f"{root}/models/.checkpoints"
-            for project_cfg in source.rglob(f"LP_*_{tag}/config.yaml"):
-                with project_cfg.open(encoding="utf-8") as handle:
-                    project = yaml.safe_load(handle) or {}
-                checkpoint = (project.get("model") or {}).get("checkpoint")
-                if checkpoint:
-                    checkpoint_path = robust_resolve(str(checkpoint), config_dir=project_cfg.parent)
-                    if not checkpoint_path.is_file():
-                        raise ValueError(f"Transfer-learning checkpoint does not exist: {checkpoint_path}")
-                    mkdir = ssh_exec(profile, f"mkdir -p {shlex.quote(checkpoint_dir)}")
-                    if not mkdir["ok"]:
-                        raise RuntimeError(mkdir["stderr"].strip() or "Could not stage transfer-learning checkpoints.")
-                    key = hashlib.sha256(str(checkpoint).encode("utf-8")).hexdigest()
-                    result = _run_rsync_command([
-                        *build_rsync_base_args(profile, append_verify=False), "--copy-links",
-                        _format_local_rsync_path(checkpoint_path),
-                        f"{remote_target(profile)}:{checkpoint_dir}/{key}.ckpt",
-                    ], on_log=on_log)
-                    if not result["ok"]:
-                        raise RuntimeError(result["stderr"].strip() or "Could not stage a transfer-learning checkpoint.")
+            base_tag = tag[:-3] if tag.endswith(("_sv", "_mv")) else tag
+            lp_patterns = [f"LP_*_{tag}/config.yaml", f"LP_*_{base_tag}/config.yaml"]
+            if base_tag == "default":
+                lp_patterns.append("LP_*/config.yaml")
+            seen_cfgs: set[Path] = set()
+            for pattern in lp_patterns:
+                for project_cfg in source.rglob(pattern):
+                    resolved_cfg = project_cfg.resolve()
+                    if resolved_cfg in seen_cfgs:
+                        continue
+                    if pattern == "LP_*/config.yaml":
+                        p_name = project_cfg.parent.name
+                        if "_" in p_name[3:] and not p_name.endswith(("_default", f"_{tag}")):
+                            continue
+                    seen_cfgs.add(resolved_cfg)
+                    with project_cfg.open(encoding="utf-8") as handle:
+                        project = yaml.safe_load(handle) or {}
+                    checkpoint = (project.get("model") or {}).get("checkpoint")
+                    if checkpoint:
+                        checkpoint_path = robust_resolve(str(checkpoint), config_dir=project_cfg.parent)
+                        if not checkpoint_path.is_file():
+                            raise ValueError(f"Transfer-learning checkpoint does not exist: {checkpoint_path}")
+                        mkdir = ssh_exec(profile, f"mkdir -p {shlex.quote(checkpoint_dir)}")
+                        if not mkdir["ok"]:
+                            raise RuntimeError(mkdir["stderr"].strip() or "Could not stage transfer-learning checkpoints.")
+                        key = hashlib.sha256(str(checkpoint).encode("utf-8")).hexdigest()
+                        result = _run_rsync_command([
+                            *build_rsync_base_args(profile, append_verify=False), "--copy-links",
+                            _format_local_rsync_path(checkpoint_path),
+                            f"{remote_target(profile)}:{checkpoint_dir}/{key}.ckpt",
+                        ], on_log=on_log)
+                        if not result["ok"]:
+                            raise RuntimeError(result["stderr"].strip() or "Could not stage a transfer-learning checkpoint.")
     if includes_calibration:
         source = Path("calibration") if reuse_remote_root else paths["calibration_root"]
-        if not reuse_remote_root and not (source / "config.toml").is_file():
-            raise ValueError(f"Calibration config.toml was not found in {source}.")
-        transfer(source, "calibration")
+        calib_exclusions: tuple[str, ...] = ()
+        if not reuse_remote_root:
+            resolved_src = source.resolve()
+            if not (resolved_src / "config.toml").is_file() and (resolved_src / "calibration" / "config.toml").is_file():
+                source = resolved_src / "calibration"
+                resolved_src = source
+            if not (resolved_src / "config.toml").is_file():
+                raise ValueError(f"Calibration config.toml was not found in {source}.")
+            if resolved_src == local_root or resolved_src in local_root.parents:
+                calib_exclusions = (
+                    "/.bp_runs/", "/projects/", "/dlc_projects/", "/outputs/", "/models/",
+                    "/slurm_logs/", "/tracking_export/", "/comparisons/",
+                )
+        transfer(source, "calibration", exclusions=calib_exclusions)
     if includes_models:
+        optional_models = "predict" not in steps or "train" in steps
         if reuse_remote_root:
-            source = Path("outputs") / tag
+            remote_base = validate_remote_data_root(reuse_remote_root)
+            models_cand = f"{remote_base}/models/{tag}"
+            outputs_cand = f"{remote_base}/outputs/{tag}"
+            dest_dir = f"{root}/models/{tag}"
+            dest_q = shlex.quote(dest_dir)
+            cmd_models_stage = (
+                f"if test -d {shlex.quote(models_cand)}; then "
+                f"mkdir -p {dest_q} && {shlex.join(['rsync', '-aL', '--update', f'{models_cand}/', f'{dest_dir}/'])}; "
+                f"elif test -d {shlex.quote(outputs_cand)}; then "
+                f"mkdir -p {dest_q} && {shlex.join(['rsync', '-aL', '--update', f'{outputs_cand}/', f'{dest_dir}/'])}; "
+                + (
+                    "fi"
+                    if optional_models
+                    else f"else echo 'Required remote model directory missing for {tag}' >&2; exit 1; fi"
+                )
+            )
+            res_stage_m = ssh_exec(profile, cmd_models_stage, timeout=3600)
+            if not res_stage_m["ok"]:
+                raise RuntimeError(res_stage_m["stderr"].strip() or f"Could not stage models/{tag}.")
         else:
             source = paths["model_dir"] / tag
-        transfer(source, f"models/{tag}", optional="predict" not in steps or "train" in steps)
+            transfer(source, f"models/{tag}", optional=optional_models)
 
 
 def pull_workspace_results(
@@ -1144,6 +1197,11 @@ def pull_workspace_results(
         download(f"models/{tag}/", paths["model_dir"] / tag)
     if "build-lp" in steps:
         download("projects/", paths["projects_root"], ("--exclude=*.mp4", "--exclude=dlc_source_videos/"))
+    if "extract-outliers" in steps:
+        dlc_dest = paths.get("dlc_projects_root") or paths["projects_root"]
+        remote_dlc = "dlc_projects/" if dlc_dest != paths["projects_root"] else "projects/"
+        if remote_dlc != "projects/" or "build-lp" not in steps:
+            download(remote_dlc, dlc_dest, ("--exclude=*.mp4", "--exclude=dlc_source_videos/"))
     if "calibrate" in steps:
         download("calibration/", paths["calibration_root"], ("--include=*.toml", "--include=*.metadata.json", "--exclude=*"))
     if set(steps) & {"predict", "eks", "eks2anipose", "triangulate", "label-videos", "visualize-3d"}:
@@ -1171,6 +1229,8 @@ def sync_results_from_remote(
     pull_models: bool = True,
     dry_run: bool = False,
     on_log: Callable[[str], None] | None = None,
+    *,
+    workspace_paths: Mapping[str, Path] | None = None,
 ) -> dict[str, Any]:
     """
     Download trained weights, predictions, calibration, and state from a remote host.
@@ -1193,7 +1253,27 @@ def sync_results_from_remote(
     commands: list[list[str]] = []
     errors: list[str] = []
 
+    projects_dest = (
+        Path(workspace_paths["projects_root"]).resolve()
+        if workspace_paths and workspace_paths.get("projects_root")
+        else (local_root / "projects")
+    )
+    outputs_dest = (
+        Path(workspace_paths["model_dir"]).resolve()
+        if workspace_paths and workspace_paths.get("model_dir")
+        else (local_root / "outputs")
+    )
+    calib_dest = (
+        Path(workspace_paths["calibration_root"]).resolve()
+        if workspace_paths and workspace_paths.get("calibration_root")
+        else (local_root / "calibration")
+    )
+    projects_rsync = _format_local_rsync_path(projects_dest).rstrip("/")
+    outputs_rsync = _format_local_rsync_path(outputs_dest).rstrip("/")
+    calib_rsync = _format_local_rsync_path(calib_dest).rstrip("/")
+
     if pull_models:
+        projects_dest.mkdir(parents=True, exist_ok=True)
         cmd_models = [
             *rsync_base,
             "--recursive",
@@ -1204,18 +1284,19 @@ def sync_results_from_remote(
             "--exclude",
             "*.mp4",
             f"{target}:{remote_root}/projects/",
-            f"{local_root_rsync}/projects/",
+            f"{projects_rsync}/",
         ]
         commands.append(cmd_models)
         res = _run_rsync_command(cmd_models, on_log=on_log, tolerate_missing_source=True)
         if not res["ok"]:
             errors.append(res["stderr"])
 
+    outputs_dest.mkdir(parents=True, exist_ok=True)
     cmd_outputs = [
         *rsync_base,
         "--recursive",
         f"{target}:{remote_root}/outputs/",
-        f"{local_root_rsync}/outputs/",
+        f"{outputs_rsync}/",
     ]
     commands.append(cmd_outputs)
     res_outputs = _run_rsync_command(cmd_outputs, on_log=on_log, tolerate_missing_source=True)
@@ -1257,6 +1338,7 @@ def sync_results_from_remote(
     if not res_trials["ok"]:
         errors.append(res_trials["stderr"])
 
+    calib_dest.mkdir(parents=True, exist_ok=True)
     cmd_calib = [
         *rsync_base,
         "--recursive",
@@ -1267,7 +1349,7 @@ def sync_results_from_remote(
         "--exclude",
         "*.mkv",
         f"{target}:{remote_root}/calibration/",
-        f"{local_root_rsync}/calibration/",
+        f"{calib_rsync}/",
     ]
     commands.append(cmd_calib)
     res_calib = _run_rsync_command(cmd_calib, on_log=on_log, tolerate_missing_source=True)
@@ -1417,17 +1499,21 @@ def verify_cleanup_download(
     """Validate local provenance and match the downloaded CSVs and sidecars."""
     from behavior_pipeline.core.provenance import load_workspace_locations
 
-    locations = load_workspace_locations(local_root)
+    resolved_local_root = Path(local_root).expanduser().resolve()
+    locations = load_workspace_locations(resolved_local_root)
     verified = {}
     for trial, expected in remote_outputs.items():
         relative = Path(trial)
         if relative.is_absolute() or ".." in relative.parts or not expected:
             continue
-        directory = trial_pose3d_dir(local_root / relative, tag)
+        trial_path = resolved_local_root / relative
+        directory = trial_pose3d_dir(trial_path, tag)
+        expected_dir = resolved_local_root / relative / "pose-3d" / tag
         try:
-            if (directory.resolve() == directory.absolute()
+            if (not directory.is_symlink()
+                    and directory.resolve() == expected_dir
                     and _result_hashes(directory, tag) == expected
-                    and has_valid_pose3d_csv(local_root / relative, tag, cfg=cfg,
+                    and has_valid_pose3d_csv(trial_path, tag, cfg=cfg,
                                              locations=locations, workspace_paths=workspace_paths)):
                 verified[trial] = dict(expected)
         except OSError:

@@ -165,7 +165,8 @@ def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
     trials = sorted(get_configured_trial_dirs(analysis_root, cfg))
     if not trials or not cameras:
         raise RuntimeError("No eligible trials or configured cameras for EKS.")
-    selected = None if force is True or force == [] else _parse_model_slots(force, cfg.get("ensemble_size", 5))
+    max_slots = max(int(getattr(orchestrator, "MAX_MODEL_SLOTS", 5)), int(cfg.get("ensemble_size", 5) or 5))
+    selected = None if force is True or force == [] else _parse_model_slots(force, max_slots)
     slots = [_model_slot_label(slot) for slot in selected] if selected is not None else sorted({
         directory.name for trial in trials for directory in (trial / "predictions" / tag).glob("model_*")
         if directory.is_dir() and directory.name.removeprefix("model_").isdecimal()

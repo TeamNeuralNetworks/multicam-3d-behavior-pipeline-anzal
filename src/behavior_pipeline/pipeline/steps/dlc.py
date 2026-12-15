@@ -6,7 +6,9 @@ import re
 import os
 import sys
 import shutil
+import tempfile
 import textwrap
+import time
 import subprocess
 from pathlib import Path
 import yaml
@@ -15,10 +17,32 @@ from behavior_pipeline.utils.log_utils import run_summary
 from behavior_pipeline.core.env import _require_env
 from behavior_pipeline.core.config import camera_label_step_names
 from behavior_pipeline.pipeline import dlc_builder as _dlc
+from behavior_pipeline.pipeline.annotation_store import (
+    _count_labeled_frames_in_map,
+    _parse_existing_csv,
+    _write_csv_atomic,
+    _write_hdf_atomic,
+    sync_collected_data_pair,
+)
+from behavior_pipeline.pipeline.native_extractor import (
+    _clean_broken_project_dirs,
+    _disambiguated_trial_labels,
+    _find_camera_dlc_config,
+    _write_trial_record,
+    ensure_canonical_dlc_config,
+    resolve_camera_video_path,
+)
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_REQUIRE_ENV = _require_env
+
+
+def _has_gui_display() -> bool:
+    """Return True if a graphical display server is available for desktop Qt/Napari windows."""
+    if sys.platform in ("win32", "darwin"):
+        return True
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
 def _is_deeplabcut_importable() -> bool:
@@ -118,7 +142,7 @@ def run_dlc_setup(cfg, paths, ref_cam, projects_root, analysis_root, ann_cfg, fr
         run_summary.add_custom_metric("Backend", "native")
         return True
 
-    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, get_trial_dirs
 
     trial_dirs = get_configured_trial_dirs(analysis_root, cfg, strict=False)
     if not trial_dirs:
@@ -132,14 +156,16 @@ def run_dlc_setup(cfg, paths, ref_cam, projects_root, analysis_root, ann_cfg, fr
     
     dlc_source_videos = projects_root / "dlc_source_videos"
     dlc_source_videos.mkdir(parents=True, exist_ok=True)
+    all_trial_dirs = get_trial_dirs(analysis_root)
+    trial_labels = _disambiguated_trial_labels(all_trial_dirs or trial_dirs, analysis_root)
     
     videos = []
+    video_stem_to_tdir: Dict[str, Path] = {}
     for tdir in trial_dirs:
-        vpath = tdir / f"{ref_cam}.mp4"
-        if not vpath.exists() and ref_cam == "MirrorSideCam":
-            vpath = tdir / "SideCam.mp4"
-        if vpath.exists():
-            unique_name = f"{tdir.name}_{vpath.name}"
+        vpath, _ = resolve_camera_video_path(tdir, ref_cam, cfg)
+        if vpath is not None and vpath.exists():
+            tlabel = trial_labels.get(tdir) or trial_labels.get(tdir.resolve()) or tdir.name
+            unique_name = f"{tlabel}_{ref_cam}.mp4"
             symlink_path = dlc_source_videos / unique_name
             if symlink_path.exists() or symlink_path.is_symlink():
                 symlink_path.unlink()
@@ -155,14 +181,12 @@ def run_dlc_setup(cfg, paths, ref_cam, projects_root, analysis_root, ann_cfg, fr
                 except OSError:
                     shutil.copy2(source, symlink_path)
             videos.append(str(symlink_path))
+            video_stem_to_tdir[symlink_path.stem] = tdir
             
     if not videos:
         raise FileNotFoundError(f"No videos found for camera {ref_cam} across {len(trial_dirs)} trials.")
 
-    broken_dirs = [d for d in projects_root.glob(f"{ref_cam}*") if d.is_dir() and not (d / "config.yaml").exists()]
-    for d in broken_dirs:
-        logger.warning("Removing corrupted DLC directory (missing config.yaml): %s", d)
-        shutil.rmtree(d)
+    _clean_broken_project_dirs(projects_root, ref_cam)
 
     num_frames = ann_cfg.get("num_frames", 250)
     n_videos = len(videos)
@@ -198,18 +222,20 @@ def run_dlc_setup(cfg, paths, ref_cam, projects_root, analysis_root, ann_cfg, fr
     run_summary.add_custom_metric("Trials Used", str(n_videos))
     run_summary.add_custom_metric("Frames Target", f"{frames_per_video * n_videos} ({frames_per_video} per video)")
 
-    existing = next(projects_root.glob(f"{ref_cam}*/config.yaml"), None)
+    existing = _find_camera_dlc_config(projects_root, ref_cam)
     if existing:
         with open(existing, "r", encoding="utf-8") as fh:
             existing_cfg = yaml.safe_load(fh) or {}
         _validate_dlc_bodyparts(existing_cfg, bodyparts, existing)
-        existing_cfg.update({
-            "bodyparts":      bodyparts,
-            "skeleton":       [[bodyparts[i], bodyparts[i + 1]] for i in range(len(bodyparts) - 1)] if len(bodyparts) >= 2 else [],
-            "numframes2pick": frames_per_video,
-            "dotsize":        8,
-            "Task":           f"{ref_cam}_DLC",
-        })
+        existing_cfg = ensure_canonical_dlc_config(
+            existing_cfg,
+            task=f"{ref_cam}_DLC",
+            scorer=str(existing_cfg.get("scorer") or ann_cfg.get("scorer", "scorer")),
+            project_dir=Path(existing).parent,
+            bodyparts=bodyparts,
+            skeleton=[[bodyparts[i], bodyparts[i + 1]] for i in range(len(bodyparts) - 1)] if len(bodyparts) >= 2 else [],
+            numframes2pick=frames_per_video,
+        )
         with open(existing, "w", encoding="utf-8") as fh:
             yaml.dump(existing_cfg, fh, default_flow_style=False, sort_keys=False)
 
@@ -234,7 +260,13 @@ def run_dlc_setup(cfg, paths, ref_cam, projects_root, analysis_root, ann_cfg, fr
                 num_frames=frames_to_pick,
                 frame_selection=frame_selection,
             )
+            for exp_dir in expected_dirs:
+                if exp_dir.is_dir() and exp_dir.name in video_stem_to_tdir:
+                    _write_trial_record(exp_dir, video_stem_to_tdir[exp_dir.name], analysis_root, ref_cam)
         else:
+            for exp_dir in expected_dirs:
+                if exp_dir.is_dir() and exp_dir.name in video_stem_to_tdir:
+                    _write_trial_record(exp_dir, video_stem_to_tdir[exp_dir.name], analysis_root, ref_cam)
             logger.info("DLC project already has trial-scoped frames: %s", existing)
             run_summary.add_custom_metric("Status", "Project already had trial-scoped frames")
         return True
@@ -284,16 +316,71 @@ def run_dlc_setup(cfg, paths, ref_cam, projects_root, analysis_root, ann_cfg, fr
         num_frames=frames_per_video,
         frame_selection=frame_selection,
     )
+    for exp_dir in _dlc_expected_frame_dirs(Path(config_path), videos):
+        if exp_dir.is_dir() and exp_dir.name in video_stem_to_tdir:
+            _write_trial_record(exp_dir, video_stem_to_tdir[exp_dir.name], analysis_root, ref_cam)
     return True
 
 def _count_labeled_frames(csv_path: Path) -> int:
-    """Return number of labeled frames in a DLC CollectedData CSV (3-row header)."""
+    """Return number of frames with at least one finite coordinate in a DLC CollectedData CSV."""
     try:
-        with csv_path.open("r", encoding="utf-8") as fh:
-            lines = [l for l in fh if l.strip()]
-        return max(0, len(lines) - 3)
+        _, _, rows_by_frame = _parse_existing_csv(csv_path)
+        return _count_labeled_frames_in_map(rows_by_frame)
     except Exception:
         return 0
+
+
+def _align_collected_data_schema(active_folder: Path, dlc_cfg: dict) -> None:
+    """Align existing CollectedData CSV/H5 columns with *dlc_cfg* bodyparts and scorer."""
+    import numpy as np
+    import pandas as pd
+
+    expected_bps = [str(bp) for bp in (dlc_cfg.get("bodyparts") or []) if str(bp).strip()]
+    expected_scorer = str(dlc_cfg.get("scorer") or "scorer")
+    if not expected_bps:
+        return
+
+    csv_candidates = sync_collected_data_pair(active_folder)
+    if not csv_candidates:
+        return
+
+    preferred_csv = active_folder / f"CollectedData_{expected_scorer}.csv"
+    src_csv = preferred_csv if preferred_csv in csv_candidates else csv_candidates[0]
+    try:
+        csv_scorer, csv_bodyparts, rows_by_frame = _parse_existing_csv(src_csv)
+    except Exception:
+        return
+    if not rows_by_frame:
+        return
+
+    merged_bps = list(expected_bps)
+    for bp in csv_bodyparts:
+        if bp not in merged_bps:
+            merged_bps.append(bp)
+
+    if csv_scorer == expected_scorer and csv_bodyparts == merged_bps and src_csv == preferred_csv:
+        return
+
+    ordered_frames = sorted(rows_by_frame.keys())
+    columns = pd.MultiIndex.from_tuples(
+        [(expected_scorer, bp, coord) for bp in merged_bps for coord in ("x", "y")],
+        names=["scorer", "bodyparts", "coords"],
+    )
+    index = pd.MultiIndex.from_tuples(
+        [("labeled-data", active_folder.name, fn) for fn in ordered_frames],
+        names=[None, None, None],
+    )
+    matrix = np.full((len(ordered_frames), len(merged_bps) * 2), np.nan, dtype=np.float64)
+    for r_idx, fn in enumerate(ordered_frames):
+        f_map = rows_by_frame[fn]
+        for b_idx, bp in enumerate(merged_bps):
+            xv, yv = f_map.get(bp, (np.nan, np.nan))
+            matrix[r_idx, 2 * b_idx] = xv
+            matrix[r_idx, 2 * b_idx + 1] = yv
+
+    out_df = pd.DataFrame(matrix, index=index, columns=columns)
+    _write_csv_atomic(out_df, preferred_csv)
+    _write_hdf_atomic(out_df, preferred_csv.with_suffix(".h5"))
 
 
 def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
@@ -311,7 +398,7 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
         cam = dynamic_cam_map[step]
         prefix = cam
         
-    dlc_cfg_path = next(projects_root.glob(f"{prefix}*/config.yaml"), None)
+    dlc_cfg_path = _find_camera_dlc_config(projects_root, cam)
     if dlc_cfg_path is None:
         raise FileNotFoundError(
             f"DLC project for {cam} not found under {projects_root}. "
@@ -329,6 +416,31 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
     expected_bodyparts = _configured_bodyparts(cfg)
     if expected_bodyparts:
         _validate_dlc_bodyparts(dlc_cfg, expected_bodyparts, dlc_cfg_path)
+
+    # Backfill canonical DLC/napari-deeplabcut keys (pcutoff, colormap, alphavalue, etc.)
+    # so natively scaffolded or older project configs work seamlessly in Napari.
+    fallback_scorer = str(((cfg or {}).get("annotation") or {}).get("scorer") or (cfg or {}).get("scorer") or "scorer")
+    dlc_cfg = ensure_canonical_dlc_config(
+        dlc_cfg,
+        task=str(dlc_cfg.get("Task") or f"{cam}_DLC"),
+        scorer=str(dlc_cfg.get("scorer") or fallback_scorer),
+        project_dir=Path(dlc_cfg_path).parent,
+        bodyparts=list(dlc_cfg.get("bodyparts") or []),
+    )
+    with open(dlc_cfg_path, "w", encoding="utf-8") as fh:
+        yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
+
+    if getattr(orchestrator.subprocess.run, "__module__", "") == "subprocess" and not _has_gui_display():
+        logger.error(
+            "[%s] No graphical display detected ($DISPLAY and $WAYLAND_DISPLAY are unset). "
+            "Desktop Napari cannot open on a headless or SSH-only terminal. "
+            "Launch the browser labeling studio instead:\n"
+            "  behavior-pipeline ui --host 127.0.0.1 --port 8765\n"
+            "and open Step 3 (Label) in your web browser.",
+            step,
+        )
+        return False
+
     logger.info("Opening DLC labeling GUI for %s. Save and CLOSE when done.", cam)
     _require_env("deeplabcut", step, "DEEPLABCUT")
 
@@ -378,10 +490,19 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
     for frame_dir in labeled_data_root.iterdir():
         if not frame_dir.is_dir() or frame_dir.name.startswith(".hidden_"):
             continue
+        sync_collected_data_pair(frame_dir)
         if frame_dir.name in folder_to_vid:
             continue
-        if not any(frame_dir.glob("CollectedData_*.csv")):
-            continue  # no labels saved here — genuine stale folder, skip it
+        is_unlabeled_outlier = (
+            frame_dir.name.lower().startswith("outliers")
+            and any(frame_dir.glob("img*.png"))
+        )
+        has_saved_labels = (
+            any(frame_dir.glob("CollectedData_*.csv"))
+            or any(frame_dir.glob("CollectedData_*.h5"))
+        )
+        if not has_saved_labels and not is_unlabeled_outlier:
+            continue  # no labels saved here and not an active-learning outlier batch — skip stale folder
         placeholder = str(dlc_source_videos / f"{frame_dir.name}.mp4")
         folder_to_vid[frame_dir.name] = placeholder
         original_video_sets[placeholder] = dict(default_meta)
@@ -426,40 +547,66 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
             with open(dlc_cfg_path, "w", encoding="utf-8") as fh:
                 yaml.dump(dlc_cfg, fh, default_flow_style=False, sort_keys=False)
 
-            script = textwrap.dedent(f"""\
-                import deeplabcut
-                import napari
+            # Synchronize Web UI CSV <-> Napari H5 and align schema before opening Napari
+            _align_collected_data_schema(active_folder, dlc_cfg)
+            has_existing_h5 = any(active_folder.glob("CollectedData_*.h5"))
 
-                cfg_path = r"{dlc_cfg_path}"
-                deeplabcut.label_frames(cfg_path, image_folder={active_folder.name!r})
-                napari.run()
-            """)
+            if has_existing_h5:
+                script = textwrap.dedent(f"""\
+                    from deeplabcut.gui.widgets import launch_napari
+                    import napari
+
+                    launch_napari(files=[{str(active_folder)!r}])
+                    napari.run()
+                """)
+            else:
+                script = textwrap.dedent(f"""\
+                    import deeplabcut
+                    import napari
+
+                    cfg_path = r"{dlc_cfg_path}"
+                    deeplabcut.label_frames(cfg_path, image_folder={active_folder.name!r})
+                    napari.run()
+                """)
 
             gui_env = os.environ.copy()
             gui_env.setdefault("QT_OPENGL", "software")
             gui_env.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
             gui_env.setdefault("MESA_LOADER_DRIVER_OVERRIDE", "llvmpipe")
-            gui_env["MPLCONFIGDIR"] = "/tmp/behavior_pipeline_matplotlib"
+            gui_env["MPLCONFIGDIR"] = str(Path(tempfile.gettempdir()) / "behavior_pipeline_matplotlib")
             Path(gui_env["MPLCONFIGDIR"]).mkdir(parents=True, exist_ok=True)
 
             # Record CollectedData mtime and frame count before opening GUI.
-            csv_before = list(active_folder.glob("CollectedData_*.csv"))
+            csv_before = sorted(active_folder.glob("CollectedData_*.csv"))
             mtime_before = csv_before[0].stat().st_mtime if csv_before else None
             count_before = _count_labeled_frames(csv_before[0]) if csv_before else 0
 
+            t_launch = time.monotonic()
             try:
-                subprocess.run([sys.executable, "-c", script], check=True, env=gui_env)
+                orchestrator.subprocess.run([sys.executable, "-c", script], check=True, env=gui_env)
                 completed_count += 1
             except subprocess.CalledProcessError as e:
+                elapsed_s = time.monotonic() - t_launch
+                failed_count += 1
+                if completed_count == 0 and elapsed_s < 12.0:
+                    logger.error(
+                        "Napari GUI crashed immediately on startup (exit code %d, %.1fs) for folder %s — "
+                        "aborting remaining trials. You can also label in your browser via "
+                        "'behavior-pipeline ui' (Step 3: Label).",
+                        e.returncode, elapsed_s, active_folder.name,
+                    )
+                    break
                 logger.error(
                     "Napari GUI exited with error code %d for folder %s — continuing with remaining trials.",
                     e.returncode, active_folder.name,
                 )
-                failed_count += 1
                 continue
 
+            # Synchronize Napari H5 -> CSV after GUI closes
+            sync_collected_data_pair(active_folder)
+
             # Warn if no CollectedData CSV was created or modified — labels not saved.
-            csv_after = list(active_folder.glob("CollectedData_*.csv"))
+            csv_after = sorted(active_folder.glob("CollectedData_*.csv"))
             if not csv_after:
                 logger.warning(
                     "[dlc-label] No CollectedData CSV found in '%s' after labeling — "
@@ -492,8 +639,9 @@ def run_dlc_label(step, cameras, ref_cam, projects_root, cfg):
 
     if failed_count > 0 and completed_count == 0:
         logger.error(
-            "All %d GUI session(s) failed to launch or exited with errors. "
+            "%d GUI session(s) failed to launch or exited with errors (out of %d queued). "
             "No labeling was completed — check napari/DLC installation.",
+            failed_count,
             total_folders,
         )
         return False
@@ -545,7 +693,7 @@ def run_build_secondary(analysis_root, projects_root, paths, ref_cam, cfg=None, 
         )
         cameras = list(merged_cfg.get("cameras", []))
         secondary_cameras = [c for c in cameras if c != ref_cam]
-        built = [c for c in secondary_cameras if any(projects_root.glob(f"{c}*/config.yaml"))]
+        built = [c for c in secondary_cameras if _find_camera_dlc_config(projects_root, c) is not None]
         run_summary.add_custom_metric(
             "Secondary cameras built",
             f"{len(built)}  ({', '.join(built)})" if built else "0",
@@ -692,20 +840,23 @@ def _extract_dlc_frames(
         uniform_count = num_frames // 2
         kmeans_count = num_frames - uniform_count
 
+        pre_existing_paths = {path.resolve() for path in _dlc_frame_files(config_path)}
+
         _extract(uniform_count, "uniform")
-        uniform_frames = _dlc_frame_files(config_path)
-        uniform_names = {path.name for path in uniform_frames}
+        after_uniform_paths = {path.resolve() for path in _dlc_frame_files(config_path)}
+        uniform_new_paths = after_uniform_paths - pre_existing_paths
 
         _extract(kmeans_count, "kmeans")
 
-        kept_names = set(uniform_names)
+        kept_paths = set(pre_existing_paths) | set(uniform_new_paths)
+        target_total = len(pre_existing_paths) + num_frames
         for frame_path in _dlc_frame_files(config_path):
-            if len(kept_names) >= num_frames:
+            if len(kept_paths) >= target_total:
                 break
-            kept_names.add(frame_path.name)
+            kept_paths.add(frame_path.resolve())
 
         for frame_path in _dlc_frame_files(config_path):
-            if frame_path.name not in kept_names:
+            if frame_path.resolve() not in kept_paths:
                 frame_path.unlink()
     finally:
         _set_dlc_numframes(config_path, num_frames)
@@ -744,8 +895,8 @@ def run_repath_dlc(projects_root: Path) -> dict:
         project_dir = config_path.parent
         labeled_root = project_dir / "labeled-data"
 
-        # 1. Fix project_path
-        dlc_cfg["project_path"] = str(project_dir)
+        # 1. Fix project_path and ensure canonical DLC/Napari config defaults
+        dlc_cfg = ensure_canonical_dlc_config(dlc_cfg, project_dir=project_dir)
 
         # 2. Rebuild video_sets from labeled-data/ subfolders
         frame_dirs = [d for d in labeled_root.iterdir() if d.is_dir()] if labeled_root.exists() else []

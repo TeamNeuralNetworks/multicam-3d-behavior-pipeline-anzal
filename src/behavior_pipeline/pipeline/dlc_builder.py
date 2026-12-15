@@ -102,37 +102,50 @@ def _load_config(config_path: Path) -> tuple[List[str], str]:
     return cameras, ref_cam
 
 
+def _is_dlc_project_config(config_file: Path) -> bool:
+    """Return True if *config_file* is a DeepLabCut config rather than an LP Hydra config."""
+    parent_lower = config_file.parent.name.lower()
+    if parent_lower.startswith("lp_") or "multiview" in [p.lower() for p in config_file.parts]:
+        return False
+    try:
+        with config_file.open("r", encoding="utf-8") as fh:
+            parsed = yaml.safe_load(fh) or {}
+    except Exception:
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    return any(key in parsed for key in ("Task", "project_path", "video_sets", "bodyparts"))
+
+
 def _find_ref_dlc_project(analysis_root: Path, ref_camera: str) -> Optional[Path]:
     """
     Walk *analysis_root* to locate an existing DLC project config for
     *ref_camera*.
 
-    DLC project configs are identified by the pattern::
-
-        analysis_root/**/config.yaml
-
-    where the parent directory name contains the reference camera name.
-
-    Returns the first matching ``config.yaml``, or ``None`` if not found.
+    Returns the matching ``config.yaml``, or ``None`` if not found.
     """
-    for config_file in analysis_root.rglob("config.yaml"):
-        # DLC project folders are typically named:
-        #   {ProjectName}-{Experimenter}-{Date}/config.yaml
-        # Match only when the folder name STARTS WITH the camera name (case-
-        # insensitive) to avoid "MirrorSideCam" matching a "SideCam" search.
+    from behavior_pipeline.pipeline.native_extractor import _find_camera_dlc_config
+
+    direct = _find_camera_dlc_config(analysis_root, ref_camera)
+    if direct is not None and _is_dlc_project_config(direct):
+        logger.debug("  Found ref-cam DLC project: %s", direct)
+        return direct
+
+    cam_lower = ref_camera.lower()
+    valid_prefixes = (f"{cam_lower}_dlc", f"{cam_lower}-")
+    for config_file in sorted(analysis_root.rglob("config.yaml")):
         dir_name = config_file.parent.name.lower()
-        cam_lower = ref_camera.lower()
-        if dir_name.startswith(cam_lower):
+        if (dir_name == cam_lower or dir_name.startswith(valid_prefixes)) and _is_dlc_project_config(config_file):
             logger.debug("  Found ref-cam DLC project: %s", config_file)
             return config_file
 
-    # Broader fallback: any config.yaml at depth ≤ 3 under analysis_root
-    for config_file in analysis_root.rglob("config.yaml"):
+    # Broader fallback: any genuine DLC config.yaml at depth <= 4 under analysis_root
+    for config_file in sorted(analysis_root.rglob("config.yaml")):
         rel_depth = len(config_file.relative_to(analysis_root).parts)
-        if rel_depth <= 4:
+        if rel_depth <= 4 and _is_dlc_project_config(config_file):
             logger.debug(
                 "  Ref-cam DLC project not found by name; using first "
-                "config.yaml found: %s", config_file,
+                "DLC config.yaml found: %s", config_file,
             )
             return config_file
 
@@ -188,13 +201,17 @@ def _resolve_ref_frame_trial(
     all_trial_dirs: List[Path],
     fallback_trial_dir: Path,
     dlc_cfg_path: Optional[Path] = None,
+    analysis_root: Optional[Path] = None,
 ) -> Path:
     """
     Map a reference DLC labeled-data folder back to its source trial.
-    If dlc_cfg_path is provided, it reconstructs DeepLabCut's exact ordered
-    folder collision naming scheme (SideCam, SideCam1, SideCam2) to 
-    guarantee 100% accurate trial mapping even with identically named videos.
     """
+    from behavior_pipeline.pipeline.native_extractor import _read_trial_record
+
+    recorded = _read_trial_record(ref_frame_dir, all_trial_dirs, analysis_root)
+    if recorded is not None:
+        return recorded
+
     if dlc_cfg_path and dlc_cfg_path.exists():
         import yaml
         with open(dlc_cfg_path, 'r') as f:
@@ -952,11 +969,16 @@ def auto_build_dlc(
     working_dir = ref_project_dir.parent
 
     # ── Create DLC projects and extract synced frames per secondary camera ────
+    from behavior_pipeline.pipeline.native_extractor import (
+        _disambiguated_trial_labels,
+        _write_trial_record,
+    )
     from behavior_pipeline.utils.path_utils import get_configured_trial_dirs, get_trial_dirs
     eligible_trials = set(get_configured_trial_dirs(analysis_root, pipeline_cfg))
     if not eligible_trials:
         raise FileNotFoundError(f"No eligible trials for building secondary projects under {analysis_root}.")
     all_trial_dirs = get_trial_dirs(analysis_root)
+    trial_labels = _disambiguated_trial_labels(all_trial_dirs, analysis_root)
     built_secondary_cameras = set()
 
     for sec_cam in secondary_cameras:
@@ -977,6 +999,7 @@ def auto_build_dlc(
                 all_trial_dirs=all_trial_dirs,
                 fallback_trial_dir=trial_dir,
                 dlc_cfg_path=ref_dlc_config,
+                analysis_root=analysis_root,
             )
                 
             if match_tdir not in eligible_trials:
@@ -990,7 +1013,8 @@ def auto_build_dlc(
                 logger.warning("Video not found for '%s' in trial dir %s", sec_cam, match_tdir)
                 continue
                 
-            unique_name = f"{match_tdir.name}_{sec_cam}.mp4"
+            tlabel = trial_labels.get(match_tdir) or trial_labels.get(match_tdir.resolve()) or match_tdir.name
+            unique_name = f"{tlabel}_{sec_cam}.mp4"
             symlink_path = dlc_source_videos / unique_name
             if symlink_path.exists() or symlink_path.is_symlink():
                 symlink_path.unlink()
@@ -1000,29 +1024,34 @@ def auto_build_dlc(
                 shutil.copy2(sec_video.resolve(), symlink_path)
             sec_videos_to_symlink.append(str(symlink_path))
             
-            # Map the reference folder to the unique symlink base name 
-            # so we know where to extract frames to
-            valid_trials_for_sec[rfd] = (match_tdir, sec_video, symlink_path.stem)
+            is_outlier = rfd.name.lower().startswith("outliers")
+            if is_outlier:
+                ref_suffix = f"_{ref_camera}"
+                target_stem = f"{rfd.name[: -len(ref_suffix)]}_{sec_cam}" if rfd.name.endswith(ref_suffix) else rfd.name
+            else:
+                target_stem = symlink_path.stem
+            valid_trials_for_sec[rfd] = (match_tdir, sec_video, target_stem)
 
         if not sec_videos_to_symlink:
             logger.warning("No secondary videos found for %s across any extracted trials.", sec_cam)
             continue
 
-        # 2. Create new DLC project (multi-video, no filename collision) 
-        project_name  = f"{sec_cam}_dlc"
-        experimenter  = "auto_builder"
-        project_glob  = f"{project_name}-{experimenter}-*/config.yaml"
-        # Auto-clean any broken/corrupted project directories from previous crashes
-        broken_dirs = [d for d in working_dir.glob(f"{project_name}-*") if d.is_dir() and not (d / "config.yaml").exists()]
-        for d in broken_dirs:
-            import shutil
-            logger.warning("Removing corrupted DLC directory (missing config.yaml): %s", d)
-            shutil.rmtree(d)
+        # 2. Reuse any existing project for this camera (whether created by Web UI /
+        # native_extractor as <Cam>_DLC-<scorer>-* or by DLC as <Cam>_dlc-auto_builder-*)
+        # to prevent duplicate camera project directories.
+        from behavior_pipeline.pipeline.native_extractor import (
+            _clean_broken_project_dirs,
+            _find_camera_dlc_config,
+            ensure_canonical_dlc_config,
+        )
 
-        existing      = sorted(working_dir.glob(project_glob))
+        project_name = f"{sec_cam}_dlc"
+        experimenter = str(ref_dlc_cfg.get("scorer") or "auto_builder")
+        _clean_broken_project_dirs(working_dir, sec_cam)
+        existing_cfg = _find_camera_dlc_config(working_dir, sec_cam)
 
-        if existing:
-            new_dlc_config = existing[0]
+        if existing_cfg is not None:
+            new_dlc_config = existing_cfg
             logger.info("  DLC project already exists: %s", new_dlc_config)
         else:
             import os
@@ -1053,9 +1082,13 @@ def auto_build_dlc(
 
         # ── Copy bodyparts config from ref project ────────────────────────────
         with new_dlc_config.open("r", encoding="utf-8") as fh:
-            sec_cfg = yaml.safe_load(fh)
-        sec_cfg["bodyparts"] = ref_dlc_cfg.get("bodyparts", sec_cfg.get("bodyparts", []))
-        sec_cfg["skeleton"]  = ref_dlc_cfg.get("skeleton",  sec_cfg.get("skeleton", []))
+            sec_cfg = yaml.safe_load(fh) or {}
+        sec_cfg = ensure_canonical_dlc_config(
+            sec_cfg,
+            project_dir=new_dlc_config.parent,
+            bodyparts=ref_dlc_cfg.get("bodyparts", sec_cfg.get("bodyparts", [])),
+            skeleton=ref_dlc_cfg.get("skeleton", sec_cfg.get("skeleton", [])),
+        )
         existing_video_sets = sec_cfg.get("video_sets", {}) or {}
         default_video_meta = {"crop": "0, 1, 0, 1"}
         if existing_video_sets:
@@ -1093,6 +1126,13 @@ def auto_build_dlc(
 
         _max_workers = 4 if _rotational else min(len(valid_trials_for_sec), 8)
         sec_project_dir = new_dlc_config.parent
+        for _rfd, (_tdir, _sec_vid_real, _target_folder_name) in valid_trials_for_sec.items():
+            _write_trial_record(
+                sec_project_dir / "labeled-data" / _target_folder_name,
+                _tdir,
+                analysis_root,
+                sec_cam,
+            )
 
         errors: list = []
         with ThreadPoolExecutor(max_workers=_max_workers) as pool:

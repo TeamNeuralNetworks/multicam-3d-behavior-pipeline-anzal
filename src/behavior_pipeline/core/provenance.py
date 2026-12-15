@@ -34,8 +34,9 @@ def record_workspace_locations(paths: dict, remote_root: str) -> None:
             "dlc_projects": paths.get("dlc_projects_root") or paths["projects_root"],
             "models": paths["model_dir"], "calibration": paths["calibration_root"],
         }
+        remote_base = remote_root.rstrip("/")
         for suffix, target in local.items():
-            remote = f"{remote_root}/{suffix}".rstrip("/")
+            remote = f"{remote_base}/{suffix}" if suffix else remote_base
             locations[remote] = str(target.resolve())
         with atomic_destination(registry) as staged:
             staged.write_text(json.dumps(locations, indent=2), encoding="utf-8")
@@ -63,6 +64,8 @@ def freshness(artifact: Path, cfg: dict, checked: dict | None = None, *,
     if artifact in checked:
         return checked[artifact]
     checked[artifact] = "unknown"
+    if not artifact.is_file():
+        return "stale" if metadata_path(artifact).is_file() else "unknown"
     try:
         record = json.loads(metadata_path(artifact).read_text(encoding="utf-8"))
         inputs = record["inputs"]
@@ -113,9 +116,15 @@ def freshness(artifact: Path, cfg: dict, checked: dict | None = None, *,
                 result = "stale"
         for key, expected in record.get("config_inputs", {}).items():
             value = cfg
+            found_key = True
             for part in key.split("."):
-                value = value.get(part) if isinstance(value, dict) else None
-            if value is None:
+                if isinstance(value, dict) and part in value:
+                    value = value[part]
+                else:
+                    found_key = False
+                    value = None
+                    break
+            if not found_key:
                 value = record.get("config_defaults", {}).get(key)
             if expected != value:
                 result = "stale"
@@ -128,8 +137,14 @@ def freshness(artifact: Path, cfg: dict, checked: dict | None = None, *,
                 elif result == "current":
                     result = "unknown"
                 continue
+            was_relocated = str(source) != entry["path"]
             recorded_target = _relocated(entry["resolved_path"], locations)
-            if (source.resolve() != recorded_target if str(recorded_target) == entry["resolved_path"]
+            target_was_relocated = str(recorded_target) != entry["resolved_path"]
+            if was_relocated and not target_was_relocated:
+                # Remote path traversed a cluster symlink (e.g. /scratch -> /lustre) not in locations;
+                # verify the relocated local file directly via size/sha256 below.
+                pass
+            elif (source.resolve() != recorded_target if not target_was_relocated
                     else source.resolve() != recorded_target.resolve()):
                 result = "stale"
                 continue

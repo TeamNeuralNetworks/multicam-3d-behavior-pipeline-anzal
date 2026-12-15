@@ -177,6 +177,22 @@ def _timing_inputs(trial_dir: Path, videos: dict, tables: dict) -> list:
     return files
 
 
+def _same_timing_inputs(saved: list, current: list) -> bool:
+    if not isinstance(saved, list) or len(saved) != len(current):
+        return False
+    for old_item, new_item in zip(saved, current):
+        if not isinstance(old_item, dict) or not isinstance(new_item, dict):
+            return False
+        if old_item.get("size") != new_item.get("size"):
+            return False
+        if "sha256" in old_item and "sha256" in new_item:
+            if old_item["sha256"] != new_item["sha256"]:
+                return False
+        elif old_item.get("mtime_ns") != new_item.get("mtime_ns"):
+            return False
+    return True
+
+
 def current_preflight(trial_dir: Path, cfg: dict) -> dict:
     """Return saved verification only while its timing evidence and settings match."""
     from behavior_pipeline.core.provenance import input_identity
@@ -187,7 +203,7 @@ def current_preflight(trial_dir: Path, cfg: dict) -> dict:
         if record.get("sync_configuration") != _sync_configuration(cfg):
             return {}
         videos, _, tables = _timing_files(trial_dir, cfg)
-        if record.get("timing_inputs") == [input_identity(path) for path in _timing_inputs(trial_dir, videos, tables)]:
+        if _same_timing_inputs(record.get("timing_inputs", []), [input_identity(path) for path in _timing_inputs(trial_dir, videos, tables)]):
             return record
     except (OSError, ValueError, KeyError, TypeError, AttributeError, SyncError, IngestError):
         pass
@@ -234,25 +250,35 @@ def verify_trial_sync(trial_dir: Path, config_path: Union[Path, str, dict]) -> t
                       "frames": frame_count, "fps": ref_fps,
                       "acquisition_sync": "externally_confirmed" if externally_synchronized(cfg) else "unverified"}
         else:
-            data = {camera: ordered_timestamp_values(parse_sync_table(sidecar, spec), sidecar)
-                    for camera, sidecar in tables.items()}
-
+            raw_tables = {camera: parse_sync_table(sidecar, spec) for camera, sidecar in tables.items()}
             marker = trial_dir / ".smart_sync_applied"
             if marker.is_file():
                 if not verified_smart_sync(trial_dir, active, spec, ref_cam):
                     raise SyncError("Smart-sync evidence does not match the current timestamps and MP4s. Re-run ingest.")
                 record = json.loads(marker.read_text(encoding="utf-8"))
+                data = {}
                 for camera in active:
                     indices = np.asarray(record["cameras"][camera]["frame_mapping"])
+                    raw_df = raw_tables[camera]
                     if (indices.dtype.kind not in "iu" or indices.shape != (frame_count,)
-                            or np.any(indices < 0) or np.any(indices >= len(data[camera]))
+                            or np.any(indices < 0) or np.any(indices >= len(raw_df))
                             or np.any(np.diff(indices) < 0)):
                         raise SyncError(f"Invalid smart-sync frame mapping for {camera}.")
-                    data[camera] = data[camera][indices]
+                    # Clamp any trailing stop-flush rows beyond max(indices) + 1 within stop-flush allowance
+                    needed_rows = int(indices[-1]) + 1
+                    max_stop_flush = max(5, int(round(0.01 * max(frame_count, needed_rows))))
+                    if len(raw_df) > needed_rows and (len(raw_df) - needed_rows) <= max_stop_flush:
+                        raw_df = raw_df.iloc[:needed_rows]
+                    times = ordered_timestamp_values(raw_df, tables[camera])
+                    data[camera] = times[indices]
             else:
+                data = {camera: ordered_timestamp_values(raw_df, tables[camera])
+                        for camera, raw_df in raw_tables.items()}
                 sizes = {camera: len(times) for camera, times in data.items()}
-                if min(sizes.values()) != frame_count:
-                    raise SyncError(f"Video has {frame_count} frames but timestamp sidecars have {sizes}.")
+                max_stop_flush = min(5, frame_count // 100)
+                for camera, n_rows in sizes.items():
+                    if n_rows < frame_count or (n_rows - frame_count) > max_stop_flush:
+                        raise SyncError(f"Video has {frame_count} frames but timestamp sidecars have {sizes}.")
                 data = {camera: times[:frame_count] for camera, times in data.items()}
 
             residuals = {camera: np.abs(times - data[ref_cam]) * 1000

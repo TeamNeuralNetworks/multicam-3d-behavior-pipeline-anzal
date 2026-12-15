@@ -57,6 +57,8 @@ def main() -> int:
             aliases = []
             for view, video in zip(args.views, video_files):
                 alias = output_dir / f"prediction_{view}.mp4"
+                if alias.exists() or alias.is_symlink():
+                    alias.unlink()
                 try:
                     alias.symlink_to(video.resolve())
                 except OSError:

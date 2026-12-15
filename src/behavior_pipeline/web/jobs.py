@@ -34,7 +34,7 @@ from behavior_pipeline.web.db import WebDatabase
 logger = logging.getLogger(__name__)
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-_STEP_EVENT_RE = re.compile(r"\[(PASS|FAIL|DONE|SKIP)\]\s+([A-Za-z0-9_:-]+)")
+_STEP_EVENT_RE = re.compile(r"\[(PASS|FAIL|DONE|SKIP)\]\s+([A-Za-z0-9_:-]+)(?![A-Za-z0-9_:-]|\s*\|)")
 
 
 def _utc_now_iso() -> str:

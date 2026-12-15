@@ -151,10 +151,15 @@ def discover_trials(root: Path) -> List[Tuple[Path, Dict[str, Path]]]:
     Uses the same discovery logic as the rest of the pipeline so reserved
     directories (labeled_videos, outputs, etc.) are automatically excluded.
     """
+    from behavior_pipeline.pipeline.batch_convert import derive_camera_name
     from behavior_pipeline.utils.path_utils import get_trial_dirs
+
     result = []
     for tdir in get_trial_dirs(root):
-        cams: Dict[str, Path] = {mp4.stem: mp4 for mp4 in sorted(tdir.glob("*.mp4"))}
+        cams: Dict[str, Path] = {}
+        for mp4 in sorted(p for p in tdir.glob("*.mp4") if not p.name.startswith(".")):
+            cam = derive_camera_name(mp4.stem)
+            cams.setdefault(cam, mp4)
         if cams:
             result.append((tdir, cams))
     return result

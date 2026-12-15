@@ -493,21 +493,40 @@ def _check_calibration_solution(path: Path, cameras: list[str], maximum_error: f
     names = [view.get("name") for view in views]
     if len(views) < 2 or len(set(names)) != len(views) or None in names or (cameras and set(names) != set(cameras)):
         raise ValueError(f"Calibration camera coverage {names} does not match the rig {cameras}.")
+    extrinsics = []
+    sizes_by_name = {}
     for view in views:
         for field, shape in (("matrix", (3, 3)), ("rotation", (3,)), ("translation", (3,)), ("size", (2,))):
             values = np.asarray(view.get(field), dtype=float)
             if values.shape != shape or not np.isfinite(values).all():
                 raise ValueError(f"Invalid calibration {field} for {view['name']}.")
-        matrix = np.asarray(view["matrix"])
-        if matrix[0, 0] <= 0 or matrix[1, 1] <= 0 or min(view["size"]) <= 0:
+        matrix = np.asarray(view["matrix"], dtype=float)
+        size_arr = np.asarray(view["size"], dtype=float)
+        if matrix[0, 0] <= 0 or matrix[1, 1] <= 0 or min(size_arr) <= 0 or abs(float(np.linalg.det(matrix))) <= 1e-12:
             raise ValueError(f"Invalid focal length or image dimensions for {view['name']}.")
         distortion = np.asarray(view.get("distortions"), dtype=float)
         if distortion.ndim != 1 or not distortion.size or not np.isfinite(distortion).all():
             raise ValueError(f"Invalid distortion parameters for {view['name']}.")
+        rot = np.asarray(view["rotation"], dtype=float)
+        trans = np.asarray(view["translation"], dtype=float)
+        extrinsics.append((view["name"], rot, trans))
+        sizes_by_name[view["name"]] = (int(round(size_arr[0])), int(round(size_arr[1])))
+    for idx_a in range(len(extrinsics)):
+        name_a, rot_a, trans_a = extrinsics[idx_a]
+        for idx_b in range(idx_a + 1, len(extrinsics)):
+            name_b, rot_b, trans_b = extrinsics[idx_b]
+            if np.allclose(rot_a, rot_b, atol=1e-9) and np.allclose(trans_a, trans_b, atol=1e-9):
+                raise ValueError(
+                    f"Degenerate zero-baseline calibration: cameras {name_a!r} and {name_b!r} share identical extrinsics."
+                )
     error = data.get("metadata", {}).get("error")
-    if (error is None and require_error) or (error is not None and not 0 <= float(error) <= maximum_error):
+    if error is not None:
+        err_val = float(error)
+        if not np.isfinite(err_val) or not 0 <= err_val <= maximum_error:
+            raise ValueError(f"Calibration reprojection error {error!r} exceeds the acceptance limit of {maximum_error:g} px.")
+    elif require_error:
         raise ValueError(f"Calibration reprojection error {error!r} exceeds the acceptance limit of {maximum_error:g} px.")
-    return {view["name"]: tuple(view["size"]) for view in views}
+    return sizes_by_name
 
 
 def _validate_pose2d_group(files: list[Path], pattern: str, cameras: list[str], cfg: dict,
@@ -571,7 +590,15 @@ def _mask_pose2d(input_path: Path, destination: Path, size: tuple, threshold: fl
     points.to_hdf(destination, key="df_with_missing", mode="w")
 
 
-def _publishable_pose3d(path: Path, bodyparts: tuple, timeline: np.ndarray, maximum_error: float) -> None:
+def _publishable_pose3d(
+    path: Path,
+    bodyparts: tuple,
+    timeline: np.ndarray,
+    maximum_error: float,
+    *,
+    reference_point: str | None = None,
+    axes_spec: list | None = None,
+) -> None:
     frame = pd.read_csv(path)
     if len(frame) != len(timeline):
         raise ValueError(f"{path.name} has {len(frame)} rows, expected {len(timeline)} frames.")
@@ -583,9 +610,84 @@ def _publishable_pose3d(path: Path, bodyparts: tuple, timeline: np.ndarray, maxi
         for col in required:
             frame[col] = pd.to_numeric(frame[col], errors="coerce").astype(float)
         error, cameras, score = (frame[f"{part}_{field}"] for field in ("error", "ncams", "score"))
-        supported = (error.between(0, maximum_error) & np.isfinite(cameras)
-                     & (cameras >= 2) & (cameras % 1 == 0) & score.between(0, 1))
+        coords_finite = (
+            np.isfinite(frame[f"{part}_x"])
+            & np.isfinite(frame[f"{part}_y"])
+            & np.isfinite(frame[f"{part}_z"])
+        )
+        supported = (
+            coords_finite
+            & error.between(0, maximum_error)
+            & np.isfinite(cameras)
+            & (cameras >= 2)
+            & (cameras % 1 == 0)
+            & score.between(0, 1)
+        )
         frame.loc[~supported, [f"{part}_{axis}" for axis in "xyz"]] = np.nan
+
+    if reference_point or axes_spec:
+        pts_by_bp = {
+            part: frame[[f"{part}_x", f"{part}_y", f"{part}_z"]].to_numpy(dtype=float)
+            for part in bodyparts
+        }
+        if reference_point:
+            if reference_point not in pts_by_bp:
+                raise ValueError(f"Triangulation reference_point {reference_point!r} is not in active bodyparts {list(bodyparts)}.")
+            ref_pts = pts_by_bp[reference_point]
+            valid_ref = ref_pts[np.isfinite(ref_pts).all(axis=1)]
+            if len(valid_ref) == 0:
+                raise ValueError(f"Reference point {reference_point!r} has zero supported 3D observations.")
+            center = np.median(valid_ref, axis=0)
+        else:
+            center = np.zeros(3, dtype=float)
+
+        rot_m = np.eye(3, dtype=float)
+        if axes_spec:
+            axis_map = {"x": 0, "y": 1, "z": 2}
+            if len(axes_spec) != 2:
+                raise ValueError("Triangulation axes must specify 2 orthogonal anatomical vectors.")
+            parsed_axes = []
+            for entry in axes_spec:
+                if not isinstance(entry, (list, tuple)) or len(entry) != 3:
+                    raise ValueError(f"Invalid triangulation axis specification: {entry!r}")
+                ax_name, bp_from, bp_to = str(entry[0]).lower(), str(entry[1]), str(entry[2])
+                if ax_name not in axis_map or bp_from not in pts_by_bp or bp_to not in pts_by_bp:
+                    raise ValueError(f"Triangulation axis {entry!r} references unknown axis or dropped bodypart.")
+                diff = pts_by_bp[bp_to] - pts_by_bp[bp_from]
+                valid_diff = diff[np.isfinite(diff).all(axis=1)]
+                if len(valid_diff) == 0:
+                    raise ValueError(f"Triangulation axis {entry!r} has zero supported joint observations.")
+                vec = np.median(valid_diff, axis=0)
+                norm = float(np.linalg.norm(vec))
+                if not np.isfinite(norm) or norm <= 1e-9:
+                    raise ValueError(f"Triangulation axis {entry!r} collapsed to zero length.")
+                parsed_axes.append((axis_map[ax_name], vec / norm))
+            (ax0, u0), (ax1, v1) = parsed_axes
+            if ax0 == ax1:
+                raise ValueError("Triangulation axes must target two distinct coordinate axes.")
+            v1_orth = v1 - float(np.dot(v1, u0)) * u0
+            norm1 = float(np.linalg.norm(v1_orth))
+            if not np.isfinite(norm1) or norm1 <= 1e-9:
+                raise ValueError("Triangulation anatomical axes are collinear.")
+            u1 = v1_orth / norm1
+            ax2 = ({0, 1, 2} - {ax0, ax1}).pop()
+            u2 = np.cross(u0, u1) if (ax0 + 1) % 3 == ax1 else np.cross(u1, u0)
+            rot_m = np.zeros((3, 3), dtype=float)
+            rot_m[ax0] = u0
+            rot_m[ax1] = u1
+            rot_m[ax2] = u2
+
+        for part, pts in pts_by_bp.items():
+            transformed = (pts - center) @ rot_m.T
+            frame[f"{part}_x"] = transformed[:, 0]
+            frame[f"{part}_y"] = transformed[:, 1]
+            frame[f"{part}_z"] = transformed[:, 2]
+        for r_i in range(3):
+            for c_i in range(3):
+                frame[f"M_{r_i}{c_i}"] = float(rot_m[r_i, c_i])
+        for c_i in range(3):
+            frame[f"center_{c_i}"] = float(center[c_i])
+
     frame["frame_time_s"] = timeline
     frame.to_csv(path, index=False)
 
@@ -597,8 +699,11 @@ def run_calibrate(cfg, calib_root, analysis_root=None, force=False):
     maximum_error = float((cfg.get("quality_control") or {}).get("max_calibration_error_px", 2.0))
     locations = load_workspace_locations(analysis_root) if analysis_root is not None else {}
     if not force and freshness(calib_toml, cfg, locations=locations) == "current":
-        _check_calibration_solution(calib_toml, cameras, maximum_error, require_error=True)
-        return True
+        try:
+            _check_calibration_solution(calib_toml, cameras, maximum_error, require_error=True)
+            return True
+        except ValueError as exc:
+            logger.info("[calibrate] Existing calibration does not match current rig (%s); re-solving.", exc)
     _calibration_preflight(cfg, calib_root, analysis_root if analysis_root is not None else calib_root.parent)
 
     from behavior_pipeline.core.virtual_cameras import split_virtual_calibration_videos
@@ -643,9 +748,11 @@ def run_calibrate(cfg, calib_root, analysis_root=None, force=False):
         for video in videos.glob("*.mp4"):
             if not re.search(triangulation["cam_regex"], video.stem):
                 video.unlink()
+        initial_path: Path | None = None
         initial = settings.get("calibration", {}).get("calibration_init")
-        if initial and not Path(initial).is_absolute():
-            settings["calibration"]["calibration_init"] = str((calib_root / initial).resolve())
+        if initial:
+            initial_path = Path(initial) if Path(initial).is_absolute() else (calib_root / initial).resolve()
+            settings["calibration"]["calibration_init"] = str(initial_path)
         _write_toml_file(settings, workspace / "config.toml")
         subprocess.run([anipose_bin, "calibrate"], cwd=str(workspace), check=True)
         solved = workspace / "calibration.toml"
@@ -655,6 +762,8 @@ def run_calibrate(cfg, calib_root, analysis_root=None, force=False):
         _check_calibration_solution(solved, cameras, maximum_error, require_error=True)
         files = {path: calib_root / "calibration" / path.name for path in sorted(generated)}
         used_inputs = [input_identity(board_config)]
+        if initial_path is not None and initial_path.is_file():
+            used_inputs.append(input_identity(initial_path))
         recorded_videos = [*sorted(videos.glob("*.mp4")), *sorted(workspace.glob("*_combined.mp4"))]
         used_inputs.extend(input_identity(files.get(path, source_videos.get(path.name, path)), snapshot=path)
                            for path in recorded_videos)
@@ -662,7 +771,11 @@ def run_calibrate(cfg, calib_root, analysis_root=None, force=False):
         sidecar.write_text(json.dumps({
             "pipeline_step": "calibrate", "environment_role": "anipose",
             "inputs": used_inputs, "output_sha256": file_digest(solved),
-            "config_inputs": {"virtual_cameras": cfg.get("virtual_cameras"), "preprocess": cfg.get("preprocess")},
+            "config_inputs": {
+                "cameras": list(cameras),
+                "virtual_cameras": cfg.get("virtual_cameras"),
+                "preprocess": cfg.get("preprocess"),
+            },
         }, indent=2), encoding="utf-8")
         files[sidecar] = calib_toml.with_suffix(".metadata.json")
         files[solved] = calib_toml
@@ -819,13 +932,55 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
                 continue
         by_depth.setdefault(len(trial.relative_to(analysis_root).parts), []).append(trial)
 
+    active_pose2d_bps = {
+        bp
+        for groups in scopes.values()
+        for (_fcount, bps) in groups.values()
+        for bp in bps
+    }
+    post_ref_point = triangulation_cfg.get("reference_point") or None
+    post_axes_spec = triangulation_cfg.get("axes") or None
+    if post_ref_point is not None and active_pose2d_bps and post_ref_point not in active_pose2d_bps:
+        raise ValueError(
+            f"Triangulation reference_point {post_ref_point!r} was dropped during dataset building "
+            f"(active bodyparts: {sorted(active_pose2d_bps)})."
+        )
+    if post_axes_spec is not None and active_pose2d_bps:
+        for ax_entry in post_axes_spec:
+            if isinstance(ax_entry, (list, tuple)) and len(ax_entry) >= 3:
+                if ax_entry[1] not in active_pose2d_bps or ax_entry[2] not in active_pose2d_bps:
+                    raise ValueError(
+                        f"Triangulation axis {ax_entry!r} references a bodypart missing from active pose-2d data "
+                        f"({sorted(active_pose2d_bps)})."
+                    )
+    for c_key in ("constraints", "constraints_weak"):
+        raw_edges = triangulation_cfg.get(c_key)
+        if isinstance(raw_edges, list) and active_pose2d_bps:
+            kept_edges = [
+                edge for edge in raw_edges
+                if isinstance(edge, (list, tuple)) and len(edge) == 2
+                and edge[0] in active_pose2d_bps and edge[1] in active_pose2d_bps
+            ]
+            if len(kept_edges) < len(raw_edges):
+                logger.warning(
+                    "[triangulate] Dropped %d %s edge(s) referencing unmodeled bodyparts.",
+                    len(raw_edges) - len(kept_edges),
+                    c_key,
+                )
+                triangulation_cfg[c_key] = kept_edges
+
     published = 0
     for depth, selected in by_depth.items():
         with tempfile.TemporaryDirectory(prefix="bp-triangulate-") as workdir:
             workspace = Path(workdir)
-            config_data["nesting"] = depth
-            config_data["path"] = str(workspace)
-            _write_toml_file(config_data, workspace / "config.toml")
+            staged_cfg = json.loads(json.dumps(config_data, default=str))
+            staged_cfg["nesting"] = depth
+            staged_cfg["path"] = str(workspace)
+            staged_tri = staged_cfg.get("triangulation")
+            if isinstance(staged_tri, dict):
+                staged_tri.pop("reference_point", None)
+                staged_tri.pop("axes", None)
+            _write_toml_file(staged_cfg, workspace / "config.toml")
             calibration = workspace / "calibration"
             calibration.mkdir()
             staged_calibration = calibration / "calibration.toml"
@@ -888,7 +1043,14 @@ def run_triangulate(cfg, analysis_root, calib_root, force=False):
                     if csv_file.name != filename:
                         csv_file = csv_file.rename(output_dir / filename)
                     frames, bodyparts = scopes[trial][group]
-                    _publishable_pose3d(csv_file, bodyparts, timelines[trial], maximum_reprojection)
+                    _publishable_pose3d(
+                        csv_file,
+                        bodyparts,
+                        timelines[trial],
+                        maximum_reprojection,
+                        reference_point=post_ref_point,
+                        axes_spec=post_axes_spec,
+                    )
                     count, report = pose3d_quality(csv_file, expected_frames=frames, bodyparts=bodyparts,
                                                    minimum_coverage=minimum_coverage, maximum_error=maximum_reprojection)
                     if not count:
@@ -967,8 +1129,10 @@ def _trajectory_output_stem(csv_path: Path, analysis_root: Path, pred_dir_name: 
             trial = rel_parts[pose_idx - 1]
         if pose_idx >= 2:
             experiment = rel_parts[pose_idx - 2]
-        if pose_idx >= 3:
-            date = rel_parts[pose_idx - 3]
+        if pose_idx == 3:
+            date = rel_parts[0]
+        elif pose_idx > 3:
+            date = "_".join(rel_parts[: pose_idx - 2])
 
     tokens = {
         "date": date,
@@ -996,6 +1160,7 @@ def _visualize_3d_one_job(args: tuple) -> dict:
         trail_len,
         static_only,
         pred_dir_name,
+        fps,
     ) = args
     from behavior_pipeline.analytics.kinematics import plot_3d_trajectory
     import datetime
@@ -1007,16 +1172,21 @@ def _visualize_3d_one_job(args: tuple) -> dict:
     try:
         static_out.parent.mkdir(parents=True, exist_ok=True)
         video_out.parent.mkdir(parents=True, exist_ok=True)
+        plot_kwargs = {
+            "input_csv": csv_path,
+            "parallel": parallel,
+            "n_workers": n_workers,
+            "trail_len": trail_len,
+            "static_only": static_only,
+            "static_output_path": static_out,
+            "video_output_path": video_out,
+        }
+        if fps is not None:
+            plot_kwargs["fps"] = fps
         with tempfile.TemporaryDirectory(prefix="bp_3d_render_") as tmp_work:
             plot_3d_trajectory(
-                input_csv=csv_path,
                 out_dir=Path(tmp_work),
-                parallel=parallel,
-                n_workers=n_workers,
-                trail_len=trail_len,
-                static_only=static_only,
-                static_output_path=static_out,
-                video_output_path=video_out,
+                **plot_kwargs,
             )
         from behavior_pipeline.core.utils import _write_metadata_sidecar
         _write_metadata_sidecar(
@@ -1073,6 +1243,7 @@ def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
         parallel = True
     n_workers = viz_opts.get("n_workers")
     trail_len = viz_opts.get("trail_len", 230)
+    fps = viz_opts.get("fps")
 
     outer_workers = min(len(csv_jobs), os.cpu_count() or 4) if static_only else min(len(csv_jobs), 4)
     logger.info(
@@ -1090,6 +1261,7 @@ def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
             trail_len,
             static_only,
             pred_dir_name,
+            fps,
         )
         for csv_path in csv_jobs
     ]
@@ -1161,20 +1333,34 @@ def _load_toml_file(path: Path) -> dict:
             return toml.load(path)
 
 def _format_toml_value(value) -> str:
-    if isinstance(value, bool):
-        return "true" if value else "false"
+    if isinstance(value, (bool, np.bool_)):
+        return "true" if bool(value) else "false"
     if isinstance(value, str):
         return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
-    if isinstance(value, (int, float)):
-        return repr(value)
+    if isinstance(value, (int, np.integer)):
+        return repr(int(value))
+    if isinstance(value, (float, np.floating)):
+        return repr(float(value))
     if isinstance(value, (list, tuple)):
-        return "[" + ", ".join(_format_toml_value(item) for item in value) + "]"
-    if value is None:
-        return '""'
+        return "[" + ", ".join(_format_toml_value(item) for item in value if item is not None) + "]"
     return _format_toml_value(str(value))
+
+def _strip_none_toml(obj):
+    if isinstance(obj, dict):
+        return {k: _strip_none_toml(v) for k, v in obj.items() if v is not None}
+    if isinstance(obj, (list, tuple)):
+        return [_strip_none_toml(v) for v in obj if v is not None]
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.floating):
+        return float(obj)
+    return obj
 
 def _write_toml_file(data: dict, path: Path) -> None:
     """Write simple Anipose config TOML without requiring a specific TOML writer."""
+    cleaned = _strip_none_toml(data)
     try:
         import toml  # type: ignore
     except ModuleNotFoundError:
@@ -1182,11 +1368,11 @@ def _write_toml_file(data: dict, path: Path) -> None:
 
     with Path(path).open("w", encoding="utf-8") as fh:
         if toml is not None:
-            toml.dump(data, fh)
+            toml.dump(cleaned, fh)
             return
 
-        scalar_items = [(key, value) for key, value in data.items() if not isinstance(value, dict)]
-        section_items = [(key, value) for key, value in data.items() if isinstance(value, dict)]
+        scalar_items = [(key, value) for key, value in cleaned.items() if not isinstance(value, dict)]
+        section_items = [(key, value) for key, value in cleaned.items() if isinstance(value, dict)]
 
         for key, value in scalar_items:
             fh.write(f"{key} = {_format_toml_value(value)}\n")

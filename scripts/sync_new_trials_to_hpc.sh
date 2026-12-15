@@ -95,6 +95,8 @@ cfg = None
 for candidate in (local_data_root / "config.yml", local_data_root.parent / "config.yml"):
     if candidate.is_file():
         cfg = load_config(candidate)
+        if isinstance(cfg, dict):
+            cfg.setdefault("paths", {})["config_path"] = str(candidate.resolve())
         break
 
 result = select_untracked_trials(
@@ -146,11 +148,21 @@ rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
     "${LOCAL_DATA_ROOT}/" \
     "${HPC_USER}@${HPC_HOST}:${HPC_DATA_ROOT}/"
 
-# ── 3. Refresh config + pipeline state (small, always safe) ──────────────────
-rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
-    "${LOCAL_DATA_ROOT}/config.yml" \
-    "${LOCAL_DATA_ROOT}/pipeline_state.json" \
-    "${HPC_USER}@${HPC_HOST}:${HPC_DATA_ROOT}/"
+# ── 3. Refresh pipeline state + archive local config snapshot without clobbering remote config.yml ──
+if [[ -f "${LOCAL_DATA_ROOT}/config.yml" ]]; then
+    rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
+        "${LOCAL_DATA_ROOT}/config.yml" \
+        "${HPC_USER}@${HPC_HOST}:${HPC_DATA_ROOT}/config.local.yml"
+    rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
+        --ignore-existing \
+        "${LOCAL_DATA_ROOT}/config.yml" \
+        "${HPC_USER}@${HPC_HOST}:${HPC_DATA_ROOT}/config.yml"
+fi
+if [[ -f "${LOCAL_DATA_ROOT}/pipeline_state.json" ]]; then
+    rsync "${RSYNC_BASE[@]}" "${DRY_RUN[@]}" \
+        "${LOCAL_DATA_ROOT}/pipeline_state.json" \
+        "${HPC_USER}@${HPC_HOST}:${HPC_DATA_ROOT}/pipeline_state.json"
+fi
 
 echo ""
 echo "Done. On HPC, run 'predict' / 'eks' / 'eks2anipose' / 'triangulate' for the new trials."

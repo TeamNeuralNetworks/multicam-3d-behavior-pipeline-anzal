@@ -244,7 +244,8 @@ def main():
 
     subparsers = parser.add_subparsers(dest="command", required=True)
     reconcile_p = subparsers.add_parser("reconcile-hpc-state", help="Merge completed legacy HPC records into local pending steps.")
-    reconcile_p.add_argument("--analysis-root", type=Path, default=Path.cwd())
+    reconcile_p.add_argument("--analysis-root", type=Path, default=None)
+    reconcile_p.add_argument("--config", type=Path, default=None, help="Optional config.yml to resolve analysis_root.")
 
 
     # ── Ingest (Powered by orchestrator's batch_convert) ──────────────────────
@@ -557,8 +558,17 @@ def main():
     elif args.command == "reconcile-hpc-state":
         from behavior_pipeline.core.state import reconcile_hpc_state
 
+        if args.analysis_root is not None:
+            reconcile_root = args.analysis_root.resolve()
+        elif args.config is not None and args.config.exists():
+            rec_cfg = _orch.load_config(args.config)
+            rec_cfg.setdefault("paths", {})["config_path"] = str(args.config.resolve())
+            reconcile_root = _orch.resolve_paths(rec_cfg)["analysis_root"]
+        else:
+            reconcile_root = Path.cwd().resolve()
+
         try:
-            imported = reconcile_hpc_state(args.analysis_root.resolve())
+            imported = reconcile_hpc_state(reconcile_root)
         except (OSError, ValueError) as exc:
             logger.error("Could not reconcile HPC state: %s", exc)
             raise SystemExit(1) from exc
@@ -655,13 +665,20 @@ def main():
             else:
                 eff_flexible = bool(conv_block.get("flexible_layout", False))
 
+            template_cfg = load_config_template(REPO_ROOT) if not existing_cfg else {}
             ingest_kwargs: dict = {}
             if eff_flexible or args.flexible_layout is not None:
                 ingest_kwargs["flexible_layout"] = eff_flexible
-            if existing_cfg and not args.convert_only:
-                ingest_kwargs["cfg"] = existing_cfg
-                if existing_cfg.get("reference_camera"):
-                    ingest_kwargs["ref_cam"] = existing_cfg["reference_camera"]
+            if not args.convert_only:
+                if existing_cfg:
+                    ingest_kwargs["cfg"] = existing_cfg
+                    if existing_cfg.get("reference_camera"):
+                        ingest_kwargs["ref_cam"] = existing_cfg["reference_camera"]
+                else:
+                    if template_cfg.get("reference_camera"):
+                        ingest_kwargs["ref_cam"] = template_cfg["reference_camera"]
+                    if isinstance(template_cfg.get("sync"), dict):
+                        ingest_kwargs["sync_spec"] = template_cfg["sync"]
 
             import behavior_pipeline.pipeline.batch_convert as _bc
             outcome["conversion"] = "failed"
@@ -694,10 +711,16 @@ def main():
             outcome.update(published=ingest_stats.get("completed", 0), failed=ingest_stats.get("failed", 0),
                            audit="failed" if ingest_stats.get("audit_errors") else "saved",
                            audit_errors=ingest_stats.get("audit_errors", []))
-            if ingest_stats.get("failed") or ingest_stats.get("total") == 0:
+            if ("total" in ingest_stats or "completed" in ingest_stats) and (
+                ingest_stats.get("total", 0) == 0 or ingest_stats.get("completed", 0) == 0
+            ):
+                logger.error("Ingest did not publish any videos. Inspect available outputs at %s.", run_output)
+                raise SystemExit(1)
+            if ingest_stats.get("failed") and args.convert_only:
+                outcome["conversion"] = "partial"
                 logger.error("Ingest did not publish every video. Inspect available outputs at %s.", run_output)
                 raise SystemExit(1)
-            outcome["conversion"] = "saved"
+            outcome["conversion"] = "partial" if ingest_stats.get("failed") else "saved"
             logger.info("Converted videos saved at %s.", run_output)
             audit_errors = ingest_stats.get("audit_errors", [])
             for error in audit_errors:
@@ -709,8 +732,42 @@ def main():
 
             from copy import deepcopy
             from behavior_pipeline.core.state import load_state
+            from behavior_pipeline.utils.path_utils import get_trial_dirs
 
-            initial = existing_cfg or load_config_template(REPO_ROOT)
+            discovered_cams = sorted(
+                cam
+                for cam, count in (ingest_stats.get("per_cam_files") or {}).items()
+                if cam and cam != "unknown" and count > 0
+            )
+            initial = deepcopy(existing_cfg) if existing_cfg else deepcopy(template_cfg)
+            if not existing_cfg and discovered_cams:
+                initial["cameras"] = discovered_cams
+                if initial.get("reference_camera") not in discovered_cams:
+                    initial["reference_camera"] = (
+                        "SideCam" if "SideCam" in discovered_cams else discovered_cams[0]
+                    )
+                if "MirrorSideCam" not in discovered_cams:
+                    initial["preprocess"] = {}
+                    initial.pop("virtual_cameras", None)
+                logger.info(
+                    "[ingest] Auto-configured workspace cameras from discovered video streams: %s (reference: %s).",
+                    ", ".join(discovered_cams),
+                    initial["reference_camera"],
+                )
+                orphan_sidecar_cams = sorted(
+                    {
+                        _bc.derive_camera_name(sidecar.name.replace("-relative times.txt", ""))
+                        for sidecar in run_output.rglob("*-relative times.txt")
+                    }
+                    - set(discovered_cams)
+                )
+                if orphan_sidecar_cams:
+                    logger.warning(
+                        "[ingest] Found timestamp sidecar file(s) without matching video streams (%s); "
+                        "excluded from active cameras list.",
+                        ", ".join(orphan_sidecar_cams),
+                    )
+
             verify_cfg = deepcopy(initial)
             verify_paths = verify_cfg.setdefault("paths", {})
             verify_paths["analysis_root"] = str(run_output.resolve())
@@ -721,11 +778,46 @@ def main():
             paths_dict["analysis_root"] = run_output.resolve()
             paths_dict["config_path"] = config_path.resolve()
             outcome["verification"] = "failed"
-            if not _orch.run_step("preflight", verify_cfg, paths_dict, load_state(run_output), REPO_ROOT,
-                                  force=True):
-                logger.error("The run at %s could not be verified and was not activated.", run_output)
-                raise SystemExit(1)
-            outcome["verification"] = "verified"
+            preflight_all_ok = _orch.run_step(
+                "preflight", verify_cfg, paths_dict, load_state(run_output), REPO_ROOT, force=True
+            )
+            if preflight_all_ok and not ingest_stats.get("failed"):
+                outcome["verification"] = "verified"
+            else:
+                all_run_trials = get_trial_dirs(run_output)
+                verified_trials = [td for td in all_run_trials if (td / ".preflight_ok").is_file()]
+                quarantined_trials = [td for td in all_run_trials if (td / ".preflight_failed").is_file()]
+                if verified_trials:
+                    outcome["verification"] = "partial"
+                    outcome["verified_trials"] = len(verified_trials)
+                    outcome["quarantined_trials"] = len(quarantined_trials)
+                    logger.warning(
+                        "[ingest] Verified %d/%d trial(s) in %s; %d trial(s) failed sync or conversion checks "
+                        "(.preflight_failed) and were quarantined from downstream steps.",
+                        len(verified_trials),
+                        len(all_run_trials),
+                        run_output,
+                        len(quarantined_trials),
+                    )
+                else:
+                    if existing_cfg and discovered_cams:
+                        configured_cams = list(existing_cfg.get("cameras") or [])
+                        missing_cams = [
+                            c for c in configured_cams
+                            if c not in discovered_cams and c != "MirrorSideCam"
+                        ]
+                        if missing_cams:
+                            logger.error(
+                                "[ingest] Camera(s) %s configured in %s have no video files in %s "
+                                "(discovered video cameras: %s). Update cameras in Step 1 (Rig) or %s and run Verify Sync.",
+                                missing_cams,
+                                config_path,
+                                run_output,
+                                discovered_cams,
+                                config_path.name,
+                            )
+                    logger.error("The run at %s could not be verified and was not activated.", run_output)
+                    raise SystemExit(1)
             if audit_errors:
                 logger.error("The run at %s was verified but has incomplete conversion records.", run_output)
                 raise SystemExit(1)
@@ -736,8 +828,14 @@ def main():
                     config_paths = cfg_data.setdefault("paths", {})
                     config_paths.setdefault("analysis_roots", {})[run_output.name] = str(run_output.resolve())
                     if config_paths.get("active_analysis_root") != run_output.name:
-                        config_paths.pop("selected_trials", None)
-                        config_paths.pop("trial_scope", None)
+                        for stale_key in ("selected_trials", "trial_scope", "trial_names", "active_trials"):
+                            config_paths.pop(stale_key, None)
+                        cfg_data.pop("trial_names", None)
+                        cfg_data.pop("active_trials", None)
+                        ann_block = cfg_data.get("annotation")
+                        if isinstance(ann_block, dict):
+                            for stale_ann_key in ("labeling_trials", "labeling_trial", "labeling_experiment", "labeling_date"):
+                                ann_block.pop(stale_ann_key, None)
                     config_paths["active_analysis_root"] = run_output.name
             except (OSError, ValueError, yaml.YAMLError) as exc:
                 logger.error("Verified run saved at %s. Could not activate it in %s: %s",
@@ -787,6 +885,7 @@ def main():
         if hasattr(args, "config") and not _is_adopt:
             if "paths" not in cfg: cfg["paths"] = {}
             cfg["paths"]["config_path"] = str(Path(args.config).resolve())
+        _orch.init_dynamic_steps(cfg)
         
         # Apply CLI overrides if provided
         if getattr(args, "analysis_root", None):
@@ -796,8 +895,10 @@ def main():
             
         if auto_trial is not None:
             cfg.setdefault("paths", {})["trial_scope"] = [auto_trial]
-        elif os.environ.get("BEHAVIOR_ACTIVE_ROOT"):
-            cfg.setdefault("paths", {})["active_analysis_root"] = os.environ["BEHAVIOR_ACTIVE_ROOT"]
+        elif os.environ.get("BEHAVIOR_ACTIVE_ROOT") and not getattr(args, "analysis_root", None):
+            env_active = os.environ["BEHAVIOR_ACTIVE_ROOT"]
+            if env_active in (cfg.get("paths", {}).get("analysis_roots") or {}):
+                cfg.setdefault("paths", {})["active_analysis_root"] = env_active
             
         if getattr(args, "projects_root", None):
             if "paths" not in cfg: cfg["paths"] = {}
@@ -830,13 +931,14 @@ def main():
                         return tag[: -len(sfx)]
                 return tag
 
+            _persist_cli_edits = args.command in ("phase", "step")
             provided_tag = getattr(args, "model_tag", None)
             if provided_tag is not None:
                 base_tag = _strip_view_suffix(provided_tag)
                 full_tag = f"{base_tag}{view_suffix}"
                 cfg["paths"]["model_tag"] = full_tag
                 # Save the BASE tag (no suffix) so switching multiview re-derives the suffix correctly
-                if hasattr(args, "config") and Path(args.config).exists():
+                if _persist_cli_edits and hasattr(args, "config") and Path(args.config).exists():
                     with edit_config(args.config) as raw_cfg:
                         if "paths" not in raw_cfg: raw_cfg["paths"] = {}
                         raw_cfg["paths"]["active_model_tag"] = base_tag
@@ -851,31 +953,34 @@ def main():
                 cfg["paths"]["model_tag"] = saved_tag
                 logger.info("[Auto-Tag] Using active_model_tag: %s", saved_tag)
             
+        _persist_cli_edits = args.command in ("phase", "step")
         provided_model = getattr(args, "model_dir", None)
         if provided_model is not None:
-            cfg["paths"]["model_dir"] = provided_model
-            if hasattr(args, "config") and Path(args.config).exists():
+            resolved_model_str = str(Path(provided_model).resolve())
+            cfg.setdefault("paths", {})["model_dir"] = resolved_model_str
+            if _persist_cli_edits and hasattr(args, "config") and Path(args.config).exists():
                 with edit_config(args.config) as raw_cfg:
                     if "paths" not in raw_cfg: raw_cfg["paths"] = {}
-                    raw_cfg["paths"]["model_dir"] = provided_model
-                logger.info("Automatically updated config.yml model_dir to -> %s", provided_model)
+                    raw_cfg["paths"]["model_dir"] = resolved_model_str
+                logger.info("Automatically updated config.yml model_dir to -> %s", resolved_model_str)
                 
         provided_calib = getattr(args, "calibration_dir", None)
         if provided_calib is not None:
-            cfg["paths"]["calibration_root"] = provided_calib
+            resolved_calib_str = str(Path(provided_calib).resolve())
+            cfg.setdefault("paths", {})["calibration_root"] = resolved_calib_str
             # Auto-save it to config.yml for downstream steps
-            if hasattr(args, "config") and Path(args.config).exists():
+            if _persist_cli_edits and hasattr(args, "config") and Path(args.config).exists():
                 with edit_config(args.config) as raw_cfg:
                     if "paths" not in raw_cfg: raw_cfg["paths"] = {}
-                    raw_cfg["paths"]["calibration_root"] = provided_calib
-                logger.info("Automatically updated config.yml calibration_root to -> %s", provided_calib)
+                    raw_cfg["paths"]["calibration_root"] = resolved_calib_str
+                logger.info("Automatically updated config.yml calibration_root to -> %s", resolved_calib_str)
 
         provided_score_threshold = getattr(args, "score_threshold", None)
         if provided_score_threshold is not None:
             if not 0.0 <= float(provided_score_threshold) <= 1.0:
                 raise ValueError("--score-threshold must be between 0 and 1.")
             cfg.setdefault("anipose", {}).setdefault("triangulation", {})["score_threshold"] = float(provided_score_threshold)
-            if hasattr(args, "config") and Path(args.config).exists():
+            if _persist_cli_edits and hasattr(args, "config") and Path(args.config).exists():
                 with edit_config(args.config) as raw_cfg:
                     raw_cfg.setdefault("anipose", {}).setdefault("triangulation", {})["score_threshold"] = float(provided_score_threshold)
                 logger.info(
@@ -888,7 +993,7 @@ def main():
             if "lightning_pose" not in cfg: cfg["lightning_pose"] = {}
             cfg["lightning_pose"]["multiview"] = provided_multiview
             # Auto-save it to config.yml for downstream steps
-            if hasattr(args, "config") and Path(args.config).exists():
+            if _persist_cli_edits and hasattr(args, "config") and Path(args.config).exists():
                 with edit_config(args.config) as raw_cfg:
                     if "lightning_pose" not in raw_cfg: raw_cfg["lightning_pose"] = {}
                     raw_cfg["lightning_pose"]["multiview"] = provided_multiview
@@ -901,7 +1006,7 @@ def main():
             if "multiview_overrides" not in cfg["lightning_pose"]: cfg["lightning_pose"]["multiview_overrides"] = {}
             cfg["lightning_pose"]["multiview_overrides"]["losses_to_use"] = ["pca_multiview", "temporal"]
             
-            if hasattr(args, "config") and Path(args.config).exists():
+            if _persist_cli_edits and hasattr(args, "config") and Path(args.config).exists():
                 with edit_config(args.config) as raw_cfg:
                     if "lightning_pose" not in raw_cfg: raw_cfg["lightning_pose"] = {}
                     if "multiview_overrides" not in raw_cfg["lightning_pose"]: raw_cfg["lightning_pose"]["multiview_overrides"] = {}
@@ -928,6 +1033,7 @@ def main():
             "n_workers": getattr(args, "n_workers", None),
             "trail_len": getattr(args, "trail_len", 230),
             "static_only": getattr(args, "static_only", False),
+            "fps": getattr(args, "fps", None),
         }
         
         if args.command == "phase":
@@ -1007,30 +1113,42 @@ def _find_run_folder_with_data(output_dir: Path) -> "Path | None":
     return None
 
 
-def _resolve_projects_root(args) -> Path:
-    """Resolve projects_root from CLI arg or from config.yml."""
+def _resolve_projects_root(args, cfg: dict | None = None) -> Path:
+    """Resolve projects_root from CLI arg, resolved cfg paths, or config.yml."""
     if getattr(args, "projects_root", None):
         return Path(args.projects_root)
-    config_path = Path(args.config)
+    if cfg and (cfg.get("paths") or {}).get("projects_root"):
+        return _orch.resolve_paths(cfg)["projects_root"]
+    config_path = Path(args.config) if getattr(args, "config", None) else Path("config.yml")
     if config_path.exists():
         import yaml
-        with open(config_path) as fh:
-            cfg = yaml.safe_load(fh)
-        proj = cfg.get("paths", {}).get("projects_root")
-        if proj:
-            return Path(proj)
+        with open(config_path, encoding="utf-8") as fh:
+            disk_cfg = yaml.safe_load(fh) or {}
+        disk_cfg.setdefault("paths", {})["config_path"] = str(config_path.resolve())
+        if (disk_cfg.get("paths") or {}).get("projects_root"):
+            return _orch.resolve_paths(disk_cfg)["projects_root"]
+    if cfg:
+        return _orch.resolve_paths(cfg)["projects_root"]
     return Path("projects")
+
+
+def _resolve_command_analysis_root(cfg: dict | None, *, required: bool = False) -> Path | None:
+    """Resolve analysis_root across active_analysis_root or single-root analysis_root configs."""
+    p_cfg = (cfg or {}).get("paths") or {}
+    has_active = bool(p_cfg.get("active_analysis_root") and p_cfg["active_analysis_root"] in (p_cfg.get("analysis_roots") or {}))
+    has_single = bool(p_cfg.get("analysis_root"))
+    if not has_active and not has_single:
+        if required:
+            raise ValueError("No active_analysis_root or analysis_root set in config.")
+        return None
+    return _orch.resolve_paths(cfg or {})["analysis_root"]
 
 
 def _handle_render(args, cfg) -> None:
     from behavior_pipeline.render.overlays import OverlayRenderer
 
-    projects_root = _resolve_projects_root(args)
-    
-    active_root_name = cfg.get("paths", {}).get("active_analysis_root")
-    if not active_root_name:
-        raise ValueError("No active_analysis_root set in config.")
-    analysis_root = Path(cfg["paths"]["analysis_roots"][active_root_name])
+    projects_root = _resolve_projects_root(args, cfg)
+    analysis_root = _resolve_command_analysis_root(cfg, required=True)
 
     renderer = OverlayRenderer(
         projects_root=projects_root,
@@ -1059,13 +1177,10 @@ def _handle_evaluate(args, cfg) -> None:
     if args.metric == "gradient":
         from behavior_pipeline.analytics.metrics import generate_static_gradient_plot
         from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
-        # Resolve dynamic pose-3d path if input-csv is relative and active root is set
         input_csv = args.input_csv
-        if not input_csv.is_absolute() and "active_analysis_root" in cfg.get("paths", {}):
-            analysis_root = Path(cfg["paths"]["analysis_roots"][cfg["paths"]["active_analysis_root"]])
-            # Try to construct the path if not fully provided
+        analysis_root = _resolve_command_analysis_root(cfg, required=False)
+        if not input_csv.is_absolute() and analysis_root is not None:
             if not (analysis_root / input_csv).exists():
-                # Search only inside configured (non-failed) trial dirs
                 trial_dirs = get_configured_trial_dirs(analysis_root, cfg)
                 candidates = [
                     p
@@ -1078,19 +1193,23 @@ def _handle_evaluate(args, cfg) -> None:
                     raise FileNotFoundError(f"Could not resolve dynamic path for {input_csv.name} in {analysis_root}")
             else:
                 input_csv = analysis_root / input_csv
-        generate_static_gradient_plot(
-            input_csv=input_csv,
-            out_dir=args.outdir,
-        )
+        cfg_bps = (cfg or {}).get("bodyparts") or ((cfg or {}).get("annotation") or {}).get("bodyparts")
+        plot_kwargs = {"input_csv": input_csv, "out_dir": args.outdir}
+        if cfg_bps:
+            plot_kwargs["bodyparts"] = list(cfg_bps)
+        generate_static_gradient_plot(**plot_kwargs)
     else:
         # compression (default)
         from behavior_pipeline.analytics.metrics import CompressionEvaluator
-        evaluator = CompressionEvaluator(
-            config_path=args.config,
-            mode=args.mode,
-            baseline=args.baseline,
-            outdir=args.outdir,
-        )
+        eval_kwargs = {
+            "config_path": args.config,
+            "mode": args.mode,
+            "baseline": args.baseline,
+            "outdir": args.outdir,
+        }
+        if cfg:
+            eval_kwargs["cfg_override"] = cfg
+        evaluator = CompressionEvaluator(**eval_kwargs)
         evaluator.run(
             camera_comparison=args.camera_comparison,
             model_comparison=args.model_comparison,
@@ -1112,13 +1231,15 @@ def _handle_visualize_3d(args, cfg) -> None:
         sys.exit(1)
 
     input_csv = args.input
-    if not input_csv.is_absolute() and "active_analysis_root" in cfg.get("paths", {}):
-        analysis_root = Path(cfg["paths"]["analysis_roots"][cfg["paths"]["active_analysis_root"]])
+    analysis_root = _resolve_command_analysis_root(cfg, required=False)
+    if not input_csv.is_absolute() and analysis_root is not None:
         if not (analysis_root / input_csv).exists():
             trial_dirs = get_configured_trial_dirs(analysis_root, cfg)
             candidates = [p for td in trial_dirs for p in td.rglob(input_csv.name)]
             if candidates:
                 input_csv = candidates[0]
+        else:
+            input_csv = analysis_root / input_csv
 
     plot_3d_trajectory(
         input_csv=input_csv,

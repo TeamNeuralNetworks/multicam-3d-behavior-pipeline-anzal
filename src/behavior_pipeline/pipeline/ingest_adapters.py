@@ -210,14 +210,18 @@ class SyncSpec:
 
         frame_col = raw["frame_col"] if "frame_col" in raw else 0
         timestamp_col = raw["timestamp_col"] if "timestamp_col" in raw else 2
+        if timestamp_col is None:
+            timestamp_col = 2
+        raw_tol = raw.get("tolerance_ms")
+        raw_unit = raw.get("time_unit")
         return cls(
-            mode=raw.get("mode", "bonsai_tsv"),
+            mode=raw.get("mode") or "bonsai_tsv",
             pattern=raw.get("pattern"),
             delimiter=raw.get("delimiter"),
             timestamp_col=timestamp_col,
             frame_col=frame_col,
-            time_unit=raw.get("time_unit", "s"),
-            tolerance_ms=float(raw.get("tolerance_ms", 2.0)),
+            time_unit=raw_unit if raw_unit else "s",
+            tolerance_ms=float(2.0 if raw_tol is None else raw_tol),
         )
 
     def find_sidecar(
@@ -283,8 +287,16 @@ def find_sync_sidecar(
         return None
     names = list(dict.fromkeys([*(cameras or []), camera_name]))
 
+    def _is_ignored_sidecar(candidate: Path) -> bool:
+        lower = candidate.name.lower()
+        return (
+            candidate.name.startswith(".")
+            or lower in IGNORED_SYNC_FILENAMES
+            or lower.startswith("collecteddata_")
+        )
+
     def unique(paths) -> Path | None:
-        matches = sorted(path for path in paths if path.is_file())
+        matches = sorted(path for path in paths if path.is_file() and not _is_ignored_sidecar(path))
         if len(matches) > 1:
             raise ValueError(f"Multiple timestamp sidecars for {camera_name} in {trial_dir}: {matches}")
         return matches[0] if matches else None
@@ -302,11 +314,11 @@ def find_sync_sidecar(
             if any(ch in formatted for ch in ("*", "?", "[")):
                 return unique(
                     candidate for candidate in trial_path.glob(formatted)
-                    if candidate.name not in ("sync_drift_report.csv", "conversion_ledger.csv")
+                    if not _is_ignored_sidecar(candidate)
                     and match_camera_from_stem(candidate.stem, names) == camera_name
                 )
             direct = trial_path / formatted
-            if direct.is_file():
+            if direct.is_file() and not _is_ignored_sidecar(direct):
                 return direct
             # Case-insensitive fallback in the same directory
             target_lower = formatted.lower()
@@ -314,7 +326,7 @@ def find_sync_sidecar(
 
         # Pattern without camera placeholder (e.g., "*_timestamps.csv")
         return unique(candidate for candidate in trial_path.glob(spec.pattern)
-                      if candidate.name not in ("sync_drift_report.csv", "conversion_ledger.csv")
+                      if not _is_ignored_sidecar(candidate)
                       and match_camera_from_stem(candidate.stem, names) == camera_name)
 
     if spec.mode in ("aol_tsv", "bonsai_tsv"):
@@ -340,13 +352,18 @@ def find_sync_sidecar(
     )
     for fname in default_names:
         cand = trial_path / fname
-        if cand.is_file():
+        if cand.is_file() and not _is_ignored_sidecar(cand):
             return cand
 
-    ignored = {"sync_drift_report.csv", "conversion_ledger.csv"}
     return unique(child for child in trial_path.iterdir()
-                  if child.name not in ignored and child.suffix.lower() in (".csv", ".tsv", ".txt")
+                  if not _is_ignored_sidecar(child) and child.suffix.lower() in (".csv", ".tsv", ".txt")
                   and match_camera_from_stem(child.stem, names) == camera_name)
+
+
+_TIME_ONLY_RE = re.compile(r"^\d{1,2}:\d{2}:\d{2}(?:\.\d+)?$")
+_DATE_TIME_GENERAL_RE = re.compile(
+    r"^(?:\d{4}[-/]\d{2}[-/]\d{2}|\d{2}[-/]\d{2}[-/]\d{4})[T;\s]\d{1,2}:\d{2}:\d{2}(?:\.\d+)?"
+)
 
 
 def _is_value_token(token: str) -> bool:
@@ -359,34 +376,56 @@ def _is_value_token(token: str) -> bool:
         return True
     except ValueError:
         pass
-    if _BONSAI_DT_RE.match(stripped):
-        return True
-    if re.match(r"^\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}", stripped):
+    if _BONSAI_DT_RE.match(stripped) or _TIME_ONLY_RE.match(stripped) or _DATE_TIME_GENERAL_RE.match(stripped):
         return True
     return False
 
 
 def _convert_timestamp_series(series: pd.Series, scale: float, source_name: str) -> pd.Series:
-    """Convert raw timestamp Series into float64 seconds."""
+    """Convert raw timestamp Series into float64 seconds (handling time-only midnight rollover)."""
     numeric = pd.to_numeric(series, errors="coerce")
     if numeric.notna().all():
         out = numeric.astype(float) * scale
     else:
         str_series = series.astype(str).str.strip()
-        epoch = pd.Timestamp("1970-01-01")
-        try:
-            dt = pd.to_datetime(str_series, format="%d-%m-%Y;%H:%M:%S.%f")
+        first_val = str_series.iloc[0] if len(str_series) else ""
+        if first_val and all(_TIME_ONLY_RE.match(v) for v in str_series):
+            # Time-only HH:MM:SS(.ffff) strings: parse seconds since midnight and unwrap midnight rollover.
+            td = pd.to_timedelta(str_series)
+            secs = (td / pd.Timedelta(seconds=1)).to_numpy(dtype=float, copy=True)
+            if len(secs) > 1:
+                jumps = np.where(np.diff(secs) < -43200.0, 86400.0, 0.0)
+                secs[1:] += np.cumsum(jumps)
+            out = pd.Series(secs, index=series.index, dtype=float)
+        else:
+            epoch = pd.Timestamp("1970-01-01")
+            is_dmy = bool(re.match(r"^\d{2}[-/]\d{2}[-/]\d{4}[;\s]", first_val))
+            dt = None
+            if ";" in first_val:
+                for fmt in ("%d-%m-%Y;%H:%M:%S.%f", "%d-%m-%Y;%H:%M:%S"):
+                    try:
+                        dt = pd.to_datetime(str_series, format=fmt)
+                        break
+                    except Exception:
+                        pass
+                if dt is None:
+                    try:
+                        normalized = str_series.str.replace(";", " ", n=1, regex=False)
+                        dt = pd.to_datetime(normalized, dayfirst=is_dmy, format="mixed")
+                    except Exception:
+                        dt = None
+            if dt is None:
+                try:
+                    dt = pd.to_datetime(str_series, dayfirst=is_dmy, format="mixed")
+                except TypeError:
+                    dt = pd.to_datetime(str_series, dayfirst=is_dmy)
+                except Exception as exc:
+                    raise ValueError(
+                        f"Cannot interpret timestamp column in '{source_name}': {exc}"
+                    ) from exc
+            if getattr(dt.dt, "tz", None) is not None:
+                dt = dt.dt.tz_convert("UTC").dt.tz_localize(None)
             out = ((dt - epoch) / pd.Timedelta(seconds=1)).astype(float)
-        except Exception:
-            try:
-                dt = pd.to_datetime(str_series)
-                if getattr(dt.dt, "tz", None) is not None:
-                    dt = dt.dt.tz_convert("UTC").dt.tz_localize(None)
-                out = ((dt - epoch) / pd.Timedelta(seconds=1)).astype(float)
-            except Exception as exc:
-                raise ValueError(
-                    f"Cannot interpret timestamp column in '{source_name}': {exc}"
-                ) from exc
 
     if not np.isfinite(out.to_numpy(dtype=float)).all():
         raise ValueError(f"Non-finite timestamp values encountered in '{source_name}'.")
@@ -588,6 +627,15 @@ def parse_sync_table(path: Path, spec: SyncSpec) -> pd.DataFrame:
             rel_arr = (rel_num.astype(float) * scale).to_numpy(dtype=float)
 
     sys_arr = sys_sec.to_numpy(dtype=float)
+    if rel_arr is not None and len(sys_arr) >= 2:
+        sys_span = float(sys_arr[-1] - sys_arr[0])
+        rel_span = float(rel_arr[-1] - rel_arr[0])
+        if sys_span > 0 and rel_span > 0:
+            ratio = rel_span / sys_span
+            for factor in (1e3, 1e6, 1e9):
+                if 0.5 * factor <= ratio <= 2.0 * factor:
+                    rel_arr = rel_arr / factor
+                    break
     if rel_arr is None:
         rel_arr = sys_arr - float(sys_arr[0])
 
@@ -1272,12 +1320,17 @@ def discover_flexible_trials(
             continue
 
         for dirpath, dirnames, filenames in os.walk(root):
+            curr_dir = Path(dirpath)
             dirnames[:] = sorted(
                 d
                 for d in dirnames
-                if d not in RESERVED_DIRECTORIES and not d.startswith(".")
+                if d not in RESERVED_DIRECTORIES
+                and not d.startswith(".")
+                and not (
+                    re.match(r"^run_\d{8}_\d{6}$", d)
+                    and (curr_dir / d / "outputs" / "hardware_analysis").exists()
+                )
             )
-            curr_dir = Path(dirpath)
             rel_path = curr_dir.relative_to(root)
 
             matched_files: List[Path] = []

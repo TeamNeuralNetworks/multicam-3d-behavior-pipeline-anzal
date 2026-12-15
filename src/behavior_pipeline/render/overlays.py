@@ -190,6 +190,9 @@ def _overlay_labels(
             likelihood_threshold=likelihood_threshold,
             dot_radius=dot_radius,
             show_labels=show_labels,
+            fps_override=float(output_fps) if output_fps else None,
+            crf=crf,
+            gop=gop,
         )
     except ImportError:
         raise ImportError(
@@ -352,7 +355,9 @@ def _render_quality_marker_video(
                     if lk_arr[frame_idx] < likelihood_thresh:
                         continue
                     xf, yf = x_arr[frame_idx], y_arr[frame_idx]
-                    if np.isnan(xf) or np.isnan(yf):
+                    if not (np.isfinite(xf) and np.isfinite(yf)):
+                        continue
+                    if abs(float(xf)) > 1e6 or abs(float(yf)) > 1e6:
                         continue
                     cx = int(round(xf))
                     cy = int(round(yf))
@@ -499,40 +504,82 @@ class OverlayRenderer:
 
         return sorted(found, key=_sort_key)
 
+    def _trial_output_prefix(self, trial_dir: Path, total_trials: int) -> str:
+        if total_trials <= 1:
+            return ""
+        from behavior_pipeline.core.utils import _relative_path_slug
+
+        return f"{_relative_path_slug(trial_dir, self.analysis_root)}_"
+
     def _iter_completed_single_view(self, quality: str):
         """
-        Yield (proj_dir, cam, quality, raw_csv, video_src) for every
-        completed camera in the trials.
-        Uses projects_root to store labeled videos output.
+        Yield (proj_dir, trial_dir, trial_prefix, cam, quality, raw_csv, video_src)
+        for every completed camera in the configured trials.
         """
+        from behavior_pipeline.core.virtual_cameras import resolve_camera_video
         from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+
         trial_dirs = get_configured_trial_dirs(self.analysis_root, self.cfg)
         cameras = self.cfg.get("cameras", self.CAMERAS)
 
         for trial_dir in trial_dirs:
+            t_prefix = self._trial_output_prefix(trial_dir, len(trial_dirs))
+            pred_dir = trial_dir / "predictions" / quality
             for cam in cameras:
-                proj_name  = f"LP_{cam}_{quality}"
-                proj_dir   = self.projects_root / proj_name
+                proj_name = f"LP_{cam}_{quality}"
+                proj_dir = self.projects_root / proj_name
 
-                raw_csv   = trial_dir / "predictions" / quality / f"{cam}.csv"
-                video_src = trial_dir / f"{cam}.mp4"
+                raw_csv = pred_dir / f"{cam}.csv"
+                if not raw_csv.exists():
+                    slot0_csv = pred_dir / "model_0" / f"{cam}.csv"
+                    if slot0_csv.exists():
+                        raw_csv = slot0_csv
+                video_src = resolve_camera_video(trial_dir, cam, self.cfg) or (trial_dir / f"{cam}.mp4")
 
                 if not raw_csv.exists():
                     continue
                 if not video_src.exists():
                     continue
 
-                yield proj_dir, cam, quality, raw_csv, video_src
+                yield proj_dir, trial_dir, t_prefix, cam, quality, raw_csv, video_src
 
     def _iter_completed_multiview(self, quality: str):
         """
-        Yield (mv_proj_dir, view_csv_name, real_cam, quality, raw_csv, video_src)
-        for every completed LP_Multiview_{quality} project.
+        Yield (mv_proj_dir, trial_dir, trial_prefix, csv_stem, real_cam, quality, raw_csv, video_src)
+        for every completed multiview prediction across configured trials (with legacy fallback).
         """
-        mv_proj_name = f"LP_Multiview_{quality}"
-        mv_proj_dir  = self.projects_root / "multiview" / mv_proj_name
-        status_file  = mv_proj_dir / "outputs" / "train_status.json"
+        from behavior_pipeline.core.virtual_cameras import resolve_camera_video
+        from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
 
+        mv_proj_name = f"LP_Multiview_{quality}"
+        mv_proj_dir = self.projects_root / "multiview" / mv_proj_name
+        cameras = self.cfg.get("cameras", self.CAMERAS)
+        trial_dirs = get_configured_trial_dirs(self.analysis_root, self.cfg) if self.analysis_root.is_dir() else []
+
+        yielded_any = False
+        for trial_dir in trial_dirs:
+            t_prefix = self._trial_output_prefix(trial_dir, len(trial_dirs))
+            pred_dir = trial_dir / "predictions" / quality
+            if not pred_dir.is_dir():
+                continue
+            for real_cam in cameras:
+                raw_csv = pred_dir / f"{real_cam}.csv"
+                if not raw_csv.exists():
+                    slot0_csv = pred_dir / "model_0" / f"{real_cam}.csv"
+                    if slot0_csv.exists():
+                        raw_csv = slot0_csv
+                if not raw_csv.exists():
+                    continue
+                video_src = resolve_camera_video(trial_dir, real_cam, self.cfg) or (trial_dir / f"{real_cam}.mp4")
+                if not video_src.exists():
+                    continue
+                yielded_any = True
+                yield mv_proj_dir, trial_dir, t_prefix, real_cam, real_cam, quality, raw_csv, video_src
+
+        if yielded_any:
+            return
+
+        status_file = mv_proj_dir / "outputs" / "train_status.json"
         if not _is_training_completed(status_file):
             return
 
@@ -541,7 +588,7 @@ class OverlayRenderer:
             return
 
         for view_csv_name, real_cam in VIEW_TO_CAM.items():
-            raw_csv   = preds_dir / f"{view_csv_name}.csv"
+            raw_csv = preds_dir / f"{view_csv_name}.csv"
             video_src = self.projects_root / f"LP_{real_cam}_{quality}" / "videos" / f"{real_cam}.mp4"
 
             if not raw_csv.exists():
@@ -551,20 +598,13 @@ class OverlayRenderer:
                 print(f"  [skip] {mv_proj_name}/{real_cam}: source video not found at {video_src}")
                 continue
 
-            yield mv_proj_dir, view_csv_name, real_cam, quality, raw_csv, video_src
+            yield mv_proj_dir, mv_proj_dir, "", view_csv_name, real_cam, quality, raw_csv, video_src
 
     # ── Single-view rendering ─────────────────────────────────────────────────
 
     def render_single_view(self, mode: str = "both") -> None:
         """
         Render labeled overlay videos for completed single-view LP projects.
-
-        Parameters
-        ----------
-        mode : {"raw", "eks", "both"}
-            "raw"  → raw predictions only.
-            "eks"  → EKS-smoothed predictions only.
-            "both" → both raw and EKS (default).
         """
         mode = mode.lower()
         if mode not in {"raw", "eks", "both"}:
@@ -572,29 +612,30 @@ class OverlayRenderer:
 
         for quality in self.quality_sets:
             print(f"\n=== [single-view] quality={quality} ===")
-            for proj_dir, cam, q, raw_csv, video_src in self._iter_completed_single_view(quality):
-                proj_name   = proj_dir.name
-                out_dir     = proj_dir / "labeled_videos_custom"
+            for proj_dir, _trial_dir, t_prefix, cam, q, raw_csv, video_src in self._iter_completed_single_view(quality):
+                proj_name = proj_dir.name
+                out_dir = proj_dir / "labeled_videos_custom"
                 out_dir.mkdir(parents=True, exist_ok=True)
 
-                eks_csv      = raw_csv.with_name(f"{cam}_eks.csv")
-                out_path_raw = out_dir / f"{cam}_raw_labeled.mp4"
-                out_path_eks = out_dir / f"{cam}_eks_labeled.mp4"
+                existing_eks = raw_csv.parent / f"{cam}_eks.csv"
+                eks_csv = existing_eks if existing_eks.exists() else (out_dir / f"{t_prefix}{cam}_eks_adhoc.csv")
+                out_path_raw = out_dir / f"{t_prefix}{cam}_raw_labeled.mp4"
+                out_path_eks = out_dir / f"{t_prefix}{cam}_eks_labeled.mp4"
 
                 needs_raw = (mode in {"raw", "both"}) and not out_path_raw.exists()
                 needs_eks = (mode in {"eks", "both"}) and not out_path_eks.exists()
 
                 if not needs_raw and not needs_eks:
-                    print(f"  [skip] {proj_name}: outputs already exist")
+                    print(f"  [skip] {proj_name}/{t_prefix}{cam}: outputs already exist")
                     continue
 
-                print(f"\n  [single-view] {proj_name}")
-                if needs_eks:
-                    print(f"    Smoothing {cam} (smooth_param={self.smooth_param})…")
+                print(f"\n  [single-view] {proj_name} ({t_prefix}{cam})")
+                if needs_eks and not existing_eks.exists():
+                    print(f"    Smoothing {cam} (smooth_param={self.smooth_param})...")
                     _smooth_pose_csv(raw_csv, eks_csv, self.smooth_param)
 
                 if needs_raw:
-                    print(f"    Rendering RAW overlay…")
+                    print("    Rendering RAW overlay...")
                     _overlay_labels(
                         video_path=video_src, csv_path=raw_csv,
                         output_path=out_path_raw,
@@ -614,7 +655,7 @@ class OverlayRenderer:
                     )
 
                 if needs_eks:
-                    print(f"    Rendering EKS overlay…")
+                    print("    Rendering EKS overlay...")
                     _overlay_labels(
                         video_path=video_src, csv_path=eks_csv,
                         output_path=out_path_eks,
@@ -638,10 +679,6 @@ class OverlayRenderer:
     def render_multiview(self, mode: str = "both") -> None:
         """
         Render labeled overlay videos for completed multiview LP projects.
-
-        Parameters
-        ----------
-        mode : {"raw", "eks", "both"}
         """
         mode = mode.lower()
         if mode not in {"raw", "eks", "both"}:
@@ -651,26 +688,27 @@ class OverlayRenderer:
             print(f"\n=== [multiview] quality={quality} ===")
             mv_proj_name = f"LP_Multiview_{quality}"
 
-            for mv_proj_dir, view_csv_name, real_cam, q, raw_csv, video_src in \
+            for mv_proj_dir, _trial_dir, t_prefix, view_csv_name, real_cam, q, raw_csv, video_src in \
                     self._iter_completed_multiview(quality):
 
                 out_dir = mv_proj_dir / "labeled_videos_custom"
                 out_dir.mkdir(parents=True, exist_ok=True)
 
-                eks_csv      = raw_csv.with_name(f"{view_csv_name}_eks.csv")
-                out_path_raw = out_dir / f"{real_cam}_raw_labeled.mp4"
-                out_path_eks = out_dir / f"{real_cam}_eks_labeled.mp4"
+                existing_eks = raw_csv.parent / f"{view_csv_name}_eks.csv"
+                eks_csv = existing_eks if existing_eks.exists() else (out_dir / f"{t_prefix}{real_cam}_eks_adhoc.csv")
+                out_path_raw = out_dir / f"{t_prefix}{real_cam}_raw_labeled.mp4"
+                out_path_eks = out_dir / f"{t_prefix}{real_cam}_eks_labeled.mp4"
 
                 needs_raw = (mode in {"raw", "both"}) and not out_path_raw.exists()
                 needs_eks = (mode in {"eks", "both"}) and not out_path_eks.exists()
 
                 if not needs_raw and not needs_eks:
-                    print(f"  [skip] {mv_proj_name}/{real_cam}: outputs already exist")
+                    print(f"  [skip] {mv_proj_name}/{t_prefix}{real_cam}: outputs already exist")
                     continue
 
-                print(f"\n  [multiview] {mv_proj_name} — {real_cam}")
-                if needs_eks:
-                    print(f"    Smoothing (smooth_param={self.smooth_param})…")
+                print(f"\n  [multiview] {mv_proj_name} -- {t_prefix}{real_cam}")
+                if needs_eks and not existing_eks.exists():
+                    print(f"    Smoothing (smooth_param={self.smooth_param})...")
                     _smooth_pose_csv(raw_csv, eks_csv, self.smooth_param)
 
                 if needs_raw:

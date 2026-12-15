@@ -47,6 +47,8 @@ def _render_worker(job: dict) -> dict:
     try:
         video, destination = Path(job["video_src"]), Path(job["out_path"])
         settings = {key: job[key] for key in ("likelihood_threshold", "dot_radius", "show_labels")}
+        if job.get("fps_override"):
+            settings["fps_override"] = float(job["fps_override"])
         with tempfile.TemporaryDirectory(prefix="bp-overlay-") as directory:
             output = Path(directory) / destination.name
             _post.overlay_label_layers(video_path=video, layers=layers, output_path=output, **settings)
@@ -101,6 +103,21 @@ def _build_render_jobs(
         out_dir = trial_dir / "labeled_videos"
         out_dir.mkdir(exist_ok=True)
         pred_dir = trial_pred_dir(trial_dir, pred_dir_name)
+        verified_fps = None
+        preflight_marker = trial_dir / ".preflight_ok"
+        if preflight_marker.is_file():
+            try:
+                pf_data = json.loads(preflight_marker.read_text(encoding="utf-8"))
+                raw_fps = float(pf_data.get("fps") or 0.0)
+                if 0.0 < raw_fps <= 1000.0:
+                    verified_fps = raw_fps
+            except (OSError, ValueError, TypeError):
+                verified_fps = None
+
+        slot_dirs = sorted(
+            d for d in pred_dir.glob("model_*")
+            if d.is_dir() and d.name.rsplit("_", 1)[-1].isdigit()
+        ) if pred_dir.is_dir() else []
 
         for cam in cameras:
             # ── Video source — resolve virtual camera fallback here ──────────
@@ -123,27 +140,37 @@ def _build_render_jobs(
 
             raw_csv = pred_dir / f"{cam}.csv"
             eks_csv = pred_dir / f"{cam}_eks.csv"
-            if not eks_csv.exists():
+            single_slot_csv = (
+                slot_dirs[0] / f"{cam}.csv"
+                if len(slot_dirs) == 1 and (slot_dirs[0] / f"{cam}.csv").exists()
+                else None
+            )
+            if eks_csv.exists():
+                ensemble_count = _eks_ensemble_count(pred_dir, cam)
+                layers: list = [{"csv_path": str(eks_csv), "label": "EKS", "kind": "eks"}]
+                raw_slot_count = 0
+                for slot_label in _eks_used_slot_labels(pred_dir, cam):
+                    slot_raw_csv = pred_dir / slot_label / f"{cam}.csv"
+                    if slot_raw_csv.exists():
+                        layers.append(
+                            {"csv_path": str(slot_raw_csv), "label": slot_label, "kind": "raw"}
+                        )
+                        raw_slot_count += 1
+                if raw_slot_count == 0 and raw_csv.exists():
+                    layers.append({"csv_path": str(raw_csv), "label": "raw", "kind": "raw"})
+            elif raw_csv.exists():
+                ensemble_count = 1
+                layers = [{"csv_path": str(raw_csv), "label": "raw", "kind": "raw"}]
+            elif single_slot_csv is not None:
+                ensemble_count = 1
+                layers = [{"csv_path": str(single_slot_csv), "label": slot_dirs[0].name, "kind": "raw"}]
+            else:
                 logger.warning(
-                    "[label-videos] No EKS CSV for camera '%s' in '%s' — skipping.",
+                    "[label-videos] No EKS or single-slot prediction CSV for camera '%s' in '%s' -- skipping.",
                     cam, trial_dir.name,
                 )
                 skipped_no_eks += 1
                 continue
-
-            # ── Layer list (EKS + per-slot raw) ─────────────────────────────
-            ensemble_count = _eks_ensemble_count(pred_dir, cam)
-            layers: list = [{"csv_path": str(eks_csv), "label": "EKS", "kind": "eks"}]
-            raw_slot_count = 0
-            for slot_label in _eks_used_slot_labels(pred_dir, cam):
-                slot_raw_csv = pred_dir / slot_label / f"{cam}.csv"
-                if slot_raw_csv.exists():
-                    layers.append(
-                        {"csv_path": str(slot_raw_csv), "label": slot_label, "kind": "raw"}
-                    )
-                    raw_slot_count += 1
-            if raw_slot_count == 0 and raw_csv.exists():
-                layers.append({"csv_path": str(raw_csv), "label": "raw", "kind": "raw"})
 
             # ── Output path ──────────────────────────────────────────────────
             out_path = (
@@ -169,18 +196,19 @@ def _build_render_jobs(
                 except (OSError, ValueError, AttributeError):
                     pass
 
-            jobs.append(
-                {
-                    "video_src": str(video_src),
-                    "layers": layers,
-                    "out_path": str(out_path),
-                    "trial": trial_dir.name,
-                    "cam": cam,
-                    "inputs": inputs,
-                    "render_options": render_options,
-                    **settings,
-                }
-            )
+            job_entry = {
+                "video_src": str(video_src),
+                "layers": layers,
+                "out_path": str(out_path),
+                "trial": trial_dir.name,
+                "cam": cam,
+                "inputs": inputs,
+                "render_options": render_options,
+                **settings,
+            }
+            if verified_fps is not None:
+                job_entry["fps_override"] = verified_fps
+            jobs.append(job_entry)
 
     return jobs, skipped_no_video, skipped_no_eks, skipped_existing, trials_with_existing
 

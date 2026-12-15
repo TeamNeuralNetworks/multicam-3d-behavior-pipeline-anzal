@@ -44,8 +44,8 @@ import csv
 import json
 from dataclasses import asdict
 import inspect
-import json
 import logging
+import math
 import os
 import queue
 import re
@@ -314,7 +314,13 @@ def convert_avi_to_mp4(
         
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        fps = target_fps if target_fps is not None else (cap.get(cv2.CAP_PROP_FPS) or 30.0)
+        raw_cap_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if target_fps is not None and math.isfinite(float(target_fps)) and float(target_fps) > 0:
+            fps = float(target_fps)
+        elif math.isfinite(raw_cap_fps) and raw_cap_fps > 0:
+            fps = raw_cap_fps
+        else:
+            fps = 30.0
         
         cmd = [
             FFMPEG, "-y",
@@ -336,7 +342,24 @@ def convert_avi_to_mp4(
             str(dst_mp4)
         ]
         
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        import threading
+
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, **_POPEN_FLAGS)
+        stderr_chunks: list[bytes] = []
+
+        def _drain_stderr() -> None:
+            if proc.stderr:
+                try:
+                    chunk = proc.stderr.read()
+                    if isinstance(chunk, (bytes, bytearray)):
+                        stderr_chunks.append(bytes(chunk))
+                    elif isinstance(chunk, str):
+                        stderr_chunks.append(chunk.encode("utf-8", errors="replace"))
+                except Exception:
+                    pass
+
+        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        stderr_thread.start()
         
         current_idx = -1
         ret = True
@@ -368,14 +391,14 @@ def convert_avi_to_mp4(
             cap.release()
             
             # communicate() tries to flush stdin, which crashes if we already closed it.
-            # Since we manage stdin manually, we must use wait() and read() instead.
+            # Since we manage stdin manually, we must use wait() and background stderr drain.
             try:
                 proc.wait(timeout=300)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-            
-            stderr = proc.stderr.read() if proc.stderr else b""
+            stderr_thread.join(timeout=5.0)
+            stderr = b"".join(stderr_chunks)
             
             if proc.returncode != 0:
                 raise RuntimeError(f"FFmpeg failed with code {proc.returncode}:\n{stderr.decode(errors='replace')}")
@@ -435,21 +458,26 @@ def mirror_aux_files(
     preflight step detects the missing input instead of silently continuing.
     """
     patterns: list[str] = ["*.txt", "*.mat"]
-    if sync_spec is not None and sync_spec.mode == "generic_table":
+    if sync_spec is not None and sync_spec.mode != "video_only":
         patterns.extend(["*.tsv", "*.csv"])
-        if sync_spec.pattern and not any(
-            tok in sync_spec.pattern for tok in ("{camera}", "{cam}", "{camera_name}")
-        ):
-            if sync_spec.pattern not in patterns:
-                patterns.append(sync_spec.pattern)
+        if sync_spec.pattern:
+            glob_pat = sync_spec.pattern
+            for tok in ("{camera}", "{cam}", "{camera_name}"):
+                glob_pat = glob_pat.replace(tok, "*")
+            if glob_pat not in patterns:
+                patterns.append(glob_pat)
 
-    ignored_names = {LEDGER_FILENAME, "sync_drift_report.csv"}
+    ignored_names = {LEDGER_FILENAME, "sync_drift_report.csv", "ssim_report.csv"}
     seen_files: set[Path] = set()
 
     def _is_critical_sync_file(file_path: Path) -> bool:
-        if file_path.name.endswith("-relative times.txt"):
+        if file_path.name.lower().endswith("-relative times.txt"):
             return True
-        if sync_spec is not None and sync_spec.mode == "generic_table":
+        if sync_spec is not None and sync_spec.mode != "video_only":
+            if sync_spec.pattern:
+                ext = Path(sync_spec.pattern).suffix.lower()
+                if ext and file_path.suffix.lower() == ext:
+                    return True
             return file_path.suffix.lower() in (".csv", ".tsv", ".txt")
         return False
 
@@ -597,6 +625,8 @@ def process_one_avi(
     frame_mapping: Optional[List[int]] = None,
     target_fps: Optional[float] = None,
     avi_frame_count: int = -1,
+    camera_name: Optional[str] = None,
+    smart_sync_verified: bool = False,
 ) -> str:
     """
     Convert one source .avi to H.264 MP4.
@@ -619,24 +649,19 @@ def process_one_avi(
     -------
     A human-readable status string logged by the main thread.
     """
-    cam_name = derive_camera_name(src_avi.stem)
+    cam_name = camera_name or derive_camera_name(src_avi.stem)
     label    = f"{src_avi.parent.name}/{src_avi.name}"
 
-    # ── Smart skip / frame-count validation ──────────────────────────────────
-    # expected: the exact frame count the output MP4 should contain.
-    #   - end_frame        if this trial was auto-cropped for sync alignment
-    #   - avi_frame_count  if no crop was applied (pre-probed in discover_trial_tasks)
-    #
-    # Re-encode only when something is actually wrong with the existing file.
-    # A matching frame count means the file is good — preserve it even when
-    # --force was requested.  This protects fully-functional videos from being
-    # needlessly re-encoded during partial-failure re-runs.
     if dst_mp4.exists() and dst_mp4.stat().st_size > 0:
-        if force or frame_mapping is not None:
+        if force or (frame_mapping is not None and not smart_sync_verified):
             logger.info("  [FORCE] %s — re-encoding unconditionally.", dst_mp4.name)
         else:
-            mp4_n    = count_frames(dst_mp4)
-            expected = end_frame if end_frame is not None else avi_frame_count
+            mp4_n = count_frames(dst_mp4)
+            expected = (
+                len(frame_mapping)
+                if frame_mapping is not None
+                else (end_frame if end_frame is not None else avi_frame_count)
+            )
 
             if mp4_n <= 0:
                 logger.warning(
@@ -751,8 +776,8 @@ def process_one_avi(
         "Camera_Name":                cam_name,
         "AVI_Frames":                 avi_frames if avi_frames >= 0 else "ERROR",
         "MP4_Frames":                 mp4_frames if mp4_frames >= 0 else "ERROR",
-        "Frame_Mismatch":             frame_mismatch if frame_mismatch >= 0 else "ERROR",
-        "Trial_Cam_Mismatch":         trial_cam_mismatch if trial_cam_mismatch >= 0 else "ERROR",
+        "Frame_Mismatch":             frame_mismatch if (mp4_ok and avi_frames >= 0 and mp4_frames >= 0) else "ERROR",
+        "Trial_Cam_Mismatch":         trial_cam_mismatch if (avi_frames >= 0 and baseline_frames >= 0) else "ERROR",
         "AVI_Size_MB":                _fmt_size(avi_size),
         "MP4_Size_MB":                _fmt_size(mp4_size),
         "Total_Process_Time_Seconds": f"{elapsed:.2f}",
@@ -781,7 +806,8 @@ def _parse_tsv(tsv_path: Path) -> pd.DataFrame:
     try:
         df["system_time"] = df["system_time"].astype(float)
     except (ValueError, TypeError):
-        df["system_time"] = pd.to_datetime(df["system_time"], format="%d-%m-%Y;%H:%M:%S.%f").astype("int64") / 1e9
+        dt = pd.to_datetime(df["system_time"], format="%d-%m-%Y;%H:%M:%S.%f")
+        df["system_time"] = ((dt - pd.Timestamp("1970-01-01")) / pd.Timedelta(seconds=1)).astype(float)
     return df
 
 def _normalize_video_extensions(video_extensions: Sequence[str]) -> tuple[str, ...]:
@@ -818,11 +844,103 @@ def _list_trial_videos(
 def ordered_timestamp_values(table: pd.DataFrame, source: Path) -> np.ndarray:
     """Return one timestamp per recorded frame in acquisition order."""
     frame_ids = table["frame_index"].to_numpy()
-    times = table["system_time"].to_numpy(dtype=float)
-    if (not len(times) or not np.isfinite(times).all()
-            or np.any(np.diff(frame_ids) <= 0) or np.any(np.diff(times) <= 0)):
+    times = table["system_time"].to_numpy(dtype=float).copy()
+    if not len(times) or not np.isfinite(times).all() or np.any(np.diff(frame_ids) <= 0):
         raise ValueError(f"Frame IDs and timestamps must be strictly increasing in {source}.")
+
+    diffs = np.diff(times)
+    if np.any(diffs < 0):
+        raise ValueError(f"Frame IDs and timestamps must be strictly increasing in {source}.")
+    if np.any(diffs == 0):
+        # Resolve coarse wall-clock rounding ties locally without replacing the camera's
+        # host system_time clock domain (preventing multi-millisecond crystal skew on long runs).
+        rel = (
+            table["relative_time"].to_numpy(dtype=float)
+            if "relative_time" in table.columns and len(table["relative_time"]) == len(times)
+            else None
+        )
+        has_distinct_rel = bool(
+            rel is not None
+            and np.isfinite(rel).all()
+            and not np.allclose(rel - rel[0], times - times[0], rtol=0.0, atol=1e-12)
+        )
+        idx = 0
+        n = len(times)
+        while idx < n - 1:
+            if times[idx + 1] != times[idx]:
+                idx += 1
+                continue
+            end = idx + 1
+            while end < n and times[end] == times[idx]:
+                end += 1
+            run_len = end - idx
+            if has_distinct_rel and rel is not None:
+                if not np.all(np.diff(rel[idx:end]) > 0):
+                    raise ValueError(f"Frame IDs and timestamps must be strictly increasing in {source}.")
+                rel_span = float(rel[end - 1] - rel[idx])
+                if rel_span > 0.015:
+                    raise ValueError(f"Frame IDs and timestamps must be strictly increasing in {source}.")
+            elif run_len > 4:
+                raise ValueError(f"Frame IDs and timestamps must be strictly increasing in {source}.")
+            t_base = float(times[idx])
+            if has_distinct_rel and rel is not None:
+                rel_total = float(rel[end - 1] - rel[idx])
+                next_gap = float(times[end] - t_base) if end < n else float("inf")
+                scale_rel = (0.9 * next_gap / rel_total) if (end < n and rel_total >= next_gap and rel_total > 0) else 1.0
+                for offset in range(1, run_len):
+                    times[idx + offset] = t_base + float(rel[idx + offset] - rel[idx]) * scale_rel
+            else:
+                if end < n:
+                    next_gap = float(times[end] - t_base)
+                    step = min(1e-5, 0.5 * next_gap / float(run_len))
+                else:
+                    step = 1e-5
+                for offset in range(1, run_len):
+                    times[idx + offset] = t_base + step * offset
+            idx = end
+        if np.any(np.diff(times) <= 0):
+            raise ValueError(f"Frame IDs and timestamps must be strictly increasing in {source}.")
     return times
+
+
+def _max_consecutive_true(mask: np.ndarray) -> int:
+    """Return length of the longest contiguous run of True values in a 1D boolean array."""
+    if mask.size == 0 or not np.any(mask):
+        return 0
+    padded = np.concatenate(([False], mask.astype(bool), [False]))
+    edges = np.flatnonzero(padded[1:] != padded[:-1])
+    lengths = edges[1::2] - edges[0::2]
+    return int(lengths.max()) if lengths.size else 0
+
+
+def _clamp_sync_table_to_video(
+    df: pd.DataFrame,
+    vid: Path,
+    cam_frame_counts: Optional[Dict[Path, int]],
+) -> pd.DataFrame:
+    """Align timestamp table rows to readable video packet count when stop-flush differs by a few tail rows."""
+    if not cam_frame_counts:
+        return df
+    n_vid = int(cam_frame_counts.get(vid, -1))
+    if n_vid <= 0 or len(df) == n_vid:
+        return df
+    delta = len(df) - n_vid
+    max_stop_flush_delta = max(5, int(round(0.01 * n_vid)))
+    if abs(delta) <= max_stop_flush_delta:
+        usable = min(len(df), n_vid)
+        logger.warning(
+            "  [SMART SYNC] %s has %d timestamp row(s) vs %d video frame(s) "
+            "(stop-flush delta=%+d); clamping to %d common frame(s).",
+            vid.name,
+            len(df),
+            n_vid,
+            delta,
+            usable,
+        )
+        return df.iloc[:usable].copy()
+    raise ValueError(
+        f"Timestamp rows ({len(df)}) do not match source frames ({n_vid}) for {vid}."
+    )
 
 
 def probe_video_timeline(path: Path) -> tuple[np.ndarray, float]:
@@ -848,11 +966,17 @@ def calculate_frame_mapping(
     sync_spec: Optional[SyncSpec] = None,
     video_extensions: Sequence[str] = (".avi",),
     camera_names: Optional[Sequence[str]] = None,
+    cam_frame_counts: Optional[Dict[Path, int]] = None,
 ) -> Dict[Path, List[int]]:
     """
     Parse synchronization sidecar files to produce a nearest-neighbor frame
-    mapping for each camera aligned to the master time axis of *baseline_file*.
-    Returns a dictionary mapping each video path to source frame indices.
+    mapping for each camera aligned to the shared temporal overlap of *baseline_file*.
+
+    Trims asynchronous start/stop buffer overhang across cameras before checking
+    inter-camera residuals, and omits isolated mid-trial dropped hardware pulses
+    (<= 5% of a >= 20-frame overlap, max streak <= 10 frames) across all views
+    so every retained frame satisfies ``<= spec.tolerance_s`` without duplicating
+    stale frames.
     """
     spec = sync_spec if sync_spec is not None else SyncSpec()
     if spec.mode == "video_only":
@@ -880,16 +1004,17 @@ def calculate_frame_mapping(
         logger.warning("Failed to parse baseline sync table %s: %s", baseline_sidecar.name, exc)
         return {}
 
-    master_times = ordered_timestamp_values(base_df, baseline_sidecar)
-    mappings: Dict[Path, List[int]] = {}
+    base_df = _clamp_sync_table_to_video(base_df, baseline_file, cam_frame_counts)
+    master_times_full = ordered_timestamp_values(base_df, baseline_sidecar)
 
     video_files = _list_trial_videos(
         trial_src, video_extensions=video_extensions, camera_names=camera_names
     )
     seen_sidecars = {baseline_sidecar.resolve(): baseline_cam}
+    target_times_by_vid: Dict[Path, np.ndarray] = {}
+
     for vid in video_files:
         if vid == baseline_file:
-            mappings[vid] = list(range(len(master_times)))
             continue
 
         cam = derive_camera_name(vid.stem, camera_names=camera_names)
@@ -915,11 +1040,45 @@ def calculate_frame_mapping(
             logger.warning("Failed to parse sync table %s: %s", sidecar_path.name, exc)
             return {}
 
-        target_times = ordered_timestamp_values(target_df, sidecar_path)
+        target_df = _clamp_sync_table_to_video(target_df, vid, cam_frame_counts)
+        target_times_by_vid[vid] = ordered_timestamp_values(target_df, sidecar_path)
 
+    if not target_times_by_vid:
+        return {baseline_file: list(range(len(master_times_full)))}
+
+    all_series = [master_times_full, *target_times_by_vid.values()]
+    t_overlap_start = max(float(ts[0]) for ts in all_series) - spec.tolerance_s
+    t_overlap_end = min(float(ts[-1]) for ts in all_series) + spec.tolerance_s
+    overlap_mask = (
+        (master_times_full >= t_overlap_start - 1e-12)
+        & (master_times_full <= t_overlap_end + 1e-12)
+    )
+    master_indices = np.flatnonzero(overlap_mask)
+    if len(master_indices) == 0:
+        raise ValueError(
+            f"No overlapping timestamp window across cameras in trial '{trial_src.name}'."
+        )
+
+    if len(master_indices) < len(master_times_full):
+        head_trimmed = int(master_indices[0])
+        tail_trimmed = int(len(master_times_full) - 1 - master_indices[-1])
+        logger.info(
+            "  [SMART SYNC] Trimmed baseline %s to shared camera overlap (%d -> %d frames; head=%d, tail=%d).",
+            baseline_file.name,
+            len(master_times_full),
+            len(master_indices),
+            head_trimmed,
+            tail_trimmed,
+        )
+
+    master_times = master_times_full[master_indices]
+    closest_by_vid: Dict[Path, np.ndarray] = {}
+    residual_by_vid: Dict[Path, np.ndarray] = {}
+    within_tol_masks: List[np.ndarray] = []
+
+    for vid, target_times in target_times_by_vid.items():
         indices = np.searchsorted(target_times, master_times)
         indices = np.clip(indices, 0, len(target_times) - 1)
-
         left_indices = np.clip(indices - 1, 0, len(target_times) - 1)
 
         diff_right = np.abs(target_times[indices] - master_times)
@@ -927,13 +1086,47 @@ def calculate_frame_mapping(
 
         closest = np.where(diff_left <= diff_right + 1e-12, left_indices, indices)
         residual = np.abs(target_times[closest] - master_times)
-        if np.any(residual > spec.tolerance_s + 1e-12):
-            raise ValueError(
-                f"Smart-sync residual for {vid.name} exceeds {spec.tolerance_ms:g} ms "
-                f"(maximum {residual.max() * 1000:.3f} ms)."
-            )
-        mappings[vid] = closest.tolist()
+        closest_by_vid[vid] = closest
+        residual_by_vid[vid] = residual
+        within_tol_masks.append(residual <= (spec.tolerance_s + 1e-12))
 
+    joint_valid = np.logical_and.reduce(within_tol_masks)
+    if not np.all(joint_valid):
+        n_overlap = len(master_indices)
+        n_unmatched = int(np.sum(~joint_valid))
+        max_streak = _max_consecutive_true(~joint_valid)
+        can_drop_isolated = (
+            n_overlap >= 20
+            and (n_unmatched / float(n_overlap)) <= 0.05
+            and max_streak <= 10
+            and int(np.sum(joint_valid)) > 0
+        )
+        if can_drop_isolated:
+            master_indices = master_indices[joint_valid]
+            for vid in list(closest_by_vid.keys()):
+                closest_by_vid[vid] = closest_by_vid[vid][joint_valid]
+            logger.warning(
+                "  [SMART SYNC] Omitted %d isolated unmatched hardware pulse(s) "
+                "(max consecutive=%d, %.2f%% of overlap) in trial %s so all %d "
+                "retained frames satisfy <= %g ms inter-camera alignment.",
+                n_unmatched,
+                max_streak,
+                100.0 * n_unmatched / float(n_overlap),
+                trial_src.name,
+                len(master_indices),
+                spec.tolerance_ms,
+            )
+        else:
+            for vid, residual in residual_by_vid.items():
+                if np.any(residual > spec.tolerance_s + 1e-12):
+                    raise ValueError(
+                        f"Smart-sync residual for {vid.name} exceeds {spec.tolerance_ms:g} ms "
+                        f"(maximum {residual.max() * 1000:.3f} ms)."
+                    )
+
+    mappings: Dict[Path, List[int]] = {baseline_file: master_indices.tolist()}
+    for vid, closest in closest_by_vid.items():
+        mappings[vid] = closest.tolist()
     return mappings
 
 
@@ -1013,17 +1206,28 @@ def discover_trial_tasks(
 
     logger.info("\n[TRIAL] %s  (%d video file(s))", trial_src, len(avi_files))
 
+    ordered_by_cam = sorted(
+        avi_files,
+        key=lambda f: (derive_camera_name(f.stem, camera_names=camera_names), f.name),
+    )
+    baseline_file = None
     if ref_cam:
-        baseline_file = next(
-            (
-                f
-                for f in avi_files
-                if derive_camera_name(f.stem, camera_names=camera_names).lower() == ref_cam.lower()
-            ),
-            avi_files[0],
-        )
-    else:
-        baseline_file = avi_files[0]
+        candidates_ref = [ref_cam]
+        if ref_cam.lower() == "mirrorsidecam":
+            candidates_ref.append("SideCam")
+        for cand_ref in candidates_ref:
+            baseline_file = next(
+                (
+                    f
+                    for f in avi_files
+                    if derive_camera_name(f.stem, camera_names=camera_names).lower() == cand_ref.lower()
+                ),
+                None,
+            )
+            if baseline_file is not None:
+                break
+    if baseline_file is None:
+        baseline_file = ordered_by_cam[0]
     logger.info("  Baseline camera: %s", baseline_file.name)
 
     cam_frame_counts: dict[Path, int] = {}
@@ -1032,12 +1236,27 @@ def discover_trial_tasks(
         cam_frame_counts[avi] = n
         logger.info("  Pre-flight frames: %s -> %d", avi.name, n)
 
-    if sync_spec is not None and sync_spec.mode == "video_only" and len(set(cam_frame_counts.values())) > 1:
-        raise ValueError(f"{trial_src} has unequal source frame counts in video_only mode. Synchronize before ingest.")
+    quarantine_reason: Optional[str] = None
+    zero_frame_avis = [avi.name for avi, n in cam_frame_counts.items() if n == 0]
+    if zero_frame_avis:
+        quarantine_reason = f"Zero-frame source video(s) in {trial_src.name}: {zero_frame_avis}."
+        logger.warning("  [SYNC QUARANTINE] %s", quarantine_reason)
+    is_video_only_mismatch = (
+        sync_spec is not None
+        and sync_spec.mode == "video_only"
+        and len(set(cam_frame_counts.values())) > 1
+    )
+    if is_video_only_mismatch and not quarantine_reason:
+        counts_desc = {avi.name: n for avi, n in cam_frame_counts.items()}
+        quarantine_reason = (
+            f"{trial_src.name} has unequal source frame counts in video_only mode ({counts_desc}). "
+            "Converting videos uncropped and marking trial .preflight_failed for sync review."
+        )
+        logger.warning("  [SYNC QUARANTINE] %s", quarantine_reason)
     baseline_frames = cam_frame_counts[baseline_file]
 
-    valid_counts = [n for n in cam_frame_counts.values() if n >= 0]
-    min_frames = min(valid_counts) if valid_counts else -1
+    positive_counts = [n for n in cam_frame_counts.values() if n > 0]
+    min_frames = min(positive_counts) if positive_counts else -1
 
     has_mismatch = any(n != min_frames for n in cam_frame_counts.values() if n >= 0)
     if has_mismatch:
@@ -1070,42 +1289,107 @@ def discover_trial_tasks(
     trial_converted.mkdir(parents=True, exist_ok=True)
     mirror_aux_files(trial_src, trial_converted, sync_spec=sync_spec)
 
-    (trial_converted / ".smart_sync_applied").unlink(missing_ok=True)
+    marker_path = trial_converted / ".smart_sync_applied"
+    had_prior_smart_sync = marker_path.is_file()
+    smart_sync_verified = False
     frame_mappings = {}
     master_fps = None
     if smart_sync and (sync_spec is None or sync_spec.mode != "video_only"):
         logger.info("  [SMART SYNC] Attempting to calculate hardware timestamp frame mappings...")
-        frame_mappings = calculate_frame_mapping(
-            trial_src,
-            baseline_file,
-            sync_spec=sync_spec,
-            video_extensions=video_extensions,
-            camera_names=camera_names,
-        )
-        for source in frame_mappings:
-            cam = derive_camera_name(source.stem, camera_names=camera_names)
-            spec = sync_spec or SyncSpec()
-            sidecar = find_sync_sidecar(trial_src, cam, spec, camera_names)
-            if len(parse_sync_table(sidecar, spec)) != cam_frame_counts[source]:
-                raise ValueError(f"Timestamp rows do not match source frames for {source}.")
+        try:
+            frame_mappings = calculate_frame_mapping(
+                trial_src,
+                baseline_file,
+                sync_spec=sync_spec,
+                video_extensions=video_extensions,
+                camera_names=camera_names,
+                cam_frame_counts=cam_frame_counts,
+            )
+            if len(avi_files) >= 2 and 0 < len(frame_mappings) < len(avi_files):
+                missing_cams = [
+                    derive_camera_name(f.stem, camera_names=camera_names)
+                    for f in avi_files
+                    if f not in frame_mappings
+                ]
+                raise ValueError(
+                    f"Missing or unreadable timestamp sidecar for camera(s) {missing_cams} in trial '{trial_src.name}'."
+                )
+            if (
+                len(avi_files) == 1
+                and avi_files[0] in frame_mappings
+                and cam_frame_counts.get(avi_files[0], -1) > 0
+                and frame_mappings[avi_files[0]] == list(range(cam_frame_counts[avi_files[0]]))
+            ):
+                frame_mappings = {}
+            for source, mapping in frame_mappings.items():
+                n_src = cam_frame_counts.get(source, -1)
+                if n_src > 0 and mapping and max(mapping) >= n_src:
+                    raise ValueError(
+                        f"Mapped frame index {max(mapping)} exceeds video frame count {n_src} for {source.name}."
+                    )
+        except ValueError as exc:
+            quarantine_reason = str(exc)
+            frame_mappings = {}
+            logger.warning(
+                "  [SMART SYNC] Hardware alignment failed for trial %s (%s) -- "
+                "converting videos via standard FFmpeg fallback and quarantining trial (.preflight_failed).",
+                trial_src.name,
+                quarantine_reason,
+            )
+
         if frame_mappings:
-            logger.info("  [SMART SYNC] Mapping computed; resampling dropped frames via OpenCV pipe.")
-            import cv2
-            cap = cv2.VideoCapture(str(baseline_file))
-            if cap.isOpened():
-                master_fps = cap.get(cv2.CAP_PROP_FPS)
-            cap.release()
+            eff_spec = sync_spec or SyncSpec()
+            ref_cam_derived = derive_camera_name(baseline_file.stem, camera_names=camera_names)
+            trial_cams = [derive_camera_name(f.stem, camera_names=camera_names) for f in avi_files]
+            if had_prior_smart_sync and verified_smart_sync(trial_converted, trial_cams, eff_spec, ref_cam_derived):
+                try:
+                    prev_rec = json.loads(marker_path.read_text(encoding="utf-8"))
+                    if all(
+                        prev_rec.get("cameras", {}).get(derive_camera_name(f.stem, camera_names=camera_names), {}).get("frame_mapping")
+                        == frame_mappings.get(f)
+                        for f in avi_files
+                    ):
+                        smart_sync_verified = True
+                except (OSError, ValueError, TypeError):
+                    smart_sync_verified = False
+            if not smart_sync_verified:
+                marker_path.unlink(missing_ok=True)
+            logger.info("  [SMART SYNC] Mapping computed; resampling aligned frames via OpenCV pipe.")
+            try:
+                import cv2
+
+                cap = cv2.VideoCapture(str(baseline_file))
+                if cap.isOpened():
+                    probed_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+                    if math.isfinite(probed_fps) and probed_fps > 0:
+                        master_fps = probed_fps
+                cap.release()
+            except ImportError:
+                master_fps = None
             if master_fps:
                 logger.info("  [SMART SYNC] Forcing container FPS to baseline master FPS: %.2f", master_fps)
         else:
-            logger.warning("  [SMART SYNC] Could not map sync sidecars; falling back to tail-crop.")
+            marker_path.unlink(missing_ok=True)
+            if not quarantine_reason:
+                logger.warning("  [SMART SYNC] Could not map sync sidecars; falling back to tail-crop.")
+    else:
+        marker_path.unlink(missing_ok=True)
+
+    force_from_prior_smart_sync = bool(had_prior_smart_sync and not frame_mappings)
+    if quarantine_reason:
+        try:
+            from behavior_pipeline.pipeline.preflight import _record_result
+
+            _record_result(trial_converted, False, {"status": "failed", "error": quarantine_reason})
+        except OSError as exc:
+            logger.warning("  [SYNC QUARANTINE] Could not write .preflight_failed in %s: %s", trial_converted, exc)
 
     tasks: list[dict] = []
     for avi in avi_files:
         dst_mp4 = trial_converted / (avi.stem + ".mp4")
         n_frames = cam_frame_counts[avi]
         mapping = frame_mappings.get(avi)
-        needs_crop = mapping is None and n_frames > min_frames >= 0
+        needs_crop = (not is_video_only_mismatch) and mapping is None and n_frames > min_frames > 0
         lost_frames = n_frames - len(set(mapping)) if mapping is not None else (n_frames - min_frames if needs_crop else 0)
         tasks.append({
             "src_avi": avi,
@@ -1119,6 +1403,10 @@ def discover_trial_tasks(
             "trial_name": trial_src.name,
             "camera_name": derive_camera_name(avi.stem, camera_names=camera_names),
             "lost_frames": lost_frames,
+            "sync_quarantined": bool(quarantine_reason),
+            "quarantine_reason": quarantine_reason,
+            "smart_sync_verified": smart_sync_verified,
+            "force_reencode": force_from_prior_smart_sync,
         })
 
     return tasks
@@ -1313,6 +1601,7 @@ def run_batch_ingestion(
     future_to_label: dict = {}
     trial_futures = []
     scan_errors = []
+    quarantined_trials: List[str] = []
     completed = 0
     failed    = 0
     wall_t0   = time.perf_counter()
@@ -1406,6 +1695,8 @@ def run_batch_ingestion(
                 logger.error("Failed to scan trial %s: %s", trial_dir, exc)
                 continue
 
+            if any(task.get("sync_quarantined") for task in tasks):
+                quarantined_trials.append(trial_dir.name)
             for task in tasks:
                 if task.get("lost_frames", 0) > 0:
                     all_crop_data.append({
@@ -1428,10 +1719,12 @@ def run_batch_ingestion(
                     gop=gop,
                     preset=preset,
                     end_frame=task.get("end_frame"),
-                    force=force,
+                    force=bool(force or task.get("force_reencode")),
                     frame_mapping=task.get("frame_mapping"),
                     target_fps=task.get("target_fps"),
                     avi_frame_count=task.get("avi_frames", -1),
+                    camera_name=task.get("camera_name"),
+                    smart_sync_verified=bool(task.get("smart_sync_verified")),
                 )
                 future_to_label[future] = task["src_avi"].name
                 futures.append(future)
@@ -1461,7 +1754,7 @@ def run_batch_ingestion(
                     failed += 1
                 else:
                     completed += 1
-                    if result_str.startswith("[OK]"):
+                    if result_str.startswith(("[OK]", "[SKIP]")):
                         succeeded.add(future)
             except Exception as exc:
                 logger.error("Unhandled exception for %s: %s", label, exc)
@@ -1481,7 +1774,9 @@ def run_batch_ingestion(
                 })
 
         for tasks, futures in trial_futures:
-            if all(future in succeeded for future, task in zip(futures, tasks) if task.get("frame_mapping") is not None):
+            if any(task.get("frame_mapping") is not None for task in tasks) and all(
+                future in succeeded for future, task in zip(futures, tasks) if task.get("frame_mapping") is not None
+            ):
                 try:
                     _record_smart_sync(tasks, resolved_sync_spec or SyncSpec())
                 except (OSError, ValueError) as exc:
@@ -1497,11 +1792,14 @@ def run_batch_ingestion(
     minutes, secs = divmod(rem, 60)
 
     n_cropped = len(all_crop_data)
+    total_failed_or_scan = failed + len(scan_errors)
     logger.info("=" * 72)
     logger.info("  BATCH COMPLETE")
     logger.info("  Total files processed : %d", total)
     logger.info("  Successful            : %d", completed)
-    logger.info("  Failed / Skipped      : %d", failed)
+    logger.info("  Failed / Skipped      : %d", total_failed_or_scan)
+    if quarantined_trials:
+        logger.info("  Sync-quarantined      : %d trial(s)  (videos converted; marked .preflight_failed)", len(quarantined_trials))
     logger.info("  Auto-cropped cameras  : %d  (frame-count sync)", n_cropped)
     logger.info("  Wall-clock time       : %02dh %02dm %02ds", hours, minutes, secs)
     logger.info("  Ledger                : %s", ledger_path)
@@ -1523,8 +1821,9 @@ def run_batch_ingestion(
     return all_crop_data, {
         "total":         total,
         "completed":     completed,
-        "failed":        failed + len(scan_errors),
+        "failed":        total_failed_or_scan,
         "scan_errors":   scan_errors,
+        "quarantined_trials": quarantined_trials,
         "audit_errors":  audit_errors,
         "wall_elapsed":  wall_elapsed,
         "per_cam_files": per_cam_files,

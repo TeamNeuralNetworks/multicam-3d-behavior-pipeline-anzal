@@ -365,3 +365,125 @@ def test_end_to_end_compatibility_with_lp_builder_single_and_multiview(tmp_path:
     for cam in cameras:
         mv_cam_df = pd.read_csv(mv_dir / f"CollectedData_{cam}.csv", header=[0, 1, 2], index_col=0)
         assert len(mv_cam_df) == 3
+
+
+def test_canonical_dlc_config_and_bidirectional_csv_h5_sync(tmp_path: Path):
+    import os
+    import time
+
+    analysis_root = tmp_path / "analysis"
+    projects_root = tmp_path / "projects"
+
+    _create_test_video(analysis_root / "trial_sync" / "SideCam.mp4", num_frames=20)
+    _create_test_video(analysis_root / "trial_sync" / "FaceCam.mp4", num_frames=20)
+
+    cfg = {
+        "bodyparts": ["nose", "left_paw", "right_paw"],
+        "skeleton": [["nose", "left_paw"], ["nose", "right_paw"]],
+        "cameras": ["SideCam", "FaceCam"],
+        "reference_camera": "SideCam",
+        "annotation": {
+            "scorer": "napari_user",
+            "num_frames": 4,
+            "backend": "native",
+        },
+    }
+
+    extract_synchronized_all_cameras(
+        analysis_root=analysis_root,
+        projects_root=projects_root,
+        cfg=cfg,
+        frame_selection="uniform",
+        num_frames=4,
+    )
+
+    side_proj = next(projects_root.glob("SideCam_DLC-*"))
+    cfg_path = side_proj / "config.yaml"
+    raw_cfg_text = cfg_path.read_text(encoding="utf-8")
+    assert "!!python/tuple" not in raw_cfg_text
+
+    dlc_cfg = yaml.safe_load(raw_cfg_text)
+    for required_key in (
+        "pcutoff",
+        "colormap",
+        "alphavalue",
+        "dotsize",
+        "skeleton_color",
+        "multianimalproject",
+        "TrainingFraction",
+        "default_net_type",
+        "corner2move2",
+    ):
+        assert required_key in dlc_cfg
+    assert dlc_cfg["pcutoff"] == 0.6
+    assert dlc_cfg["colormap"] == "rainbow"
+    assert dlc_cfg["multianimalproject"] is False
+
+    sessions = list_annotation_sessions(projects_root, cfg)
+    frames = sessions[0]["frames"]
+    folder = side_proj / "labeled-data" / "trial_sync_SideCam"
+
+    # Web UI save writes both CollectedData_<scorer>.csv and CollectedData_<scorer>.h5.
+    save_multicam_frame_annotations(
+        projects_root=projects_root,
+        cfg=cfg,
+        session_id="trial_sync",
+        frame_name=frames[0],
+        annotations_by_camera={
+            "SideCam": {
+                "nose": {"x": 12.0, "y": 24.0},
+                "left_paw": {"x": 36.0, "y": 48.0},
+                "right_paw": {"x": None, "y": None},
+            }
+        },
+    )
+
+    csv_path = folder / "CollectedData_napari_user.csv"
+    h5_path = folder / "CollectedData_napari_user.h5"
+    assert csv_path.is_file()
+    assert h5_path.is_file()
+
+    h5_df = pd.read_hdf(h5_path, key="df_with_missing")
+    assert list(h5_df.index) == [("labeled-data", "trial_sync_SideCam", frames[0])]
+    assert float(h5_df.loc[("labeled-data", "trial_sync_SideCam", frames[0]), ("napari_user", "nose", "x")]) == 12.0
+
+    # Simulate an external Napari save updating .h5 directly with newer mtime and adding frames[1].
+    updated_h5 = h5_df.copy()
+    updated_h5.loc[("labeled-data", "trial_sync_SideCam", frames[0]), ("napari_user", "nose", "x")] = 99.5
+    updated_h5.loc[("labeled-data", "trial_sync_SideCam", frames[1]), :] = [15.0, 25.0, 35.0, 45.0, 55.0, 65.0]
+    updated_h5.to_hdf(h5_path, key="df_with_missing", mode="w")
+    future_mtime = time.time() + 10.0
+    os.utime(h5_path, (future_mtime, future_mtime))
+
+    # Web UI reader detects newer .h5, syncs .csv forward, and surfaces Napari's edits.
+    reloaded = get_multicam_frame_annotations(
+        projects_root=projects_root,
+        cfg=cfg,
+        session_id="trial_sync",
+        frame_name=frames[0],
+    )
+    assert reloaded["cameras"]["SideCam"]["keypoints"]["nose"]["x"] == 99.5
+    refreshed_sessions = list_annotation_sessions(projects_root, cfg)
+    assert refreshed_sessions[0]["labeled_frames_by_camera"]["SideCam"] == 2
+    synced_csv_df = _read_dlc_csv(csv_path)
+    assert len(synced_csv_df) == 2
+    assert float(synced_csv_df.loc[("labeled-data", "trial_sync_SideCam", frames[0]), ("napari_user", "nose", "x")]) == 99.5
+
+    # Clearing all keypoints removes both .csv and .h5 so deleted annotations never resurrect from .h5.
+    for fn in (frames[0], frames[1]):
+        save_multicam_frame_annotations(
+            projects_root=projects_root,
+            cfg=cfg,
+            session_id="trial_sync",
+            frame_name=fn,
+            annotations_by_camera={
+                "SideCam": {
+                    "nose": {"x": None, "y": None},
+                    "left_paw": {"x": None, "y": None},
+                    "right_paw": {"x": None, "y": None},
+                }
+            },
+        )
+    assert not csv_path.exists()
+    assert not h5_path.exists()
+

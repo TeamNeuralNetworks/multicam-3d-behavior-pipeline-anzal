@@ -78,6 +78,7 @@ def _open_ffmpeg_pipe(
     fps: float,
     crf: int = 18,
     preset: str = "fast",
+    gop: Optional[int] = None,
 ) -> subprocess.Popen:
     """Start an FFmpeg subprocess that reads raw BGR24 frames from stdin.
 
@@ -85,26 +86,33 @@ def _open_ffmpeg_pipe(
     dimension is odd so the caller gets a clear message rather than a
     cryptic FFmpeg exit code.
     """
+    from behavior_pipeline.pipeline.batch_convert import resolve_fftool
+
     if frame_w % 2 != 0 or frame_h % 2 != 0:
         raise RuntimeError(
             f"H.264 (yuv420p) requires even width and height; "
             f"got {frame_w}×{frame_h}. "
             "Contact the pipeline maintainer if this is unexpected."
         )
+    safe_fps = float(fps) if fps and 0.0 < float(fps) <= 1000.0 else 30.0
     cmd = [
-        "ffmpeg", "-y",
+        resolve_fftool("ffmpeg"), "-y",
         "-f", "rawvideo", "-vcodec", "rawvideo",
         "-pix_fmt", "bgr24",
         "-s", f"{frame_w}x{frame_h}",
-        "-r", str(fps),
+        "-r", str(safe_fps),
         "-i", "pipe:0",
         "-c:v", "libx264",
         "-pix_fmt", "yuv420p",
         "-crf", str(crf),
+    ]
+    if gop is not None:
+        cmd.extend(["-g", str(int(gop))])
+    cmd.extend([
         "-preset", preset,
         "-movflags", "+faststart",
         str(output_path),
-    ]
+    ])
     return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
 
@@ -347,6 +355,8 @@ def overlay_labels(
     dot_radius: int = 5,
     show_labels: bool = True,
     fps_override: Optional[float] = None,
+    crf: int = 18,
+    gop: Optional[int] = None,
 ) -> Path:
     """Render body-part coordinate dots onto a video file.
 
@@ -445,7 +455,8 @@ def overlay_labels(
     if not cap.isOpened():
         raise RuntimeError(f"OpenCV could not open video: {video_path}")
 
-    src_fps: float = fps_override or (cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    raw_src_fps: float = float(fps_override or (cap.get(cv2.CAP_PROP_FPS) or 30.0))
+    src_fps: float = raw_src_fps if np.isfinite(raw_src_fps) and 0.0 < raw_src_fps <= 1000.0 else 30.0
     frame_w: int = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     frame_h: int = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total_frames: int = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -480,7 +491,7 @@ def overlay_labels(
     # Frame-by-frame processing loop — pipe raw BGR24 frames directly into
     # a single FFmpeg process (no intermediate temp file).
     # ------------------------------------------------------------------
-    ffmpeg_proc = _open_ffmpeg_pipe(output_path, frame_w, frame_h, src_fps)
+    ffmpeg_proc = _open_ffmpeg_pipe(output_path, frame_w, frame_h, src_fps, crf=crf, gop=gop)
     frame_idx = 0
     success = False
     try:
@@ -496,13 +507,16 @@ def overlay_labels(
                     y_val = row.get(f"{bp}_y", np.nan)
                     lk_val = row.get(f"{bp}_likelihood", 1.0)
 
-                    if np.isnan(x_val) or np.isnan(y_val):
+                    if not (np.isfinite(x_val) and np.isfinite(y_val)):
+                        continue
+                    if abs(float(x_val)) > 1e6 or abs(float(y_val)) > 1e6:
                         continue
 
-                    cx, cy = int(round(x_val)), int(round(y_val))
+                    cx, cy = int(round(float(x_val))), int(round(float(y_val)))
                     colour = bp_colours[bp]
+                    lk_clean = float(lk_val) if np.isfinite(lk_val) else 0.0
 
-                    if float(lk_val) >= likelihood_threshold:
+                    if lk_clean >= likelihood_threshold:
                         cv2.circle(frame, (cx, cy), dot_radius, colour, thickness=-1)
                         cv2.circle(frame, (cx, cy), dot_radius + 1, (255, 255, 255), thickness=1)
                     else:
@@ -626,7 +640,8 @@ def overlay_label_layers(
     if not cap.isOpened():
         raise RuntimeError(f"OpenCV could not open video: {video_path}")
 
-    src_fps: float = fps_override or (cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    raw_src_fps: float = float(fps_override or (cap.get(cv2.CAP_PROP_FPS) or 30.0))
+    src_fps: float = raw_src_fps if np.isfinite(raw_src_fps) and 0.0 < raw_src_fps <= 1000.0 else 30.0
     frame_w: int = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     frame_h: int = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total_frames: int = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -640,7 +655,7 @@ def overlay_label_layers(
     # Frame-by-frame processing loop — pipe raw BGR24 frames directly into
     # a single FFmpeg process (no intermediate temp file).
     # ------------------------------------------------------------------
-    ffmpeg_proc = _open_ffmpeg_pipe(output_path, frame_w, frame_h, src_fps)
+    ffmpeg_proc = _open_ffmpeg_pipe(output_path, frame_w, frame_h, src_fps, crf=crf, gop=gop)
     frame_idx = 0
     success = False
     try:
@@ -666,12 +681,15 @@ def overlay_label_layers(
                     y_val = row.get(f"{bp}_y", np.nan)
                     lk_val = row.get(f"{bp}_likelihood", 1.0)
 
-                    if np.isnan(x_val) or np.isnan(y_val):
+                    if not (np.isfinite(x_val) and np.isfinite(y_val)):
+                        continue
+                    if abs(float(x_val)) > 1e6 or abs(float(y_val)) > 1e6:
                         continue
 
-                    cx, cy = int(round(x_val)), int(round(y_val))
+                    cx, cy = int(round(float(x_val))), int(round(float(y_val)))
+                    lk_clean = float(lk_val) if np.isfinite(lk_val) else 0.0
 
-                    if float(lk_val) >= likelihood_threshold:
+                    if lk_clean >= likelihood_threshold:
                         if is_eks:
                             cv2.circle(frame, (cx, cy), layer_radius, color, thickness=-1)
                             cv2.circle(frame, (cx, cy), layer_radius + 2, (255, 255, 255), thickness=2)

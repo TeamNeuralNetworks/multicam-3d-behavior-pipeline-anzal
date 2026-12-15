@@ -71,6 +71,7 @@ def init_dynamic_steps(cfg: Optional[dict] = None) -> None:
             interactive_additions.extend(step_names)
             
     local_steps.append("build-lp")
+    local_steps = list(dict.fromkeys(local_steps))
 
     PHASE_STEPS.clear()
     PHASE_STEPS.update({
@@ -119,7 +120,11 @@ def edit_config(config_path: Path, *, initial: Optional[dict] = None):
 
     path = Path(config_path).resolve()
     with locked_path(path):
-        cfg = load_config(path) if path.exists() or initial is None else deepcopy(initial)
+        if path.exists():
+            loaded = load_config(path)
+            cfg = loaded if loaded or initial is None else deepcopy(initial)
+        else:
+            cfg = deepcopy(initial) if initial is not None else {}
         if not isinstance(cfg, dict):
             raise ValueError(f"Expected a YAML mapping in {path}.")
         yield cfg
@@ -192,7 +197,7 @@ def resolve_paths(cfg: dict) -> dict:
     raw_root = robust_resolve(p.get("raw_root", "."), config_dir=config_dir)
     
     # Projects root (for DLC/LP training projects)
-    if "projects_root" in p:
+    if p.get("projects_root"):
         projects_root = robust_resolve(p["projects_root"], config_dir=config_dir)
     elif (analysis_root / "projects").exists():
         projects_root = analysis_root / "projects"
@@ -202,7 +207,7 @@ def resolve_paths(cfg: dict) -> dict:
     # Calibration root — normalize to the anipose project directory regardless
     # of whether the user passed a project dir, a calibration/ subdir, a
     # config.toml file, or a video file inside the project.
-    if "calibration_root" in p:
+    if p.get("calibration_root"):
         calibration_root = _resolve_calib_root(robust_resolve(p["calibration_root"], config_dir=config_dir))
     elif (analysis_root / "calibration").exists():
         calibration_root = analysis_root / "calibration"
@@ -210,7 +215,7 @@ def resolve_paths(cfg: dict) -> dict:
         calibration_root = robust_resolve(".", config_dir=config_dir)
         
     # Model dir (for pre-trained inference models)
-    if "model_dir" in p:
+    if p.get("model_dir"):
         model_dir = robust_resolve(p["model_dir"], config_dir=config_dir)
     elif (analysis_root / "models").exists():
         model_dir = analysis_root / "models"

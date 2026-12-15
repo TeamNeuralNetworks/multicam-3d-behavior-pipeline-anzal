@@ -179,7 +179,7 @@ Two sentinel files communicate ingest and preflight health to the pipeline state
 | File | Location | Meaning |
 |---|---|---|
 | `.ingest_complete` | `<analysis_root>/outputs/hardware_analysis/` | Written at the end of a zero-failures `ingest` run. The pipeline state check reads this file (not `conversion_ledger.csv`, which exists even after a mid-run crash). |
-| `.preflight_failed` | `<trial_converted>/` (per trial) | Written by `mirror_aux_files()` if any `*-relative times.txt` hardware sync TSV fails to copy. The preflight step checks for this sentinel and refuses to validate a trial whose sync data is known to be incomplete. |
+| `.preflight_failed` | `<trial_converted>/` (per trial) | Written per trial whenever synchronization sidecars fail to copy, hardware smart-sync alignment fails (falling back to standard FFmpeg transcoding so raw videos are still converted), or `verify_trial_sync` detects inter-camera drift/missing streams. Downstream steps automatically exclude `.preflight_failed` trials while allowing verified sibling trials in the same `run_*` batch to activate and proceed. |
 
 If you need to force the pipeline to re-run ingest from scratch (for example after recovering from a disk-full crash), delete `.ingest_complete` from the `outputs/hardware_analysis/` directory. The ledger CSV can remain — conversion workers will validate existing MP4s via frame-count checks before re-encoding.
 
@@ -235,6 +235,12 @@ When scanning or selecting a directory in `behavior-pipeline ui` Step 2 (`Ingest
 - Header row presence, 1-based column labels with sample values, frame index column, timestamp column, wall-clock format or numeric physical time unit (`s`, `ms`, `us`, `ns`), and estimated acquisition frame rate.
 - Note on column indexing: `config.yml` and `SyncSpec` store **0-based** integer indices (`0, 1, 2, ...`), whereas the browser UI displays **1-based** column numbers (`Column 1`, `Column 2`, `Column 3`, ...) and translates automatically between the two representations.
 
+### Smart-Sync Temporal Overlap Trimming and Isolated Pulse Recovery
+
+During `ingest --smart-sync`, `calculate_frame_mapping()` (`batch_convert.py`) maximizes usable recordings without weakening synchronization guarantees:
+- **Shared overlap window trimming**: Asynchronous camera thread start/stop overhang (for example, `SideCam` flushing 10–15 extra buffered frames after `FaceCam` stops recording) is automatically trimmed to the shared temporal intersection `[max_start_t - tolerance_s, min_end_t + tolerance_s]` before checking `<= tolerance_ms` residuals.
+- **Isolated dropped-pulse omission**: When an acquisition stream drops isolated mid-trial frames (`<= 5%` of a `>= 20`-frame overlap, max consecutive streak `<= 10` frames), unmatched pulses are omitted synchronously across all views rather than duplicating stale frames or discarding the entire trial, ensuring every retained frame satisfies `<= tolerance_ms`.
+- **Stop-flush row clamping and per-trial quarantine**: Minor stop-flush row-count differences (`<= max(5, 1%)` trailing rows) between timestamp logs and video containers are clamped to the common prefix; if a trial still exhibits genuine clock desynchronization, its videos are converted via standard FFmpeg fallback and quarantined individually with `.preflight_failed` while healthy trials in the batch are verified and activated.
 
 ---
 
@@ -294,7 +300,7 @@ The pipeline deliberately separates label sources from training outputs:
 
 | Location | Role | Updated by |
 |---|---|---|
-| `projects/<Cam>_DLC.../labeled-data/<trial>_<Cam>/CollectedData_*.csv` | Source DLC labels edited in the GUI | `dlc-label` |
+| `projects/<Cam>_DLC.../labeled-data/<trial>_<Cam>/CollectedData_*.csv` & `.h5` | Source annotations synchronized bi-directionally between the Web UI (`annotation_store.py`) and Napari CLI (`dlc-label`), with full canonical DLC `config.yaml` keys (`pcutoff`, `colormap`, etc.) | `behavior-pipeline ui` (Step 3) / `dlc-label` |
 | `projects/LP_<Cam>_<tag>/CollectedData_<Cam>.csv` | Single-view LP training table | `build-lp --singleview` |
 | `projects/multiview/LP_Multiview_<tag>/CollectedData_<Cam>.csv` | Multiview LP training table | `build-lp --multiview` |
 | `<model_dir>/<tag>/single/model_<slot>/<Cam>/CollectedData_<Cam>.csv` | A copy inside a trained model slot (`paths.model_dir`, defaulting to `<workspace>/outputs/`) | `train` |
@@ -347,12 +353,12 @@ The `dlc_builder.py` replication algorithm:
 
 **Guarantee:** Frame numbers are read from trial-scoped reference folders and mapped back to the source trial listed in the DLC config. This prevents stale generic folders such as `labeled-data/SideCam` from accidentally joining a multi-trial project.
 
-### Native DeepLabCut-Free Multi-Camera Extraction and Atomic CSV Persistence
+### Native DeepLabCut-Free Multi-Camera Extraction and Atomic CSV/HDF5 Persistence
 
 When using `behavior-pipeline ui` (Step 3: `Label`) or setting `annotation.backend: native` in `config.yml` (or when `bp_deeplabcut` is absent), two native modules execute inside `behavior-pipeline` without importing `deeplabcut`:
 
-1. **`native_extractor.py`**: Selects reference frames per trial (`uniform`, `kmean` on `64x64` grayscale vectors via `sklearn.cluster.KMeans`, or `mixed` 50/50, plus incremental `add_frames`), resolves derived virtual cameras to their `source_camera` video via `resolve_camera_video_path()`, extracts synchronized `img{frame:05d}.png` files across all configured cameras in parallel (`ThreadPoolExecutor`), and writes DLC-compatible `config.yaml` files enforcing the canonical `bodyparts` and `skeleton` lists.
-2. **`annotation_store.py`**: Reads and writes per-trial multi-camera annotations atomically under an intra-process `threading.RLock` wrapping `fasteners.InterProcessLock` and sibling temporary-file replacement. Saved `CollectedData_<scorer>.csv` files emit the exact 3-level MultiIndex header `(scorer, bodyparts, coords)` and 3-tuple row index `("labeled-data", "<trial>_<Cam>", "imgNNNNN.png")` consumed by `format_utils._read_dlc_csv` and `lp_builder.py` (`step build-lp --singleview` and `--multiview`).
+1. **`native_extractor.py`**: Selects reference frames per trial (`uniform`, `kmean` on `64x64` grayscale vectors via `sklearn.cluster.KMeans`, or `mixed` 50/50, plus incremental `add_frames`), resolves derived virtual cameras to their `source_camera` video via `resolve_camera_video_path()`, extracts synchronized `img{frame:05d}.png` files across all configured cameras in parallel (`ThreadPoolExecutor`), and writes canonical single-animal DeepLabCut `config.yaml` files (including `pcutoff`, `colormap`, `alphavalue`, `dotsize`, `TrainingFraction`, `bodyparts`, and `skeleton`) directly compatible with `napari-deeplabcut`.
+2. **`annotation_store.py`**: Reads and writes per-trial multi-camera annotations atomically under an intra-process `threading.RLock` wrapping `fasteners.InterProcessLock` and sibling temporary-file replacement. Saved frames write both `CollectedData_<scorer>.csv` and `CollectedData_<scorer>.h5` (`key="df_with_missing"`), and synchronize newer edits bi-directionally across `.csv` and `.h5` so operators can switch seamlessly between the browser studio and `behavior-pipeline step dlc-label`. Saved tables emit the exact 3-level MultiIndex header `(scorer, bodyparts, coords)` and 3-tuple row index `("labeled-data", "<trial>_<Cam>", "imgNNNNN.png")` consumed by `format_utils._read_dlc_csv` and `lp_builder.py` (`step build-lp --singleview` and `--multiview`).
 
 ### Trial-Scoped Video Names in LP Projects
 

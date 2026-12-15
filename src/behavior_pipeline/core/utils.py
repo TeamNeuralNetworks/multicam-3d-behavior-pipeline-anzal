@@ -64,7 +64,16 @@ def _prediction_dir_name_from_cfg(cfg: dict) -> str:
     paths_cfg = cfg.get("paths", {}) if cfg else {}
     active_root = paths_cfg.get("active_analysis_root", "")
     model_tag = paths_cfg.get("model_tag", None)
-    return model_tag if model_tag is not None else active_root if active_root else "generic"
+    if model_tag is not None:
+        return model_tag
+    active_model_tag = paths_cfg.get("active_model_tag", None)
+    if active_model_tag:
+        tag_text = str(active_model_tag)
+        if tag_text.endswith(("_sv", "_mv")):
+            return tag_text
+        suffix = "_mv" if (cfg or {}).get("lightning_pose", {}).get("multiview", False) else "_sv"
+        return f"{tag_text}{suffix}"
+    return active_root if active_root else "generic"
 
 def _tracking_mode_from_cfg(cfg: dict) -> str:
     lp_cfg = cfg.get("lightning_pose", {}) if cfg else {}

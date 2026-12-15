@@ -78,14 +78,34 @@ def _multiview_view_name(camera: str) -> str:
     return f"default_{stem}"
 
 
-def _multiview_session_stem(video_stem: str, camera: str) -> str:
+def _multiview_view_names_map(cameras: Sequence[str]) -> Dict[str, str]:
+    """Return unique Lightning Pose multiview view tokens across *cameras*."""
+    raw = {cam: _multiview_view_name(cam) for cam in cameras}
+    counts: Dict[str, int] = {}
+    for token in raw.values():
+        counts[token] = counts.get(token, 0) + 1
+    return {
+        cam: (f"default_{cam}" if counts[token] > 1 else token)
+        for cam, token in raw.items()
+    }
+
+
+def _multiview_session_stem(
+    video_stem: str,
+    camera: str,
+    fallback_cameras: Sequence[str] = (),
+) -> str:
     """Return the shared video-session prefix expected by LP multiview."""
-    candidates = [
-        f"_{camera}",
-        camera,
-        f"_{camera.removesuffix('Cam')}",
-        camera.removesuffix("Cam"),
-    ]
+    candidates: List[str] = []
+    for cam in (camera, *fallback_cameras):
+        if not cam:
+            continue
+        candidates.extend([
+            f"_{cam}",
+            cam,
+            f"_{cam.removesuffix('Cam')}",
+            cam.removesuffix("Cam"),
+        ])
     for suffix in candidates:
         if suffix and video_stem.endswith(suffix):
             session = video_stem[: -len(suffix)].strip("_")
@@ -199,10 +219,14 @@ def _label_frame_key(index_value: object, cameras: List[str]) -> tuple[str, str]
         frame = str(index_value)
 
     for cam in sorted(cameras, key=len, reverse=True):
+        matched = False
         for suffix in (f"_{cam}", cam, f"_{cam.removesuffix('Cam')}", cam.removesuffix("Cam")):
             if suffix and folder.endswith(suffix):
                 folder = folder[: -len(suffix)].strip("_")
+                matched = True
                 break
+        if matched:
+            break
     return folder, frame
 
 
@@ -534,11 +558,19 @@ def auto_build_lp(
 def dlc_label_folders(dlc_config: Path, trials: Sequence[Path] | None = None,
                       analysis_root: Path | None = None, *, explicit: bool = False) -> list[Path]:
     """Collect DLC labeled sessions that belong to the requested trials."""
+    from behavior_pipeline.pipeline.annotation_store import sync_collected_data_pair
+
     labeled_root = dlc_config.parent / "labeled-data"
     if not labeled_root.is_dir():
         return []
-    folders = sorted(folder for folder in labeled_root.iterdir() if folder.is_dir()
-                     and any(folder.glob("img*.png")) and any(folder.glob("CollectedData_*.csv")))
+    folders = []
+    for folder in sorted(labeled_root.iterdir()):
+        if not folder.is_dir() or not any(folder.glob("img*.png")):
+            continue
+        if any(folder.glob("CollectedData_*.h5")):
+            sync_collected_data_pair(folder)
+        if any(folder.glob("CollectedData_*.csv")):
+            folders.append(folder)
     if trials is None or analysis_root is None:
         return folders
     from behavior_pipeline.pipeline.native_extractor import _match_ref_folder_to_trial
@@ -557,12 +589,24 @@ def dlc_label_folders(dlc_config: Path, trials: Sequence[Path] | None = None,
         if trial_record.is_file():
             import json
 
-            trial = analysis_root / json.loads(trial_record.read_text(encoding="utf-8"))["trial"]
-            if trial.resolve() in eligible:
-                result.append(folder)
-            continue
+            payload = json.loads(trial_record.read_text(encoding="utf-8"))
+            raw_trial = payload.get("trial") or payload.get("trial_dir")
+            if raw_trial:
+                trial_path = Path(str(raw_trial))
+                trial = trial_path if trial_path.is_absolute() else (analysis_root / trial_path)
+                if trial.resolve() in eligible:
+                    result.append(folder)
+                continue
         try:
-            trial, _ = _match_ref_folder_to_trial(folder.name, camera, candidates, cfg, strict=True)
+            trial, _ = _match_ref_folder_to_trial(
+                folder.name,
+                camera,
+                candidates,
+                cfg,
+                strict=True,
+                ref_folder_dir=folder,
+                analysis_root=analysis_root,
+            )
         except RuntimeError as exc:
             logger.warning("%s", exc)
             continue
@@ -588,6 +632,8 @@ def build_lp_from_dlc(
     label_folders: Optional[Sequence[Path]] = None,
     explicit_label_scope: bool = False,
     holdout_sessions: Sequence[str] = (),
+    camera_name: Optional[str] = None,
+    cfg: Optional[dict] = None,
 ) -> Path:
     """Scaffold a ready-to-train Lightning Pose project from a single DLC project.
 
@@ -677,13 +723,16 @@ def build_lp_from_dlc(
         )
     scorer: str = dlc_cfg.get("scorer", "scorer")
 
-    # Camera name = project directory name stem up to the first hyphen-dash group
-    # DLC names projects: {name}-{scorer}-{date}
-    # We derive the cam name from the project name field in config.
-    project_name: str = dlc_cfg.get("project_path", dlc_config.parent.name)
-    # Use the DLC Task field (which we set to "{Cam}_DLC" or "{Cam}_dlc")
-    task: str = dlc_cfg.get("Task", "")
-    cam_name = task.replace("_DLC", "").replace("_dlc", "").replace("_DLC_dlc", "") or "cam"
+    # Camera name = explicit caller override, DLC Task field, or project folder prefix.
+    task: str = str(dlc_cfg.get("Task") or "")
+    if camera_name:
+        cam_name = str(camera_name)
+    else:
+        cam_name = (
+            task.replace("_DLC", "").replace("_dlc", "").replace("_DLC_dlc", "").strip("_")
+            or dlc_config.parent.name.split("_DLC")[0].split("_dlc")[0].split("-")[0]
+            or "cam"
+        )
     logger.info("  Camera name   : %s", cam_name)
     logger.info("  Bodyparts     : %s", bodyparts)
     logger.info("  Scorer        : %s", scorer)
@@ -707,10 +756,11 @@ def build_lp_from_dlc(
     total_frames = 0
     for frame_dir in frame_dirs:
         frame_files = sorted(frame_dir.glob("img*.png"))
-        csv_candidates = sorted(frame_dir.glob("CollectedData_*.csv"))
-        if not csv_candidates:
+        from behavior_pipeline.pipeline.annotation_store import _select_collected_csv
+
+        dlc_csv = _select_collected_csv(frame_dir, scorer)
+        if dlc_csv is None:
             continue
-        dlc_csv = csv_candidates[0]
         frame_dir_records.append((frame_dir, frame_files, dlc_csv))
         total_frames += len(frame_files)
         logger.info("  Frames found  : %d in '%s'", len(frame_files), frame_dir.name)
@@ -756,30 +806,64 @@ def build_lp_from_dlc(
     lp_csv_name = f"CollectedData_{cam_name}.csv"
     lp_csv_path = output_lp_dir / lp_csv_name
 
+    canonical_scorer = str(scorer or "scorer")
+    canonical_columns = pd.MultiIndex.from_tuples(
+        [(canonical_scorer, bp, coord) for bp in bodyparts for coord in ("x", "y")],
+        names=["scorer", "bodyparts", "coords"],
+    )
+
     converted_frames = []
     for _frame_dir, _frame_files, dlc_csv in frame_dir_records:
         df = _fmt._read_dlc_csv(dlc_csv)
-        keep = [bp in bodyparts and coord.lower() != "likelihood" for (_, bp, coord) in df.columns]
+        keep = [
+            str(bp) in bodyparts and str(coord).lower() in {"x", "y"}
+            for (_, bp, coord) in df.columns
+        ]
         df = df.loc[:, keep]
         if df.empty or df.shape[1] == 0:
             raise ValueError(
                 f"No x/y columns remain after dropping likelihood in {dlc_csv}. "
                 "Ensure the CSV is a standard DLC CollectedData file."
             )
-        df = df.dropna(how="all")
         img_mask = df.index.get_level_values(-1).astype(str).str.lower().str.endswith((".png", ".jpg", ".jpeg"))
         df = df.loc[img_mask]
-        # LP's NaNPCA handles missing keypoints natively (masked covariance + nanmean).
-        # Include all frames with at least one label; LP fills NaN via uniform heatmaps
-        # for the heatmap loss and masked least-squares for the PCA loss.
         if len(df) == 0:
             logger.warning(
                 "  Skipping %s: no labeled frames found.",
                 dlc_csv.parent.name,
             )
             continue
-        df.index = ["/".join(str(v) for v in idx) for idx in df.index]
-        converted_frames.append(df)
+
+        aligned_data: Dict[tuple[str, str, str], pd.Series] = {}
+        for bp in bodyparts:
+            for coord in ("x", "y"):
+                matching_cols = [
+                    col for col in df.columns
+                    if str(col[1]) == bp and str(col[2]).lower() == coord
+                ]
+                if not matching_cols:
+                    aligned_data[(canonical_scorer, bp, coord)] = pd.Series(
+                        float("nan"), index=df.index, dtype="float64"
+                    )
+                elif len(matching_cols) == 1:
+                    aligned_data[(canonical_scorer, bp, coord)] = pd.to_numeric(
+                        df[matching_cols[0]], errors="coerce"
+                    )
+                else:
+                    sub_num = df.loc[:, matching_cols].apply(pd.to_numeric, errors="coerce")
+                    aligned_data[(canonical_scorer, bp, coord)] = sub_num.bfill(axis=1).iloc[:, 0]
+
+        norm_df = pd.DataFrame(aligned_data, index=df.index)
+        norm_df.columns = canonical_columns
+        norm_df = norm_df.dropna(how="all")
+        if len(norm_df) == 0:
+            logger.warning(
+                "  Skipping %s: no labeled frames found.",
+                dlc_csv.parent.name,
+            )
+            continue
+        norm_df.index = ["/".join(str(v) for v in idx) for idx in norm_df.index]
+        converted_frames.append(norm_df)
 
     if not converted_frames:
         raise ValueError(
@@ -844,13 +928,20 @@ def build_lp_from_dlc(
             found_vids.extend(sorted(find(f"{cam_name}.mp4")))
 
         if not found_vids:
-            # Fallback: any mp4 whose name contains cam_name
+            from behavior_pipeline.core.virtual_cameras import resolve_camera_video
+            from behavior_pipeline.pipeline.ingest_adapters import match_camera_from_stem
             from behavior_pipeline.utils.path_utils import get_trial_dirs
+
+            configured_cams = list(dict.fromkeys([cam_name, *((cfg or {}).get("cameras") or [])]))
             for video_root in video_roots:
                 trial_dirs = [video_root] if trial_scope_root is not None else get_trial_dirs(video_root)
                 for td in trial_dirs:
-                    for p in td.glob("*.mp4"):
-                        if cam_name.lower() in p.stem.lower():
+                    resolved_vid = resolve_camera_video(td, cam_name, cfg) if cfg else None
+                    if resolved_vid is not None and resolved_vid.exists():
+                        found_vids.append(resolved_vid)
+                        continue
+                    for p in sorted(td.glob("*.mp4")):
+                        if match_camera_from_stem(p.stem, configured_cams) == cam_name:
                             found_vids.append(p)
         video_destinations = _lp_video_destinations(found_vids, cam_name)
         desired_names = set(video_destinations.values())
@@ -911,6 +1002,19 @@ def build_lp_from_dlc(
     # Setup training overrides
     training_overrides = training_overrides or {}
 
+    numeric_lp = lp_df.apply(pd.to_numeric, errors="coerce")
+    singleview_pca_cols = [
+        bp_idx
+        for bp_idx in range(len(bodyparts))
+        if int(numeric_lp.iloc[:, [2 * bp_idx, 2 * bp_idx + 1]].notna().all(axis=1).sum()) >= 2
+    ]
+    default_losses = ["pca_multiview"] if multiview_training else (
+        ["pca_singleview"] if len(singleview_pca_cols) >= 2 else []
+    )
+    resolved_losses = list(training_overrides.get("losses_to_use", default_losses))
+    if len(singleview_pca_cols) < 2 and "pca_singleview" in resolved_losses:
+        resolved_losses = [loss for loss in resolved_losses if loss != "pca_singleview"]
+
     lp_hydra_cfg: Dict[str, object] = {
         "data": {
             "image_resize_dims": {"height": h, "width": w},
@@ -920,7 +1024,7 @@ def build_lp_from_dlc(
             "num_keypoints": len(bodyparts),
             "keypoint_names": bodyparts,
             "mirrored_column_matches": None,
-            "columns_for_singleview_pca": list(range(len(bodyparts))),
+            "columns_for_singleview_pca": singleview_pca_cols,
         },
         "training": {
             "imgaug": "dlc",
@@ -954,10 +1058,7 @@ def build_lp_from_dlc(
             "uniform_heatmaps_for_nan_keypoints": True,
         },
         "model": {
-            "losses_to_use": training_overrides.get(
-                "losses_to_use",
-                ["pca_multiview"] if multiview_training else ["pca_singleview"]
-            ),
+            "losses_to_use": resolved_losses,
             "backbone": backbone,
             "model_type": "heatmap",
             "heatmap_loss_type": "mse",
@@ -1061,6 +1162,15 @@ def build_lp_from_dlc(
     return lp_config_path
 
 
+def _resolve_single_lp_project(projects_root: Path, camera: str, tag: str) -> Path:
+    """Locate per-camera LP project directory for *camera* and *tag*."""
+    tagged = projects_root / f"LP_{camera}_{tag}"
+    if tagged.exists() or tag != "default":
+        return tagged
+    untagged = projects_root / f"LP_{camera}"
+    return untagged if untagged.exists() else tagged
+
+
 def scaffold_multiview_from_single_projects(
     cameras: List[str],
     tag: str,
@@ -1068,6 +1178,7 @@ def scaffold_multiview_from_single_projects(
     ref_camera: str,
     training_overrides: Optional[dict] = None,
     force: bool = False,
+    cfg: Optional[dict] = None,
 ) -> Path:
     """
     Build a unified Lightning Pose multiview project from per-camera LP projects.
@@ -1088,7 +1199,7 @@ def scaffold_multiview_from_single_projects(
     for stale_video in videos_dir.glob("*.mp4"):
         stale_video.unlink()
 
-    ref_project = projects_root / f"LP_{ref_camera}_{tag}"
+    ref_project = _resolve_single_lp_project(projects_root, ref_camera, tag)
     ref_config_path = ref_project / "config.yaml"
     if not ref_config_path.exists():
         raise FileNotFoundError(
@@ -1099,19 +1210,21 @@ def scaffold_multiview_from_single_projects(
         mv_cfg = yaml.safe_load(fh) or {}
 
     source_csvs: Dict[str, Path] = {}
+    raw_dfs: Dict[str, pd.DataFrame] = {}
     source_dfs: Dict[str, pd.DataFrame] = {}
     source_frames = {}
     source_keypoints: Dict[str, List[str]] = {}
     for cam in cameras:
-        src_project = projects_root / f"LP_{cam}_{tag}"
+        src_project = _resolve_single_lp_project(projects_root, cam, tag)
         src_csv = src_project / f"CollectedData_{cam}.csv"
         if not src_csv.exists():
             raise FileNotFoundError(f"LP CSV missing for multiview scaffold: {src_csv}")
-        csv_df = pd.read_csv(src_csv, header=[0, 1, 2], index_col=0)
-        csv_df = _complete_label_rows(csv_df)
+        raw_df = pd.read_csv(src_csv, header=[0, 1, 2], index_col=0)
+        raw_dfs[cam] = raw_df
+        csv_df = _complete_label_rows(raw_df)
         source_csvs[cam] = src_csv
         source_dfs[cam] = csv_df
-        source_keypoints[cam] = _lp_keypoint_names(csv_df)
+        source_keypoints[cam] = _lp_keypoint_names(raw_df)
         source_frames[cam] = {
             _label_frame_key(index_value, cameras)
             for index_value in csv_df.index
@@ -1130,15 +1243,37 @@ def scaffold_multiview_from_single_projects(
         )
 
     common_frame_keys = set.intersection(*source_frames.values()) if source_frames else set()
+    if not common_frame_keys and raw_dfs:
+        partial_dfs: Dict[str, pd.DataFrame] = {}
+        partial_frames: Dict[str, set] = {}
+        for cam, raw_df in raw_dfs.items():
+            numeric = raw_df.apply(pd.to_numeric, errors="coerce")
+            part_df = raw_df.loc[numeric.notna().any(axis=1)]
+            partial_dfs[cam] = part_df
+            partial_frames[cam] = {
+                _label_frame_key(index_value, cameras)
+                for index_value in part_df.index
+            }
+        partial_common = set.intersection(*partial_frames.values()) if partial_frames else set()
+        if partial_common:
+            logger.info(
+                "  Multiview scaffold using %d synchronized frame(s) with partial view occlusions.",
+                len(partial_common),
+            )
+            source_dfs = partial_dfs
+            common_frame_keys = partial_common
+
     if not common_frame_keys:
         raise ValueError(
             "No common fully labeled frames were found across camera LP CSVs. "
             "Finish labels for the same frame numbers in every camera view before building multiview."
         )
 
+    ordered_common_keys = sorted(common_frame_keys)
+
     held_out = set()
     for cam in cameras:
-        config_file = projects_root / f"LP_{cam}_{tag}" / "config.yaml"
+        config_file = _resolve_single_lp_project(projects_root, cam, tag) / "config.yaml"
         if config_file.is_file():
             camera_config = yaml.safe_load(config_file.read_text(encoding="utf-8")) or {}
             held_out.update(camera_config.get("data", {}).get("holdout_sessions", []))
@@ -1146,12 +1281,29 @@ def scaffold_multiview_from_single_projects(
         mv_cfg["data"]["holdout_sessions"] = sorted(held_out)
         mv_cfg["model"]["checkpoint"] = None
 
+    from behavior_pipeline.pipeline.native_extractor import _virtual_camera_source_map
+
+    virtual_source_map = _virtual_camera_source_map(cfg or {"cameras": list(cameras)})
+    view_name_by_cam = _multiview_view_names_map(cameras)
+    view_names = [view_name_by_cam[cam] for cam in cameras]
+
+    # Detect labeled-data subfolder names shared by multiple cameras (e.g. outliers_*)
+    # so they can be namespaced per camera under LP_Multiview_<tag>/labeled-data/.
+    folder_cam_owners: Dict[str, List[str]] = {}
+    for cam in cameras:
+        src_labeled_root = _resolve_single_lp_project(projects_root, cam, tag) / "labeled-data"
+        if src_labeled_root.is_dir():
+            for d in src_labeled_root.iterdir():
+                if d.is_dir():
+                    folder_cam_owners.setdefault(d.name, []).append(cam)
+
     csv_files: List[str] = []
     camera_block: Dict[str, Dict[str, object]] = {}
-    view_names = [_multiview_view_name(cam) for cam in cameras]
+    kept_dfs_by_cam: Dict[str, pd.DataFrame] = {}
+
     for cam in cameras:
-        view_name = _multiview_view_name(cam)
-        src_project = projects_root / f"LP_{cam}_{tag}"
+        view_name = view_name_by_cam[cam]
+        src_project = _resolve_single_lp_project(projects_root, cam, tag)
         if not src_project.exists():
             raise FileNotFoundError(
                 f"Single-view LP project required for multiview scaffold is missing: {src_project}"
@@ -1160,57 +1312,92 @@ def scaffold_multiview_from_single_projects(
         src_csv = source_csvs[cam]
         dst_csv = mv_dir / src_csv.name
         csv_df = source_dfs[cam]
-        keep_mask = [
-            _label_frame_key(index_value, cameras) in common_frame_keys
-            for index_value in csv_df.index
-        ]
-        kept_df = csv_df.loc[keep_mask]
-        kept_df.to_csv(dst_csv)
-        csv_files.append(dst_csv.name)
-        kept_frame_paths = {
-            Path(str(index_value)).as_posix()
-            for index_value in kept_df.index
-        }
 
+        key_to_index_val: Dict[tuple[str, str], object] = {}
+        for index_value in csv_df.index:
+            fkey = _label_frame_key(index_value, cameras)
+            if fkey in common_frame_keys and fkey not in key_to_index_val:
+                key_to_index_val[fkey] = index_value
+
+        ordered_indices = [key_to_index_val[k] for k in ordered_common_keys]
+        kept_df = csv_df.loc[ordered_indices].copy()
+
+        # Map shared folder names (such as outliers_*) to camera-namespaced folder names.
         src_labeled_root = src_project / "labeled-data"
-        labeled_dirs: List[str] = []
         source_labeled_dirs = (
             sorted(d for d in src_labeled_root.iterdir() if d.is_dir())
             if src_labeled_root.exists()
             else []
         )
+        folder_rename_map: Dict[str, str] = {}
         for src_dir in source_labeled_dirs:
-            dst_dir = labeled_root / src_dir.name
+            if len(folder_cam_owners.get(src_dir.name, [])) > 1:
+                folder_rename_map[src_dir.name] = f"{src_dir.name}_{cam}"
+            else:
+                folder_rename_map[src_dir.name] = src_dir.name
+
+        kept_src_frame_paths = {
+            Path(str(index_value)).as_posix()
+            for index_value in kept_df.index
+        }
+
+        if any(k != v for k, v in folder_rename_map.items()):
+            remapped_index: List[str] = []
+            for idx_val in kept_df.index:
+                parts = list(Path(str(idx_val)).parts)
+                if len(parts) >= 3 and parts[0] == "labeled-data" and parts[1] in folder_rename_map:
+                    parts[1] = folder_rename_map[parts[1]]
+                    remapped_index.append("/".join(parts))
+                else:
+                    remapped_index.append(Path(str(idx_val)).as_posix())
+            kept_df.index = remapped_index
+
+        kept_df.to_csv(dst_csv)
+        kept_dfs_by_cam[cam] = kept_df
+        csv_files.append(dst_csv.name)
+
+        labeled_dirs: List[str] = []
+        for src_dir in source_labeled_dirs:
+            dst_folder_name = folder_rename_map.get(src_dir.name, src_dir.name)
+            dst_dir = labeled_root / dst_folder_name
             dst_dir.mkdir(parents=True, exist_ok=True)
             for src_frame in sorted(src_dir.glob("img*.png")):
                 dst_frame = dst_dir / src_frame.name
-                rel_path = (Path("labeled-data") / src_dir.name / src_frame.name).as_posix()
-                if rel_path not in kept_frame_paths:
-                    if dst_frame.exists():
+                src_rel_path = (Path("labeled-data") / src_dir.name / src_frame.name).as_posix()
+                if src_rel_path not in kept_src_frame_paths:
+                    if dst_frame.exists() or dst_frame.is_symlink():
                         dst_frame.unlink()
                     continue
-                if dst_frame.exists() and not force:
+                if (dst_frame.exists() or dst_frame.is_symlink()) and not force:
                     continue
-                if force and dst_frame.exists():
+                if force and (dst_frame.exists() or dst_frame.is_symlink()):
                     dst_frame.unlink()
                 try:
                     dst_frame.symlink_to(src_frame.resolve())
                 except OSError:
                     shutil.copyfile(src_frame, dst_frame)
-            labeled_dirs.append(f"labeled-data/{src_dir.name}")
+            labeled_dirs.append(f"labeled-data/{dst_folder_name}")
 
         src_video_root = src_project / "videos"
         video_names: List[str] = []
         source_videos = sorted(src_video_root.glob("*.mp4")) if src_video_root.exists() else []
-        if not source_videos and cam == "MirrorSideCam":
-            side_video_root = projects_root / f"LP_SideCam_{tag}" / "videos"
-            source_videos = sorted(side_video_root.glob("*.mp4")) if side_video_root.exists() else []
+        fallback_cams: Tuple[str, ...] = ()
+        if not source_videos:
+            fallback_src_cam = virtual_source_map.get(cam)
+            if fallback_src_cam and fallback_src_cam != cam:
+                fb_video_root = _resolve_single_lp_project(projects_root, fallback_src_cam, tag) / "videos"
+                source_videos = sorted(fb_video_root.glob("*.mp4")) if fb_video_root.exists() else []
+                fallback_cams = (fallback_src_cam,)
         for src_video in source_videos:
-            session_stem = _multiview_session_stem(src_video.stem, cam)
+            session_stem = _multiview_session_stem(
+                src_video.stem,
+                cam,
+                fallback_cameras=fallback_cams,
+            )
             dst_video = videos_dir / f"{session_stem}_{view_name}{src_video.suffix}"
-            if force and dst_video.exists():
+            if force and (dst_video.exists() or dst_video.is_symlink()):
                 dst_video.unlink()
-            if not dst_video.exists():
+            if not (dst_video.exists() or dst_video.is_symlink()):
                 try:
                     dst_video.symlink_to(src_video.resolve())
                 except OSError:
@@ -1223,16 +1410,41 @@ def scaffold_multiview_from_single_projects(
             "is_reference": cam == ref_camera,
         }
 
+    num_keypoints = len(keypoint_names)
+    per_cam_bp_counts = {
+        cam: [
+            int(
+                kept_dfs_by_cam[cam]
+                .apply(pd.to_numeric, errors="coerce")
+                .iloc[:, [2 * bp_idx, 2 * bp_idx + 1]]
+                .notna()
+                .all(axis=1)
+                .sum()
+            )
+            for bp_idx in range(num_keypoints)
+        ]
+        for cam in cameras
+    }
+    singleview_pca_cols = [
+        bp_idx
+        for bp_idx in range(num_keypoints)
+        if all(per_cam_bp_counts[cam][bp_idx] >= 2 for cam in cameras)
+    ]
+    multiview_match_cols = [
+        bp_idx
+        for bp_idx in range(num_keypoints)
+        if all(per_cam_bp_counts[cam][bp_idx] >= 1 for cam in cameras)
+    ]
+
     data_cfg = mv_cfg.setdefault("data", {})
     data_cfg["data_dir"] = str(mv_dir)
     data_cfg["video_dir"] = str(videos_dir)
     data_cfg["csv_file"] = csv_files
     data_cfg["view_names"] = view_names
     data_cfg["keypoint_names"] = keypoint_names
-    data_cfg["num_keypoints"] = len(keypoint_names)
-    data_cfg["columns_for_singleview_pca"] = list(range(len(keypoint_names)))
-    num_keypoints = len(keypoint_names)
-    data_cfg["mirrored_column_matches"] = list(range(num_keypoints))
+    data_cfg["num_keypoints"] = num_keypoints
+    data_cfg["columns_for_singleview_pca"] = singleview_pca_cols
+    data_cfg["mirrored_column_matches"] = multiview_match_cols
     mv_cfg["cameras"] = camera_block
 
     # Scale down batch sizes to prevent GPU OOM during multiview temporal training
@@ -1285,6 +1497,6 @@ def scaffold_multiview_from_single_projects(
     _write_metadata_sidecar(mv_config_path, {
         "pipeline_step": "build-lp", "environment_role": "orchestrator",
         "inputs": [input_identity(path) for cam in cameras
-                   if (path := projects_root / f"LP_{cam}_{tag}" / "config.yaml").is_file()],
+                   if (path := _resolve_single_lp_project(projects_root, cam, tag) / "config.yaml").is_file()],
     })
     return mv_config_path
