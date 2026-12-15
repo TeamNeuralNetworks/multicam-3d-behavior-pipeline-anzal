@@ -1,11 +1,22 @@
 import json
 import logging
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+
+class EnvSubprocessCompleted(Exception):
+    """Raised when a single step inside a multi-step phase completed in a child Conda environment."""
+
+    def __init__(self, step: str, returncode: int) -> None:
+        super().__init__(f"Isolated step '{step}' exited with code {returncode}")
+        self.step = step
+        self.returncode = int(returncode)
+        self.ok = self.returncode == 0
 
 
 def enforce_supported_platform() -> None:
@@ -54,33 +65,63 @@ def _isolated_package_pythonpath(pkg_root: Path) -> str:
     except OSError:
         return str(pkg_root)
 
+def _resolve_orchestrator_python() -> str | None:
+    """Locate the base behavior-pipeline orchestrator interpreter when running inside an isolated env."""
+    recorded = os.environ.get("BEHAVIOR_ORCHESTRATOR_PYTHON", "").strip()
+    if recorded and Path(recorded).is_file():
+        return recorded
+
+    cur_exe = Path(sys.executable)
+    for exe_cand in (cur_exe, cur_exe.resolve() if cur_exe.exists() else cur_exe):
+        parts = exe_cand.parts
+        if "envs" in parts:
+            idx = parts.index("envs")
+            conda_root = Path(*parts[:idx])
+            for env_name in ("behavior-pipeline", "behavior_pipeline"):
+                py_cand = conda_root / "envs" / env_name / (
+                    "python.exe" if os.name == "nt" else "bin/python"
+                )
+                if py_cand.is_file():
+                    return str(py_cand)
+    return None
+
+
 def _build_env_command(module_name: str, step: str, env_pkg_name: str, registry_path=None) -> tuple[str, list[str], dict]:
-    if registry_path is None:
-        registry_path = Path.home() / ".behavior_pipeline_envs.json"
-    
-    if not registry_path.exists():
-        raise RuntimeError(f"Cannot run '{step}'. The environment registry is missing.\nRun 'behavior-pipeline setup-envs' first.")
-        
-    try:
-        with open(registry_path, 'r') as f:
-            registry = json.load(f)
-    except json.JSONDecodeError:
-        raise RuntimeError(f"Environment registry is corrupted. Run 'behavior-pipeline setup-envs' to rebuild registry.")
-        
-    env_data = registry.get(env_pkg_name)
-    if not env_data or "path" not in env_data:
-        raise RuntimeError(f"No valid path found for {env_pkg_name} in registry. Run 'behavior-pipeline setup-envs' to rebuild registry.")
-        
-    python_bin = env_data["path"]
-    
+    if env_pkg_name == "orchestrator":
+        python_bin = _resolve_orchestrator_python()
+        if not python_bin:
+            raise RuntimeError(
+                f"Cannot run '{step}' because '{module_name}' is not installed in {sys.executable} "
+                "and the base 'behavior-pipeline' environment could not be located."
+            )
+    else:
+        if registry_path is None:
+            registry_path = Path.home() / ".behavior_pipeline_envs.json"
+
+        if not registry_path.exists():
+            raise RuntimeError(f"Cannot run '{step}'. The environment registry is missing.\nRun 'behavior-pipeline setup-envs' first.")
+
+        try:
+            with open(registry_path, 'r') as f:
+                registry = json.load(f)
+        except json.JSONDecodeError:
+            raise RuntimeError(f"Environment registry is corrupted. Run 'behavior-pipeline setup-envs' to rebuild registry.")
+
+        env_data = registry.get(env_pkg_name)
+        if not env_data or "path" not in env_data:
+            raise RuntimeError(f"No valid path found for {env_pkg_name} in registry. Run 'behavior-pipeline setup-envs' to rebuild registry.")
+
+        python_bin = env_data["path"]
+
     # Prevent infinite loops if the target environment is broken/missing dependencies
     if Path(sys.executable).resolve() == Path(python_bin).resolve():
         logger.error(f"Failed to import '{module_name}' even after switching to the correct environment.")
         logger.error(f"Your '{env_pkg_name}' environment appears to be broken or missing dependencies.")
         sys.exit(1)
-    
+
     # Inject LD_LIBRARY_PATH
     env = os.environ.copy()
+    env.setdefault("BEHAVIOR_ORCHESTRATOR_PYTHON", sys.executable)
     python_dir = Path(python_bin).parent
     env_root = python_dir if os.name == "nt" else python_dir.parent
     env_bins = (
@@ -88,24 +129,54 @@ def _build_env_command(module_name: str, step: str, env_pkg_name: str, registry_
         if os.name == "nt"
         else [python_dir]
     )
-    
+
     current_path = env.get("PATH", "")
     env["PATH"] = os.pathsep.join([*(str(path) for path in env_bins), *([current_path] if current_path else [])])
-    
+
     if os.name != "nt":
         env_lib = str(env_root / "lib")
         current_ld = env.get("LD_LIBRARY_PATH", "")
         env["LD_LIBRARY_PATH"] = f"{env_lib}{os.pathsep}{current_ld}" if current_ld else env_lib
-    
+
     # Inject PYTHONPATH exposing strictly behavior_pipeline without leaking base site-packages
     src_dir = _isolated_package_pythonpath(Path(__file__).resolve().parents[2])
     current_pythonpath = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{current_pythonpath}" if current_pythonpath else src_dir
-    
-    args = sys.argv[1:]
+
+    args = list(sys.argv[1:])
     cmd = [python_bin, "-m", "behavior_pipeline.cli"] + args
-    
+
     return python_bin, cmd, env
+
+
+_SLOT_FORCE_STEPS = {"train", "predict", "eks"}
+
+
+def _phase_args_to_step_args(args: list[str], step: str) -> list[str] | None:
+    """If *args* represents a ``phase <name>`` CLI invocation, rewrite it as ``step <step>``."""
+    phase_idx = None
+    for idx, token in enumerate(args):
+        if token == "phase" and idx + 1 < len(args) and not args[idx + 1].startswith("-"):
+            phase_idx = idx
+            break
+    if phase_idx is None:
+        return None
+
+    rewritten = [*args[:phase_idx], "step", step]
+    tail = args[phase_idx + 2 :]
+    i = 0
+    while i < len(tail):
+        tok = tail[i]
+        if tok == "--force" and step not in _SLOT_FORCE_STEPS:
+            rewritten.append("--force")
+            i += 1
+            while i < len(tail) and not tail[i].startswith("-"):
+                i += 1
+            continue
+        rewritten.append(tok)
+        i += 1
+    return rewritten
+
 
 def _require_env(module_name: str, step: str, env_pkg_name: str) -> None:
     """Try to import module_name. If fail, auto-switch using absolute path in env registry."""
@@ -113,9 +184,17 @@ def _require_env(module_name: str, step: str, env_pkg_name: str) -> None:
         __import__(module_name)
     except ImportError:
         python_bin, cmd, env = _build_env_command(module_name, step, env_pkg_name)
-        
+
         # We use a clean info log so the user doesn't think it's a crash.
         logger.info(f"Loading isolated '{env_pkg_name}' environment for this step...")
-        
+
+        # When orchestrating a multi-step `phase`, execute just this single step in a child
+        # process so subsequent steps in the phase continue in the orchestrator environment.
+        step_args = _phase_args_to_step_args(list(sys.argv[1:]), step)
+        if step_args is not None:
+            child_cmd = [python_bin, "-m", "behavior_pipeline.cli", *step_args]
+            completed = subprocess.run(child_cmd, env=env, check=False)
+            raise EnvSubprocessCompleted(step=step, returncode=int(completed.returncode))
+
         # Completely replace the current process with the new environment process.
         os.execve(python_bin, cmd, env)

@@ -692,4 +692,121 @@ def test_labeling_studio_empty_extract_boundary_save_right_click_undo_and_outlie
     """)
 
 
+def test_labeling_studio_loop_first_last_single_camera_fast_cache_and_auto_console(workflow_browser, tmp_path):
+    exercise, config = workflow_browser
+    cfg = yaml.safe_load(config.read_text(encoding="utf-8"))
+    cfg["bodyparts"] = ["nose", "paw"]
+    config.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    write_trial(tmp_path / "trial")
+
+    exercise("""
+        await app.apiPost('/api/annotator/extract', {frame_selection: 'uniform', num_frames: 4});
+        let singleFrameGetCalls = 0;
+        window.fetch = (url, opts) => {
+            const path = pathOf(url);
+            if ((!opts || !opts.method || opts.method === 'GET') && path === '/api/annotator/frame') {
+                singleFrameGetCalls++;
+            }
+            if (opts?.method === 'POST' && path === '/api/annotator/build-lp') {
+                return Promise.resolve(jsonResponse({job: {id: 'captured', kind: 'step:build-lp', status: 'running', config_path: app.state.activeConfigPath}}));
+            }
+            if (path === '/api/jobs/captured/logs') {
+                return Promise.resolve(jsonResponse({
+                    job: {id: 'captured', kind: 'step:build-lp', status: 'running', config_path: app.state.activeConfigPath},
+                    logs: [{seq: 1, line: 'Building LP dataset...'}]
+                }));
+            }
+            return fetchActual(url, opts);
+        };
+
+        await app.switchView('step-label');
+        await wait(() => get('ann-multicam-grid').querySelector('canvas') &&
+                         get('ann-frame-counter').textContent === '1 / 4' &&
+                         get('ann-dirty-badge').textContent === 'Saved',
+                   'Labeling studio did not finish initial preload');
+        await new Promise(resolve => setTimeout(resolve, 30));
+
+        const initialCanvas = get('ann-multicam-grid').querySelector('canvas[data-cam="Left"]');
+        check(Boolean(initialCanvas), 'Left camera canvas missing');
+
+        // 1. >> jumps directly to last frame (4 / 4), > loops to first frame (1 / 4),
+        //    < loops back to last frame (4 / 4), and << jumps to first frame (1 / 4)
+        //    with zero per-frame GET /api/annotator/frame round-trips and persistent <canvas> reuse.
+        get('btn-ann-last').click();
+        await wait(() => get('ann-frame-counter').textContent === '4 / 4', '>> did not jump to last frame');
+
+        get('btn-ann-next').click();
+        await wait(() => get('ann-frame-counter').textContent === '1 / 4', 'Next on last frame did not loop to first frame');
+
+        get('btn-ann-prev').click();
+        await wait(() => get('ann-frame-counter').textContent === '4 / 4', 'Prev on first frame did not loop to last frame');
+
+        get('btn-ann-first').click();
+        await wait(() => get('ann-frame-counter').textContent === '1 / 4', '<< did not jump to first frame');
+
+        check(singleFrameGetCalls === 0, 'Preloaded session still issued per-frame GET /api/annotator/frame calls: ' + singleFrameGetCalls);
+        check(get('ann-multicam-grid').querySelector('canvas[data-cam="Left"]') === initialCanvas,
+              'Frame cycling destroyed and recreated <canvas> DOM elements');
+
+        // 2. Next Frame on Click on the last frame (4 / 4) saves and loops back to frame 1 / 4.
+        get('btn-ann-last').click();
+        await wait(() => get('ann-frame-counter').textContent === '4 / 4', 'Could not jump to frame 4 / 4');
+        get('ann-click-mode').value = 'next_frame';
+        get('ann-click-mode').dispatchEvent(new Event('change'));
+        const leftRect = initialCanvas.getBoundingClientRect();
+        initialCanvas.dispatchEvent(new MouseEvent('mousedown', {
+            button: 0, clientX: leftRect.left + leftRect.width * 0.35, clientY: leftRect.top + leftRect.height * 0.35, bubbles: true
+        }));
+        await wait(() => get('ann-frame-counter').textContent === '1 / 4' &&
+                         get('ann-dirty-badge').textContent === 'Saved',
+                   'Next Frame on Click on last frame did not save and loop to 1 / 4');
+
+        // 3. Single-camera view mode displays only the chosen camera and preserves hidden cameras' labels on save.
+        const viewSel = get('ann-camera-view-select');
+        viewSel.value = 'Right';
+        viewSel.dispatchEvent(new Event('change'));
+        const leftCard = get('ann-multicam-grid').querySelector('canvas[data-cam="Left"]').closest('.cam-canvas-card');
+        const rightCanvas = get('ann-multicam-grid').querySelector('canvas[data-cam="Right"]');
+        const rightCard = rightCanvas.closest('.cam-canvas-card');
+        check(get('ann-multicam-grid').classList.contains('single-camera-view'), 'single-camera-view class was not toggled');
+        check(leftCard.classList.contains('hidden') && !rightCard.classList.contains('hidden'),
+              'Single-camera view did not hide non-selected camera card');
+
+        get('btn-ann-last').click();
+        await wait(() => get('ann-frame-counter').textContent === '4 / 4', 'Could not return to 4 / 4 in single-camera view');
+        get('ann-click-mode').value = 'stay';
+        get('ann-click-mode').dispatchEvent(new Event('change'));
+        const rightRect = rightCanvas.getBoundingClientRect();
+        rightCanvas.dispatchEvent(new MouseEvent('mousedown', {
+            button: 0, clientX: rightRect.left + rightRect.width * 0.6, clientY: rightRect.top + rightRect.height * 0.6, bubbles: true
+        }));
+        get('btn-ann-save').click();
+        await wait(() => get('ann-dirty-badge').textContent === 'Saved', 'Single-camera save did not finish');
+
+        const lastFrameName = get('ann-frame-select').options[3].textContent;
+        const verifyDisk = await fetchActual('/api/annotator/frame?' + new URLSearchParams({
+            config_path: app.state.activeConfigPath,
+            session_id: get('ann-session-select').value,
+            frame_name: lastFrameName,
+        })).then(r => r.json());
+        check(Number.isFinite(verifyDisk.cameras.Left.keypoints.nose.x) &&
+              Number.isFinite(verifyDisk.cameras.Right.keypoints.nose.x),
+              'Saving in single-camera view lost hidden camera annotations');
+
+        viewSel.value = '__all__';
+        viewSel.dispatchEvent(new Event('change'));
+        check(!leftCard.classList.contains('hidden') && !rightCard.classList.contains('hidden'),
+              'All Cameras option did not restore all camera cards');
+
+        // 4. Starting a background process automatically pops the Console drawer from below and streams output.
+        app.closeConsoleDrawer();
+        check(get('console-drawer').classList.contains('hidden'), 'Console drawer did not close');
+        get('btn-ann-build-lp').click();
+        await wait(() => !get('console-drawer').classList.contains('hidden') &&
+                         document.body.classList.contains('console-drawer-open') &&
+                         get('terminal-output').textContent.includes('Building LP dataset...'),
+                   'Starting a background process did not automatically open Console drawer with live output');
+    """)
+
+
 

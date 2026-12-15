@@ -1290,6 +1290,42 @@ def create_app(
             "sessions": sessions,
         }
 
+    @app.get("/api/annotator/session")
+    def get_annotator_session_bulk(
+        session_id: str = Query(...),
+        config_path: Optional[str] = Query(default=None),
+    ) -> Dict[str, Any]:
+        cfg_path = _resolve_active_config(config_path)
+        cfg = _read_yaml_config(cfg_path)
+        paths_map = _resolve_cfg_paths_anchored(cfg, cfg_path)
+        try:
+            payload = adapters.get_session_all_frames_annotations(
+                paths_map["projects_root"], cfg, session_id
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        vc_map = adapters.get_virtual_cameras_dict(cfg)
+        from urllib.parse import urlencode
+
+        norm_sid = str(payload.get("session_id") or session_id)
+        for fname, fentry in (payload.get("frames") or {}).items():
+            for cam, cinfo in (fentry.get("cameras") or {}).items():
+                mtime_ns = int(cinfo.get("mtime_ns") or 0)
+                q_params: Dict[str, str] = {
+                    "config_path": str(cfg_path),
+                    "session_id": norm_sid,
+                    "frame_name": fname,
+                    "camera": cam,
+                }
+                if mtime_ns > 0:
+                    q_params["v"] = str(mtime_ns)
+                cinfo["image_url"] = f"/api/annotator/image?{urlencode(q_params)}"
+                cinfo["virtual_spec"] = vc_map.get(cam)
+        return payload
+
     @app.get("/api/annotator/frame")
     def get_annotator_frame(
         session_id: str = Query(...),
@@ -1299,9 +1335,14 @@ def create_app(
         cfg_path = _resolve_active_config(config_path)
         cfg = _read_yaml_config(cfg_path)
         paths_map = _resolve_cfg_paths_anchored(cfg, cfg_path)
-        payload = adapters.get_multicam_frame_annotations(
-            paths_map["projects_root"], cfg, session_id, frame_name
-        )
+        try:
+            payload = adapters.get_multicam_frame_annotations(
+                paths_map["projects_root"], cfg, session_id, frame_name
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         vc_map = adapters.get_virtual_cameras_dict(cfg)
         from urllib.parse import urlencode
 
@@ -1313,15 +1354,16 @@ def create_app(
                 cinfo["exists"] = resolved_ip.exists()
             else:
                 cinfo.setdefault("exists", False)
-            q = urlencode(
-                {
-                    "config_path": str(cfg_path),
-                    "session_id": session_id,
-                    "frame_name": frame_name,
-                    "camera": cam,
-                }
-            )
-            cinfo["image_url"] = f"/api/annotator/image?{q}"
+            mtime_ns = int(cinfo.get("mtime_ns") or 0)
+            q_params: Dict[str, str] = {
+                "config_path": str(cfg_path),
+                "session_id": session_id,
+                "frame_name": frame_name,
+                "camera": cam,
+            }
+            if mtime_ns > 0:
+                q_params["v"] = str(mtime_ns)
+            cinfo["image_url"] = f"/api/annotator/image?{urlencode(q_params)}"
             cinfo["virtual_spec"] = vc_map.get(cam)
         return payload
 
@@ -1331,21 +1373,24 @@ def create_app(
         frame_name: str = Query(...),
         camera: str = Query(...),
         config_path: Optional[str] = Query(default=None),
+        v: Optional[str] = Query(default=None),
     ) -> FileResponse:
         cfg_path = _resolve_active_config(config_path)
         cfg = _read_yaml_config(cfg_path)
         paths_map = _resolve_cfg_paths_anchored(cfg, cfg_path)
         projects_root = paths_map["projects_root"].resolve()
 
-        payload = adapters.get_multicam_frame_annotations(
-            projects_root, cfg, session_id, frame_name
-        )
-        cam_info = (payload.get("cameras") or {}).get(camera)
-        if not cam_info or not cam_info.get("image_path"):
+        try:
+            img_path = adapters.resolve_annotator_image_path(
+                projects_root, cfg, session_id, frame_name, camera
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if img_path is None:
             raise HTTPException(status_code=404, detail=f"Image not found for {camera} / {session_id} / {frame_name}")
 
-        raw_img = Path(cam_info["image_path"])
-        img_path = raw_img.resolve() if raw_img.is_absolute() else (projects_root / raw_img).resolve()
+        img_path = img_path.resolve()
         try:
             img_path.relative_to(projects_root)
         except ValueError as exc:
@@ -1353,7 +1398,8 @@ def create_app(
 
         if not img_path.exists():
             raise HTTPException(status_code=404, detail=f"Frame PNG missing on disk: {img_path}")
-        return FileResponse(img_path, media_type="image/png", headers={"Cache-Control": "no-cache"})
+        cache_header = "private, max-age=3600" if v else "no-cache"
+        return FileResponse(img_path, media_type="image/png", headers={"Cache-Control": cache_header})
 
     @app.post("/api/annotator/frame")
     def save_annotator_frame(req: SaveFrameAnnotationsRequest) -> Dict[str, Any]:

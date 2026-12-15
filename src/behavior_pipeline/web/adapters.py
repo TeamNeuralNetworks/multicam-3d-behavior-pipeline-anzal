@@ -34,11 +34,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
-try:
-    import fasteners
-except ImportError:  # pragma: no cover
-    fasteners = None
-
+from behavior_pipeline.utils.file_io import locked_path
 from behavior_pipeline.utils.path_utils import (
     RESERVED_DIRECTORIES,
     get_configured_trial_dirs,
@@ -1017,6 +1013,49 @@ def get_multicam_frame_annotations(
     }
 
 
+def resolve_annotator_image_path(
+    projects_root: Path,
+    cfg: dict,
+    session_id: str,
+    frame_name: str,
+    camera: str,
+) -> Optional[Path]:
+    """Fast O(1) lookup for a single camera frame PNG path without parsing CSV/HDF5 files."""
+    try:
+        from behavior_pipeline.pipeline import annotation_store as _as  # type: ignore
+
+        return _as.resolve_annotator_image_path(
+            Path(projects_root), cfg, session_id, frame_name, camera
+        )
+    except ImportError:
+        pass
+
+    projects_root = Path(projects_root).resolve()
+    clean_name = Path(frame_name).name
+    if clean_name != frame_name or ".." in frame_name:
+        raise ValueError(f"Invalid frame_name: {frame_name!r}")
+    cameras = list(cfg.get("cameras") or [camera])
+    dlc_dir = _find_camera_dlc_dir(projects_root, camera)
+    if dlc_dir is None:
+        return None
+    folder = _resolve_session_folder(dlc_dir, session_id, camera, cameras)
+    candidate = folder / clean_name
+    return candidate.resolve() if candidate.is_file() else None
+
+
+def get_session_all_frames_annotations(
+    projects_root: Path,
+    cfg: dict,
+    session_id: str,
+) -> Dict[str, Any]:
+    """Bulk-load image metadata and keypoints for every frame in *session_id* in one pass."""
+    from behavior_pipeline.pipeline import annotation_store as _as
+
+    return _as.get_session_all_frames_annotations(
+        Path(projects_root), cfg, session_id
+    )
+
+
 def save_multicam_frame_annotations(
     projects_root: Path,
     cfg: dict,
@@ -1081,12 +1120,7 @@ def save_multicam_frame_annotations(
             names=["scorer", "bodyparts", "coords"],
         )
 
-        lock_ctx = (
-            fasteners.InterProcessLock(f"{csv_path}.lock")
-            if fasteners is not None
-            else nullcontext()
-        )
-        with lock_ctx:
+        with locked_path(csv_path):
             rows_by_frame: Dict[str, List[float]] = {}
             if csv_path.exists():
                 try:

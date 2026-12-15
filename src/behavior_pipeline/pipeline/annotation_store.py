@@ -20,11 +20,11 @@ import struct
 import threading
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-import fasteners
 import numpy as np
 import pandas as pd
 import yaml
 
+from behavior_pipeline.utils.file_io import locked_path
 from behavior_pipeline.utils.path_utils import robust_resolve
 
 logger = logging.getLogger(__name__)
@@ -33,25 +33,21 @@ _IMAGE_EXTS = {".png", ".jpg", ".jpeg"}
 _FRAME_NUM_RE = re.compile(r"img(\d+)", re.IGNORECASE)
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
-_THREAD_LOCKS_GUARD = threading.Lock()
-_THREAD_LOCKS: Dict[str, threading.RLock] = {}
+_CACHE_GUARD = threading.RLock()
+_SYNC_PAIR_CACHE: Dict[str, Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]]]] = {}
+_CSV_PARSE_CACHE: Dict[
+    str,
+    Tuple[int, int, Optional[str], List[str], Dict[str, Dict[str, Tuple[float, float]]]],
+] = {}
+_IMAGE_DIM_CACHE: Dict[str, Tuple[int, int, int, int]] = {}
 
 
-def _thread_lock_for_path(lock_path: Path) -> threading.RLock:
-    """Return a process-local reentrant lock keyed by resolved *lock_path*.
-
-    POSIX ``fcntl`` locks used by ``fasteners.InterProcessLock`` are scoped to
-    processes rather than threads; acquiring this lock as the outer guard
-    serializes concurrent threads within the same process before opening or
-    closing the advisory lock file descriptor.
-    """
-    key = str(lock_path.resolve())
-    with _THREAD_LOCKS_GUARD:
-        lock = _THREAD_LOCKS.get(key)
-        if lock is None:
-            lock = threading.RLock()
-            _THREAD_LOCKS[key] = lock
-        return lock
+def _stat_stamp(path: Path) -> Optional[Tuple[int, int]]:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (int(st.st_mtime_ns), int(st.st_size))
 
 
 def _frame_sort_key(frame_name: str) -> Tuple[int, int, str]:
@@ -272,13 +268,28 @@ def sync_collected_data_pair(frame_dir: Path) -> List[Path]:
     for stem in sorted(stems):
         csv_path = frame_dir / f"{stem}.csv"
         h5_path = frame_dir / f"{stem}.h5"
-        lock_path = frame_dir / f".{stem}.csv.lock"
+        cache_key = f"{frame_dir.resolve()}::{stem}"
+        pre_csv_stamp = _stat_stamp(csv_path)
+        pre_h5_stamp = _stat_stamp(h5_path)
+        if pre_csv_stamp is not None and pre_h5_stamp is not None:
+            with _CACHE_GUARD:
+                if _SYNC_PAIR_CACHE.get(cache_key) == (pre_csv_stamp, pre_h5_stamp):
+                    continue
+        lock_target = frame_dir / f".{stem}.csv"
         try:
-            with _thread_lock_for_path(lock_path), fasteners.InterProcessLock(str(lock_path)):
+            with locked_path(lock_target):
                 has_csv = csv_path.is_file()
                 has_h5 = h5_path.is_file()
                 csv_stat = csv_path.stat() if has_csv else None
                 h5_stat = h5_path.stat() if has_h5 else None
+                cur_stamps = (
+                    (int(csv_stat.st_mtime_ns), int(csv_stat.st_size)) if csv_stat else None,
+                    (int(h5_stat.st_mtime_ns), int(h5_stat.st_size)) if h5_stat else None,
+                )
+                if cur_stamps[0] is not None and cur_stamps[1] is not None:
+                    with _CACHE_GUARD:
+                        if _SYNC_PAIR_CACHE.get(cache_key) == cur_stamps:
+                            continue
 
                 if has_h5 and (not has_csv or h5_stat.st_mtime > csv_stat.st_mtime + 0.05):
                     h5_df = _read_hdf_collected(h5_path)
@@ -347,6 +358,14 @@ def sync_collected_data_pair(frame_dir: Path) -> List[Path]:
                                     if not norm_csv.empty:
                                         _write_csv_atomic(norm_csv, csv_path)
                                         _write_hdf_atomic(norm_csv, h5_path)
+
+                post_csv_stamp = _stat_stamp(csv_path)
+                post_h5_stamp = _stat_stamp(h5_path)
+                with _CACHE_GUARD:
+                    if post_csv_stamp is not None and post_h5_stamp is not None:
+                        _SYNC_PAIR_CACHE[cache_key] = (post_csv_stamp, post_h5_stamp)
+                    else:
+                        _SYNC_PAIR_CACHE.pop(cache_key, None)
         except OSError as exc:
             logger.debug("Skipping CollectedData pair sync in %s: %s", frame_dir, exc)
 
@@ -396,6 +415,18 @@ def _parse_existing_csv(
     if not csv_path.is_file():
         return None, [], {}
 
+    resolved_key = str(csv_path.resolve())
+    stamp = _stat_stamp(csv_path)
+    if stamp is not None:
+        with _CACHE_GUARD:
+            cached = _CSV_PARSE_CACHE.get(resolved_key)
+            if cached is not None and (cached[0], cached[1]) == stamp:
+                return (
+                    cached[2],
+                    list(cached[3]),
+                    {fn: dict(bpm) for fn, bpm in cached[4].items()},
+                )
+
     try:
         df = _read_dlc_csv_flexible(csv_path)
     except pd.errors.EmptyDataError:
@@ -406,41 +437,47 @@ def _parse_existing_csv(
 
     csv_scorer: Optional[str] = None
     csv_bodyparts: List[str] = []
-    for col in df.columns:
+    bp_x_col_idx: Dict[str, int] = {}
+    bp_y_col_idx: Dict[str, int] = {}
+    for col_idx, col in enumerate(df.columns):
         sc, bp, coord = str(col[0]), str(col[1]), str(col[2]).lower()
         if coord in {"x", "y"}:
             if csv_scorer is None and not sc.startswith("Unnamed:"):
                 csv_scorer = sc
-            if bp not in csv_bodyparts and not bp.startswith("Unnamed:"):
-                csv_bodyparts.append(bp)
+            if not bp.startswith("Unnamed:"):
+                if bp not in csv_bodyparts:
+                    csv_bodyparts.append(bp)
+                if coord == "x" and bp not in bp_x_col_idx:
+                    bp_x_col_idx[bp] = col_idx
+                elif coord == "y" and bp not in bp_y_col_idx:
+                    bp_y_col_idx[bp] = col_idx
 
     rows_by_frame: Dict[str, Dict[str, Tuple[float, float]]] = {}
-    if df.empty:
-        return csv_scorer, csv_bodyparts, rows_by_frame
+    if not df.empty:
+        num_matrix = df.apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
+        for row_i, idx_entry in enumerate(df.index):
+            fname = _row_frame_name(idx_entry)
+            if Path(fname).suffix.lower() not in _IMAGE_EXTS:
+                continue
+            row_vals = num_matrix[row_i]
+            bp_coords: Dict[str, Tuple[float, float]] = {}
+            for bp in csv_bodyparts:
+                xi = bp_x_col_idx.get(bp)
+                yi = bp_y_col_idx.get(bp)
+                xv = float(row_vals[xi]) if xi is not None else np.nan
+                yv = float(row_vals[yi]) if yi is not None else np.nan
+                bp_coords[bp] = (xv, yv)
+            rows_by_frame[fname] = bp_coords
 
-    for idx_entry, row in df.iterrows():
-        fname = _row_frame_name(idx_entry)
-        if Path(fname).suffix.lower() not in _IMAGE_EXTS:
-            continue
-        bp_coords: Dict[str, Tuple[float, float]] = {}
-        for bp in csv_bodyparts:
-            x_val = np.nan
-            y_val = np.nan
-            for col in df.columns:
-                if str(col[1]) == bp:
-                    c_lower = str(col[2]).lower()
-                    if c_lower == "x":
-                        try:
-                            x_val = float(row[col])
-                        except (TypeError, ValueError):
-                            x_val = np.nan
-                    elif c_lower == "y":
-                        try:
-                            y_val = float(row[col])
-                        except (TypeError, ValueError):
-                            y_val = np.nan
-            bp_coords[bp] = (x_val, y_val)
-        rows_by_frame[fname] = bp_coords
+    if stamp is not None:
+        with _CACHE_GUARD:
+            _CSV_PARSE_CACHE[resolved_key] = (
+                stamp[0],
+                stamp[1],
+                csv_scorer,
+                list(csv_bodyparts),
+                {fn: dict(bpm) for fn, bpm in rows_by_frame.items()},
+            )
 
     return csv_scorer, csv_bodyparts, rows_by_frame
 
@@ -461,27 +498,40 @@ def _count_labeled_frames_in_map(
 
 def _read_image_dimensions(image_path: Path) -> Tuple[int, int]:
     """Return ``(width, height)`` for *image_path*, reading PNG headers directly when possible."""
-    if not image_path.is_file():
+    stamp = _stat_stamp(image_path)
+    if stamp is None:
         return (0, 0)
+    cache_key = str(image_path)
+    with _CACHE_GUARD:
+        cached = _IMAGE_DIM_CACHE.get(cache_key)
+        if cached is not None and (cached[0], cached[1]) == stamp:
+            return (cached[2], cached[3])
+
+    dims: Tuple[int, int] = (0, 0)
     try:
         with image_path.open("rb") as fh:
             header = fh.read(24)
         if len(header) >= 24 and header[:8] == _PNG_SIG and header[12:16] == b"IHDR":
             width, height = struct.unpack(">II", header[16:24])
-            return (int(width), int(height))
+            dims = (int(width), int(height))
     except OSError:
         return (0, 0)
 
-    try:
-        import cv2  # type: ignore
+    if dims == (0, 0):
+        try:
+            import cv2  # type: ignore
 
-        img = cv2.imread(str(image_path), cv2.IMREAD_UNCHANGED)
-        if img is not None and img.ndim >= 2:
-            height, width = img.shape[:2]
-            return (int(width), int(height))
-    except Exception:
-        pass
-    return (0, 0)
+            img = cv2.imread(str(image_path), cv2.IMREAD_UNCHANGED)
+            if img is not None and img.ndim >= 2:
+                height, width = img.shape[:2]
+                dims = (int(width), int(height))
+        except Exception:
+            pass
+
+    if dims != (0, 0):
+        with _CACHE_GUARD:
+            _IMAGE_DIM_CACHE[cache_key] = (stamp[0], stamp[1], dims[0], dims[1])
+    return dims
 
 
 def _resolve_metadata_from_cfg_and_projects(
@@ -567,6 +617,178 @@ def _find_session_folder_for_camera(
     return None
 
 
+def _clean_keypoints_for_frame(
+    bodyparts: Sequence[str],
+    saved_frame_coords: Dict[str, Tuple[float, float]],
+) -> Dict[str, Dict[str, Optional[float]]]:
+    keypoints: Dict[str, Dict[str, Optional[float]]] = {}
+    for bp in bodyparts:
+        raw_xy = saved_frame_coords.get(bp)
+        if raw_xy is None:
+            keypoints[bp] = {"x": None, "y": None}
+        else:
+            rx, ry = raw_xy
+            x_clean = float(rx) if math.isfinite(rx) else None
+            y_clean = float(ry) if math.isfinite(ry) else None
+            if x_clean is None or y_clean is None:
+                keypoints[bp] = {"x": None, "y": None}
+            else:
+                keypoints[bp] = {"x": x_clean, "y": y_clean}
+    return keypoints
+
+
+def _resolve_analysis_root_from_cfg(cfg: Optional[dict]) -> Optional[Path]:
+    """Return configured ``analysis_root`` when explicitly present in *cfg* and existing on disk."""
+    if not isinstance(cfg, dict):
+        return None
+    p_cfg = cfg.get("paths")
+    if not isinstance(p_cfg, dict):
+        return None
+    has_explicit_root = bool(
+        p_cfg.get("analysis_root")
+        or p_cfg.get("active_analysis_root")
+        or p_cfg.get("config_path")
+    )
+    if not has_explicit_root:
+        return None
+    try:
+        from behavior_pipeline.core.config import resolve_paths
+
+        ar = resolve_paths(cfg).get("analysis_root")
+        if ar is not None:
+            ar_path = Path(ar)
+            if ar_path.is_dir():
+                return ar_path.resolve()
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_trial_dir_for_session(
+    projects_root: Path,
+    analysis_root: Path,
+    norm_sid: str,
+    cameras: Sequence[str],
+) -> Optional[Path]:
+    """Map *norm_sid* back to its source trial directory under *analysis_root* when possible."""
+    from behavior_pipeline.core.utils import _relative_path_slug
+    from behavior_pipeline.pipeline.native_extractor import (
+        _disambiguated_trial_labels,
+        _read_trial_record,
+    )
+    from behavior_pipeline.utils.path_utils import get_trial_dirs
+
+    all_trial_dirs = get_trial_dirs(analysis_root)
+    if not all_trial_dirs:
+        return None
+
+    for cam in cameras:
+        proj_dir = _find_camera_project_dir(projects_root, cam)
+        if proj_dir is None:
+            continue
+        fdir = _find_session_folder_for_camera(proj_dir, cam, norm_sid, cameras)
+        if fdir is not None:
+            recorded = _read_trial_record(fdir, all_trial_dirs, analysis_root)
+            if recorded is not None:
+                return recorded
+
+    labels = _disambiguated_trial_labels(all_trial_dirs, analysis_root)
+    by_label = [td for td in all_trial_dirs if labels.get(td) == norm_sid]
+    if len(by_label) == 1:
+        return by_label[0]
+
+    by_name = [td for td in all_trial_dirs if td.name == norm_sid]
+    if len(by_name) == 1:
+        return by_name[0]
+
+    if norm_sid.lower().startswith("outliers_"):
+        slug_matches: List[Tuple[int, Path]] = []
+        for td in all_trial_dirs:
+            try:
+                slug = _relative_path_slug(td.resolve(), analysis_root.resolve())
+            except ValueError:
+                continue
+            if slug and (norm_sid.startswith(f"outliers_{slug}_") or norm_sid == f"outliers_{slug}"):
+                slug_matches.append((len(slug), td))
+        if slug_matches:
+            slug_matches.sort(key=lambda item: item[0], reverse=True)
+            return slug_matches[0][1]
+
+    return None
+
+
+def _materialize_missing_camera_frames(
+    projects_root: Path,
+    cfg: dict,
+    analysis_root: Path,
+    trial_dir: Path,
+    camera: str,
+    norm_sid: str,
+    missing_frame_names: Sequence[str],
+    all_cameras: Sequence[str],
+    bodyparts: Sequence[str],
+    skeleton: Sequence[Sequence[str]],
+    default_scorer: str,
+) -> List[str]:
+    """Extract *missing_frame_names* for *camera* from *trial_dir* video in a single sweep."""
+    if not missing_frame_names or not bodyparts:
+        return []
+    from behavior_pipeline.pipeline.native_extractor import (
+        _extract_frames_to_dir,
+        _probe_video_metadata,
+        _write_trial_record,
+        resolve_camera_video_path,
+    )
+
+    vid_path, _ = resolve_camera_video_path(trial_dir, camera, cfg)
+    if vid_path is None or not vid_path.is_file():
+        return []
+
+    idx_to_name: Dict[int, str] = {}
+    for fname in missing_frame_names:
+        m = _FRAME_NUM_RE.search(fname)
+        if m:
+            idx_to_name[int(m.group(1))] = fname
+    if not idx_to_name:
+        return []
+
+    try:
+        total_frames, _, _ = _probe_video_metadata(vid_path)
+    except Exception:
+        total_frames = 0
+    if total_frames > 0:
+        idx_to_name = {idx: fn for idx, fn in idx_to_name.items() if 0 <= idx < total_frames}
+    if not idx_to_name:
+        return []
+
+    try:
+        proj_dir, _ = _ensure_camera_project_dir(
+            projects_root,
+            camera,
+            bodyparts,
+            skeleton,
+            default_scorer,
+        )
+        frame_dir = _resolve_or_create_session_folder(
+            projects_root,
+            proj_dir,
+            camera,
+            norm_sid,
+            all_cameras,
+        )
+        _write_trial_record(frame_dir, trial_dir, analysis_root, camera)
+        return _extract_frames_to_dir(
+            vid_path,
+            sorted(idx_to_name.keys()),
+            frame_dir,
+            force=False,
+            frame_name_map=idx_to_name,
+        )
+    except Exception as exc:
+        logger.debug("Could not auto-materialize frames for %s in %s: %s", camera, norm_sid, exc)
+        return []
+
+
 def list_annotation_sessions(projects_root: Path, cfg: dict) -> list[dict]:
     """Discover all trial and outlier annotation sessions across configured cameras.
 
@@ -588,8 +810,9 @@ def list_annotation_sessions(projects_root: Path, cfg: dict) -> list[dict]:
         return []
 
     cameras = _configured_cameras(projects_root, cfg)
-    _, _, default_scorer = _resolve_metadata_from_cfg_and_projects(projects_root, cfg, cameras)
+    bodyparts, skeleton, default_scorer = _resolve_metadata_from_cfg_and_projects(projects_root, cfg, cameras)
     sessions_map: Dict[str, dict] = {}
+    cam_frames_by_sid: Dict[str, Dict[str, Set[str]]] = {}
 
     for cam in cameras:
         proj_dir = _find_camera_project_dir(projects_root, cam)
@@ -604,11 +827,12 @@ def list_annotation_sessions(projects_root: Path, cfg: dict) -> list[dict]:
             if not sub.is_dir() or sub.name.startswith("."):
                 continue
 
-            image_names: Set[str] = {
+            disk_image_names: Set[str] = {
                 entry.name
                 for entry in sub.iterdir()
                 if entry.is_file() and entry.suffix.lower() in _IMAGE_EXTS
             }
+            image_names: Set[str] = set(disk_image_names)
 
             selected_csv = _select_collected_csv(sub, cam_scorer)
             labeled_count = 0
@@ -640,9 +864,43 @@ def list_annotation_sessions(projects_root: Path, cfg: dict) -> list[dict]:
             if cam not in record["cameras_present"]:
                 record["cameras_present"].append(cam)
             record["_frame_set"].update(image_names)
+            cam_frames_by_sid.setdefault(sid, {}).setdefault(cam, set()).update(disk_image_names)
             record["labeled_frames_by_camera"][cam] = (
                 record["labeled_frames_by_camera"].get(cam, 0) + labeled_count
             )
+
+    analysis_root = _resolve_analysis_root_from_cfg(cfg)
+    if analysis_root is not None and cameras and bodyparts:
+        for sid, rec in sessions_map.items():
+            all_sid_frames = rec["_frame_set"]
+            per_cam = cam_frames_by_sid.get(sid, {})
+            cams_missing = [
+                cam for cam in cameras
+                if len(all_sid_frames - per_cam.get(cam, set())) > 0
+            ]
+            if not cams_missing:
+                continue
+            trial_dir = _resolve_trial_dir_for_session(projects_root, analysis_root, sid, cameras)
+            if trial_dir is None:
+                continue
+            for cam in cams_missing:
+                missing_names = sorted(all_sid_frames - per_cam.get(cam, set()), key=_frame_sort_key)
+                written = _materialize_missing_camera_frames(
+                    projects_root=projects_root,
+                    cfg=cfg,
+                    analysis_root=analysis_root,
+                    trial_dir=trial_dir,
+                    camera=cam,
+                    norm_sid=sid,
+                    missing_frame_names=missing_names,
+                    all_cameras=cameras,
+                    bodyparts=bodyparts,
+                    skeleton=skeleton,
+                    default_scorer=default_scorer,
+                )
+                if written and cam not in rec["cameras_present"]:
+                    rec["cameras_present"].append(cam)
+            rec["cameras_present"] = [c for c in cameras if c in rec["cameras_present"]]
 
     results: List[dict] = []
     # Order standard trial sessions before outlier sessions, then alphabetically.
@@ -667,6 +925,181 @@ def list_annotation_sessions(projects_root: Path, cfg: dict) -> list[dict]:
     return results
 
 
+def resolve_annotator_image_path(
+    projects_root: Path,
+    cfg: dict,
+    session_id: str,
+    frame_name: str,
+    camera: str,
+) -> Optional[Path]:
+    """Fast O(1) filesystem lookup for a single camera frame image without CSV/HDF5 parsing."""
+    cfg = cfg or {}
+    projects_root = robust_resolve(str(projects_root)) if not isinstance(projects_root, Path) else projects_root.resolve()
+    clean_frame = _validate_frame_name(frame_name)
+    cameras = _configured_cameras(projects_root, cfg)
+    all_cams = list(dict.fromkeys([*cameras, str(camera)]))
+    norm_sid = _normalize_session_id(session_id, all_cams)
+
+    proj_dir = _find_camera_project_dir(projects_root, camera)
+    if proj_dir is not None:
+        frame_dir = _find_session_folder_for_camera(proj_dir, camera, norm_sid, all_cams)
+        if frame_dir is not None:
+            candidate = frame_dir / clean_frame
+            if candidate.is_file():
+                return candidate.resolve()
+
+    analysis_root = _resolve_analysis_root_from_cfg(cfg)
+    if analysis_root is not None:
+        trial_dir = _resolve_trial_dir_for_session(projects_root, analysis_root, norm_sid, all_cams)
+        if trial_dir is not None:
+            bodyparts, skeleton, scorer = _resolve_metadata_from_cfg_and_projects(
+                projects_root, cfg, all_cams
+            )
+            _materialize_missing_camera_frames(
+                projects_root=projects_root,
+                cfg=cfg,
+                analysis_root=analysis_root,
+                trial_dir=trial_dir,
+                camera=camera,
+                norm_sid=norm_sid,
+                missing_frame_names=[clean_frame],
+                all_cameras=all_cams,
+                bodyparts=bodyparts,
+                skeleton=skeleton,
+                default_scorer=scorer,
+            )
+            proj_dir = _find_camera_project_dir(projects_root, camera)
+            if proj_dir is not None:
+                frame_dir = _find_session_folder_for_camera(proj_dir, camera, norm_sid, all_cams)
+                if frame_dir is not None and (frame_dir / clean_frame).is_file():
+                    return (frame_dir / clean_frame).resolve()
+    return None
+
+
+def get_session_all_frames_annotations(
+    projects_root: Path,
+    cfg: dict,
+    session_id: str,
+) -> dict:
+    """Return bulk image metadata and keypoints for all frames in *session_id* in one pass."""
+    cfg = cfg or {}
+    projects_root = robust_resolve(str(projects_root)) if not isinstance(projects_root, Path) else projects_root.resolve()
+    cameras = _configured_cameras(projects_root, cfg)
+    norm_sid = _normalize_session_id(session_id, cameras)
+    bodyparts, skeleton, scorer = _resolve_metadata_from_cfg_and_projects(
+        projects_root,
+        cfg,
+        cameras,
+    )
+
+    frame_dirs_by_cam: Dict[str, Optional[Path]] = {}
+    rows_by_cam: Dict[str, Dict[str, Dict[str, Tuple[float, float]]]] = {}
+    all_frames_set: Set[str] = set()
+    images_by_cam: Dict[str, Set[str]] = {}
+
+    for cam in cameras:
+        proj_dir = _find_camera_project_dir(projects_root, cam)
+        if proj_dir is None:
+            frame_dirs_by_cam[cam] = None
+            rows_by_cam[cam] = {}
+            images_by_cam[cam] = set()
+            continue
+        fdir = _find_session_folder_for_camera(proj_dir, cam, norm_sid, cameras)
+        frame_dirs_by_cam[cam] = fdir
+        if fdir is None:
+            rows_by_cam[cam] = {}
+            images_by_cam[cam] = set()
+            continue
+        cam_imgs = {
+            entry.name
+            for entry in fdir.iterdir()
+            if entry.is_file() and entry.suffix.lower() in _IMAGE_EXTS
+        }
+        images_by_cam[cam] = cam_imgs
+        all_frames_set.update(cam_imgs)
+
+        cam_scorer = _camera_preferred_scorer(proj_dir, scorer)
+        selected_csv = _select_collected_csv(fdir, cam_scorer)
+        if selected_csv is not None:
+            _, _, rmap = _parse_existing_csv(selected_csv)
+            rows_by_cam[cam] = rmap
+            all_frames_set.update(rmap.keys())
+        else:
+            rows_by_cam[cam] = {}
+
+    if not all_frames_set:
+        raise FileNotFoundError(
+            f"Session '{norm_sid}' was not found under {projects_root}."
+        )
+
+    analysis_root = _resolve_analysis_root_from_cfg(cfg)
+    if analysis_root is not None and bodyparts:
+        cams_missing = [
+            cam for cam in cameras
+            if len(all_frames_set - images_by_cam.get(cam, set())) > 0
+        ]
+        if cams_missing:
+            trial_dir = _resolve_trial_dir_for_session(projects_root, analysis_root, norm_sid, cameras)
+            if trial_dir is not None:
+                for cam in cams_missing:
+                    missing_names = sorted(all_frames_set - images_by_cam.get(cam, set()), key=_frame_sort_key)
+                    written = _materialize_missing_camera_frames(
+                        projects_root=projects_root,
+                        cfg=cfg,
+                        analysis_root=analysis_root,
+                        trial_dir=trial_dir,
+                        camera=cam,
+                        norm_sid=norm_sid,
+                        missing_frame_names=missing_names,
+                        all_cameras=cameras,
+                        bodyparts=bodyparts,
+                        skeleton=skeleton,
+                        default_scorer=scorer,
+                    )
+                    if written:
+                        proj_dir = _find_camera_project_dir(projects_root, cam)
+                        if proj_dir is not None:
+                            fdir = _find_session_folder_for_camera(proj_dir, cam, norm_sid, cameras)
+                            frame_dirs_by_cam[cam] = fdir
+                            if fdir is not None:
+                                images_by_cam[cam] = {
+                                    entry.name
+                                    for entry in fdir.iterdir()
+                                    if entry.is_file() and entry.suffix.lower() in _IMAGE_EXTS
+                                }
+
+    sorted_frames = sorted(all_frames_set, key=_frame_sort_key)
+    frames_payload: Dict[str, dict] = {}
+    for fname in sorted_frames:
+        cams_for_frame: Dict[str, dict] = {}
+        for cam in cameras:
+            fdir = frame_dirs_by_cam.get(cam)
+            img_path = (fdir / fname) if fdir is not None else None
+            stamp = _stat_stamp(img_path) if img_path is not None else None
+            exists = stamp is not None
+            width, height = _read_image_dimensions(img_path) if (img_path is not None and exists) else (0, 0)
+            saved_coords = rows_by_cam.get(cam, {}).get(fname, {})
+            cams_for_frame[cam] = {
+                "image_path": str(img_path.resolve()) if (img_path is not None and exists) else "",
+                "exists": exists,
+                "width": width,
+                "height": height,
+                "mtime_ns": stamp[0] if stamp is not None else 0,
+                "keypoints": _clean_keypoints_for_frame(bodyparts, saved_coords),
+            }
+        frames_payload[fname] = {"cameras": cams_for_frame}
+
+    return {
+        "session_id": norm_sid,
+        "bodyparts": bodyparts,
+        "skeleton": skeleton,
+        "scorer": scorer,
+        "cameras": cameras,
+        "frame_names": sorted_frames,
+        "frames": frames_payload,
+    }
+
+
 def get_multicam_frame_annotations(
     projects_root: Path,
     cfg: dict,
@@ -686,13 +1119,20 @@ def get_multicam_frame_annotations(
         cameras,
     )
 
-    cameras_payload: Dict[str, dict] = {}
+    found_any = False
+    raw_by_cam: Dict[str, Tuple[Optional[Path], Dict[str, Tuple[float, float]]]] = {}
+    missing_img_cams: List[str] = []
+
     for cam in cameras:
         proj_dir = _find_camera_project_dir(projects_root, cam)
         if proj_dir is None:
+            raw_by_cam[cam] = (None, {})
+            missing_img_cams.append(cam)
             continue
         frame_dir = _find_session_folder_for_camera(proj_dir, cam, norm_sid, cameras)
         if frame_dir is None:
+            raw_by_cam[cam] = (None, {})
+            missing_img_cams.append(cam)
             continue
 
         img_path = frame_dir / clean_frame
@@ -702,37 +1142,58 @@ def get_multicam_frame_annotations(
         if selected_csv is not None:
             _, _, rows_by_frame = _parse_existing_csv(selected_csv)
 
-        if not img_path.is_file() and clean_frame not in rows_by_frame:
-            continue
+        has_img = img_path.is_file()
+        has_row = clean_frame in rows_by_frame
+        if has_img or has_row:
+            found_any = True
+        if not has_img:
+            missing_img_cams.append(cam)
+        raw_by_cam[cam] = (img_path if has_img else None, rows_by_frame.get(clean_frame, {}))
 
-        width, height = _read_image_dimensions(img_path)
-        saved_frame_coords = rows_by_frame.get(clean_frame, {})
-
-        keypoints: Dict[str, Dict[str, Optional[float]]] = {}
-        for bp in bodyparts:
-            raw_xy = saved_frame_coords.get(bp)
-            if raw_xy is None:
-                keypoints[bp] = {"x": None, "y": None}
-            else:
-                rx, ry = raw_xy
-                x_clean = float(rx) if math.isfinite(rx) else None
-                y_clean = float(ry) if math.isfinite(ry) else None
-                if x_clean is None or y_clean is None:
-                    keypoints[bp] = {"x": None, "y": None}
-                else:
-                    keypoints[bp] = {"x": x_clean, "y": y_clean}
-
-        cameras_payload[cam] = {
-            "image_path": str(img_path.resolve()) if img_path.is_file() else str(img_path),
-            "width": width,
-            "height": height,
-            "keypoints": keypoints,
-        }
-
-    if not cameras_payload:
+    if not found_any:
         raise FileNotFoundError(
             f"Frame '{clean_frame}' in session '{norm_sid}' was not found under {projects_root}."
         )
+
+    if missing_img_cams:
+        analysis_root = _resolve_analysis_root_from_cfg(cfg)
+        if analysis_root is not None and bodyparts:
+            trial_dir = _resolve_trial_dir_for_session(projects_root, analysis_root, norm_sid, cameras)
+            if trial_dir is not None:
+                for cam in missing_img_cams:
+                    _materialize_missing_camera_frames(
+                        projects_root=projects_root,
+                        cfg=cfg,
+                        analysis_root=analysis_root,
+                        trial_dir=trial_dir,
+                        camera=cam,
+                        norm_sid=norm_sid,
+                        missing_frame_names=[clean_frame],
+                        all_cameras=cameras,
+                        bodyparts=bodyparts,
+                        skeleton=skeleton,
+                        default_scorer=scorer,
+                    )
+                    proj_dir = _find_camera_project_dir(projects_root, cam)
+                    if proj_dir is not None:
+                        fdir = _find_session_folder_for_camera(proj_dir, cam, norm_sid, cameras)
+                        if fdir is not None and (fdir / clean_frame).is_file():
+                            raw_by_cam[cam] = (fdir / clean_frame, raw_by_cam[cam][1])
+
+    cameras_payload: Dict[str, dict] = {}
+    for cam in cameras:
+        img_path, saved_frame_coords = raw_by_cam[cam]
+        stamp = _stat_stamp(img_path) if img_path is not None else None
+        exists = stamp is not None
+        width, height = _read_image_dimensions(img_path) if (img_path is not None and exists) else (0, 0)
+        cameras_payload[cam] = {
+            "image_path": str(img_path.resolve()) if (img_path is not None and exists) else "",
+            "exists": exists,
+            "width": width,
+            "height": height,
+            "mtime_ns": stamp[0] if stamp is not None else 0,
+            "keypoints": _clean_keypoints_for_frame(bodyparts, saved_frame_coords),
+        }
 
     return {
         "session_id": norm_sid,
@@ -924,15 +1385,15 @@ def save_multicam_frame_annotations(
             all_cams,
         )
 
-        save_lock_path = frame_dir / ".annotation_save.lock"
-        with _thread_lock_for_path(save_lock_path), fasteners.InterProcessLock(str(save_lock_path)):
+        save_lock_target = frame_dir / ".annotation_save"
+        with locked_path(save_lock_target):
             existing_csv = _select_collected_csv(frame_dir, cam_scorer)
             preferred_csv = frame_dir / f"CollectedData_{cam_scorer}.csv"
             csv_path = existing_csv if existing_csv is not None else preferred_csv
             h5_path = csv_path.with_suffix(".h5")
-            lock_path = frame_dir / f".{csv_path.name}.lock"
+            csv_lock_target = frame_dir / f".{csv_path.name}"
 
-            with _thread_lock_for_path(lock_path), fasteners.InterProcessLock(str(lock_path)):
+            with locked_path(csv_lock_target):
                 csv_scorer, csv_bodyparts, rows_by_frame = _parse_existing_csv(csv_path)
                 active_scorer = csv_scorer or cam_scorer
 
@@ -942,6 +1403,7 @@ def save_multicam_frame_annotations(
                     if extra_bp not in merged_bodyparts:
                         merged_bodyparts.append(extra_bp)
 
+                had_frame_before = clean_frame in rows_by_frame
                 prior_frame_map = dict(rows_by_frame.get(clean_frame, {}))
                 updated_frame_map: Dict[str, Tuple[float, float]] = {
                     bp: prior_frame_map.get(bp, (np.nan, np.nan))
@@ -960,12 +1422,39 @@ def save_multicam_frame_annotations(
                     math.isfinite(xv) and math.isfinite(yv)
                     for xv, yv in updated_frame_map.values()
                 )
+
+                def _xy_same(a: Tuple[float, float], b: Tuple[float, float]) -> bool:
+                    ax_fin, ay_fin = math.isfinite(a[0]), math.isfinite(a[1])
+                    bx_fin, by_fin = math.isfinite(b[0]), math.isfinite(b[1])
+                    if not (ax_fin and ay_fin) and not (bx_fin and by_fin):
+                        return True
+                    return ax_fin and ay_fin and bx_fin and by_fin and a[0] == b[0] and a[1] == b[1]
+
+                frame_unchanged = (
+                    (not has_any_valid_point and not had_frame_before)
+                    or (
+                        has_any_valid_point
+                        and had_frame_before
+                        and all(
+                            _xy_same(prior_frame_map.get(bp, (np.nan, np.nan)), updated_frame_map[bp])
+                            for bp in merged_bodyparts
+                        )
+                    )
+                )
+
                 if has_any_valid_point:
                     rows_by_frame[clean_frame] = updated_frame_map
                 else:
                     rows_by_frame.pop(clean_frame, None)
 
                 ordered_frames = sorted(rows_by_frame.keys(), key=_frame_sort_key)
+                if frame_unchanged and (bool(ordered_frames) == csv_path.is_file()):
+                    if csv_path.is_file():
+                        written_csvs[cam] = str(csv_path)
+                    saved_cameras.append(cam)
+                    labeled_counts[cam] = _count_labeled_frames_in_map(rows_by_frame)
+                    continue
+
                 columns = pd.MultiIndex.from_tuples(
                     [
                         (active_scorer, bp, coord)
@@ -975,6 +1464,8 @@ def save_multicam_frame_annotations(
                     names=["scorer", "bodyparts", "coords"],
                 )
 
+                cache_key = f"{frame_dir.resolve()}::{csv_path.stem}"
+                resolved_csv_key = str(csv_path.resolve())
                 if ordered_frames:
                     row_tuples = [
                         ("labeled-data", frame_dir.name, fn)
@@ -993,11 +1484,28 @@ def save_multicam_frame_annotations(
                     _write_csv_atomic(out_df, csv_path)
                     _write_hdf_atomic(out_df, h5_path)
                     written_csvs[cam] = str(csv_path)
+
+                    post_csv_stamp = _stat_stamp(csv_path)
+                    post_h5_stamp = _stat_stamp(h5_path)
+                    with _CACHE_GUARD:
+                        if post_csv_stamp is not None:
+                            _CSV_PARSE_CACHE[resolved_csv_key] = (
+                                post_csv_stamp[0],
+                                post_csv_stamp[1],
+                                active_scorer,
+                                list(merged_bodyparts),
+                                {fn: dict(bpm) for fn, bpm in rows_by_frame.items()},
+                            )
+                        if post_csv_stamp is not None and post_h5_stamp is not None:
+                            _SYNC_PAIR_CACHE[cache_key] = (post_csv_stamp, post_h5_stamp)
                 else:
                     if csv_path.exists():
                         csv_path.unlink()
                     if h5_path.exists():
                         h5_path.unlink()
+                    with _CACHE_GUARD:
+                        _CSV_PARSE_CACHE.pop(resolved_csv_key, None)
+                        _SYNC_PAIR_CACHE.pop(cache_key, None)
 
                 saved_cameras.append(cam)
                 labeled_counts[cam] = _count_labeled_frames_in_map(rows_by_frame)

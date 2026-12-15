@@ -130,8 +130,23 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
         if not held_out or not held_out < set(trial_dirs):
             raise ValueError("holdout_trials must select a nonempty proper subset of the training project trials.")
     training_trials = [trial for trial in trial_dirs if trial not in held_out]
-    from behavior_pipeline.pipeline.annotation_store import _select_collected_csv
+    from behavior_pipeline.pipeline.annotation_store import (
+        _select_collected_csv,
+        list_annotation_sessions,
+    )
     from behavior_pipeline.pipeline.native_extractor import _find_camera_dlc_config
+
+    try:
+        heal_cfg = {
+            **cfg,
+            "paths": {
+                **(cfg.get("paths") or {}),
+                "analysis_root": str(paths["analysis_root"]),
+            },
+        }
+        list_annotation_sessions(dlc_root, heal_cfg)
+    except Exception as exc:
+        logger.debug("Pre-build frame materialization check skipped: %s", exc)
 
     holdout_folders = {}
     camera_labels = {}

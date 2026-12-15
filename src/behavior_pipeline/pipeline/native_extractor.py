@@ -433,6 +433,7 @@ def select_frame_indices(
     count: int,
     mode: str = "uniform",
     exclude_indices: set[int] | None = None,
+    max_frames: int | None = None,
 ) -> list[int]:
     """Select *count* non-overlapping frame indices from *video_path*.
 
@@ -466,6 +467,8 @@ def select_frame_indices(
         raise FileNotFoundError(f"Video file not found: {video_path}")
 
     total_frames, _, _ = _probe_video_metadata(video_path)
+    if max_frames is not None and max_frames > 0:
+        total_frames = min(total_frames, int(max_frames))
     if total_frames <= 0:
         raise ValueError(f"Video contains zero frames: {video_path}")
 
@@ -1025,6 +1028,18 @@ def scaffold_and_extract_reference(
         frame_dir.mkdir(parents=True, exist_ok=True)
         _write_trial_record(frame_dir, tdir, analysis_root, ref_cam)
 
+        cam_frame_counts: List[int] = []
+        for check_cam in (cameras or [ref_cam]):
+            cam_vpath, _ = resolve_camera_video_path(tdir, str(check_cam), cfg)
+            if cam_vpath is not None and cam_vpath.is_file():
+                try:
+                    c_frames, _, _ = _probe_video_metadata(cam_vpath)
+                    if c_frames > 0:
+                        cam_frame_counts.append(int(c_frames))
+                except Exception:
+                    pass
+        common_frame_ceiling = min(cam_frame_counts) if cam_frame_counts else None
+
         existing_png_indices = {
             int(m.group(1))
             for p in frame_dir.glob("img*.png")
@@ -1039,6 +1054,7 @@ def scaffold_and_extract_reference(
                 count=int(add_frames),
                 mode=selection,
                 exclude_indices=all_existing_indices,
+                max_frames=common_frame_ceiling,
             )
             newly_written = _extract_frames_to_dir(
                 vpath,
@@ -1063,6 +1079,7 @@ def scaffold_and_extract_reference(
                         count=1,
                         mode="uniform",
                         exclude_indices=labeled_csv_indices,
+                        max_frames=common_frame_ceiling,
                     )
                 else:
                     selected_indices = select_frame_indices(
@@ -1070,6 +1087,7 @@ def scaffold_and_extract_reference(
                         count=remaining_needed,
                         mode=selection,
                         exclude_indices=labeled_csv_indices,
+                        max_frames=common_frame_ceiling,
                     )
             else:
                 selected_indices = []
@@ -1319,17 +1337,49 @@ def scaffold_and_extract_secondary(
         )
         if matched_trial not in eligible_trials:
             continue
-        # Ensure any CSV-only reference frames are also restored as PNGs if video exists.
+        # Also include any indices already present or labeled in secondary camera folders for this trial.
+        tlabel_for_union = trial_labels.get(matched_trial) or trial_labels.get(matched_trial.resolve()) or matched_trial.name
+        union_indices_set: Set[int] = set(indices)
+        for sec_cam in secondary_cameras:
+            existing_sec_cfg = _find_camera_dlc_config(projects_root, sec_cam)
+            if existing_sec_cfg is None:
+                continue
+            target_sec_name = _secondary_target_folder_name(
+                sub.name,
+                matched_trial,
+                ref_cam,
+                sec_cam,
+                is_outlier,
+                trial_label=tlabel_for_union,
+            )
+            sec_sub = existing_sec_cfg.parent / "labeled-data" / target_sec_name
+            if sec_sub.is_dir():
+                sec_idxs = _frame_indices_in_dir(sec_sub)
+                if sec_idxs:
+                    sec_nmap, _ = _frame_name_map_in_dir(sec_sub)
+                    for s_idx in sec_idxs:
+                        if s_idx not in ref_name_map and s_idx in sec_nmap:
+                            ref_name_map[s_idx] = sec_nmap[s_idx]
+                    union_indices_set |= sec_idxs
+        indices = sorted(union_indices_set)
+
+        # Ensure any CSV-only or secondary-only frames are also restored as PNGs in reference camera if video exists.
         ref_video, _ = resolve_camera_video_path(matched_trial, ref_cam, cfg)
         if ref_video is not None and ref_video.exists():
-            _extract_frames_to_dir(
-                ref_video,
-                indices,
-                sub,
-                force=False,
-                frame_name_map=ref_name_map,
-                pad_width=ref_pad_width,
-            )
+            try:
+                ref_total, _, _ = _probe_video_metadata(ref_video)
+            except Exception:
+                ref_total = 0
+            valid_ref_indices = [i for i in indices if ref_total <= 0 or 0 <= i < ref_total]
+            if valid_ref_indices:
+                _extract_frames_to_dir(
+                    ref_video,
+                    valid_ref_indices,
+                    sub,
+                    force=False,
+                    frame_name_map=ref_name_map,
+                    pad_width=ref_pad_width,
+                )
         ref_batches.append((sub, matched_trial, is_outlier, indices, ref_name_map, ref_pad_width))
 
     if not ref_batches:
@@ -1367,13 +1417,30 @@ def scaffold_and_extract_secondary(
                 unique_name,
                 sec_video,
             )
+            try:
+                sec_total_frames, w, h = _probe_video_metadata(sec_video)
+                crop_str = f"0, {w}, 0, {h}" if w > 0 and h > 0 else "0, 1, 0, 1"
+            except Exception:
+                sec_total_frames, crop_str = 0, "0, 1, 0, 1"
             if video_entry not in video_sets:
-                try:
-                    _, w, h = _probe_video_metadata(sec_video)
-                    crop_str = f"0, {w}, 0, {h}" if w > 0 and h > 0 else "0, 1, 0, 1"
-                except Exception:
-                    crop_str = "0, 1, 0, 1"
                 video_sets[video_entry] = {"crop": crop_str}
+
+            sec_indices = list(indices)
+            if sec_total_frames > 0:
+                valid_sec = [idx for idx in sec_indices if 0 <= idx < sec_total_frames]
+                if len(valid_sec) < len(sec_indices):
+                    dropped_sec = sorted(set(sec_indices) - set(valid_sec))
+                    logger.warning(
+                        "[native-extractor] Skipping %d out-of-range frame index/indices %s for '%s' in '%s' (total_frames=%d).",
+                        len(dropped_sec),
+                        dropped_sec[:5],
+                        sec_cam,
+                        trial_dir.name,
+                        sec_total_frames,
+                    )
+                sec_indices = valid_sec
+            if not sec_indices:
+                continue
 
             target_folder = _secondary_target_folder_name(
                 ref_sub.name,
@@ -1383,7 +1450,7 @@ def scaffold_and_extract_secondary(
                 is_outlier,
                 trial_label=tlabel,
             )
-            cam_jobs.append((sec_cam, sec_video, target_folder, indices, trial_dir, ref_name_map, ref_pad_width))
+            cam_jobs.append((sec_cam, sec_video, target_folder, sec_indices, trial_dir, ref_name_map, ref_pad_width))
 
         if not cam_jobs:
             logger.warning(

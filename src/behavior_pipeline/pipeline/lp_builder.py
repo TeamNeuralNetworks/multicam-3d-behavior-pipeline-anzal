@@ -58,6 +58,7 @@ import shutil
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
+import numpy as np
 import pandas as pd
 import yaml
 
@@ -906,7 +907,7 @@ def build_lp_from_dlc(
             copied += 1
     logger.info("  Frames copied/symlinked : %d (already present: %d)", copied, already_count)
 
-    lp_df.to_csv(lp_csv_path)
+    lp_df.to_csv(lp_csv_path, na_rep="NaN")
     logger.info(
         "Written %d labeled frames, %d keypoints to %s",
         len(lp_df),
@@ -1242,6 +1243,9 @@ def scaffold_multiview_from_single_projects(
             f"{mismatched_keypoints}. Rebuild/label all views with the same active bodyparts."
         )
 
+    from behavior_pipeline.pipeline.native_extractor import _find_camera_dlc_config
+
+    extra_synced_pngs_by_cam: Dict[str, Dict[tuple[str, str], Tuple[str, Path]]] = {c: {} for c in cameras}
     common_frame_keys = set.intersection(*source_frames.values()) if source_frames else set()
     if not common_frame_keys and raw_dfs:
         partial_dfs: Dict[str, pd.DataFrame] = {}
@@ -1262,6 +1266,63 @@ def scaffold_multiview_from_single_projects(
             )
             source_dfs = partial_dfs
             common_frame_keys = partial_common
+        else:
+            # Tier 3: Disjoint or unequal per-camera labeled frames where synchronized PNGs
+            # exist on disk across all cameras (e.g. frames labeled in one camera view only).
+            union_keys = set.union(*partial_frames.values()) if partial_frames else set()
+            disk_frames_by_cam: Dict[str, Dict[tuple[str, str], Tuple[str, Path]]] = {}
+            for cam in cameras:
+                cam_disk: Dict[tuple[str, str], Tuple[str, Path]] = {}
+                search_roots: List[Path] = []
+                lp_labeled = _resolve_single_lp_project(projects_root, cam, tag) / "labeled-data"
+                if lp_labeled.is_dir():
+                    search_roots.append(lp_labeled)
+                dlc_cfg_p = _find_camera_dlc_config(projects_root, cam)
+                if dlc_cfg_p is not None and (dlc_cfg_p.parent / "labeled-data").is_dir():
+                    search_roots.append(dlc_cfg_p.parent / "labeled-data")
+                for l_root in search_roots:
+                    for sub_d in sorted(l_root.iterdir()):
+                        if not sub_d.is_dir():
+                            continue
+                        for img_p in sorted(sub_d.glob("img*.png")):
+                            rel_idx = f"labeled-data/{sub_d.name}/{img_p.name}"
+                            fkey = _label_frame_key(rel_idx, cameras)
+                            if fkey not in cam_disk:
+                                cam_disk[fkey] = (sub_d.name, img_p)
+                disk_frames_by_cam[cam] = cam_disk
+
+            valid_union = {
+                fkey
+                for fkey in union_keys
+                if all(fkey in partial_frames[c] or fkey in disk_frames_by_cam[c] for c in cameras)
+            }
+            if valid_union:
+                logger.warning(
+                    "  Multiview scaffold found 0 overlapping labeled frames across all cameras; "
+                    "aligning %d synchronized frame(s) labeled in subset(s) of cameras using NaN padding.",
+                    len(valid_union),
+                )
+                augmented_dfs: Dict[str, pd.DataFrame] = {}
+                for cam in cameras:
+                    part_df = partial_dfs[cam].copy()
+                    existing_keys = {_label_frame_key(idx_v, cameras) for idx_v in part_df.index}
+                    missing_keys = sorted(valid_union - existing_keys)
+                    if missing_keys:
+                        new_rows_idx: List[str] = []
+                        for m_key in missing_keys:
+                            folder_name, img_p = disk_frames_by_cam[cam][m_key]
+                            rel_idx = f"labeled-data/{folder_name}/{img_p.name}"
+                            new_rows_idx.append(rel_idx)
+                            extra_synced_pngs_by_cam[cam][m_key] = (folder_name, img_p)
+                        nan_df = pd.DataFrame(
+                            float("nan"),
+                            index=new_rows_idx,
+                            columns=part_df.columns,
+                        )
+                        part_df = pd.concat([part_df, nan_df], axis=0)
+                    augmented_dfs[cam] = part_df
+                source_dfs = augmented_dfs
+                common_frame_keys = valid_union
 
     if not common_frame_keys:
         raise ValueError(
@@ -1291,11 +1352,16 @@ def scaffold_multiview_from_single_projects(
     # so they can be namespaced per camera under LP_Multiview_<tag>/labeled-data/.
     folder_cam_owners: Dict[str, List[str]] = {}
     for cam in cameras:
+        seen_cam_folders: set[str] = set()
         src_labeled_root = _resolve_single_lp_project(projects_root, cam, tag) / "labeled-data"
         if src_labeled_root.is_dir():
             for d in src_labeled_root.iterdir():
                 if d.is_dir():
-                    folder_cam_owners.setdefault(d.name, []).append(cam)
+                    seen_cam_folders.add(d.name)
+        for folder_name, _ in extra_synced_pngs_by_cam.get(cam, {}).values():
+            seen_cam_folders.add(folder_name)
+        for fname in seen_cam_folders:
+            folder_cam_owners.setdefault(fname, []).append(cam)
 
     csv_files: List[str] = []
     camera_block: Dict[str, Dict[str, object]] = {}
@@ -1329,12 +1395,15 @@ def scaffold_multiview_from_single_projects(
             if src_labeled_root.exists()
             else []
         )
+        all_cam_folder_names = {d.name for d in source_labeled_dirs} | {
+            folder_name for folder_name, _ in extra_synced_pngs_by_cam.get(cam, {}).values()
+        }
         folder_rename_map: Dict[str, str] = {}
-        for src_dir in source_labeled_dirs:
-            if len(folder_cam_owners.get(src_dir.name, [])) > 1:
-                folder_rename_map[src_dir.name] = f"{src_dir.name}_{cam}"
+        for fname in sorted(all_cam_folder_names):
+            if len(folder_cam_owners.get(fname, [])) > 1:
+                folder_rename_map[fname] = f"{fname}_{cam}"
             else:
-                folder_rename_map[src_dir.name] = src_dir.name
+                folder_rename_map[fname] = fname
 
         kept_src_frame_paths = {
             Path(str(index_value)).as_posix()
@@ -1352,7 +1421,7 @@ def scaffold_multiview_from_single_projects(
                     remapped_index.append(Path(str(idx_val)).as_posix())
             kept_df.index = remapped_index
 
-        kept_df.to_csv(dst_csv)
+        kept_df.to_csv(dst_csv, na_rep="NaN")
         kept_dfs_by_cam[cam] = kept_df
         csv_files.append(dst_csv.name)
 
@@ -1377,6 +1446,22 @@ def scaffold_multiview_from_single_projects(
                 except OSError:
                     shutil.copyfile(src_frame, dst_frame)
             labeled_dirs.append(f"labeled-data/{dst_folder_name}")
+
+        for folder_name, src_frame in extra_synced_pngs_by_cam.get(cam, {}).values():
+            dst_folder_name = folder_rename_map.get(folder_name, folder_name)
+            dst_dir = labeled_root / dst_folder_name
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            dst_frame = dst_dir / src_frame.name
+            if force and (dst_frame.exists() or dst_frame.is_symlink()):
+                dst_frame.unlink()
+            if not (dst_frame.exists() or dst_frame.is_symlink()):
+                try:
+                    dst_frame.symlink_to(src_frame.resolve())
+                except OSError:
+                    shutil.copyfile(src_frame, dst_frame)
+            rel_dir_entry = f"labeled-data/{dst_folder_name}"
+            if rel_dir_entry not in labeled_dirs:
+                labeled_dirs.append(rel_dir_entry)
 
         src_video_root = src_project / "videos"
         video_names: List[str] = []
@@ -1425,6 +1510,22 @@ def scaffold_multiview_from_single_projects(
         ]
         for cam in cameras
     }
+    co_observed_bp_counts = [
+        int(
+            np.logical_and.reduce(
+                [
+                    kept_dfs_by_cam[cam]
+                    .apply(pd.to_numeric, errors="coerce")
+                    .iloc[:, [2 * bp_idx, 2 * bp_idx + 1]]
+                    .notna()
+                    .all(axis=1)
+                    .to_numpy(dtype=bool)
+                    for cam in cameras
+                ]
+            ).sum()
+        )
+        for bp_idx in range(num_keypoints)
+    ]
     singleview_pca_cols = [
         bp_idx
         for bp_idx in range(num_keypoints)
@@ -1435,6 +1536,10 @@ def scaffold_multiview_from_single_projects(
         for bp_idx in range(num_keypoints)
         if all(per_cam_bp_counts[cam][bp_idx] >= 1 for cam in cameras)
     ]
+    has_cross_view_co_observations = bool(
+        multiview_match_cols
+        and any(co_observed_bp_counts[bp_idx] >= 1 for bp_idx in multiview_match_cols)
+    )
 
     data_cfg = mv_cfg.setdefault("data", {})
     data_cfg["data_dir"] = str(mv_dir)
@@ -1480,7 +1585,14 @@ def scaffold_multiview_from_single_projects(
         "prob_threshold": 0.05,
     }
     model_cfg = mv_cfg.setdefault("model", {})
-    model_cfg["losses_to_use"] = training_overrides.get("losses_to_use", ["pca_multiview", "temporal"])
+    configured_mv_losses = list(training_overrides.get("losses_to_use", ["pca_multiview", "temporal"]))
+    if not has_cross_view_co_observations and "pca_multiview" in configured_mv_losses:
+        logger.warning(
+            "  Omitting 'pca_multiview' from multiview losses_to_use because no "
+            "simultaneously labeled cross-camera keypoint observations exist."
+        )
+        configured_mv_losses = [loss for loss in configured_mv_losses if loss != "pca_multiview"]
+    model_cfg["losses_to_use"] = configured_mv_losses
     eval_cfg = mv_cfg.setdefault("eval", {})
     eval_cfg["test_videos_directory"] = str(videos_dir)
 

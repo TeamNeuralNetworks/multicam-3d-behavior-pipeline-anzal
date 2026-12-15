@@ -23,6 +23,8 @@ const BODYPART_PALETTE = [
   "#32ade6",
 ];
 
+const MAX_CACHED_IMAGES = 180;
+
 const annState = {
   sessions: [],
   filteredSessions: [],
@@ -33,6 +35,7 @@ const annState = {
   skeleton: [],
   activeBpIndex: 0,
   activeCamera: "",
+  cameraViewFilter: "__all__",
   dirty: false,
   configPath: null,
   saving: null,
@@ -44,6 +47,13 @@ const annState = {
   undoStack: [],
   redoStack: [],
   camerasData: {},
+  mountedCamNames: [],
+  renderedFrameOptionsKey: "",
+  renderedCamViewOptionsKey: "",
+  sessionFramesCache: new Map(),
+  sessionLoadPromises: new Map(),
+  imageCache: new Map(),
+  imageLoadPromises: new Map(),
 };
 
 export function initAnnotator() {
@@ -112,14 +122,25 @@ export function initAnnotator() {
           <label for="ann-session-select" class="field-title">Session</label>
           <select id="ann-session-select" style="min-width: 210px;" title="Select a trial annotation session to inspect or label"></select>
 
-          <button id="btn-ann-prev" class="btn btn-secondary btn-sm" type="button" title="Previous frame (Left Arrow or [)">
+          <button id="btn-ann-first" class="btn btn-secondary btn-sm" type="button" aria-label="First frame" title="Jump directly to the first frame in this session">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="11 17 6 12 11 7"></polyline><polyline points="18 17 13 12 18 7"></polyline></svg>
+          </button>
+          <button id="btn-ann-prev" class="btn btn-secondary btn-sm" type="button" aria-label="Previous frame" title="Previous frame (Left Arrow or [); loops from first frame to last">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"></polyline></svg>
           </button>
           <select id="ann-frame-select" style="min-width: 120px;" aria-label="Active frame" title="Jump directly to a specific extracted frame in this session"></select>
           <span id="ann-frame-counter" class="hig-pill pill-neutral" title="Current frame position within the active session">0 / 0</span>
-          <button id="btn-ann-next" class="btn btn-secondary btn-sm" type="button" title="Next frame (Right Arrow or ])">
+          <button id="btn-ann-next" class="btn btn-secondary btn-sm" type="button" aria-label="Next frame" title="Next frame (Right Arrow or ]); loops from last frame to first">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
           </button>
+          <button id="btn-ann-last" class="btn btn-secondary btn-sm" type="button" aria-label="Last frame" title="Jump directly to the last frame in this session">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="13 17 18 12 13 7"></polyline><polyline points="6 17 11 12 6 7"></polyline></svg>
+          </button>
+
+          <label for="ann-camera-view-select" class="field-title" style="margin-left: 4px;">View</label>
+          <select id="ann-camera-view-select" style="min-width: 140px;" aria-label="Camera view filter" title="Display all synchronized camera views side by side or focus on a single camera">
+            <option value="__all__">All Cameras</option>
+          </select>
         </div>
 
         <div class="inline-row">
@@ -226,7 +247,8 @@ export function initAnnotator() {
               <div><strong>Right-click / Delete</strong>: Mark occluded</div>
               <div><strong>Scroll wheel</strong>: Zoom at cursor</div>
               <div><strong>Middle-drag / Shift + Drag</strong>: Pan canvas</div>
-              <div><strong>Left / Right Arrow</strong> (or <strong>[ / ]</strong>): Previous / next frame</div>
+              <div><strong>Left / Right Arrow</strong> (or <strong>[ / ]</strong>): Previous / next frame (loops at ends)</div>
+              <div><strong>&lt;&lt; / &gt;&gt;</strong> toolbar buttons: Jump to first / last frame</div>
               <div><strong>Up / Down Arrow</strong> (or <strong>1 – 9</strong>): Select keypoint</div>
               <div><strong>Ctrl + Z</strong> (<strong>Ctrl + Y</strong>): Undo / redo last action</div>
               <div><strong>Ctrl + S</strong>: Save annotations</div>
@@ -257,9 +279,13 @@ export async function refreshAnnotator() {
     const sameWorkspace = annState.configPath === configPath;
     if (!sameWorkspace) {
       annState.activeSessionId = "";
+      annState.cameraViewFilter = "__all__";
       annState.undoStack = [];
       annState.redoStack = [];
       updateUndoUI();
+      clearSessionCaches({ clearImages: true });
+    } else {
+      clearSessionCaches({ clearImages: false });
     }
     annState.configPath = configPath;
     annState.sessions = data.sessions || [];
@@ -315,6 +341,9 @@ async function applySessionFilter(frameIndex = 0) {
     annState.activeSessionId = "";
     annState.frames = [];
     annState.camerasData = {};
+    annState.mountedCamNames = [];
+    annState.renderedFrameOptionsKey = "";
+    updateFrameNavButtons();
     document.getElementById("ann-multicam-grid").innerHTML = `
       <div class="hig-card compact-card"><p class="subtle-caption">No sessions match the selected filter.</p></div>
     `;
@@ -368,19 +397,239 @@ async function selectSession(sessionId, frameIdx = 0, targetFrameName = "") {
   const sessSel = document.getElementById("ann-session-select");
   if (sessSel) sessSel.value = sessionId;
 
+  syncFrameSelectOptions(sessionId, annState.frames);
+  updateFrameNavButtons();
   const frameSel = document.getElementById("ann-frame-select");
-  frameSel.innerHTML = "";
-  annState.frames.forEach((fname, idx) => {
+  if (annState.frames.length > 0) {
+    if (frameSel) frameSel.value = String(annState.frameIndex);
+    document.getElementById("ann-frame-counter").textContent = `${index + 1} / ${frames.length}`;
+    prefetchNeighborFrames(state.activeConfigPath, sessionId, annState.frames, index);
+  } else {
+    document.getElementById("ann-frame-counter").textContent = "0 / 0";
+  }
+  return true;
+}
+
+function clearSessionCaches({ clearImages = false } = {}) {
+  annState.sessionFramesCache.clear();
+  annState.sessionLoadPromises.clear();
+  if (clearImages) {
+    annState.imageCache.clear();
+    annState.imageLoadPromises.clear();
+  }
+}
+
+function cloneKeypointsMap(kpObj) {
+  const out = {};
+  if (!kpObj || typeof kpObj !== "object") return out;
+  for (const [bp, pt] of Object.entries(kpObj)) {
+    out[bp] = pt && pt.x != null && pt.y != null ? { x: pt.x, y: pt.y } : { x: null, y: null };
+  }
+  return out;
+}
+
+function syncFrameSelectOptions(sessionId, frames) {
+  const frameSel = document.getElementById("ann-frame-select");
+  if (!frameSel) return;
+  const first = frames[0] || "";
+  const last = frames[frames.length - 1] || "";
+  const nextKey = `${sessionId}::${frames.length}::${first}::${last}`;
+  if (annState.renderedFrameOptionsKey === nextKey && frameSel.options.length === frames.length) {
+    return;
+  }
+  annState.renderedFrameOptionsKey = nextKey;
+  const frag = document.createDocumentFragment();
+  frames.forEach((fname, idx) => {
     const opt = document.createElement("option");
     opt.value = String(idx);
     opt.textContent = fname;
-    frameSel.appendChild(opt);
+    frag.appendChild(opt);
   });
-  if (annState.frames.length > 0) {
-    frameSel.value = String(annState.frameIndex);
-    document.getElementById("ann-frame-counter").textContent = `${index + 1} / ${frames.length}`;
+  frameSel.replaceChildren(frag);
+}
+
+function updateFrameNavButtons() {
+  const disabled = annState.frames.length === 0;
+  for (const id of ["btn-ann-first", "btn-ann-prev", "btn-ann-next", "btn-ann-last"]) {
+    const btn = document.getElementById(id);
+    if (btn) btn.disabled = disabled;
   }
-  return true;
+}
+
+function syncCameraViewSelectOptions(camNames) {
+  const sel = document.getElementById("ann-camera-view-select");
+  if (!sel) return;
+  if (annState.cameraViewFilter !== "__all__" && !camNames.includes(annState.cameraViewFilter)) {
+    annState.cameraViewFilter = "__all__";
+  }
+  const nextKey = camNames.join("\0");
+  if (annState.renderedCamViewOptionsKey !== nextKey) {
+    annState.renderedCamViewOptionsKey = nextKey;
+    const frag = document.createDocumentFragment();
+    const allOpt = document.createElement("option");
+    allOpt.value = "__all__";
+    allOpt.textContent = camNames.length > 1 ? `All Cameras (${camNames.length})` : "All Cameras";
+    frag.appendChild(allOpt);
+    for (const cam of camNames) {
+      const opt = document.createElement("option");
+      opt.value = cam;
+      opt.textContent = cam;
+      frag.appendChild(opt);
+    }
+    sel.replaceChildren(frag);
+  }
+  sel.value = annState.cameraViewFilter;
+}
+
+function applyCameraViewFilter() {
+  const grid = document.getElementById("ann-multicam-grid");
+  const isSingle = annState.cameraViewFilter !== "__all__";
+  if (grid) {
+    grid.classList.toggle("single-camera-view", isSingle);
+  }
+  if (isSingle && annState.camerasData[annState.cameraViewFilter]) {
+    annState.activeCamera = annState.cameraViewFilter;
+  }
+  for (const [cam, viewEntry] of Object.entries(annState.camerasData)) {
+    const visible = !isSingle || cam === annState.cameraViewFilter;
+    if (viewEntry.card) {
+      viewEntry.card.classList.toggle("hidden", !visible);
+    }
+  }
+  redrawAllCanvases();
+  renderBodypartPalette();
+}
+
+function getCachedImageSync(url) {
+  if (!url) return null;
+  const cached = annState.imageCache.get(url);
+  if (cached && cached.complete && cached.naturalWidth > 0) {
+    annState.imageCache.delete(url);
+    annState.imageCache.set(url, cached);
+    return cached;
+  }
+  return null;
+}
+
+function loadImageCached(url) {
+  const syncHit = getCachedImageSync(url);
+  if (syncHit) return Promise.resolve(syncHit);
+  const existing = annState.imageLoadPromises.get(url);
+  if (existing) return existing;
+
+  const promise = new Promise((resolve, reject) => {
+    const img = new Image();
+    img.decoding = "async";
+    img.onload = () => {
+      annState.imageLoadPromises.delete(url);
+      if (annState.imageCache.has(url)) {
+        annState.imageCache.delete(url);
+      }
+      annState.imageCache.set(url, img);
+      while (annState.imageCache.size > MAX_CACHED_IMAGES) {
+        const oldestKey = annState.imageCache.keys().next().value;
+        if (!oldestKey) break;
+        annState.imageCache.delete(oldestKey);
+      }
+      resolve(img);
+    };
+    img.onerror = (err) => {
+      annState.imageLoadPromises.delete(url);
+      reject(err);
+    };
+    img.src = url;
+  });
+  annState.imageLoadPromises.set(url, promise);
+  return promise;
+}
+
+async function preloadSessionPayload(configPath, sessionId) {
+  const cacheKey = `${configPath}::${sessionId}`;
+  const cached = annState.sessionFramesCache.get(cacheKey);
+  if (cached) return cached;
+  const inflight = annState.sessionLoadPromises.get(cacheKey);
+  if (inflight) return inflight;
+
+  const params = new URLSearchParams({
+    config_path: configPath,
+    session_id: sessionId,
+  });
+  const req = apiGet(`/api/annotator/session?${params.toString()}`)
+    .then((bulk) => {
+      annState.sessionLoadPromises.delete(cacheKey);
+      if (!bulk || typeof bulk.frames !== "object") return null;
+      const frameMap = new Map();
+      const bps = bulk.bodyparts || annState.bodyparts;
+      const skel = bulk.skeleton || [];
+      for (const [fname, fentry] of Object.entries(bulk.frames)) {
+        frameMap.set(fname, {
+          bodyparts: bps,
+          skeleton: skel,
+          cameras: (fentry && fentry.cameras) || {},
+        });
+      }
+      annState.sessionFramesCache.set(cacheKey, frameMap);
+      return frameMap;
+    })
+    .catch(() => {
+      annState.sessionLoadPromises.delete(cacheKey);
+      return null;
+    });
+
+  annState.sessionLoadPromises.set(cacheKey, req);
+  return req;
+}
+
+async function getOrFetchFramePayload(configPath, sessionId, frameName) {
+  const cacheKey = `${configPath}::${sessionId}`;
+  const existingMap = annState.sessionFramesCache.get(cacheKey);
+  if (existingMap && existingMap.has(frameName)) {
+    return existingMap.get(frameName);
+  }
+  const loadedMap = await preloadSessionPayload(configPath, sessionId);
+  if (loadedMap && loadedMap.has(frameName)) {
+    return loadedMap.get(frameName);
+  }
+  const params = new URLSearchParams({
+    config_path: configPath,
+    session_id: sessionId,
+    frame_name: frameName,
+  });
+  return apiGet(`/api/annotator/frame?${params.toString()}`);
+}
+
+function prefetchNeighborFrames(configPath, sessionId, frames, centerIdx) {
+  const len = frames.length;
+  if (!configPath || !sessionId || len === 0) return;
+  const frameMap = annState.sessionFramesCache.get(`${configPath}::${sessionId}`);
+  if (!frameMap) return;
+
+  const rawOffsets = [1, -1, 2, -2, 3, -centerIdx, len - 1 - centerIdx];
+  const candidateIndices = [];
+  const seen = new Set([centerIdx]);
+  for (const off of rawOffsets) {
+    const idx = ((centerIdx + off) % len + len) % len;
+    if (!seen.has(idx)) {
+      seen.add(idx);
+      candidateIndices.push(idx);
+    }
+  }
+
+  const singleCam = annState.cameraViewFilter !== "__all__" ? annState.cameraViewFilter : "";
+  for (const idx of candidateIndices) {
+    const entry = frameMap.get(frames[idx]);
+    if (!entry || !entry.cameras) continue;
+    const cams = Object.keys(entry.cameras);
+    const orderedCams = singleCam && cams.includes(singleCam)
+      ? [singleCam, ...cams.filter((c) => c !== singleCam)]
+      : cams;
+    for (const cam of orderedCams) {
+      const cinfo = entry.cameras[cam];
+      if (cinfo && cinfo.exists && cinfo.image_url && !annState.imageCache.has(cinfo.image_url)) {
+        loadImageCached(cinfo.image_url).catch(() => {});
+      }
+    }
+  }
 }
 
 function setDirty(flag) {
@@ -394,12 +643,7 @@ function setDirty(flag) {
 async function loadSynchronizedFrame(sessionId, frameName) {
   const configPath = state.activeConfigPath;
   try {
-    const params = new URLSearchParams({
-      config_path: configPath,
-      session_id: sessionId,
-      frame_name: frameName,
-    });
-    const payload = await apiGet(`/api/annotator/frame?${params.toString()}`);
+    const payload = await getOrFetchFramePayload(configPath, sessionId, frameName);
     if (configPath !== state.activeConfigPath || annState.dirty) return false;
     annState.bodyparts = payload.bodyparts || annState.bodyparts;
     annState.skeleton = payload.skeleton || [];
@@ -407,15 +651,16 @@ async function loadSynchronizedFrame(sessionId, frameName) {
       annState.activeBpIndex = 0;
     }
 
-    const prevViews = annState.camerasData;
-    annState.camerasData = {};
     const camsObj = payload.cameras || {};
     const camNames = Object.keys(camsObj);
-    if (!annState.activeCamera || !camsObj[annState.activeCamera]) {
+    syncCameraViewSelectOptions(camNames);
+    if (annState.cameraViewFilter !== "__all__" && camsObj[annState.cameraViewFilter]) {
+      annState.activeCamera = annState.cameraViewFilter;
+    } else if (!annState.activeCamera || !camsObj[annState.activeCamera]) {
       annState.activeCamera = camNames[0] || "";
     }
 
-    buildMulticamCanvases(camNames, camsObj, prevViews);
+    updateMulticamCanvases(camNames, camsObj);
     renderBodypartPalette();
     setDirty(false);
     return true;
@@ -425,35 +670,27 @@ async function loadSynchronizedFrame(sessionId, frameName) {
   }
 }
 
-function buildMulticamCanvases(camNames, camsObj, prevViews) {
+function ensureMulticamCardsMounted(camNames, prevViews) {
   const grid = document.getElementById("ann-multicam-grid");
+  const sameStructure =
+    annState.mountedCamNames.length === camNames.length &&
+    annState.mountedCamNames.every((cam, idx) => cam === camNames[idx]) &&
+    camNames.every((cam) => annState.camerasData[cam] && annState.camerasData[cam].canvas && annState.camerasData[cam].canvas.isConnected);
+
+  if (sameStructure) return;
+
   grid.innerHTML = "";
+  annState.camerasData = {};
+  annState.mountedCamNames = [...camNames];
 
   for (const cam of camNames) {
-    const info = camsObj[cam];
     const prev = prevViews[cam];
-    const viewEntry = {
-      camera: cam,
-      exists: Boolean(info.exists),
-      width: info.width || 640,
-      height: info.height || 480,
-      keypoints: JSON.parse(JSON.stringify(info.keypoints || {})),
-      imageObj: null,
-      zoom: prev ? prev.zoom : 1.0,
-      panX: prev ? prev.panX : 0,
-      panY: prev ? prev.panY : 0,
-      panning: false,
-      panOrigin: null,
-      canvas: null,
-    };
-    annState.camerasData[cam] = viewEntry;
-
     const card = document.createElement("div");
     card.className = "cam-canvas-card";
     card.innerHTML = `
       <div class="cam-canvas-header">
         <span>${escapeHtml(cam)}</span>
-        <span id="cam-coords-${escapeHtml(cam)}" class="mono-caption">${info.width} x ${info.height}</span>
+        <span id="cam-coords-${escapeHtml(cam)}" class="mono-caption"></span>
       </div>
       <div class="cam-canvas-wrap">
         <canvas data-cam="${escapeHtml(cam)}"></canvas>
@@ -462,19 +699,87 @@ function buildMulticamCanvases(camNames, camsObj, prevViews) {
     grid.appendChild(card);
 
     const canvas = card.querySelector("canvas");
-    viewEntry.canvas = canvas;
+    const coordsEl = card.querySelector(`#cam-coords-${CSS.escape ? CSS.escape(cam) : cam}`) || document.getElementById(`cam-coords-${cam}`);
+    const viewEntry = {
+      camera: cam,
+      card,
+      canvas,
+      coordsEl,
+      exists: false,
+      width: 640,
+      height: 480,
+      keypoints: {},
+      imageObj: null,
+      imageUrl: "",
+      loadToken: 0,
+      zoom: prev ? prev.zoom : 1.0,
+      panX: prev ? prev.panX : 0,
+      panY: prev ? prev.panY : 0,
+      panning: false,
+      panOrigin: null,
+    };
+    annState.camerasData[cam] = viewEntry;
     attachCanvasInteractions(canvas, viewEntry);
+  }
+}
 
-    if (info.exists && info.image_url) {
-      const img = new Image();
-      img.onload = () => {
-        viewEntry.imageObj = img;
-        viewEntry.width = img.naturalWidth || viewEntry.width;
-        viewEntry.height = img.naturalHeight || viewEntry.height;
+function updateMulticamCanvases(camNames, camsObj) {
+  const prevViews = annState.camerasData;
+  ensureMulticamCardsMounted(camNames, prevViews);
+
+  const grid = document.getElementById("ann-multicam-grid");
+  const isSingle = annState.cameraViewFilter !== "__all__";
+  if (grid) {
+    grid.classList.toggle("single-camera-view", isSingle);
+  }
+
+  for (const cam of camNames) {
+    const info = camsObj[cam] || {};
+    const viewEntry = annState.camerasData[cam];
+    const visible = !isSingle || cam === annState.cameraViewFilter;
+    if (viewEntry.card) {
+      viewEntry.card.classList.toggle("hidden", !visible);
+    }
+
+    viewEntry.exists = Boolean(info.exists);
+    viewEntry.width = info.width || viewEntry.width || 640;
+    viewEntry.height = info.height || viewEntry.height || 480;
+    viewEntry.keypoints = cloneKeypointsMap(info.keypoints);
+    const nextUrl = info.exists && info.image_url ? info.image_url : "";
+    viewEntry.imageUrl = nextUrl;
+
+    const labelEl = viewEntry.coordsEl || document.getElementById(`cam-coords-${cam}`);
+    if (labelEl) {
+      labelEl.textContent = `${info.width || 0} x ${info.height || 0}`;
+    }
+
+    const token = ++viewEntry.loadToken;
+    if (nextUrl) {
+      const syncImg = getCachedImageSync(nextUrl);
+      if (syncImg) {
+        viewEntry.imageObj = syncImg;
+        viewEntry.width = syncImg.naturalWidth || viewEntry.width;
+        viewEntry.height = syncImg.naturalHeight || viewEntry.height;
         drawCameraCanvas(viewEntry);
-      };
-      img.src = `${info.image_url}&_t=${Date.now()}`;
+      } else {
+        viewEntry.imageObj = null;
+        drawCameraCanvas(viewEntry);
+        loadImageCached(nextUrl)
+          .then((img) => {
+            if (viewEntry.loadToken !== token) return;
+            viewEntry.imageObj = img;
+            viewEntry.width = img.naturalWidth || viewEntry.width;
+            viewEntry.height = img.naturalHeight || viewEntry.height;
+            drawCameraCanvas(viewEntry);
+          })
+          .catch(() => {
+            if (viewEntry.loadToken !== token) return;
+            viewEntry.imageObj = null;
+            drawCameraCanvas(viewEntry);
+          });
+      }
     } else {
+      viewEntry.imageObj = null;
       drawCameraCanvas(viewEntry);
     }
   }
@@ -498,6 +803,7 @@ function getBaseFitTransform(canvas, viewEntry) {
 function drawCameraCanvas(viewEntry) {
   const canvas = viewEntry.canvas;
   if (!canvas) return;
+  if (viewEntry.card && viewEntry.card.classList.contains("hidden")) return;
   const ctx = canvas.getContext("2d");
   const { cw, ch, effScale, offsetX, offsetY } = getBaseFitTransform(canvas, viewEntry);
 
@@ -651,11 +957,7 @@ function handlePostPlacementAdvance(cameraName) {
   }
   if (annState.clickMode === "next_frame") {
     renderBodypartPalette();
-    if (annState.frameIndex < annState.frames.length - 1) {
-      stepFrame(1);
-    } else {
-      saveCurrentFrameAnnotations(true);
-    }
+    stepFrame(1);
     return;
   }
   renderBodypartPalette();
@@ -844,14 +1146,6 @@ function attachCanvasInteractions(canvas, viewEntry) {
     }
   });
 
-  window.addEventListener("mouseup", () => {
-    if (viewEntry.panning) {
-      viewEntry.panning = false;
-      viewEntry.panOrigin = null;
-      canvas.classList.remove("is-panning");
-    }
-  });
-
   canvas.addEventListener(
     "wheel",
     (ev) => {
@@ -882,6 +1176,10 @@ function renderBodypartPalette() {
   if (!pal) return;
   pal.innerHTML = "";
   const camNames = Object.keys(annState.camerasData);
+  const singleCam =
+    annState.cameraViewFilter !== "__all__" && annState.camerasData[annState.cameraViewFilter]
+      ? annState.cameraViewFilter
+      : "";
 
   annState.bodyparts.forEach((bp, idx) => {
     const color = BODYPART_PALETTE[idx % BODYPART_PALETTE.length];
@@ -890,12 +1188,18 @@ function renderBodypartPalette() {
       const pt = annState.camerasData[c].keypoints[bp];
       if (pt && pt.x != null && pt.y != null) labeledCams += 1;
     }
+    let countLabel = `${labeledCams}/${camNames.length}`;
+    if (singleCam && camNames.length > 1) {
+      const singlePt = annState.camerasData[singleCam].keypoints[bp];
+      const singleDone = singlePt && singlePt.x != null && singlePt.y != null ? 1 : 0;
+      countLabel = `${singleDone}/1 (${labeledCams}/${camNames.length})`;
+    }
     const row = document.createElement("div");
     row.className = `bp-item ${idx === annState.activeBpIndex ? "active" : ""}`;
     const keyHint = idx < 9 ? `${idx + 1}. ` : "";
     row.innerHTML = `
       <span><span class="bp-swatch" style="background:${color}"></span>${escapeHtml(keyHint + bp)}</span>
-      <span class="subtle-caption">${labeledCams}/${camNames.length}</span>
+      <span class="subtle-caption">${escapeHtml(countLabel)}</span>
     `;
     row.addEventListener("click", () => {
       annState.activeBpIndex = idx;
@@ -915,14 +1219,28 @@ export async function saveCurrentFrameAnnotations(silent = false) {
   for (const [cam, v] of Object.entries(annState.camerasData)) {
     annotationsByCam[cam] = v.keypoints;
   }
+  const targetConfigPath = annState.configPath;
   const targetSessionId = annState.activeSessionId;
+  const snapshotByCam = {};
+  for (const [cam, kp] of Object.entries(annotationsByCam)) {
+    snapshotByCam[cam] = cloneKeypointsMap(kp);
+  }
   annState.saving = apiPost("/api/annotator/frame", {
-    config_path: annState.configPath,
+    config_path: targetConfigPath,
     session_id: targetSessionId,
     frame_name: frameName,
-    annotations_by_camera: annotationsByCam,
+    annotations_by_camera: snapshotByCam,
   }).then((res) => {
     setDirty(false);
+    const cachedSession = annState.sessionFramesCache.get(`${targetConfigPath}::${targetSessionId}`);
+    const cachedFrame = cachedSession && cachedSession.get(frameName);
+    if (cachedFrame && cachedFrame.cameras) {
+      for (const [cam, kpSnap] of Object.entries(snapshotByCam)) {
+        if (cachedFrame.cameras[cam]) {
+          cachedFrame.cameras[cam].keypoints = cloneKeypointsMap(kpSnap);
+        }
+      }
+    }
     if (res && res.labeled_frames_by_camera) {
       for (const list of [annState.sessions, annState.filteredSessions]) {
         const match = list.find((s) => s.session_id === targetSessionId);
@@ -962,9 +1280,27 @@ async function navigateAnnotation(action) {
   }
 }
 
+async function jumpToFrame(targetIndex) {
+  const len = annState.frames.length;
+  if (len === 0) return;
+  const clamped = Math.max(0, Math.min(len - 1, targetIndex));
+  if (clamped !== annState.frameIndex) {
+    await navigateAnnotation(() => selectSession(annState.activeSessionId, clamped));
+  } else if (annState.dirty) {
+    await saveCurrentFrameAnnotations(true);
+  }
+}
+
 async function stepFrame(delta) {
-  if (annState.frames.length === 0) return;
-  const next = Math.max(0, Math.min(annState.frames.length - 1, annState.frameIndex + delta));
+  const len = annState.frames.length;
+  if (len === 0) return;
+  if (len === 1) {
+    if (annState.dirty) {
+      await saveCurrentFrameAnnotations(true);
+    }
+    return;
+  }
+  const next = ((annState.frameIndex + delta) % len + len) % len;
   if (next !== annState.frameIndex) {
     await navigateAnnotation(() => selectSession(annState.activeSessionId, next));
   } else if (annState.dirty) {
@@ -1014,17 +1350,19 @@ function bindAnnotatorEvents() {
     }
     try {
       showToast("Extracting synchronized frames across cameras...");
+      const forceExtract = document.getElementById("ann-empty-force").checked;
       const res = await apiPost("/api/annotator/extract", {
         config_path: state.activeConfigPath,
         frame_selection: document.getElementById("ann-empty-mode").value,
         num_frames: Number(document.getElementById("ann-empty-num-frames").value) || 40,
         add_frames: 0,
-        force: document.getElementById("ann-empty-force").checked,
+        force: forceExtract,
       });
       annState.configPath = state.activeConfigPath;
       annState.undoStack = [];
       annState.redoStack = [];
       updateUndoUI();
+      clearSessionCaches({ clearImages: forceExtract });
       annState.sessions = res.sessions || [];
       setStudioMode(annState.sessions.length > 0);
       if (annState.sessions.length > 0) {
@@ -1070,6 +1408,10 @@ function bindAnnotatorEvents() {
     selEl.blur();
   });
 
+  document.getElementById("btn-ann-first").addEventListener("click", (ev) => {
+    ev.currentTarget.blur();
+    jumpToFrame(0);
+  });
   document.getElementById("btn-ann-prev").addEventListener("click", (ev) => {
     ev.currentTarget.blur();
     stepFrame(-1);
@@ -1077,6 +1419,18 @@ function bindAnnotatorEvents() {
   document.getElementById("btn-ann-next").addEventListener("click", (ev) => {
     ev.currentTarget.blur();
     stepFrame(1);
+  });
+  document.getElementById("btn-ann-last").addEventListener("click", (ev) => {
+    ev.currentTarget.blur();
+    jumpToFrame(annState.frames.length - 1);
+  });
+  document.getElementById("ann-camera-view-select").addEventListener("change", (ev) => {
+    annState.cameraViewFilter = ev.target.value || "__all__";
+    applyCameraViewFilter();
+    if (annState.frames.length > 0 && state.activeConfigPath && annState.activeSessionId) {
+      prefetchNeighborFrames(state.activeConfigPath, annState.activeSessionId, annState.frames, annState.frameIndex);
+    }
+    ev.target.blur();
   });
 
   document.getElementById("ann-brightness").addEventListener("input", (ev) => {
@@ -1138,6 +1492,7 @@ function bindAnnotatorEvents() {
       annState.undoStack = [];
       annState.redoStack = [];
       updateUndoUI();
+      clearSessionCaches({ clearImages: false });
       annState.sessions = res.sessions || [];
       await navigateAnnotation(() => applySessionFilter());
       await refreshPipelineStatus();
@@ -1236,6 +1591,16 @@ function bindAnnotatorEvents() {
     } else if (ev.key === "Delete" || ev.key === "Backspace") {
       ev.preventDefault();
       occludeActiveKeypoint(ev.shiftKey);
+    }
+  });
+
+  window.addEventListener("mouseup", () => {
+    for (const v of Object.values(annState.camerasData)) {
+      if (v.panning) {
+        v.panning = false;
+        v.panOrigin = null;
+        if (v.canvas) v.canvas.classList.remove("is-panning");
+      }
     }
   });
 

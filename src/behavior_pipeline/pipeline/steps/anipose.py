@@ -134,6 +134,7 @@ def _eks2anipose_one_job(args: tuple) -> dict:
 
 
 def run_eks2anipose(cfg, analysis_root):
+    _require_env("tables", "eks2anipose", "anipose")
     from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
     from behavior_pipeline.utils.log_utils import run_summary
     import concurrent.futures, os
@@ -1207,6 +1208,7 @@ def _visualize_3d_one_job(args: tuple) -> dict:
 
 
 def run_visualize_3d(cfg, analysis_root, visualize_3d_options):
+    _require_env("matplotlib", "visualize-3d", "orchestrator")
     from behavior_pipeline.utils.path_utils import configured_trial_selectors, get_configured_trial_dirs
     import concurrent.futures, os
 

@@ -1698,6 +1698,14 @@ details.hig-disclosure[open] > summary::before {
   gap: 12px;
 }
 
+.multicam-grid.single-camera-view {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.multicam-grid.single-camera-view .cam-canvas-wrap {
+  height: min(68vh, 640px);
+}
+
 .cam-canvas-card {
   background: #1c1c1e;
   border-radius: 14px;
@@ -1827,6 +1835,10 @@ details.hig-disclosure[open] > summary::before {
 /* ============================================================================
    Slide-Up Console Drawer (Hidden when idle)
    ============================================================================ */
+
+body.console-drawer-open .app-shell {
+  padding-bottom: 330px;
+}
 
 .console-drawer {
   position: fixed;

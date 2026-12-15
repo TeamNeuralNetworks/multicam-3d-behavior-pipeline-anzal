@@ -794,3 +794,285 @@ def test_web_active_run_empty_pop_remote_sequence_no_local_path_leak_and_step_ev
         for step_argv in captured["step_cli_args"]:
             assert "--analysis-root" not in step_argv
             assert str(ext_run) not in step_argv
+
+
+def test_lazy_steps_no_fasteners_and_phase_single_step_env_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+    import sys
+
+    from behavior_pipeline.core import env as core_env
+    from behavior_pipeline.pipeline import orchestrator, steps
+
+    # Block fasteners in sys.modules to prove isolated envs without fasteners never fail on import or locking
+    monkeypatch.setitem(sys.modules, "fasteners", None)
+    ann_mod = importlib.reload(importlib.import_module("behavior_pipeline.pipeline.annotation_store"))
+    assert hasattr(ann_mod, "save_multicam_frame_annotations")
+
+    # Verify lazy PEP 562 step resolution works without forcing sibling step imports
+    monkeypatch.delitem(sys.modules, "behavior_pipeline.pipeline.steps.dlc", raising=False)
+    steps_reloaded = importlib.reload(steps)
+    assert callable(steps_reloaded.run_train)
+    assert "behavior_pipeline.pipeline.steps.dlc" not in sys.modules
+
+    # Verify _phase_args_to_step_args scopes phase flags down to the target single step
+    scoped_train = core_env._phase_args_to_step_args(
+        ["phase", "hpc", "--config", "cfg.yml", "--force", "0,1"],
+        "train",
+    )
+    assert scoped_train == ["step", "train", "--config", "cfg.yml", "--force", "0,1"]
+
+    scoped_eks2 = core_env._phase_args_to_step_args(
+        ["phase", "hpc", "--config", "cfg.yml", "--force", "0,1"],
+        "eks2anipose",
+    )
+    assert scoped_eks2 == ["step", "eks2anipose", "--config", "cfg.yml", "--force"]
+
+    # Verify _require_env inside a multi-step `phase` command spawns a single-step child subprocess
+    # instead of execve-trapping the parent process inside the isolated environment
+    fake_py = tmp_path / "fake_lp_python"
+    fake_py.write_text("", encoding="utf-8")
+    reg_file = tmp_path / "envs.json"
+    reg_file.write_text(
+        json.dumps({"lightning-pose": {"name": "bp_lp", "path": str(fake_py)}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(core_env, "ENV_REGISTRY_FILE", reg_file, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".behavior_pipeline_envs.json").write_text(
+        json.dumps({"lightning-pose": {"name": "bp_lp", "path": str(fake_py)}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["behavior-pipeline", "phase", "hpc", "--config", "cfg.yml", "--force"],
+    )
+
+    spawned_calls: list[dict] = []
+
+    class _DummyCompleted:
+        returncode = 0
+
+    def fake_run(cmd, env=None, check=False):
+        spawned_calls.append({"cmd": cmd, "env": env})
+        return _DummyCompleted()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    with pytest.raises(core_env.EnvSubprocessCompleted) as exc_info:
+        core_env._require_env("_nonexistent_isolated_pkg_xyz", "train", "lightning-pose")
+    assert exc_info.value.ok is True
+    assert len(spawned_calls) == 1
+    assert spawned_calls[0]["cmd"][:5] == [
+        str(fake_py),
+        "-m",
+        "behavior_pipeline.cli",
+        "step",
+        "train",
+    ]
+    assert "--force" in spawned_calls[0]["cmd"]
+
+    # And orchestrator.run_step converts EnvSubprocessCompleted(returncode=0) into True
+    def fake_step_raising_completed(*_a, **_kw):
+        raise core_env.EnvSubprocessCompleted("train", 0)
+
+    monkeypatch.setattr(steps_reloaded, "run_train", fake_step_raising_completed)
+    cfg = {"cameras": ["SideCam"], "reference_camera": "SideCam", "paths": {"analysis_root": str(tmp_path)}}
+    paths = {
+        "analysis_root": tmp_path,
+        "projects_root": tmp_path / "projects",
+        "dlc_projects_root": tmp_path / "projects",
+        "calibration_root": tmp_path / "calibration",
+        "output_root": tmp_path / "outputs",
+        "raw_root": tmp_path,
+    }
+    state = orchestrator.load_state(tmp_path)
+    assert orchestrator.run_step("train", cfg, paths, state, tmp_path, force=True) is True
+
+
+def test_missing_camera_frames_auto_materialize_common_ceiling_and_disjoint_multiview(
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    from behavior_pipeline.pipeline.annotation_store import (
+        get_multicam_frame_annotations,
+        list_annotation_sessions,
+        save_multicam_frame_annotations,
+    )
+    from behavior_pipeline.pipeline.lp_builder import (
+        build_lp_from_dlc,
+        scaffold_multiview_from_single_projects,
+    )
+    from behavior_pipeline.pipeline.native_extractor import extract_synchronized_all_cameras
+
+    analysis_root = tmp_path / "analysis"
+    projects_root = tmp_path / "projects"
+    trial_dir = analysis_root / "trial_01"
+    # SideCam has 14 frames while FaceCam has only 8 frames -> common ceiling must clamp to < 8
+    _make_video(trial_dir / "SideCam.mp4", frames=14, val_base=30)
+    _make_video(trial_dir / "FaceCam.mp4", frames=8, val_base=90)
+
+    cfg = {
+        "paths": {"analysis_root": str(analysis_root), "projects_root": str(projects_root)},
+        "cameras": ["SideCam", "FaceCam"],
+        "reference_camera": "SideCam",
+        "bodyparts": ["nose", "paw"],
+        "annotation": {"scorer": "tester", "num_frames": 6},
+    }
+
+    summary = extract_synchronized_all_cameras(
+        analysis_root=analysis_root,
+        projects_root=projects_root,
+        cfg=cfg,
+        frame_selection="uniform",
+        num_frames=6,
+    )
+    assert summary["total_reference_extracted"] == 6
+    assert summary["total_secondary_extracted"] == 6
+    side_pngs = sorted(projects_root.glob("SideCam_DLC-*/labeled-data/*/img*.png"))
+    face_pngs = sorted(projects_root.glob("FaceCam_DLC-*/labeled-data/*/img*.png"))
+    assert len(side_pngs) == 6 and len(face_pngs) == 6
+    chosen_indices = [int(p.stem.replace("img", "")) for p in side_pngs]
+    assert max(chosen_indices) < 8
+
+    # Delete FaceCam's entire DLC project folder to simulate legacy single-camera CLI extraction
+    face_dlc = next(projects_root.glob("FaceCam_DLC-*"))
+    shutil.rmtree(face_dlc)
+
+    # Listing sessions and loading a frame automatically restores FaceCam's synchronized PNGs from FaceCam.mp4
+    sessions = list_annotation_sessions(projects_root, cfg)
+    assert len(sessions) == 1
+    assert sessions[0]["cameras_present"] == ["SideCam", "FaceCam"]
+    frames = sessions[0]["frames"]
+    assert len(frames) == 6
+
+    frame0 = get_multicam_frame_annotations(projects_root, cfg, "trial_01", frames[0])
+    assert frame0["cameras"]["SideCam"]["exists"] is True
+    assert frame0["cameras"]["FaceCam"]["exists"] is True
+
+    # Label frames 0, 1, 2 ONLY in SideCam, and frames 3, 4, 5 ONLY in FaceCam (0 overlapping frames!)
+    for idx in range(3):
+        save_multicam_frame_annotations(
+            projects_root=projects_root,
+            cfg=cfg,
+            session_id="trial_01",
+            frame_name=frames[idx],
+            annotations_by_camera={
+                "SideCam": {"nose": {"x": 10.0 + idx, "y": 12.0 + idx}, "paw": {"x": 20.0 + idx, "y": 22.0 + idx}},
+                "FaceCam": {"nose": {"x": None, "y": None}, "paw": {"x": None, "y": None}},
+            },
+        )
+    for idx in range(3, 6):
+        save_multicam_frame_annotations(
+            projects_root=projects_root,
+            cfg=cfg,
+            session_id="trial_01",
+            frame_name=frames[idx],
+            annotations_by_camera={
+                "SideCam": {"nose": {"x": None, "y": None}, "paw": {"x": None, "y": None}},
+                "FaceCam": {"nose": {"x": 15.0 + idx, "y": 18.0 + idx}, "paw": {"x": 25.0 + idx, "y": 28.0 + idx}},
+            },
+        )
+
+    tag = "disjoint_mv"
+    for cam in ("SideCam", "FaceCam"):
+        dlc_cfg = next(projects_root.glob(f"{cam}_DLC-*/config.yaml"))
+        build_lp_from_dlc(
+            dlc_config=dlc_cfg,
+            output_lp_dir=projects_root / f"LP_{cam}_{tag}",
+            video_dir=[trial_dir],
+            trial_scope_root=analysis_root,
+            max_epochs=10,
+            force=True,
+            camera_name=cam,
+            cfg=cfg,
+        )
+
+    mv_cfg_path = scaffold_multiview_from_single_projects(
+        cameras=["SideCam", "FaceCam"],
+        tag=tag,
+        projects_root=projects_root,
+        ref_camera="SideCam",
+        force=True,
+        cfg=cfg,
+    )
+    mv_dir = mv_cfg_path.parent
+    mv_cfg = yaml.safe_load(mv_cfg_path.read_text(encoding="utf-8"))
+    assert "pca_multiview" not in (mv_cfg.get("model", {}).get("losses_to_use") or [])
+
+    for cam in ("SideCam", "FaceCam"):
+        mv_df = pd.read_csv(mv_dir / f"CollectedData_{cam}.csv", header=[0, 1, 2], index_col=0)
+        assert len(mv_df) == 6
+        for rel_img in mv_df.index:
+            assert (mv_dir / rel_img).is_file()
+
+
+def test_bulk_annotator_session_and_cached_o1_image_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from behavior_pipeline.web import adapters
+    from behavior_pipeline.web.app import create_app
+
+    ws = tmp_path / "ws"
+    _make_video(ws / "trial_a" / "SideCam.mp4", frames=6)
+    _make_video(ws / "trial_a" / "FaceCam.mp4", frames=6)
+    cfg_path = ws / "config.yml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "paths": {"analysis_root": str(ws), "projects_root": str(ws / "projects")},
+                "cameras": ["SideCam", "FaceCam"],
+                "reference_camera": "SideCam",
+                "bodyparts": ["nose"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("BEHAVIOR_COMPUTE_PROFILES", str(tmp_path / "profiles.json"))
+    app = create_app(default_config=cfg_path, db_path=tmp_path / "ui.db")
+    with TestClient(app) as client:
+        ext = client.post(
+            "/api/annotator/extract",
+            json={"config_path": str(cfg_path), "frame_selection": "uniform", "num_frames": 3},
+        )
+        assert ext.status_code == 200
+
+        bulk_resp = client.get(
+            "/api/annotator/session",
+            params={"config_path": str(cfg_path), "session_id": "trial_a"},
+        )
+        assert bulk_resp.status_code == 200
+        bulk = bulk_resp.json()
+        assert len(bulk["frame_names"]) == 3
+        first_fname = bulk["frame_names"][0]
+        cam_entry = bulk["frames"][first_fname]["cameras"]["SideCam"]
+        assert cam_entry["exists"] is True
+        assert cam_entry["mtime_ns"] > 0
+        assert "v=" in cam_entry["image_url"]
+
+        # Prove GET /api/annotator/image uses O(1) path lookup without parsing CSV/HDF5 annotations
+        def forbid_csv_parse(*_a, **_kw):
+            raise AssertionError("GET /api/annotator/image must not call get_multicam_frame_annotations")
+
+        monkeypatch.setattr(adapters, "get_multicam_frame_annotations", forbid_csv_parse)
+
+        cached_img = client.get(cam_entry["image_url"])
+        assert cached_img.status_code == 200
+        assert "max-age=3600" in cached_img.headers.get("cache-control", "")
+
+        uncached_img = client.get(
+            "/api/annotator/image",
+            params={
+                "config_path": str(cfg_path),
+                "session_id": "trial_a",
+                "frame_name": first_fname,
+                "camera": "SideCam",
+            },
+        )
+        assert uncached_img.status_code == 200
+        assert "no-cache" in uncached_img.headers.get("cache-control", "")
+

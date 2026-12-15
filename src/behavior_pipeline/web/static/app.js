@@ -365,11 +365,15 @@ function updateRunContext() {
 // -- Modals, Console Drawer & Directory Browser -------------------------------
 
 export function openConsoleDrawer() {
-  document.getElementById("console-drawer").classList.remove("hidden");
+  const drawer = document.getElementById("console-drawer");
+  if (drawer) drawer.classList.remove("hidden");
+  document.body.classList.add("console-drawer-open");
 }
 
 export function closeConsoleDrawer() {
-  document.getElementById("console-drawer").classList.add("hidden");
+  const drawer = document.getElementById("console-drawer");
+  if (drawer) drawer.classList.add("hidden");
+  document.body.classList.remove("console-drawer-open");
 }
 
 export async function openComputeProfilesModal() {
@@ -499,13 +503,14 @@ async function navigateFolderBrowser(targetPath, { fallback = false } = {}) {
 
 // -- Job Tracking, Inline Job Banner & Slide-Up Console -----------------------
 
-export async function focusJobInTerminal(job, { openDrawer = false } = {}) {
+export async function focusJobInTerminal(job, { openDrawer = true } = {}) {
   if (!job || !job.id) return;
   if (!state.jobs.some((existing) => existing.id === job.id)) state.jobs.unshift(job);
   state.selectedJobId = job.id;
   state.lastLogSeq = 0;
   state.latestLogLine = "Starting process...";
-  document.getElementById("terminal-output").textContent = "";
+  const termOut = document.getElementById("terminal-output");
+  if (termOut) termOut.textContent = "Waiting for process output...";
   if (openDrawer) {
     openConsoleDrawer();
   }
@@ -627,7 +632,10 @@ function updateInlineJobBanner() {
 function appendTerminalLine(line) {
   const pre = document.getElementById("terminal-output");
   if (!pre) return;
-  if (pre.textContent === "No background output yet.") {
+  if (
+    pre.textContent === "No background output yet." ||
+    pre.textContent === "Waiting for process output..."
+  ) {
     pre.textContent = "";
   }
   pre.textContent += (pre.textContent ? "\n" : "") + line;

@@ -29,7 +29,7 @@ from __future__ import annotations
 from behavior_pipeline.core import config
 from behavior_pipeline.core.config import PHASE_STEPS, INTERACTIVE_STEPS, REPEATABLE_STEPS, TAG_STEPS, ALL_STEPS, init_dynamic_steps, load_config, resolve_paths, camera_label_step_names
 from behavior_pipeline.core.state import step_done, mark_step, record_steps, _sentinel_exists, load_state, print_state
-from behavior_pipeline.core.env import _require_env
+from behavior_pipeline.core.env import EnvSubprocessCompleted, _require_env
 from behavior_pipeline.core.hardware import (
     _model_slot_label, _parse_model_slots, _is_training_complete, _model_slot_dir,
     _available_model_slots, _select_next_training_slot, _complete_training_slots,
@@ -290,6 +290,9 @@ def run_step(
             train_views=train_views,
             train_max_epochs=train_max_epochs,
         )
+    except EnvSubprocessCompleted as sub_done:
+        state.update(load_state(target_root))
+        return sub_done.returncode == 0
     except SystemExit as se:
         # Interactive steps call sys.exit(0) after the GUI closes cleanly.
         # Catch it here so we can mark the step done before the process exits.
