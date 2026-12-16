@@ -238,6 +238,9 @@ def _read_hdf_collected(h5_path: Path) -> Optional[pd.DataFrame]:
     for key in ("df_with_missing", "keypoints", None):
         try:
             return pd.read_hdf(h5_path, key=key) if key else pd.read_hdf(h5_path)
+        except ImportError:
+            logger.debug("PyTables unavailable; skipping CollectedData H5 read for %s", h5_path)
+            return None
         except (KeyError, ValueError):
             continue
         except Exception as exc:

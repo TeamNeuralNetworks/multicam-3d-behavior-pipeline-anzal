@@ -840,26 +840,56 @@ export async function refreshEnvsView() {
     rolesContainer.innerHTML = "";
     const discovered = info.discovered_envs || [];
 
+    const normEnvPath = (p) => String(p || "").replace(/\\/g, "/").replace(/\/+$/, "");
+
     for (const [roleKey, role] of Object.entries(info.roles || {})) {
       const rowCard = document.createElement("div");
       rowCard.className = "disclosure-body";
       rowCard.style.marginTop = "0";
       rowCard.style.padding = "12px 14px";
+      const rolePy = normEnvPath(role.python_path);
+      const isOptionSelected = (e) => {
+        if (!e || (!rolePy && !role.name)) return false;
+        const candPy = normEnvPath(e.python_path);
+        const candPrefix = normEnvPath(e.prefix);
+        if (rolePy && candPy && rolePy === candPy) return true;
+        if (role.name && e.name && e.name === role.name) return true;
+        if (rolePy && candPrefix && (rolePy === candPrefix || rolePy.startsWith(`${candPrefix}/`))) return true;
+        return false;
+      };
+      let matchedAnyOption = false;
       const opts = [
         `<option value="">Select discovered Conda environment...</option>`,
-        ...discovered.map(
-          (e) =>
-            `<option value="${escapeHtml(e.python_path)}" data-name="${escapeHtml(e.name)}" ${
-              e.python_path === role.python_path ? "selected" : ""
-            }>${escapeHtml(e.name)} (${escapeHtml(e.prefix)})</option>`
-        ),
+        ...discovered.map((e) => {
+          const selAttr = !matchedAnyOption && isOptionSelected(e);
+          if (selAttr) matchedAnyOption = true;
+          return `<option value="${escapeHtml(e.python_path)}" data-name="${escapeHtml(e.name)}" ${
+            selAttr ? "selected" : ""
+          }>${escapeHtml(e.name)} (${escapeHtml(e.prefix)})</option>`;
+        }),
       ].join("");
+
+      const missingPkgs = Array.isArray(role.missing_packages) ? role.missing_packages : [];
+      const inferredEnvName =
+        role.name ||
+        (rolePy.includes("/envs/") ? rolePy.split("/envs/")[1].split("/")[0] : "");
+      const pillClass = !role.exists
+        ? "pill-neutral"
+        : (missingPkgs.length > 0 ? "pill-warn" : "pill-done");
+      const pillLabel = !role.exists
+        ? (role.required ? "Unmapped" : "Optional")
+        : (missingPkgs.length > 0
+            ? `${inferredEnvName || "Mapped"} · missing packages`
+            : (inferredEnvName ? `Mapped: ${inferredEnvName}` : "Mapped"));
+      const missingNoticeHtml = missingPkgs.length > 0
+        ? `<div class="subtle-caption" style="margin-top: 6px; color: #b45309;">Missing required package(s) in <strong>${escapeHtml(inferredEnvName || "mapped environment")}</strong>: <code>${escapeHtml(missingPkgs.join(", "))}</code>. Click <strong>Provision</strong> to install them automatically.</div>`
+        : "";
 
       rowCard.innerHTML = `
         <div class="inline-row" style="justify-content: space-between; margin-bottom: 8px;">
-          <div class="inline-row">
+          <div class="inline-row" style="gap: 8px;">
             <strong>${escapeHtml(role.label)}</strong>
-            <span class="hig-pill ${role.exists ? "pill-done" : "pill-neutral"}">${role.exists ? "Mapped" : (role.required ? "Unmapped" : "Optional")}</span>
+            <span class="hig-pill ${pillClass} env-role-status-pill">${escapeHtml(pillLabel)}</span>
           </div>
           <div class="inline-row">
             <button type="button" class="btn btn-primary btn-sm btn-map-env" title="Save the selected Python interpreter path to ~/.behavior_pipeline_envs.json">Save Mapping</button>
@@ -870,13 +900,25 @@ export async function refreshEnvsView() {
           <select class="env-discovered-sel" aria-label="Discovered Conda environment" title="Choose a discovered local Conda environment to populate its Python binary path">${opts}</select>
           <input type="text" class="env-py-input" value="${escapeHtml(role.python_path || "")}" placeholder="/path/to/conda/envs/bp_.../bin/python" aria-label="Python executable path" title="Full path to the Python interpreter for ${escapeHtml(role.label)}" />
         </div>
+        ${missingNoticeHtml}
       `;
 
       const sel = rowCard.querySelector(".env-discovered-sel");
       const pyInp = rowCard.querySelector(".env-py-input");
+      const rolePill = rowCard.querySelector(".env-role-status-pill");
+      const markRoleUnsaved = () => {
+        if (rolePill) {
+          rolePill.className = "hig-pill pill-warn env-role-status-pill";
+          rolePill.textContent = "Unsaved selection";
+        }
+      };
       sel.addEventListener("change", () => {
-        if (sel.value) pyInp.value = sel.value;
+        if (sel.value) {
+          pyInp.value = sel.value;
+          markRoleUnsaved();
+        }
       });
+      pyInp.addEventListener("input", markRoleUnsaved);
 
       const mapLocalBtn = rowCard.querySelector(".btn-map-env");
       mapLocalBtn.addEventListener("click", async () => {
@@ -885,12 +927,30 @@ export async function refreshEnvsView() {
           showToast("Provide a Python interpreter path.", true);
           return;
         }
+        const selectedOpt = sel.options[sel.selectedIndex];
+        const chosenName =
+          selectedOpt && normEnvPath(selectedOpt.value) === normEnvPath(pyPath)
+            ? (selectedOpt.dataset.name || "")
+            : "";
         await runButtonAction(
           mapLocalBtn,
           async () => {
             try {
-              await apiPost("/api/environments/map", { role_key: roleKey, python_path: pyPath });
-              showToast(`Mapped ${role.label}.`);
+              const mapRes = await apiPost("/api/environments/map", {
+                role_key: roleKey,
+                python_path: pyPath,
+                env_name: chosenName || null,
+              });
+              const savedName = (mapRes && mapRes.name) || chosenName || pyPath;
+              const miss = (mapRes && Array.isArray(mapRes.missing_packages)) ? mapRes.missing_packages : [];
+              if (miss.length > 0) {
+                showToast(
+                  `Mapped ${role.label} to '${savedName}'. Missing package(s): ${miss.join(", ")} — click Provision to install.`,
+                  true
+                );
+              } else {
+                showToast(`Mapped ${role.label} to '${savedName}'.`);
+              }
               await refreshEnvsView();
               return true;
             } catch (err) {
@@ -904,12 +964,25 @@ export async function refreshEnvsView() {
 
       const provBtn = rowCard.querySelector(".btn-prov-env");
       provBtn.addEventListener("click", async () => {
+        const selectedOpt = sel.options[sel.selectedIndex];
+        const candidateEnvName = (selectedOpt && selectedOpt.dataset && selectedOpt.dataset.name) || inferredEnvName || "";
+        const protectedBaseEnvs = new Set(["base", "behavior-pipeline", "behavior_pipeline"]);
+        const targetEnvName = candidateEnvName && !protectedBaseEnvs.has(candidateEnvName)
+          ? candidateEnvName
+          : null;
         await runButtonAction(
           provBtn,
           async () => {
             try {
-              const res = await apiPost("/api/environments/provision", { role_key: roleKey });
-              showToast(`Provisioning ${role.label} in background...`);
+              const payload = targetEnvName
+                ? { role_key: roleKey, env_name: targetEnvName }
+                : { role_key: roleKey };
+              const res = await apiPost("/api/environments/provision", payload);
+              showToast(
+                targetEnvName
+                  ? `Installing / repairing packages in '${targetEnvName}'...`
+                  : `Provisioning ${role.label} in background...`
+              );
               await focusJobInTerminal(res.job);
               return true;
             } catch (err) {

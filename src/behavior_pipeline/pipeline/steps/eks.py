@@ -151,7 +151,7 @@ def _eks_one_job(args: tuple) -> dict:
 
 
 def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
-    _require_env("lightning_pose", "eks", "lightning-pose")
+    _require_env("lightning_pose", "eks", "lightning-pose", extra_modules=("eks",))
     import concurrent.futures
     import tempfile
 
@@ -178,8 +178,16 @@ def run_eks(cfg, paths, analysis_root, cameras, force, lp_cfg):
         for slot in slots:
             for camera in cameras:
                 source = trial / "predictions" / tag / slot / f"{camera}.csv"
-                if not source.is_file() or freshness(source, cfg, locations=locations, workspace_paths=paths) == "stale":
-                    raise RuntimeError(f"Missing or stale ensemble prediction: {source}. Run predict for every view and slot.")
+                if not source.is_file():
+                    raise RuntimeError(
+                        f"Missing or stale ensemble prediction (file not found): {source}. "
+                        "Run predict for every view and slot."
+                    )
+                if freshness(source, cfg, locations=locations, workspace_paths=paths) == "stale":
+                    raise RuntimeError(
+                        f"Missing or stale ensemble prediction (inputs changed since predict ran): {source}. "
+                        "Run predict for every view and slot."
+                    )
 
     with tempfile.TemporaryDirectory(prefix="bp-eks-") as workdir:
         staging = {trial: Path(workdir) / str(index) for index, trial in enumerate(trials)}

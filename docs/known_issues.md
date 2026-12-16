@@ -301,3 +301,16 @@ Software stop triggers reach independent camera acquisition threads asynchronous
 1. `lp_train_skip_eval` automatically clamps `min_epochs` and `check_val_every_n_epoch` to `<= max_epochs`, clamps DALI `sequence_length` when test clips are shorter than 32/96 frames, and temporarily falls back to supervised `HeatmapTracker` (`losses_to_use=[]`) with an explicit log message whenever the training split has fewer labeled frames than `2 * num_keypoints` PCA dimensions. Label at least `2 * num_keypoints + 2` frames to activate semi-supervised `pca_singleview` constraints.
 2. `steps/lp.py` automatically serializes training to 1 active subprocess per `< 20 GiB` GPU (`< 24 GiB` on WSL2) and defaults single-GPU `< 16 GiB` / WSL2 prediction concurrency to `1` batched subprocess per slot while streaming live epoch and per-trial progress lines into the Console and printing the trailing 40 lines of `train.log` / `predict_*.log` on any failure.
 
+---
+
+## 20. Sub-Environment Mapping (`bp_lightning-pose-eks` vs. `lightning-pose`), Missing `pytables`, and Post-Training `eks` Provenance
+
+**Symptom:**
+1. Selecting `bp_lightning-pose-eks` in `System` previously cleared the dropdown selection on refresh (when `bin/python` resolved to `bin/python3.10`) and printed `Loading isolated 'lightning-pose' environment...` (showing the internal role key rather than the Conda environment name).
+2. `step eks` logged `Missing optional dependency 'pytables'` when inspecting `CollectedData_*.h5` inside a `bp_lightning-pose-eks` environment created without `tables`, and failed with `Missing or stale ensemble prediction: .../FaceCam.csv` immediately after `step predict` succeeded when tracking new trial selections or after editing labels.
+
+**Resolution:**
+1. Open **`System`** in the top-right header of `behavior-pipeline ui` -> **`This Machine (Local / WSL)`** to view, remap (`Save Mapping`), or repair (`Provision`) Conda environments for **Lightning Pose + EKS**, **Anipose 3D**, and optional **DeepLabCut**. Symlinked `bin/python` paths are preserved, mapped environment names (`Mapped: bp_lightning-pose-eks`) and missing-package checks are displayed inline, and step logs print the exact Conda environment name and interpreter path.
+2. `setup-envs` and UI `Provision` now install `tables`, `fasteners`, and `pyyaml` alongside `lightning-pose` and `ensemble-kalman-smoother` (or run `conda run -n bp_lightning-pose-eks pip install tables fasteners pyyaml` on an existing environment). `provenance.py` treats trained checkpoints as a frozen model boundary for downstream inference steps (`predict` -> `eks` -> `eks2anipose` -> `triangulate`) so tracking new trial batches never invalidates fresh predictions.
+
+

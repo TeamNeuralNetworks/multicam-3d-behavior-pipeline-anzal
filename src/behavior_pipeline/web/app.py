@@ -300,6 +300,7 @@ class MapEnvRequest(BaseModel):
 
 class ProvisionEnvRequest(BaseModel):
     role_key: str
+    env_name: Optional[str] = None
 
 
 class DaliToggleRequest(BaseModel):
@@ -2977,7 +2978,10 @@ def create_app(
     @app.post("/api/environments/provision")
     def provision_environment_endpoint(req: ProvisionEnvRequest) -> Dict[str, Any]:
         def _prov(on_log, _cancel):
-            res = adapters.provision_environment(role_key=req.role_key, on_log=on_log)
+            prov_kwargs: Dict[str, Any] = {"role_key": req.role_key, "on_log": on_log}
+            if req.env_name:
+                prov_kwargs["env_name"] = req.env_name
+            res = adapters.provision_environment(**prov_kwargs)
             if isinstance(res, dict) and res.get("ok") is False:
                 raise RuntimeError(str(res.get("error") or res.get("stderr") or f"Provisioning failed for {req.role_key}."))
             return res

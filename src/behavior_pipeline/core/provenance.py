@@ -155,8 +155,22 @@ def freshness(artifact: Path, cfg: dict, checked: dict | None = None, *,
                 result = "stale"
             elif "sha256" not in entry and status.st_mtime_ns != entry["mtime_ns"]:
                 result = "stale"
-            dependency = (freshness(source, cfg, checked, locations=locations, workspace_paths=workspace_paths)
-                          if metadata_path(source).is_file() else "unknown")
+            source_meta = metadata_path(source)
+            if source_meta.is_file():
+                skip_train_lineage = False
+                if record.get("pipeline_step") not in {None, "build-lp", "train"}:
+                    try:
+                        source_step = json.loads(source_meta.read_text(encoding="utf-8")).get("pipeline_step")
+                        skip_train_lineage = source_step in {"train", "build-lp"}
+                    except (OSError, ValueError, TypeError):
+                        skip_train_lineage = False
+                dependency = (
+                    "current"
+                    if skip_train_lineage
+                    else freshness(source, cfg, checked, locations=locations, workspace_paths=workspace_paths)
+                )
+            else:
+                dependency = "unknown"
             if dependency == "stale":
                 result = "stale"
             elif entry["path"] in required_sidecars and dependency != "current" and result == "current":

@@ -1725,6 +1725,7 @@ def _normalize_peer_env_inspection(raw: Dict[str, Any], reg: Path) -> Dict[str, 
                 "name": str(m.get("name") or ""),
                 "python_path": py_path,
                 "exists": exists,
+                "missing_packages": list(m.get("missing_packages") or []),
             }
 
     ff_obj = raw.get("ffmpeg")
@@ -1836,6 +1837,7 @@ def inspect_environments(registry_path: Optional[Path] = None) -> Dict[str, Any]
             "name": mapped.get("name", ""),
             "python_path": py_path,
             "exists": bool(py_path and Path(py_path).exists()),
+            "missing_packages": [],
         }
 
     is_wsl2_fb = bool(os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"))
@@ -1895,12 +1897,16 @@ def provision_environment(
     role_key: str,
     on_log: Optional[Callable[[str], None]] = None,
     registry_path: Optional[Path] = None,
+    env_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     reg = _default_env_registry_path(registry_path)
     try:
         from behavior_pipeline.compute import env_manager as _em  # type: ignore
 
-        res = _em.provision_environment(role_key=role_key, on_log=on_log, registry_path=reg)
+        prov_kwargs: Dict[str, Any] = {"role_key": role_key, "on_log": on_log, "registry_path": reg}
+        if env_name:
+            prov_kwargs["env_name"] = env_name
+        res = _em.provision_environment(**prov_kwargs)
         if isinstance(res, dict) and res.get("ok") is False:
             raise RuntimeError(str(res.get("error") or res.get("stderr") or f"Failed to provision environment '{role_key}'."))
         return res
@@ -1908,30 +1914,57 @@ def provision_environment(
         pass
 
     spec_map = {
-        "lightning-pose": ("bp_lightning-pose-eks", ["lightning-pose", "ensemble-kalman-smoother", "numpy<2.0.0"]),
-        "anipose": ("bp_anipose", ["anipose", "tables", "numpy<2.0.0"]),
-        "DEEPLABCUT": ("bp_deeplabcut", ["deeplabcut[gui]", "tensorflow", "numpy<2.0.0"]),
+        "lightning-pose": (
+            "bp_lightning-pose-eks",
+            [
+                "lightning-pose",
+                "ensemble-kalman-smoother",
+                "tables",
+                "fasteners",
+                "pyyaml",
+                "tomli; python_version < '3.11'",
+                "numpy<2.0.0",
+            ],
+        ),
+        "anipose": (
+            "bp_anipose",
+            [
+                "anipose",
+                "tables",
+                "fasteners",
+                "pyyaml",
+                "opencv-python",
+                "scipy",
+                "tomli; python_version < '3.11'",
+                "numpy<2.0.0",
+            ],
+        ),
+        "DEEPLABCUT": (
+            "bp_deeplabcut",
+            ["deeplabcut[gui]", "tensorflow", "tables", "fasteners", "pyyaml", "numpy<2.0.0"],
+        ),
     }
     if role_key not in spec_map:
         raise ValueError(f"Unknown environment role: {role_key!r}")
     if not shutil.which("conda"):
         raise RuntimeError("Conda executable was not found on PATH.")
 
-    env_name, pkgs = spec_map[role_key]
+    default_env_name, pkgs = spec_map[role_key]
+    target_env = env_name or default_env_name
     if on_log:
-        on_log(f"Creating Conda environment '{env_name}' (Python 3.10)...")
-    subprocess.run(["conda", "create", "-n", env_name, "python=3.10", "-y"], check=True)
+        on_log(f"Creating Conda environment '{target_env}' (Python 3.10)...")
+    subprocess.run(["conda", "create", "-n", target_env, "python=3.10", "-y"], check=False)
     if on_log:
-        on_log(f"Installing packages into '{env_name}': {', '.join(pkgs)}")
-    subprocess.run(["conda", "run", "-n", env_name, "pip", "install", *pkgs], check=True)
+        on_log(f"Installing packages into '{target_env}': {', '.join(pkgs)}")
+    subprocess.run(["conda", "run", "-n", target_env, "pip", "install", *pkgs], check=True)
 
     info = inspect_environments(registry_path=reg)
-    py_path = f"conda run -n {env_name} python"
+    py_path = f"conda run -n {target_env} python"
     for item in info.get("discovered_envs", []):
-        if item.get("name") == env_name:
+        if item.get("name") == target_env:
             py_path = item["python_path"]
             break
-    return map_environment(role_key=role_key, python_path=py_path, env_name=env_name, registry_path=reg)
+    return map_environment(role_key=role_key, python_path=py_path, env_name=target_env, registry_path=reg)
 
 
 def _locate_dali_py(registry_path: Optional[Path] = None) -> Optional[Path]:

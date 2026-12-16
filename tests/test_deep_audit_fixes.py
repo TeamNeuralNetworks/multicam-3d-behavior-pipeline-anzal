@@ -1635,5 +1635,156 @@ def test_pipeline_status_detects_completed_multiview_and_singleview_model_slots(
         assert sv_data["has_trained_model"] is True
 
 
+def test_conda_symlink_mapping_missing_packages_and_env_switch_logging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from behavior_pipeline.compute import env_manager
+    from behavior_pipeline.core import env as core_env
+    from behavior_pipeline.pipeline import annotation_store
+
+    reg_path = tmp_path / ".behavior_pipeline_envs.json"
+    env_prefix = tmp_path / "miniconda3" / "envs" / "bp_lightning-pose-eks"
+    (env_prefix / "conda-meta").mkdir(parents=True)
+    bin_dir = env_prefix / "bin"
+    bin_dir.mkdir(parents=True)
+    real_py = bin_dir / "python3.10"
+    real_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    link_py = bin_dir / "python"
+    try:
+        link_py.symlink_to(real_py)
+    except OSError:
+        link_py.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    site_pkgs = env_prefix / "lib" / "python3.10" / "site-packages"
+    (site_pkgs / "lightning_pose").mkdir(parents=True)
+    (site_pkgs / "yaml").mkdir(parents=True)
+    # Intentionally omit eks, tables, fasteners initially
+
+    monkeypatch.setattr(env_manager, "_detect_wsl2", lambda: False)
+    mapped = env_manager.map_environment("lightning-pose", str(link_py), registry_path=reg_path)
+    assert mapped["ok"] is True
+    assert mapped["name"] == "bp_lightning-pose-eks"
+    # Leaf bin/python symlink must be preserved so UI dropdown options match conda env list
+    assert mapped["path"].replace("\\", "/").endswith("/envs/bp_lightning-pose-eks/bin/python")
+    assert set(mapped["missing_packages"]) == {"ensemble-kalman-smoother", "tables", "fasteners"}
+
+    # Once eks, tables, fasteners are installed, missing_packages clears
+    for mod in ("eks", "tables", "fasteners"):
+        (site_pkgs / mod).mkdir(parents=True)
+    inspected = env_manager.inspect_environments(registry_path=reg_path)
+    assert inspected["mappings"]["lightning-pose"]["missing_packages"] == []
+
+    # _require_env checks extra_modules=('eks',) and logs exact Conda env name + interpreter path
+    exec_calls: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(
+        core_env,
+        "_build_env_command",
+        lambda mod, step, role: (str(link_py), [str(link_py), "-m", "behavior_pipeline.cli", "step", step], {}),
+    )
+    monkeypatch.setattr(core_env, "_describe_target_env", lambda role, py_bin, reg=None: ("bp_lightning-pose-eks", "Lightning Pose + EKS"))
+    monkeypatch.setattr(core_env.os, "execve", lambda py, cmd, _env: exec_calls.append((py, cmd)))
+    monkeypatch.setattr(sys, "argv", ["behavior-pipeline", "step", "eks"])
+
+    with caplog.at_level("INFO"):
+        core_env._require_env("json", "eks", "lightning-pose", extra_modules=("_missing_eks_pkg_xyz",))
+    assert exec_calls and exec_calls[0][0] == str(link_py)
+    assert "bp_lightning-pose-eks" in caplog.text
+    assert "Lightning Pose + EKS" in caplog.text
+
+    # Missing PyTables logs at DEBUG (never WARNING) during CollectedData H5 fallback
+    caplog.clear()
+    fake_h5 = tmp_path / "CollectedData_Edouard.h5"
+    fake_h5.write_bytes(b"fake")
+    monkeypatch.setattr(
+        annotation_store.pd,
+        "read_hdf",
+        lambda *_a, **_kw: (_ for _ in ()).throw(ImportError("Missing optional dependency 'pytables'.")),
+    )
+    with caplog.at_level("WARNING"):
+        assert annotation_store._read_hdf_collected(fake_h5) is None
+    assert "pytables" not in caplog.text.lower()
+
+
+def test_inference_freshness_treats_trained_checkpoint_as_frozen_boundary(tmp_path: Path) -> None:
+    from behavior_pipeline.core.provenance import freshness, input_identity
+    from behavior_pipeline.utils.file_io import file_digest
+
+    # 1. Original training run & build-lp scaffold
+    old_train_run = tmp_path / "run_train_01"
+    old_trial = old_train_run / "trial_train"
+    old_trial.mkdir(parents=True)
+    (old_trial / "FaceCam.mp4").write_bytes(b"train_vid")
+
+    lp_cfg = tmp_path / "projects" / "LP_FaceCam_default_mv" / "config.yaml"
+    lp_cfg.parent.mkdir(parents=True)
+    lp_cfg.write_text("data: {}\n", encoding="utf-8")
+    lp_cfg.with_suffix(".yaml.metadata.json" if False else ".metadata.json").write_text(
+        json.dumps(
+            {
+                "pipeline_step": "build-lp",
+                "inputs": [input_identity(old_trial / "FaceCam.mp4")],
+                "trial_scope": {"root": str(old_train_run), "trials": [str(old_trial)]},
+                "output_sha256": file_digest(lp_cfg),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 2. Trained checkpoint (version_0)
+    model_logs = tmp_path / "Models" / "default_mv" / "multiview" / "model_0" / "tb_logs" / "multiview"
+    ckpt_v0 = model_logs / "version_0" / "checkpoints" / "epoch=4.ckpt"
+    ckpt_v0.parent.mkdir(parents=True)
+    ckpt_v0.write_bytes(b"weights_v0")
+    ckpt_v0.with_suffix(".metadata.json").write_text(
+        json.dumps(
+            {
+                "pipeline_step": "train",
+                "inputs": [input_identity(lp_cfg)],
+                "output_sha256": file_digest(ckpt_v0),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 3. User switches to a NEW recording dataset (selected_trials points to new_trial) and runs predict
+    new_run = tmp_path / "run_track_02"
+    new_trial = new_run / "11-28-57"
+    new_trial.mkdir(parents=True)
+    new_vid = new_trial / "FaceCam.mp4"
+    new_vid.write_bytes(b"new_inference_vid")
+
+    pred_csv = new_trial / "predictions" / "default_mv" / "model_0" / "FaceCam.csv"
+    pred_csv.parent.mkdir(parents=True)
+    pred_csv.write_text("scorer,nose,nose\n0,10.0,20.0\n", encoding="utf-8")
+    pred_csv.with_suffix(".metadata.json").write_text(
+        json.dumps(
+            {
+                "pipeline_step": "predict",
+                "inputs": [input_identity(new_vid), input_identity(ckpt_v0)],
+                "checkpoint_selection": {
+                    "checkpoint": str(ckpt_v0),
+                    "model_logs": str(model_logs),
+                    "latest_at_prediction": [str(ckpt_v0)],
+                },
+                "output_sha256": file_digest(pred_csv),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Active config now selects ONLY the new inference trial ('11-28-57')
+    cfg_new_batch = {"paths": {"analysis_root": str(new_run), "selected_trials": ["11-28-57"]}}
+
+    # Prediction MUST remain 'current' for EKS/triangulation/export despite selected_trials != training trial_scope!
+    assert freshness(pred_csv, cfg_new_batch) == "current"
+
+    # Retraining a newer version_1 checkpoint MUST still invalidate pred_csv as 'stale'
+    ckpt_v1 = model_logs / "version_1" / "checkpoints" / "epoch=9.ckpt"
+    ckpt_v1.parent.mkdir(parents=True)
+    ckpt_v1.write_bytes(b"weights_v1")
+    assert freshness(pred_csv, cfg_new_batch) == "stale"
+
+
+
 
 

@@ -23,21 +23,62 @@ ROLE_SPECS: dict[str, dict[str, Any]] = {
         "display_name": "Lightning Pose + EKS",
         "default_env_name": "bp_lightning-pose-eks",
         "required": True,
-        "packages": ["lightning-pose", "ensemble-kalman-smoother", "numpy<2.0.0"],
+        "packages": [
+            "lightning-pose",
+            "ensemble-kalman-smoother",
+            "tables",
+            "fasteners",
+            "pyyaml",
+            "tomli; python_version < '3.11'",
+            "numpy<2.0.0",
+        ],
+        "required_imports": {
+            "lightning_pose": "lightning-pose",
+            "eks": "ensemble-kalman-smoother",
+            "tables": "tables",
+            "fasteners": "fasteners",
+            "yaml": "pyyaml",
+        },
     },
     "anipose": {
         "canonical_key": "anipose",
         "display_name": "Anipose 3D",
         "default_env_name": "bp_anipose",
         "required": True,
-        "packages": ["anipose", "tables", "numpy<2.0.0"],
+        "packages": [
+            "anipose",
+            "tables",
+            "fasteners",
+            "pyyaml",
+            "opencv-python",
+            "scipy",
+            "tomli; python_version < '3.11'",
+            "numpy<2.0.0",
+        ],
+        "required_imports": {
+            "anipose": "anipose",
+            "tables": "tables",
+            "fasteners": "fasteners",
+            "cv2": "opencv-python",
+            "yaml": "pyyaml",
+        },
     },
     "DEEPLABCUT": {
         "canonical_key": "DEEPLABCUT",
         "display_name": "DeepLabCut (Optional Legacy)",
         "default_env_name": "bp_deeplabcut",
         "required": False,
-        "packages": ["deeplabcut[gui]", "tensorflow", "numpy<2.0.0"],
+        "packages": [
+            "deeplabcut[gui]",
+            "tensorflow",
+            "tables",
+            "fasteners",
+            "pyyaml",
+            "numpy<2.0.0",
+        ],
+        "required_imports": {
+            "deeplabcut": "deeplabcut[gui]",
+        },
     },
 }
 
@@ -475,6 +516,62 @@ def _find_host_binary(name: str) -> str | None:
     return None
 
 
+def _env_root_from_python(py_path: Path) -> Path:
+    if py_path.parent.name.lower() in {"bin", "scripts"}:
+        return py_path.parent.parent
+    return py_path.parent
+
+
+def _check_env_missing_packages(
+    py_path: Path,
+    required_imports: dict[str, str] | None,
+) -> list[str]:
+    """Fast filesystem check for missing required libraries inside a real Conda environment."""
+    if not required_imports or not py_path.is_file():
+        return []
+    env_root = _env_root_from_python(py_path)
+    if not (env_root / "conda-meta").is_dir():
+        return []
+
+    site_dirs: list[Path] = []
+    posix_lib = env_root / "lib"
+    if posix_lib.is_dir():
+        site_dirs.extend(sorted(posix_lib.glob("python*/site-packages")))
+    win_site = env_root / "Lib" / "site-packages"
+    if win_site.is_dir():
+        site_dirs.append(win_site)
+    if not site_dirs:
+        return []
+
+    missing: list[str] = []
+    for mod_name, pkg_spec in required_imports.items():
+        base_pkg = pkg_spec.split("[", 1)[0].split(";", 1)[0].split("<", 1)[0].strip()
+        norm_pkg = base_pkg.lower().replace("-", "_")
+        found = False
+        for sdir in site_dirs:
+            if (
+                (sdir / mod_name).exists()
+                or (sdir / f"{mod_name}.py").is_file()
+                or any(sdir.glob(f"{mod_name}.*.so"))
+                or any(sdir.glob(f"{mod_name}.*.pyd"))
+                or any(
+                    p.name.lower().replace("-", "_").startswith(f"{norm_pkg}_")
+                    or p.name.lower().replace("-", "_").startswith(f"{mod_name.lower()}_")
+                    for p in sdir.glob("*.dist-info")
+                )
+                or any(
+                    p.name.lower().replace("-", "_").startswith(f"{norm_pkg}_")
+                    for p in sdir.glob("*.egg-info")
+                )
+                or any(mod_name.lower() in p.name.lower() or norm_pkg in p.name.lower() for p in sdir.glob("*.pth"))
+            ):
+                found = True
+                break
+        if not found:
+            missing.append(base_pkg)
+    return missing
+
+
 def inspect_environments(registry_path: Path | None = None) -> dict[str, Any]:
     """
     Inspect local Conda environments, pipeline role mappings, FFmpeg binaries, and GPUs.
@@ -488,8 +585,10 @@ def inspect_environments(registry_path: Path | None = None) -> dict[str, Any]:
         entry = registry_data.get(role_key)
         if isinstance(entry, dict) and entry.get("path"):
             py_str = str(entry["path"])
-            name_str = str(entry.get("name") or "")
-            exists = Path(py_str).is_file()
+            py_obj = Path(py_str)
+            name_str = str(entry.get("name") or "") or _infer_env_name_from_python(py_obj)
+            exists = py_obj.is_file()
+            missing_pkgs = _check_env_missing_packages(py_obj, spec.get("required_imports")) if exists else []
             mappings[role_key] = {
                 "role": role_key,
                 "display_name": spec["display_name"],
@@ -498,6 +597,7 @@ def inspect_environments(registry_path: Path | None = None) -> dict[str, Any]:
                 "name": name_str or None,
                 "path": py_str,
                 "valid": exists,
+                "missing_packages": missing_pkgs,
             }
         else:
             mappings[role_key] = {
@@ -508,6 +608,7 @@ def inspect_environments(registry_path: Path | None = None) -> dict[str, Any]:
                 "name": None,
                 "path": None,
                 "valid": False,
+                "missing_packages": [],
             }
 
     ffmpeg_path = _find_host_binary("ffmpeg")
@@ -564,7 +665,13 @@ def map_environment(
     candidate = Path(raw_target).expanduser()
     if candidate.is_dir():
         candidate = _python_in_conda_prefix(candidate)
-    candidate = candidate.resolve()
+    # Resolve parent directories without dereferencing the leaf `bin/python` symlink
+    # (dereferencing `bin/python` -> `bin/python3.10` breaks dropdown path matching
+    # against `conda env list` and virtual-env sys.prefix resolution).
+    if candidate.parent.exists():
+        candidate = candidate.parent.resolve() / candidate.name
+    else:
+        candidate = Path(os.path.abspath(str(candidate)))
     if not candidate.is_file():
         raise ValueError(f"Python interpreter does not exist on this host: {candidate}")
 
@@ -580,12 +687,18 @@ def map_environment(
     registry_data[canonical_role] = entry
     _write_registry(reg_path, registry_data)
 
+    missing_pkgs = _check_env_missing_packages(
+        candidate,
+        ROLE_SPECS[canonical_role].get("required_imports"),
+    )
+
     return {
         "ok": True,
         "role": canonical_role,
         "name": resolved_name,
         "path": str(candidate),
         "valid": candidate.is_file(),
+        "missing_packages": missing_pkgs,
         "entry": entry,
         "registry_path": str(reg_path),
     }

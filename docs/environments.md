@@ -44,8 +44,8 @@ conda install -n behavior-pipeline -c conda-forge ffmpeg rsync openssh tmux -y
 |---|---|---|---|---|
 | **Orchestrator & Web UI (Base)** | `behavior-pipeline` | *(active shell)* | `behavior-pipeline`, `fastapi`, `uvicorn`, `websockets`, `python-multipart`, `pyyaml`, `fasteners`, `pandas`, `numpy<2.0`, `scipy`, `opencv-python`, `scikit-learn`, `tables`, `matplotlib` | `ui`, `ingest`, `adopt`, `preflight`, `dlc-setup` *(native)*, `build-secondary` *(native)*, `repath-dlc`, `extract-outliers`, `build-lp`, `label-videos`, `visualize-3d`, `ssim-audit`, `render`, `evaluate`, `status` |
 | **DeepLabCut *(Optional)*** | `bp_deeplabcut` | `DEEPLABCUT` | `deeplabcut[gui]`, `napari-deeplabcut` | Legacy Napari CLI steps (`dlc-label`, `label-<camera>`, and DLC-backed `dlc-setup` / `build-secondary`); unnecessary when using the native browser annotator in `behavior-pipeline ui` |
-| **Lightning Pose + EKS** | `bp_lightning-pose-eks` | `lightning-pose` | `lightning-pose`, `ensemble-kalman-smoother` | `train`, `predict`, `eks` |
-| **Anipose** | `bp_anipose` | `anipose` | `anipose`, `aniposelib`, `tables` | `eks2anipose`, `calibrate`, `triangulate` |
+| **Lightning Pose + EKS** | `bp_lightning-pose-eks` | `lightning-pose` | `lightning-pose`, `ensemble-kalman-smoother`, `tables`, `fasteners`, `pyyaml` | `train`, `predict`, `eks` |
+| **Anipose** | `bp_anipose` | `anipose` | `anipose`, `aniposelib`, `tables`, `fasteners`, `pyyaml`, `opencv-python`, `scipy` | `eks2anipose`, `calibrate`, `triangulate` |
 
 ---
 
@@ -122,8 +122,8 @@ python -c "import deeplabcut; print(deeplabcut.__version__)"
 ```bash
 conda create -n bp_lightning-pose-eks python=3.10 -y
 conda activate bp_lightning-pose-eks
-pip install lightning-pose ensemble-kalman-smoother
-python -c "import lightning_pose, eks; print('LP and EKS OK')"
+pip install lightning-pose ensemble-kalman-smoother tables fasteners pyyaml "numpy<2.0.0"
+python -c "import lightning_pose, eks, tables; print('LP, EKS, and PyTables OK')"
 ```
 
 **WSL2 GPU Requirement**: On Windows Subsystem for Linux (WSL2), `setup-envs`, `System & Environments`, and the `train` / `predict` launchers apply the CPU DALI video-reader patch automatically. If pre-patching an offline environment image manually:
@@ -136,6 +136,6 @@ python scripts/patch_dali_wsl2.py
 ```bash
 conda create -n bp_anipose python=3.10 -y
 conda activate bp_anipose
-pip install anipose tables
+pip install anipose tables fasteners pyyaml opencv-python scipy "numpy<2.0.0"
 anipose --version
 ```

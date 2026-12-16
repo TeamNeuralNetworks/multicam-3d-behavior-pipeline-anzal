@@ -86,6 +86,39 @@ def _resolve_orchestrator_python() -> str | None:
     return None
 
 
+def _infer_conda_env_label(python_bin: str, recorded_name: str | None = None) -> str:
+    if recorded_name and str(recorded_name).strip():
+        return str(recorded_name).strip()
+    py_path = Path(python_bin)
+    if py_path.parent.name.lower() in {"bin", "scripts"}:
+        return py_path.parent.parent.name
+    return py_path.parent.name
+
+
+_ROLE_TITLES = {
+    "lightning-pose": "Lightning Pose + EKS",
+    "anipose": "Anipose 3D",
+    "DEEPLABCUT": "DeepLabCut",
+    "orchestrator": "Behavior Pipeline Orchestrator",
+}
+
+
+def _describe_target_env(env_pkg_name: str, python_bin: str, registry_path: Path | None = None) -> tuple[str, str]:
+    recorded_name = None
+    if env_pkg_name != "orchestrator":
+        reg = registry_path or (Path.home() / ".behavior_pipeline_envs.json")
+        if reg.is_file():
+            try:
+                data = json.loads(reg.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get(env_pkg_name), dict):
+                    recorded_name = data[env_pkg_name].get("name")
+            except (OSError, json.JSONDecodeError):
+                pass
+    env_label = _infer_conda_env_label(python_bin, recorded_name)
+    role_title = _ROLE_TITLES.get(env_pkg_name, env_pkg_name)
+    return env_label, role_title
+
+
 def _build_env_command(module_name: str, step: str, env_pkg_name: str, registry_path=None) -> tuple[str, list[str], dict]:
     if env_pkg_name == "orchestrator":
         python_bin = _resolve_orchestrator_python()
@@ -115,8 +148,18 @@ def _build_env_command(module_name: str, step: str, env_pkg_name: str, registry_
 
     # Prevent infinite loops if the target environment is broken/missing dependencies
     if Path(sys.executable).resolve() == Path(python_bin).resolve():
-        logger.error(f"Failed to import '{module_name}' even after switching to the correct environment.")
-        logger.error(f"Your '{env_pkg_name}' environment appears to be broken or missing dependencies.")
+        env_label, role_title = _describe_target_env(env_pkg_name, python_bin, registry_path)
+        logger.error(
+            "Failed to import '%s' inside mapped Conda environment '%s' (%s) for role '%s'.",
+            module_name,
+            env_label,
+            python_bin,
+            role_title,
+        )
+        logger.error(
+            "Verify the environment mapping in 'System' inside 'behavior-pipeline ui' "
+            "(or run 'behavior-pipeline setup-envs') and ensure required packages are installed."
+        )
         sys.exit(1)
 
     # Inject LD_LIBRARY_PATH
@@ -195,15 +238,35 @@ def _phase_args_to_step_args(args: list[str], step: str) -> list[str] | None:
     return rewritten
 
 
-def _require_env(module_name: str, step: str, env_pkg_name: str) -> None:
-    """Try to import module_name. If fail, auto-switch using absolute path in env registry."""
-    try:
-        __import__(module_name)
-    except ImportError:
-        python_bin, cmd, env = _build_env_command(module_name, step, env_pkg_name)
+def _require_env(
+    module_name: str,
+    step: str,
+    env_pkg_name: str,
+    *,
+    extra_modules: tuple[str, ...] = (),
+) -> None:
+    """Try to import *module_name* (and any *extra_modules*). If missing, switch to mapped Conda env."""
+    missing_mod: str | None = None
+    for mod in (module_name, *extra_modules):
+        try:
+            __import__(mod)
+        except ImportError:
+            missing_mod = mod
+            break
 
-        # We use a clean info log so the user doesn't think it's a crash.
-        logger.info(f"Loading isolated '{env_pkg_name}' environment for this step...")
+    if missing_mod is not None:
+        python_bin, cmd, env = _build_env_command(missing_mod, step, env_pkg_name)
+        env_label, role_title = _describe_target_env(env_pkg_name, python_bin)
+
+        # Log the actual mapped Conda environment name and interpreter path rather than the
+        # internal registry key ('lightning-pose') so users with multiple envs see exact truth.
+        logger.info(
+            "Loading isolated Conda environment '%s' (%s) for step '%s' [role: %s]...",
+            env_label,
+            python_bin,
+            step,
+            role_title,
+        )
 
         # When orchestrating a multi-step `phase`, execute just this single step in a child
         # process so subsequent steps in the phase continue in the orchestrator environment.
