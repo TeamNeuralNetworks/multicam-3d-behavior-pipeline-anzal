@@ -11,7 +11,9 @@ import {
   refreshPipelineStatus,
   reloadWorkspace,
   renderStepFooter,
+  runButtonAction,
   selectedTrials,
+  setInlineSaveBadge,
   showToast,
   state,
   statusPillClass,
@@ -142,7 +144,7 @@ function mountStep4Train() {
               <label for="cfg-lp-h">Image Size (Height x Width)</label>
               <div class="input-action-row">
                 <input id="cfg-lp-h" type="number" min="64" step="32" value="256" title="Resized input frame height in pixels (multiple of 32)" />
-                <input id="cfg-lp-w" type="number" min="64" step="32" value="256" title="Resized input frame width in pixels (multiple of 32)" />
+                <input id="cfg-lp-w" type="number" min="64" step="32" value="256" aria-label="Image width" title="Resized input frame width in pixels (multiple of 32)" />
               </div>
             </div>
           </div>
@@ -168,7 +170,10 @@ function mountStep4Train() {
 
       <div class="cta-row">
         <span id="train-status-caption" class="subtle-caption">Trains ensemble members with distinct random seeds for uncertainty-weighted smoothing.</span>
-        <button id="btn-run-train" class="btn btn-primary" type="button" title="Start training the pose ensemble and save checkpoints into the Trained Models Folder">Train Pose Model</button>
+        <div class="save-feedback-group">
+          <span id="train-config-status" class="hig-pill pill-neutral" role="status" aria-live="polite" title="Indicates whether the active architecture and view mode match the prepared Lightning Pose dataset">Ready</span>
+          <button id="btn-run-train" class="btn btn-primary" type="button" title="Start training the pose ensemble and save checkpoints into the Trained Models Folder">Train Pose Model</button>
+        </div>
       </div>
     </div>
 
@@ -632,6 +637,7 @@ function mountComputeProfilesSheet() {
     <div class="inline-row" style="margin-top: 16px; justify-content: space-between;">
       <div class="inline-row">
         <button id="btn-prof-save" class="btn btn-primary btn-sm" type="button" title="Save this server profile to ~/.behavior_pipeline/compute_profiles.json">Save Profile</button>
+        <span id="prof-save-status" class="hig-pill pill-done" role="status" aria-live="polite" title="Shows whether edits to this server profile are saved">Profile saved</span>
         <button id="btn-prof-test" class="btn btn-secondary btn-sm" type="button" title="Verify non-interactive SSH connectivity and scheduler availability on the remote host">Test SSH &amp; Cluster</button>
       </div>
       <button id="btn-prof-delete" class="btn btn-danger-subtle btn-sm" type="button" title="Delete this remote server profile">Delete</button>
@@ -706,6 +712,7 @@ export async function refreshTrainStep() {
       document.getElementById("cfg-lp-h").value = lp.image_resize?.[0] ?? lp.image_height ?? 256;
       document.getElementById("cfg-lp-w").value = lp.image_resize?.[1] ?? lp.image_width ?? 256;
     }
+    syncTrainConfigBadge(snap);
 
     const curves = (metrics && metrics.curves) || [];
     const lossCard = document.getElementById("train-loss-card");
@@ -1472,6 +1479,31 @@ function readTrainingForm() {
   };
 }
 
+function syncTrainConfigBadge(snap = state.configSnapshot) {
+  const cfg = (snap && snap.config) || {};
+  const lp = cfg.lightning_pose || {};
+  const isMv = trainViewMode === "multiview";
+  const backbone = document.getElementById("cfg-lp-backbone")?.value || "resnet50_animal_ap10k";
+  const h = Number(document.getElementById("cfg-lp-h")?.value) || 256;
+  const w = Number(document.getElementById("cfg-lp-w")?.value) || 256;
+  const savedH = lp.image_resize?.[0] ?? lp.image_height ?? 256;
+  const savedW = lp.image_resize?.[1] ?? lp.image_width ?? 256;
+  const buildStatus = getStepStatus("build-lp");
+  if (
+    isMv !== Boolean(lp.multiview) ||
+    backbone !== (lp.backbone || "resnet50_animal_ap10k") ||
+    h !== savedH ||
+    w !== savedW ||
+    buildStatus === "failed"
+  ) {
+    setInlineSaveBadge("train-config-status", "dirty", "Rebuild LP dataset needed");
+  } else if (buildStatus === "done" || buildStatus === "completed" || buildStatus === "ready") {
+    setInlineSaveBadge("train-config-status", "saved", "Dataset ready");
+  } else {
+    setInlineSaveBadge("train-config-status", "neutral", "Settings auto-save on start");
+  }
+}
+
 function trainingContext(snapshot) {
   return JSON.stringify([snapshot?.config_path, snapshot?.resolved_paths?.analysis_root, snapshot?.effective_model_tag]);
 }
@@ -1503,11 +1535,17 @@ function bindHpcEvents() {
     btn.addEventListener("click", () => {
       trainDraftContext = trainingContext(state.configSnapshot);
       setTrainViewMode(btn.dataset.trainViewmode);
+      syncTrainConfigBadge();
     });
   });
   for (const id of ["train-ensemble-n", "cfg-lp-epochs", "cfg-lp-backbone", "cfg-lp-h", "cfg-lp-w"]) {
     document.getElementById(id).addEventListener("input", () => {
       trainDraftContext = trainingContext(state.configSnapshot);
+      syncTrainConfigBadge();
+    });
+    document.getElementById(id).addEventListener("change", () => {
+      trainDraftContext = trainingContext(state.configSnapshot);
+      syncTrainConfigBadge();
     });
   }
 
@@ -1537,8 +1575,11 @@ function bindHpcEvents() {
     if (!form) return;
     const rebuild = document.getElementById("btn-train-rebuild-lp");
     const train = document.getElementById("btn-run-train");
+    const origText = rebuild.textContent;
     rebuild.disabled = true;
+    rebuild.textContent = "Rebuilding...";
     train.disabled = true;
+    setInlineSaveBadge("train-config-status", "saving", "Rebuilding dataset...");
     try {
       const { config } = await getWorkspaceConfig(configPath);
       await saveTrainingForm(configPath, form, config);
@@ -1550,11 +1591,18 @@ function bindHpcEvents() {
       await focusJobInTerminal(res.job);
       const job = await waitForJob(res.job);
       if (state.activeConfigPath === configPath) await refreshTrainStep();
-      if (job.status !== "completed") showToast(`Dataset rebuild ${job.status}. Check the console before training.`, true);
+      if (job.status === "completed") {
+        setInlineSaveBadge("train-config-status", "saved", "Dataset ready");
+        showToast("Lightning Pose training dataset rebuilt.");
+      } else {
+        showToast(`Dataset rebuild ${job.status}. Check the console before training.`, true);
+      }
     } catch (err) {
       showToast(err.message, true);
+      syncTrainConfigBadge();
     } finally {
       rebuild.disabled = false;
+      rebuild.textContent = origText;
       train.disabled = false;
     }
   });
@@ -1583,57 +1631,79 @@ function bindHpcEvents() {
     const force = document.getElementById("train-force").checked;
     const slots = selected.length ? selected : force ? Array.from({ length: nModels }, (_, index) => index) : [];
 
-    try {
-      const { config } = await getWorkspaceConfig(configPath);
-      const lp = config.lightning_pose || {};
-      if (isMv !== Boolean(lp.multiview) || form.backbone !== (lp.backbone || "resnet50_animal_ap10k") ||
-          form.image_height !== (lp.image_resize?.[0] ?? lp.image_height ?? 256) ||
-          form.image_width !== (lp.image_resize?.[1] ?? lp.image_width ?? 256) ||
-          getStepStatus("build-lp") === "failed") {
-        showToast("Use Rebuild LP Dataset to apply the selected view mode, backbone, and image size before training.", true);
-        return;
-      }
-      await saveTrainingForm(configPath, form, config);
+    await runButtonAction(
+      "btn-run-train",
+      async () => {
+        try {
+          const { config } = await getWorkspaceConfig(configPath);
+          const lp = config.lightning_pose || {};
+          if (
+            isMv !== Boolean(lp.multiview) ||
+            form.backbone !== (lp.backbone || "resnet50_animal_ap10k") ||
+            form.image_height !== (lp.image_resize?.[0] ?? lp.image_height ?? 256) ||
+            form.image_width !== (lp.image_resize?.[1] ?? lp.image_width ?? 256) ||
+            getStepStatus("build-lp") === "failed"
+          ) {
+            setInlineSaveBadge("train-config-status", "dirty", "Rebuild LP dataset needed");
+            showToast(
+              "Use Rebuild LP Dataset to apply the selected view mode, backbone, and image size before training.",
+              true
+            );
+            return false;
+          }
+          await saveTrainingForm(configPath, form, config);
+          setInlineSaveBadge("train-config-status", "saved", "Training settings saved");
 
-      if (remote) {
-        const extraArgs = [isMv ? "--multiview" : "--singleview", "--n", String(nModels), "--max-epochs", String(maxEpochs)];
-        if (force || slots.length > 0) {
-          extraArgs.push("--force");
-          if (slots.length > 0) extraArgs.push(slots.join(","));
+          if (remote) {
+            const extraArgs = [
+              isMv ? "--multiview" : "--singleview",
+              "--n",
+              String(nModels),
+              "--max-epochs",
+              String(maxEpochs),
+            ];
+            if (force || slots.length > 0) {
+              extraArgs.push("--force");
+              if (slots.length > 0) extraArgs.push(slots.join(","));
+            }
+            const sessionMode = document.getElementById("train-session-mode").value || null;
+            const syncBefore = document.getElementById("train-sync-before").checked;
+
+            const res = await apiPost("/api/compute/sessions/launch", {
+              profile_id: profileId,
+              steps: ["train"],
+              config_path: configPath,
+              session_mode: sessionMode,
+              sync_before_submit: syncBefore,
+              extra_cli_args: extraArgs,
+              job_name: "bp_train",
+            });
+            showToast(`Submitted detached training session (${res.session.remote_job_id || res.session.session_id}).`);
+            await refreshRemoteSessions({ refreshRemote: false });
+            return true;
+          }
+
+          const res = await apiPost("/api/pipeline/run", {
+            config_path: configPath,
+            target_type: "step",
+            target_name: "train",
+            profile_id: "local",
+            multiview: isMv,
+            train_n: nModels,
+            max_epochs: maxEpochs,
+            force,
+            slots: slots.length > 0 ? slots : null,
+          });
+          showToast("Started pose model training.");
+          await focusJobInTerminal(res.job);
+          return true;
+        } catch (err) {
+          showToast(`Training launch failed: ${err.message}`, true);
+          return false;
         }
-        const sessionMode = document.getElementById("train-session-mode").value || null;
-        const syncBefore = document.getElementById("train-sync-before").checked;
-
-        const res = await apiPost("/api/compute/sessions/launch", {
-          profile_id: profileId,
-          steps: ["train"],
-          config_path: configPath,
-          session_mode: sessionMode,
-          sync_before_submit: syncBefore,
-          extra_cli_args: extraArgs,
-          job_name: "bp_train",
-        });
-        showToast(`Submitted detached training session (${res.session.remote_job_id || res.session.session_id}).`);
-        await refreshRemoteSessions({ refreshRemote: false });
-        return;
-      }
-
-      const res = await apiPost("/api/pipeline/run", {
-        config_path: configPath,
-        target_type: "step",
-        target_name: "train",
-        profile_id: "local",
-        multiview: isMv,
-        train_n: nModels,
-        max_epochs: maxEpochs,
-        force,
-        slots: slots.length > 0 ? slots : null,
-      });
-      showToast("Started pose model training.");
-      await focusJobInTerminal(res.job);
-    } catch (err) {
-      showToast(`Training launch failed: ${err.message}`, true);
-    }
+      },
+      { busyLabel: remote ? "Submitting..." : "Starting..." }
+    );
   });
 
   // Step 5: Track 3-way segmented controls, local runner, detached session & backlog loop
@@ -1685,21 +1755,29 @@ function bindHpcEvents() {
     if (document.getElementById("track-remote-force").checked) {
       extraArgs.push("--force");
     }
-    try {
-      const res = await apiPost("/api/compute/sessions/launch", {
-        profile_id: profileId,
-        steps: chosenSteps,
-        config_path: state.activeConfigPath,
-        session_mode: document.getElementById("track-session-mode").value || null,
-        sync_before_submit: document.getElementById("track-session-sync").checked,
-        extra_cli_args: extraArgs,
-        job_name: "bp_track",
-      });
-      showToast(`Submitted detached tracking session (${res.session.remote_job_id || res.session.session_id}).`);
-      await refreshRemoteSessions({ refreshRemote: false });
-    } catch (err) {
-      showToast(`Detached tracking launch failed: ${err.message}`, true);
-    }
+    await runButtonAction(
+      "btn-submit-detached-track",
+      async () => {
+        try {
+          const res = await apiPost("/api/compute/sessions/launch", {
+            profile_id: profileId,
+            steps: chosenSteps,
+            config_path: state.activeConfigPath,
+            session_mode: document.getElementById("track-session-mode").value || null,
+            sync_before_submit: document.getElementById("track-session-sync").checked,
+            extra_cli_args: extraArgs,
+            job_name: "bp_track",
+          });
+          showToast(`Submitted detached tracking session (${res.session.remote_job_id || res.session.session_id}).`);
+          await refreshRemoteSessions({ refreshRemote: false });
+          return true;
+        } catch (err) {
+          showToast(`Detached tracking launch failed: ${err.message}`, true);
+          return false;
+        }
+      },
+      { busyLabel: "Submitting..." }
+    );
   });
 
   document.getElementById("btn-run-track-sequence").addEventListener("click", async () => {
@@ -1713,21 +1791,29 @@ function bindHpcEvents() {
     const smoothVal = smooth.value === "" ? 10.0 : smooth.valueAsNumber;
     const slots = Array.from(document.querySelectorAll(".track-slot-cb:checked")).map((cb) => Number(cb.value));
 
-    try {
-      await saveTrackingSmoothness(configPath, smoothVal);
+    await runButtonAction(
+      "btn-run-track-sequence",
+      async () => {
+        try {
+          await saveTrackingSmoothness(configPath, smoothVal);
 
-      const res = await apiPost("/api/pipeline/run-sequence", {
-        config_path: configPath,
-        steps: ["predict", "eks", "eks2anipose"],
-        profile_id: "local",
-        force: document.getElementById("track-force").checked,
-        slots: slots.length > 0 ? slots : null,
-      });
-      showToast("Started 2D prediction, Kalman smoothing, and 2D formatting.");
-      await focusJobInTerminal(res.job);
-    } catch (err) {
-      showToast(`Tracking launch failed: ${err.message}`, true);
-    }
+          const res = await apiPost("/api/pipeline/run-sequence", {
+            config_path: configPath,
+            steps: ["predict", "eks", "eks2anipose"],
+            profile_id: "local",
+            force: document.getElementById("track-force").checked,
+            slots: slots.length > 0 ? slots : null,
+          });
+          showToast("Started 2D prediction, Kalman smoothing, and 2D formatting.");
+          await focusJobInTerminal(res.job);
+          return true;
+        } catch (err) {
+          showToast(`Tracking launch failed: ${err.message}`, true);
+          return false;
+        }
+      },
+      { busyLabel: "Starting..." }
+    );
   });
 
   document.querySelectorAll("[data-track-substep]").forEach((btn) => {
@@ -1737,25 +1823,33 @@ function bindHpcEvents() {
       const slots = Array.from(document.querySelectorAll(".track-slot-cb:checked")).map((cb) => Number(cb.value));
       const configPath = state.activeConfigPath;
       const useSlots = ["predict", "eks"].includes(stepName) && slots.length > 0;
-      try {
-        if (stepName === "eks") {
-          const smooth = document.getElementById("cfg-lp-smooth");
-          if (!smooth.reportValidity()) return;
-          await saveTrackingSmoothness(configPath, smooth.value === "" ? 10.0 : smooth.valueAsNumber);
-        }
-        const res = await apiPost("/api/pipeline/run", {
-          config_path: configPath,
-          target_type: "step",
-          target_name: stepName,
-          profile_id: "local",
-          force: document.getElementById("track-force").checked,
-          slots: useSlots ? slots : null,
-        });
-        showToast(`Started ${stepName}...`);
-        await focusJobInTerminal(res.job);
-      } catch (err) {
-        showToast(err.message, true);
-      }
+      await runButtonAction(
+        btn,
+        async () => {
+          try {
+            if (stepName === "eks") {
+              const smooth = document.getElementById("cfg-lp-smooth");
+              if (!smooth.reportValidity()) return false;
+              await saveTrackingSmoothness(configPath, smooth.value === "" ? 10.0 : smooth.valueAsNumber);
+            }
+            const res = await apiPost("/api/pipeline/run", {
+              config_path: configPath,
+              target_type: "step",
+              target_name: stepName,
+              profile_id: "local",
+              force: document.getElementById("track-force").checked,
+              slots: useSlots ? slots : null,
+            });
+            showToast(`Started ${stepName}...`);
+            await focusJobInTerminal(res.job);
+            return true;
+          } catch (err) {
+            showToast(err.message, true);
+            return false;
+          }
+        },
+        { busyLabel: "Starting..." }
+      );
     });
   });
 
@@ -1768,37 +1862,53 @@ function bindHpcEvents() {
 
   document.getElementById("btn-backlog-preview").addEventListener("click", async () => {
     if (!state.activeConfigPath) return;
-    try {
-      const res = await apiPost("/api/hpc/backlog/preview", {
-        config_path: state.activeConfigPath,
-        ...getBacklogBudgetParams(),
-      });
-      const gib = (res.selected_bytes / (1024 ** 3)).toFixed(2);
-      const box = document.getElementById("backlog-preview-box");
-      box.classList.remove("hidden");
-      box.textContent =
-        `Selected ${res.selected.length} of ${res.total_untracked} untracked trial(s) (${gib} GiB; ${res.remaining} remaining for later batches).`;
-    } catch (err) {
-      showToast(`Batch preview failed: ${err.message}`, true);
-    }
+    await runButtonAction(
+      "btn-backlog-preview",
+      async () => {
+        try {
+          const res = await apiPost("/api/hpc/backlog/preview", {
+            config_path: state.activeConfigPath,
+            ...getBacklogBudgetParams(),
+          });
+          const gib = (res.selected_bytes / (1024 ** 3)).toFixed(2);
+          const box = document.getElementById("backlog-preview-box");
+          box.classList.remove("hidden");
+          box.textContent =
+            `Selected ${res.selected.length} of ${res.total_untracked} untracked trial(s) (${gib} GiB; ${res.remaining} remaining for later batches).`;
+          return true;
+        } catch (err) {
+          showToast(`Batch preview failed: ${err.message}`, true);
+          return false;
+        }
+      },
+      { busyLabel: "Previewing..." }
+    );
   });
 
   document.getElementById("btn-backlog-start").addEventListener("click", async () => {
     if (!state.activeConfigPath) return;
-    try {
-      const res = await apiPost("/api/hpc/backlog/start", {
-        config_path: state.activeConfigPath,
-        profile_id: document.getElementById("backlog-profile-select").value,
-        dry_run: document.getElementById("backlog-dry-run").checked,
-        auto_cleanup: document.getElementById("backlog-auto-cleanup").checked,
-        ...getBacklogBudgetParams(),
-      });
-      showToast(`Started HPC batch loop (${res.run.id}).`);
-      await focusJobInTerminal(res.job);
-      await refreshTrackStep();
-    } catch (err) {
-      showToast(`Could not start HPC batch loop: ${err.message}`, true);
-    }
+    await runButtonAction(
+      "btn-backlog-start",
+      async () => {
+        try {
+          const res = await apiPost("/api/hpc/backlog/start", {
+            config_path: state.activeConfigPath,
+            profile_id: document.getElementById("backlog-profile-select").value,
+            dry_run: document.getElementById("backlog-dry-run").checked,
+            auto_cleanup: document.getElementById("backlog-auto-cleanup").checked,
+            ...getBacklogBudgetParams(),
+          });
+          showToast(`Started HPC batch loop (${res.run.id}).`);
+          await focusJobInTerminal(res.job);
+          await refreshTrackStep();
+          return true;
+        } catch (err) {
+          showToast(`Could not start HPC batch loop: ${err.message}`, true);
+          return false;
+        }
+      },
+      { busyLabel: "Starting..." }
+    );
   });
 
   document.getElementById("cleanup-session-select").addEventListener("change", () => {
@@ -1892,9 +2002,16 @@ function bindHpcEvents() {
   });
 
   // Compute Profiles Modal controls (Connection, 2FA SSH Login & Remote Env Picker)
+  document.getElementById("compute-profiles-sheet-mount")?.addEventListener("input", (ev) => {
+    if (ev.target && ev.target.id !== "hpc-profile-select") {
+      setInlineSaveBadge("prof-save-status", "dirty", "Unsaved edits");
+    }
+  });
+
   document.getElementById("hpc-profile-select").addEventListener("change", async (ev) => {
     selectedProfileId = ev.target.value;
     populateProfileForm(selectedProfileId);
+    setInlineSaveBadge("prof-save-status", "saved", "Profile saved");
     await refreshScriptPreview();
     await checkModalProfileSessionStatus();
   });
@@ -1908,6 +2025,7 @@ function bindHpcEvents() {
     document.getElementById("prof-kind").value = "hpc";
     toggleProfileKindSections();
     renderModalSessionState(null);
+    setInlineSaveBadge("prof-save-status", "dirty", "Unsaved new profile");
     refreshScriptPreview();
   });
 
@@ -2028,18 +2146,33 @@ function bindHpcEvents() {
 
   document.getElementById("btn-prof-save").addEventListener("click", async () => {
     const prof = readProfileForm();
-    try {
-      const res = await apiPost("/api/compute/profiles", {
-        config_path: state.activeConfigPath,
-        profile: prof,
-      });
-      selectedProfileId = res.saved_id;
-      showToast(`Saved server profile '${prof.name}'.`);
-      await reloadWorkspace();
-      await refreshComputeProfilesModal();
-    } catch (err) {
-      showToast(`Could not save profile: ${err.message}`, true);
-    }
+    await runButtonAction(
+      "btn-prof-save",
+      async () => {
+        try {
+          const res = await apiPost("/api/compute/profiles", {
+            config_path: state.activeConfigPath,
+            profile: prof,
+          });
+          selectedProfileId = res.saved_id;
+          setInlineSaveBadge("prof-save-status", "saved", "Profile saved");
+          showToast(`Saved server profile '${prof.name}'.`);
+          await reloadWorkspace();
+          await refreshComputeProfilesModal();
+          setInlineSaveBadge("prof-save-status", "saved", "Profile saved");
+          return true;
+        } catch (err) {
+          showToast(`Could not save profile: ${err.message}`, true);
+          return false;
+        }
+      },
+      {
+        busyLabel: "Saving...",
+        doneLabel: "Saved",
+        badgeId: "prof-save-status",
+        savedBadgeText: "Profile saved",
+      }
+    );
   });
 
   document.getElementById("btn-prof-delete").addEventListener("click", async () => {
@@ -2052,6 +2185,7 @@ function bindHpcEvents() {
       showToast(`Deleted server profile '${id}'.`);
       await reloadWorkspace();
       await refreshComputeProfilesModal();
+      setInlineSaveBadge("prof-save-status", "saved", "Profile saved");
     } catch (err) {
       showToast(err.message, true);
     }
@@ -2060,12 +2194,20 @@ function bindHpcEvents() {
   document.getElementById("btn-prof-test").addEventListener("click", async () => {
     const out = document.getElementById("prof-test-output");
     out.textContent = "Testing SSH and scheduler connectivity...";
-    try {
-      const res = await apiPost("/api/compute/test-profile", { profile: readProfileForm() });
-      out.textContent = `${res.ok ? "Connected" : "Check Failed"}: ${res.message || ""} ${res.stdout ? "· " + res.stdout : ""}`;
-    } catch (err) {
-      out.textContent = `Connection test error: ${err.message}`;
-    }
+    await runButtonAction(
+      "btn-prof-test",
+      async () => {
+        try {
+          const res = await apiPost("/api/compute/test-profile", { profile: readProfileForm() });
+          out.textContent = `${res.ok ? "Connected" : "Check Failed"}: ${res.message || ""} ${res.stdout ? "· " + res.stdout : ""}`;
+          return Boolean(res.ok);
+        } catch (err) {
+          out.textContent = `Connection test error: ${err.message}`;
+          return false;
+        }
+      },
+      { busyLabel: "Testing..." }
+    );
   });
 
   // Remote Log Viewer Modal controls

@@ -5,6 +5,8 @@ import {
   focusJobInTerminal,
   refreshPipelineStatus,
   renderStepFooter,
+  runButtonAction,
+  setInlineSaveBadge,
   setWideStudio,
   showToast,
   state,
@@ -1212,7 +1214,13 @@ function renderBodypartPalette() {
 
 export async function saveCurrentFrameAnnotations(silent = false) {
   if (annState.saving) return annState.saving;
-  if (!annState.dirty) return true;
+  if (!annState.dirty) {
+    if (!silent && annState.frames.length > 0) {
+      setInlineSaveBadge("ann-dirty-badge", "saved", "Saved");
+      showToast("All frame annotations saved.");
+    }
+    return true;
+  }
   if (!annState.configPath || !annState.activeSessionId || annState.frames.length === 0) return false;
   const frameName = annState.frames[annState.frameIndex];
   const annotationsByCam = {};
@@ -1224,6 +1232,14 @@ export async function saveCurrentFrameAnnotations(silent = false) {
   const snapshotByCam = {};
   for (const [cam, kp] of Object.entries(annotationsByCam)) {
     snapshotByCam[cam] = cloneKeypointsMap(kp);
+  }
+  const saveBtn = document.getElementById("btn-ann-save");
+  if (!silent) {
+    setInlineSaveBadge("ann-dirty-badge", "saving", "Saving...");
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = "Saving...";
+    }
   }
   annState.saving = apiPost("/api/annotator/frame", {
     config_path: targetConfigPath,
@@ -1258,12 +1274,32 @@ export async function saveCurrentFrameAnnotations(silent = false) {
         if (opt) opt.textContent = formatSessionOptionText(updatedSess);
       }
     }
-    if (!silent) showToast(`Saved annotations for ${frameName}.`);
+    if (!silent) {
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = "Saved";
+        saveBtn.classList.add("btn-confirmed");
+        setTimeout(() => {
+          saveBtn.classList.remove("btn-confirmed");
+          if (saveBtn.textContent === "Saved") saveBtn.textContent = "Save";
+        }, 1400);
+      }
+      showToast(`Saved annotations for ${frameName}.`);
+    }
     return true;
   }).catch((err) => {
+    setDirty(true);
+    if (!silent && saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = "Save";
+    }
     showToast(`Could not save annotations: ${err.message}`, true);
     return false;
   }).finally(() => {
+    if (!silent && saveBtn && saveBtn.disabled) {
+      saveBtn.disabled = false;
+      if (saveBtn.textContent === "Saving...") saveBtn.textContent = "Save";
+    }
     annState.saving = null;
   });
   return annState.saving;
@@ -1348,31 +1384,39 @@ function bindAnnotatorEvents() {
       showToast("Open a workspace first.", true);
       return;
     }
-    try {
-      showToast("Extracting synchronized frames across cameras...");
-      const forceExtract = document.getElementById("ann-empty-force").checked;
-      const res = await apiPost("/api/annotator/extract", {
-        config_path: state.activeConfigPath,
-        frame_selection: document.getElementById("ann-empty-mode").value,
-        num_frames: Number(document.getElementById("ann-empty-num-frames").value) || 40,
-        add_frames: 0,
-        force: forceExtract,
-      });
-      annState.configPath = state.activeConfigPath;
-      annState.undoStack = [];
-      annState.redoStack = [];
-      updateUndoUI();
-      clearSessionCaches({ clearImages: forceExtract });
-      annState.sessions = res.sessions || [];
-      setStudioMode(annState.sessions.length > 0);
-      if (annState.sessions.length > 0) {
-        await navigateAnnotation(() => applySessionFilter());
-      }
-      await refreshPipelineStatus();
-      showToast("Frames ready for labeling.");
-    } catch (err) {
-      showToast(`Frame extraction failed: ${err.message}`, true);
-    }
+    await runButtonAction(
+      "btn-ann-empty-extract",
+      async () => {
+        try {
+          showToast("Extracting synchronized frames across cameras...");
+          const forceExtract = document.getElementById("ann-empty-force").checked;
+          const res = await apiPost("/api/annotator/extract", {
+            config_path: state.activeConfigPath,
+            frame_selection: document.getElementById("ann-empty-mode").value,
+            num_frames: Number(document.getElementById("ann-empty-num-frames").value) || 40,
+            add_frames: 0,
+            force: forceExtract,
+          });
+          annState.configPath = state.activeConfigPath;
+          annState.undoStack = [];
+          annState.redoStack = [];
+          updateUndoUI();
+          clearSessionCaches({ clearImages: forceExtract });
+          annState.sessions = res.sessions || [];
+          setStudioMode(annState.sessions.length > 0);
+          if (annState.sessions.length > 0) {
+            await navigateAnnotation(() => applySessionFilter());
+          }
+          await refreshPipelineStatus();
+          showToast("Frames ready for labeling.");
+          return true;
+        } catch (err) {
+          showToast(`Frame extraction failed: ${err.message}`, true);
+          return false;
+        }
+      },
+      { busyLabel: "Extracting..." }
+    );
   });
 
   // Studio controls
@@ -1480,57 +1524,81 @@ function bindAnnotatorEvents() {
   document.getElementById("btn-ann-extract").addEventListener("click", async () => {
     if (!state.activeConfigPath) return;
     if (!await saveCurrentFrameAnnotations(true)) return;
-    try {
-      showToast("Sampling additional synchronized frames...");
-      const res = await apiPost("/api/annotator/extract", {
-        config_path: state.activeConfigPath,
-        frame_selection: document.getElementById("ann-extract-mode").value,
-        add_frames: Number(document.getElementById("ann-add-frames").value) || 10,
-        force: false,
-      });
-      annState.configPath = state.activeConfigPath;
-      annState.undoStack = [];
-      annState.redoStack = [];
-      updateUndoUI();
-      clearSessionCaches({ clearImages: false });
-      annState.sessions = res.sessions || [];
-      await navigateAnnotation(() => applySessionFilter());
-      await refreshPipelineStatus();
-      showToast("Added synchronized frames.");
-    } catch (err) {
-      showToast(`Could not add frames: ${err.message}`, true);
-    }
+    await runButtonAction(
+      "btn-ann-extract",
+      async () => {
+        try {
+          showToast("Sampling additional synchronized frames...");
+          const res = await apiPost("/api/annotator/extract", {
+            config_path: state.activeConfigPath,
+            frame_selection: document.getElementById("ann-extract-mode").value,
+            add_frames: Number(document.getElementById("ann-add-frames").value) || 10,
+            force: false,
+          });
+          annState.configPath = state.activeConfigPath;
+          annState.undoStack = [];
+          annState.redoStack = [];
+          updateUndoUI();
+          clearSessionCaches({ clearImages: false });
+          annState.sessions = res.sessions || [];
+          await navigateAnnotation(() => applySessionFilter());
+          await refreshPipelineStatus();
+          showToast("Added synchronized frames.");
+          return true;
+        } catch (err) {
+          showToast(`Could not add frames: ${err.message}`, true);
+          return false;
+        }
+      },
+      { busyLabel: "Adding...", doneLabel: "Added", doneMs: 1200 }
+    );
   });
 
   document.getElementById("btn-ann-outliers").addEventListener("click", async () => {
     if (!state.activeConfigPath) return;
-    try {
-      const res = await apiPost("/api/annotator/extract-outliers", {
-        config_path: state.activeConfigPath,
-        threshold: Number(document.getElementById("ann-outlier-thresh").value) || 0.6,
-        jump_threshold: Number(document.getElementById("ann-outlier-jump").value) || 50.0,
-        max_frames: 50,
-      });
-      showToast("Extracting outlier frames for refinement...");
-      await focusJobInTerminal(res.job);
-    } catch (err) {
-      showToast(err.message, true);
-    }
+    await runButtonAction(
+      "btn-ann-outliers",
+      async () => {
+        try {
+          const res = await apiPost("/api/annotator/extract-outliers", {
+            config_path: state.activeConfigPath,
+            threshold: Number(document.getElementById("ann-outlier-thresh").value) || 0.6,
+            jump_threshold: Number(document.getElementById("ann-outlier-jump").value) || 50.0,
+            max_frames: 50,
+          });
+          showToast("Extracting outlier frames for refinement...");
+          await focusJobInTerminal(res.job);
+          return true;
+        } catch (err) {
+          showToast(err.message, true);
+          return false;
+        }
+      },
+      { busyLabel: "Starting..." }
+    );
   });
 
   document.getElementById("btn-ann-build-lp").addEventListener("click", async () => {
     if (!state.activeConfigPath) return;
     if (!await saveCurrentFrameAnnotations(true)) return;
-    try {
-      const res = await apiPost("/api/annotator/build-lp", {
-        config_path: state.activeConfigPath,
-        force: true,
-      });
-      showToast("Preparing training dataset from labeled frames...");
-      await focusJobInTerminal(res.job);
-    } catch (err) {
-      showToast(err.message, true);
-    }
+    await runButtonAction(
+      "btn-ann-build-lp",
+      async () => {
+        try {
+          const res = await apiPost("/api/annotator/build-lp", {
+            config_path: state.activeConfigPath,
+            force: true,
+          });
+          showToast("Preparing training dataset from labeled frames...");
+          await focusJobInTerminal(res.job);
+          return true;
+        } catch (err) {
+          showToast(err.message, true);
+          return false;
+        }
+      },
+      { busyLabel: "Starting..." }
+    );
   });
 
   window.addEventListener("keydown", (ev) => {

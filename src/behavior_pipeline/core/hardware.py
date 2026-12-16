@@ -1,33 +1,47 @@
 import json
 import logging
+import os
 import re
+import shutil
 from pathlib import Path
 from typing import List, Optional
 
 logger = logging.getLogger(__name__)
 
-def _select_free_gpu() -> tuple[str, int, int]:
-    """
-    Selects the first GPU with enough free VRAM for model training.
 
-    Queries `nvidia-smi` to find GPUs. It calculates required VRAM dynamically
-    (expecting at least 6000 MiB free) and checks if the GPU's total capacity
-    meets the threshold. Returns a tuple of (status, gpu_id, free_vram).
-    """
-    """Return the index (as str), free VRAM, and total VRAM of the GPU with the most free memory.
+def find_nvidia_smi() -> Optional[str]:
+    """Locate the nvidia-smi binary across Linux, HPC, and WSL2 environments."""
+    if shutil.which("nvidia-smi"):
+        return "nvidia-smi"
+    for candidate in (
+        "/usr/lib/wsl/lib/nvidia-smi",
+        "/usr/bin/nvidia-smi",
+        "/usr/local/nvidia/bin/nvidia-smi",
+    ):
+        cand_path = Path(candidate)
+        if cand_path.is_file() and os.access(cand_path, os.X_OK):
+            return str(cand_path)
+    return None
 
+
+def _select_free_gpu(exclude_gpus: Optional[set[str]] = None) -> tuple[str, int, int]:
+    """Return (gpu_index_str, free_vram_mib, total_vram_mib) for the GPU with the most free memory.
+
+    When *exclude_gpus* is provided, GPUs not in *exclude_gpus* are preferred first;
+    if every visible GPU is excluded, falls back across all visible GPUs.
     Falls back to ("0", 0, 0) if nvidia-smi is unavailable.
-    Sets CUDA_VISIBLE_DEVICES so the litpose subprocess sees only that GPU.
     """
     import subprocess as _sp
+
+    smi_bin = find_nvidia_smi() or "nvidia-smi"
     try:
         out = _sp.check_output(
-            ["nvidia-smi",
+            [smi_bin,
              "--query-gpu=index,memory.free,memory.total",
              "--format=csv,noheader,nounits"],
             text=True, timeout=10,
         )
-        best_idx, best_free, best_total = "0", -1, -1
+        rows: list[tuple[str, int, int]] = []
         for line in out.strip().splitlines():
             parts = line.split(",")
             if len(parts) != 3:
@@ -38,27 +52,32 @@ def _select_free_gpu() -> tuple[str, int, int]:
                 total = int(parts[2].strip())
             except ValueError:
                 continue
-            if free > best_free:
-                best_free, best_idx, best_total = free, idx, total
+            rows.append((idx, free, total))
+        if not rows:
+            return "0", -1, -1
+        excluded = exclude_gpus or set()
+        candidates = [r for r in rows if r[0] not in excluded] or rows
+        best_idx, best_free, best_total = max(candidates, key=lambda item: item[1])
         logger.info("GPU selected: %s  (free VRAM: %s MiB, total: %s MiB)", best_idx, best_free, best_total)
         return best_idx, best_free, best_total
     except Exception as exc:
         logger.warning("Could not query nvidia-smi (%s); using GPU 0.", exc)
         return "0", 0, 0
 
-def _is_training_complete(output_dir: Path) -> bool:
+def _is_training_complete(output_dir: Path, max_epochs: Optional[int] = None) -> bool:
     """Return True if a model output directory contains a completed run."""
     status_file = output_dir / "train_status.json"
-    
+    cfg: dict = {}
+
     # Check if early stopping was enabled for this project
     early_stopping_enabled = False
     try:
         import yaml
         with open(output_dir / "config.yaml", "r", encoding="utf-8") as f:
-            cfg = yaml.safe_load(f)
+            cfg = yaml.safe_load(f) or {}
         early_stopping_enabled = cfg.get("training", {}).get("early_stopping", False)
     except Exception:
-        pass
+        cfg = {}
 
     if status_file.exists():
         try:
@@ -66,13 +85,19 @@ def _is_training_complete(output_dir: Path) -> bool:
                 data = json.load(fh)
             if data.get("status") != "COMPLETED":
                 return False
-            progress = data.get("progress", {})
-            completed = progress.get("completed", 0)
-            total     = progress.get("total", -1)
-            
-            if early_stopping_enabled:
-                return True
-            return total > 0 and completed >= total
+            progress = data.get("progress")
+            if isinstance(progress, dict) and "total" in progress:
+                completed = progress.get("completed", 0)
+                total     = progress.get("total", -1)
+                if early_stopping_enabled:
+                    return True
+                return total > 0 and completed >= total
+            if "epochs_completed" in data:
+                target_ep = int(cfg.get("training", {}).get("max_epochs") or max_epochs or 0)
+                if early_stopping_enabled or target_ep <= 0:
+                    return int(data["epochs_completed"]) > 0
+                return int(data["epochs_completed"]) >= target_ep
+            return early_stopping_enabled
         except Exception as e:
             print(f"Exception in _is_training_complete: {e}")
             return False
@@ -91,12 +116,14 @@ def _is_training_complete(output_dir: Path) -> bool:
 
     try:
         import pandas as pd
-        max_epochs = cfg.get("training", {}).get("max_epochs", 0)
-        
+        target_max_epochs = int(cfg.get("training", {}).get("max_epochs") or max_epochs or 0)
+        if target_max_epochs <= 0:
+            return False
+
         df = pd.read_csv(metrics_file)
         if "epoch" in df.columns:
             # PyTorch Lightning epochs are 0-indexed (max_epochs 500 = epoch 499)
-            if df["epoch"].max() >= max_epochs - 1:
+            if df["epoch"].max() >= target_max_epochs - 1:
                 return True
     except Exception:
         pass

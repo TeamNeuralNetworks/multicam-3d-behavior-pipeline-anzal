@@ -205,13 +205,13 @@ Running `step train` or `step predict` on a local WSL2 NVIDIA GPU fails inside `
 WSL2 does not expose hardware NVDEC video decoding to NVIDIA DALI's default `fn.readers.video(device="gpu")` operator, and `fn.readers.video` lacks a CPU backend in DALI `>= 1.x`.
 
 **Resolution:**
-Activate `bp_lightning-pose-eks`, apply the repository's idempotent DALI FFmpeg CPU-reader patch (`fn.experimental.readers.video(device="cpu")` + `.gpu()` transfer), and verify decoding on a sample MP4 before training:
+`lp_train_skip_eval` and `lp_predict_video` now invoke `ensure_wsl2_dali_compatible()` automatically at startup on WSL2 hosts (leaving native Linux and HPC NVDEC untouched), patching `lightning_pose/data/dali.py` on disk or wrapping `fn.readers.video` in memory when `site-packages` is read-only. You can also apply, inspect, or test the patch manually at any time:
 ```bash
 conda activate bp_lightning-pose-eks
 python scripts/patch_dali_wsl2.py
 python scripts/test_dali_video.py /path/to/trial/SideCam.mp4
 ```
-When moving an environment back to native Linux / HPC where NVDEC is supported, run `python scripts/patch_dali_wsl2.py --revert`.
+When moving an environment back to native Linux / HPC where NVDEC is supported, run `python scripts/patch_dali_wsl2.py --revert` (or click **Use Native GPU Reader** in `behavior-pipeline ui` -> **System**).
 
 ---
 
@@ -288,4 +288,16 @@ Software stop triggers reach independent camera acquisition threads asynchronous
 
 **Resolution:**
 `calculate_frame_mapping()` (`batch_convert.py`) automatically trims the master timeline to the shared inter-camera temporal overlap `[max_start_t - tolerance_s, min_end_t + tolerance_s]`, clamps minor stop-flush row differences (`<= max(5, 1%)` trailing rows), and omits isolated mid-trial dropped hardware pulses (`<= 5%` of a `>= 20`-frame overlap, max streak `<= 10`) synchronously across all views so every retained frame satisfies `<= tolerance_ms`. If a trial still exhibits genuine clock drift, `ingest` converts its videos via standard FFmpeg fallback and quarantines only that trial with `.preflight_failed` while activating healthy sibling trials in the batch.
+
+---
+
+## 19. Small Pilot / Smoke-Test Runs (`--max-epochs 5` or Few Labeled Frames) and Single-GPU 6–16 GiB Serialization
+
+**Symptom:**
+- Running a quick smoke test on a small pilot dataset (`--max-epochs 5`, or `< 2 * num_keypoints` labeled frames) previously failed inside `KeypointPCA` (`ValueError: cannot fit PCA with N samples < D observation dimensions`) or skipped validation checkpointing when `min_epochs` / `check_val_every_n_epoch` exceeded `max_epochs`.
+- On 6–16 GiB workstation/laptop GPUs or WSL2 (where Windows WDDM hides per-PID VRAM in `nvidia-smi --query-compute-apps`), launching multiple ensemble slots in parallel previously risked CUDA/DALI OOM or multi-minute VRAM-settle stalls.
+
+**Resolution:**
+1. `lp_train_skip_eval` automatically clamps `min_epochs` and `check_val_every_n_epoch` to `<= max_epochs`, clamps DALI `sequence_length` when test clips are shorter than 32/96 frames, and temporarily falls back to supervised `HeatmapTracker` (`losses_to_use=[]`) with an explicit log message whenever the training split has fewer labeled frames than `2 * num_keypoints` PCA dimensions. Label at least `2 * num_keypoints + 2` frames to activate semi-supervised `pca_singleview` constraints.
+2. `steps/lp.py` automatically serializes training to 1 active subprocess per `< 20 GiB` GPU (`< 24 GiB` on WSL2) and defaults single-GPU `< 16 GiB` / WSL2 prediction concurrency to `1` batched subprocess per slot while streaming live epoch and per-trial progress lines into the Console and printing the trailing 40 lines of `train.log` / `predict_*.log` on any failure.
 

@@ -4,11 +4,14 @@ import {
   apiPut,
   escapeHtml,
   focusJobInTerminal,
+  formatActionTimestamp,
   getWorkspaceConfig,
   openFolderBrowser,
   refreshPipelineStatus,
   reloadWorkspace,
   renderStepFooter,
+  runButtonAction,
+  setInlineSaveBadge,
   setWideStudio,
   showToast,
   state,
@@ -22,12 +25,42 @@ let localBodyparts = [];
 let localSkeleton = [];
 let rigConfigPath = null;
 let rigDirty = false;
+let lastRigSavedAt = null;
+let lastRigSavedConfigPath = null;
+let lastCalibBoardSavedAt = null;
+let lastCalibBoardConfigPath = null;
 let ingestMode = "ingest";
 let folderPreviewId = 0;
 let syncInspectId = 0;
 let syncInspectData = null;
 let manualSyncExpanded = false;
 let calibBoardType = "checkerboard"; // "checkerboard" | "charuco"
+
+function setRigDirty(dirty) {
+  rigDirty = Boolean(dirty);
+  const caption = document.getElementById("rig-save-caption");
+  if (rigDirty) {
+    setInlineSaveBadge("rig-save-status", "dirty", "Unsaved changes");
+    if (caption) {
+      caption.textContent = "Unsaved rig changes — click Save Rig Configuration to update config.yml.";
+    }
+    return;
+  }
+  if (state.activeConfigPath) {
+    setInlineSaveBadge("rig-save-status", "saved", "Saved");
+    if (caption) {
+      caption.textContent =
+        lastRigSavedAt && lastRigSavedConfigPath === state.activeConfigPath
+          ? `Saved to config.yml at ${lastRigSavedAt}.`
+          : "All rig folders, cameras, and keypoints are saved in config.yml.";
+    }
+  } else {
+    setInlineSaveBadge("rig-save-status", "neutral", "Not saved yet");
+    if (caption) {
+      caption.textContent = "Saves workspace folders, separate model location, cameras, and keypoints to config.yml.";
+    }
+  }
+}
 
 function splitMultiTokens(raw) {
   return String(raw || "")
@@ -207,7 +240,10 @@ function mountStep1Rig() {
 
       <div class="cta-row">
         <span class="subtle-caption" id="rig-save-caption">Saves workspace folders, separate model location, cameras, and keypoints to <code>config.yml</code>.</span>
-        <button id="btn-save-full-config" class="btn btn-primary" type="button" title="Save workspace folders, trained models folder, camera list, reference camera, keypoints, and skeleton edges to config.yml">Save Rig Configuration</button>
+        <div class="save-feedback-group">
+          <span id="rig-save-status" class="hig-pill pill-neutral" role="status" aria-live="polite" title="Shows whether all rig folders, cameras, and keypoints are saved to config.yml">Not saved yet</span>
+          <button id="btn-save-full-config" class="btn btn-primary" type="button" title="Save workspace folders, trained models folder, camera list, reference camera, keypoints, and skeleton edges to config.yml">Save Rig Configuration</button>
+        </div>
       </div>
     </div>
 
@@ -449,6 +485,7 @@ function mountStep2Ingest() {
           <p id="ingest-trials-summary" class="field-hint"></p>
         </div>
         <div class="inline-row">
+          <span id="trial-selection-status" class="hig-pill pill-done" role="status" aria-live="polite" title="Shows whether the checked trial subset has been saved to config.yml">Selection saved</span>
           <button id="btn-select-all-trials" class="btn btn-secondary btn-sm" type="button" title="Check all verified trials for inclusion in downstream steps">Select All</button>
           <button id="btn-save-trial-selection" class="btn btn-secondary btn-sm" type="button" title="Save the checked trial subset for later processing">Save Trial Selection</button>
         </div>
@@ -561,7 +598,10 @@ function mountStep6Calibrate() {
                 <span>Re-calibrate from scratch</span>
               </label>
             </div>
-            <button id="btn-write-calib-toml" class="btn btn-secondary btn-sm" type="button" title="Write board parameters to <calibration_root>/config.toml without running calibration yet">Save Board Config Only</button>
+            <div class="inline-row">
+              <span id="calib-board-save-status" class="hig-pill pill-done" role="status" aria-live="polite" title="Shows whether board geometry settings match config.toml on disk">Board saved</span>
+              <button id="btn-write-calib-toml" class="btn btn-secondary btn-sm" type="button" title="Write board parameters to <calibration_root>/config.toml without running calibration yet">Save Board Config Only</button>
+            </div>
           </div>
         </div>
       </details>
@@ -638,6 +678,7 @@ function renderResolvedFolderLayout(snap = state.configSnapshot) {
 
 export async function refreshSetupStep() {
   if (!state.activeConfigPath) {
+    setRigDirty(rigDirty);
     renderResolvedFolderLayout(null);
     return;
   }
@@ -647,11 +688,12 @@ export async function refreshSetupStep() {
     if (state.activeConfigPath !== configPath) return;
     state.configSnapshot = snap;
     if (rigDirty && rigConfigPath === configPath) {
+      setRigDirty(true);
       renderResolvedFolderLayout(snap);
       return;
     }
     rigConfigPath = configPath;
-    rigDirty = false;
+    setRigDirty(false);
     const cfg = snap.config || {};
     const paths = cfg.paths || {};
     const resolved = snap.resolved_paths || {};
@@ -814,9 +856,18 @@ export async function refreshCalibrateStep() {
       document.getElementById(id).value = value ?? fallback;
     }
     document.getElementById("calib-fisheye").checked = /^\s*fisheye\s*=\s*true/m.test(board);
+    setInlineSaveBadge(
+      "calib-board-save-status",
+      calibInfo.exists === false ? "neutral" : "saved",
+      calibInfo.exists === false ? "Not saved yet" : "Board saved"
+    );
 
+    const savedSuffix =
+      lastCalibBoardSavedAt && lastCalibBoardConfigPath === configPath
+        ? ` (saved at ${lastCalibBoardSavedAt})`
+        : "";
     document.getElementById("calib-path-caption").textContent = calibInfo.calibration_root
-      ? `Calibration folder: ${calibInfo.calibration_root}`
+      ? `Calibration folder: ${calibInfo.calibration_root}${savedSuffix}`
       : "Solves camera intrinsics and extrinsics across all views.";
   } catch (err) {
     showToast(`Could not load calibration status: ${err.message}`, true);
@@ -912,6 +963,7 @@ function renderIngestTrialsTable(trials) {
   document.getElementById("ingest-trials-summary").textContent =
     `${selectedCount} selected · ${verified} verified among selected · ${excluded} excluded by sync checks`;
 
+  setInlineSaveBadge("trial-selection-status", "saved", "Selection saved");
   tbody.innerHTML = "";
   for (const t of trials) {
     const m = t.matrix || {};
@@ -949,6 +1001,9 @@ function renderIngestTrialsTable(trials) {
       <td>${(t.mp4_files || []).length} MP4</td>
       <td>${syncPill}</td>
     `;
+    tr.querySelector(".trial-scope-cb")?.addEventListener("change", () => {
+      setInlineSaveBadge("trial-selection-status", "dirty", "Unsaved changes");
+    });
     tbody.appendChild(tr);
   }
 }
@@ -962,7 +1017,7 @@ function renderTaxonomyLists(preferredRefCam = null) {
     chip.innerHTML = `${escapeHtml(cam)} <button type="button" title="Remove camera" aria-label="Remove ${escapeHtml(cam)}">&times;</button>`;
     chip.querySelector("button").addEventListener("click", () => {
       localCameras.splice(idx, 1);
-      rigDirty = true;
+      setRigDirty(true);
       renderTaxonomyLists();
     });
     camChips.appendChild(chip);
@@ -989,7 +1044,7 @@ function renderTaxonomyLists(preferredRefCam = null) {
       const removed = localBodyparts[idx];
       localBodyparts.splice(idx, 1);
       localSkeleton = localSkeleton.filter((pair) => pair[0] !== removed && pair[1] !== removed);
-      rigDirty = true;
+      setRigDirty(true);
       renderTaxonomyLists();
     });
     bpChips.appendChild(chip);
@@ -1048,7 +1103,7 @@ function renderSkeleton() {
     chip.innerHTML = `${escapeHtml(pair[0])} — ${escapeHtml(pair[1])} <button type="button" title="Remove connection">&times;</button>`;
     chip.querySelector("button").addEventListener("click", () => {
       localSkeleton.splice(idx, 1);
-      rigDirty = true;
+      setRigDirty(true);
       renderSkeleton();
     });
     skelChips.appendChild(chip);
@@ -1631,7 +1686,8 @@ function bindRigWizardEvents() {
 
   // Step 1: Cameras, Keypoints, Skeleton, Folder Layout & Virtual Mirror Toggle
   document.getElementById("rig-config-card").addEventListener("input", (ev) => {
-    rigDirty = true;
+    if (ev.target && ev.target.matches("#rig-new-camera, #rig-new-bodypart")) return;
+    setRigDirty(true);
     if (ev.target && ev.target.matches("#cfg-analysis-root, #cfg-raw-root, #cfg-projects-root, #cfg-model-dir, #cfg-calib-root")) {
       renderResolvedFolderLayout();
     }
@@ -1659,7 +1715,7 @@ function bindRigWizardEvents() {
       }
     }
     if (added > 0) {
-      rigDirty = true;
+      setRigDirty(true);
       renderTaxonomyLists();
     }
     return added;
@@ -1694,7 +1750,7 @@ function bindRigWizardEvents() {
   document.getElementById("btn-rig-add-camera").addEventListener("click", addCamera);
   bindMultiTokenInput("rig-new-camera", localCameras);
   document.getElementById("cfg-ref-camera").addEventListener("change", (ev) => {
-    rigDirty = true;
+    setRigDirty(true);
     syncCropDrawerCameras(localCameras, ev.target.value);
   });
 
@@ -1709,7 +1765,7 @@ function bindRigWizardEvents() {
     const b = document.getElementById("rig-skel-b").value;
     if (a && b && a !== b && !skeletonPairExists(a, b)) {
       localSkeleton.push([a, b]);
-      rigDirty = true;
+      setRigDirty(true);
       renderSkeleton();
     }
   });
@@ -1724,78 +1780,99 @@ function bindRigWizardEvents() {
     addBodypart();
     const analysisRoot = document.getElementById("cfg-analysis-root").value.trim();
     let configPath = state.activeConfigPath;
-    let existing = state.configSnapshot?.config || {};
-    let cameras = [...localCameras];
-    let bodyparts = [...localBodyparts];
-    let skeleton = [...localSkeleton];
-    const refCam = document.getElementById("cfg-ref-camera").value;
-    if (!configPath && analysisRoot) {
-      try {
-        const opened = await apiPost("/api/projects/open", {
-          config_path: analysisRoot,
-          create_if_missing: true,
-        });
-        configPath = opened.config_path;
-        existing = opened.config || {};
-        if (cameras.length === 0) cameras = existing.cameras || [];
-        if (bodyparts.length === 0) {
-          bodyparts = existing.bodyparts || [];
-          skeleton = existing.skeleton || [];
-        }
-      } catch (err) {
-        showToast(err.message, true);
-        return;
-      }
-    }
-    if (!configPath) {
+    if (!configPath && !analysisRoot) {
       showToast("Choose a Workspace / Base Run Folder first.", true);
       return;
     }
 
-    try {
-      ({ config: existing } = await getWorkspaceConfig(configPath));
-    } catch (err) {
-      showToast(err.message, true);
-      return;
-    }
-    const paths = { ...existing.paths };
-    const rawRoot = document.getElementById("cfg-raw-root").value.trim();
-    const projRoot = document.getElementById("cfg-projects-root").value.trim();
-    const modelDir = document.getElementById("cfg-model-dir").value.trim();
-    const calibRoot = document.getElementById("cfg-calib-root").value.trim();
-    if (rawRoot) paths.raw_root = rawRoot;
-    if (analysisRoot) {
-      if (paths.analysis_root && paths.analysis_root !== analysisRoot) {
-        delete paths.active_analysis_root;
-        delete paths.selected_trials;
-        delete paths.trial_scope;
+    await runButtonAction(
+      "btn-save-full-config",
+      async () => {
+        let existing = state.configSnapshot?.config || {};
+        let cameras = [...localCameras];
+        let bodyparts = [...localBodyparts];
+        let skeleton = [...localSkeleton];
+        const refCam = document.getElementById("cfg-ref-camera").value;
+        if (!configPath && analysisRoot) {
+          try {
+            const opened = await apiPost("/api/projects/open", {
+              config_path: analysisRoot,
+              create_if_missing: true,
+            });
+            configPath = opened.config_path;
+            existing = opened.config || {};
+            if (cameras.length === 0) cameras = existing.cameras || [];
+            if (bodyparts.length === 0) {
+              bodyparts = existing.bodyparts || [];
+              skeleton = existing.skeleton || [];
+            }
+          } catch (err) {
+            showToast(err.message, true);
+            return false;
+          }
+        }
+
+        try {
+          ({ config: existing } = await getWorkspaceConfig(configPath));
+        } catch (err) {
+          showToast(err.message, true);
+          return false;
+        }
+        const paths = { ...existing.paths };
+        const rawRoot = document.getElementById("cfg-raw-root").value.trim();
+        const projRoot = document.getElementById("cfg-projects-root").value.trim();
+        const modelDir = document.getElementById("cfg-model-dir").value.trim();
+        const calibRoot = document.getElementById("cfg-calib-root").value.trim();
+        if (rawRoot) paths.raw_root = rawRoot;
+        if (analysisRoot) {
+          if (paths.analysis_root && paths.analysis_root !== analysisRoot) {
+            delete paths.active_analysis_root;
+            delete paths.selected_trials;
+            delete paths.trial_scope;
+          }
+          paths.analysis_root = analysisRoot;
+        }
+        if (projRoot) paths.projects_root = projRoot;
+        if (modelDir) paths.model_dir = modelDir;
+        else delete paths.model_dir;
+        if (calibRoot) paths.calibration_root = calibRoot;
+
+        const updated = {
+          paths,
+          cameras,
+          reference_camera:
+            refCam || (cameras.includes(existing.reference_camera) ? existing.reference_camera : cameras[0]),
+          bodyparts,
+          skeleton,
+          annotation: Object.assign({}, existing.annotation || {}, {
+            scorer:
+              document.getElementById("cfg-scorer").value.trim() ||
+              existing.annotation?.scorer ||
+              "researcher",
+          }),
+        };
+
+        try {
+          await apiPut("/api/config", { config_path: configPath, baseline: existing, config: updated });
+          lastRigSavedAt = formatActionTimestamp();
+          lastRigSavedConfigPath = configPath;
+          rigDirty = false;
+          showToast("Rig configuration saved.");
+          await reloadWorkspace();
+          setRigDirty(false);
+          return true;
+        } catch (err) {
+          showToast(`Could not save rig configuration: ${err.message}`, true);
+          return false;
+        }
+      },
+      {
+        busyLabel: "Saving...",
+        doneLabel: "Saved",
+        badgeId: "rig-save-status",
+        savedBadgeText: "Saved",
       }
-      paths.analysis_root = analysisRoot;
-    }
-    if (projRoot) paths.projects_root = projRoot;
-    if (modelDir) paths.model_dir = modelDir;
-    else delete paths.model_dir;
-    if (calibRoot) paths.calibration_root = calibRoot;
-
-    const updated = {
-      paths,
-      cameras,
-      reference_camera: refCam || (cameras.includes(existing.reference_camera) ? existing.reference_camera : cameras[0]),
-      bodyparts,
-      skeleton,
-      annotation: Object.assign({}, existing.annotation || {}, {
-        scorer: document.getElementById("cfg-scorer").value.trim() || existing.annotation?.scorer || "researcher",
-      }),
-    };
-
-    try {
-      await apiPut("/api/config", { config_path: configPath, baseline: existing, config: updated });
-      rigDirty = false;
-      showToast("Rig configuration saved.");
-      await reloadWorkspace();
-    } catch (err) {
-      showToast(`Could not save rig configuration: ${err.message}`, true);
-    }
+    );
   });
 
   // Step 2: Ingest / Adopt & Sync
@@ -1898,22 +1975,30 @@ function bindRigWizardEvents() {
   document.getElementById("cfg-sync-unit").addEventListener("change", refreshLiveManualPreview);
   document.getElementById("cfg-sync-pattern").addEventListener("change", refreshLiveManualPreview);
 
-  document.getElementById("btn-preview-raw-trials").addEventListener("click", () => {
+  document.getElementById("btn-preview-raw-trials").addEventListener("click", async () => {
     const input = document.getElementById("ingest-source-dir");
     if (!input.value.trim()) {
       showToast("Choose a Raw Recordings Folder first.", true);
       return;
     }
-    previewIngestFolder(input, document.getElementById("raw-preview-summary"));
+    await runButtonAction(
+      "btn-preview-raw-trials",
+      () => previewIngestFolder(input, document.getElementById("raw-preview-summary")),
+      { busyLabel: "Scanning...", doneLabel: "Scanned", doneMs: 1200 }
+    );
   });
 
-  document.getElementById("btn-preview-adopt-trials").addEventListener("click", () => {
+  document.getElementById("btn-preview-adopt-trials").addEventListener("click", async () => {
     const input = document.getElementById("adopt-source-dir");
     if (!input.value.trim()) {
       showToast("Choose an Existing MP4 Trials Folder first.", true);
       return;
     }
-    previewIngestFolder(input, document.getElementById("adopt-preview-summary"));
+    await runButtonAction(
+      "btn-preview-adopt-trials",
+      () => previewIngestFolder(input, document.getElementById("adopt-preview-summary")),
+      { busyLabel: "Scanning...", doneLabel: "Scanned", doneMs: 1200 }
+    );
   });
 
   document.getElementById("btn-launch-ingest").addEventListener("click", async () => {
@@ -2030,41 +2115,62 @@ function bindRigWizardEvents() {
 
   document.getElementById("btn-verify-sync").addEventListener("click", async () => {
     if (!state.activeConfigPath) return;
-    try {
-      await saveSyncSettingsToConfig();
-      const res = await apiPost("/api/pipeline/run", {
-        config_path: state.activeConfigPath,
-        target_type: "step",
-        target_name: "preflight",
-        force: true,
-      });
-      showToast("Verifying synchronization across trials...");
-      await focusJobInTerminal(res.job);
-    } catch (err) {
-      showToast(err.message, true);
-    }
+    await runButtonAction(
+      "btn-verify-sync",
+      async () => {
+        try {
+          await saveSyncSettingsToConfig();
+          const res = await apiPost("/api/pipeline/run", {
+            config_path: state.activeConfigPath,
+            target_type: "step",
+            target_name: "preflight",
+            force: true,
+          });
+          showToast("Verifying synchronization across trials...");
+          await focusJobInTerminal(res.job);
+          return true;
+        } catch (err) {
+          showToast(err.message, true);
+          return false;
+        }
+      },
+      { busyLabel: "Starting..." }
+    );
   });
 
   document.getElementById("btn-ingest-ssim").addEventListener("click", async () => {
     if (!state.activeConfigPath) return;
-    try {
-      const rawDir = document.getElementById("ingest-source-dir").value.trim() || null;
-      const res = await apiPost("/api/pipeline/run", {
-        config_path: state.activeConfigPath,
-        target_type: "ssim-audit",
-        raw_root: rawDir,
-      });
-      showToast("Running SSIM video quality audit...");
-      await focusJobInTerminal(res.job);
-    } catch (err) {
-      showToast(err.message, true);
-    }
+    await runButtonAction(
+      "btn-ingest-ssim",
+      async () => {
+        try {
+          const rawDir = document.getElementById("ingest-source-dir").value.trim() || null;
+          const res = await apiPost("/api/pipeline/run", {
+            config_path: state.activeConfigPath,
+            target_type: "ssim-audit",
+            raw_root: rawDir,
+          });
+          showToast("Running SSIM video quality audit...");
+          await focusJobInTerminal(res.job);
+          return true;
+        } catch (err) {
+          showToast(err.message, true);
+          return false;
+        }
+      },
+      { busyLabel: "Starting..." }
+    );
   });
 
   document.getElementById("btn-select-all-trials").addEventListener("click", () => {
+    let changed = false;
     document.querySelectorAll(".trial-scope-cb:not(:disabled)").forEach((cb) => {
+      if (!cb.checked) changed = true;
       cb.checked = true;
     });
+    if (changed) {
+      setInlineSaveBadge("trial-selection-status", "dirty", "Unsaved changes");
+    }
   });
 
   document.getElementById("btn-save-trial-selection").addEventListener("click", async () => {
@@ -2076,37 +2182,83 @@ function bindRigWizardEvents() {
       return;
     }
     const selected = checked.length === allCbs.length ? [] : checked;
-    try {
-      await apiPost("/api/config/active-run", {
-        config_path: state.activeConfigPath,
-        selected_trials: selected,
-      });
-      showToast(
-        selected.length === 0
-          ? "All verified trials included."
-          : `Saved selection (${selected.length} trial(s) active).`
-      );
-      await refreshIngestStep();
-    } catch (err) {
-      showToast(err.message, true);
-    }
+    await runButtonAction(
+      "btn-save-trial-selection",
+      async () => {
+        try {
+          await apiPost("/api/config/active-run", {
+            config_path: state.activeConfigPath,
+            selected_trials: selected,
+          });
+          showToast(
+            selected.length === 0
+              ? "All verified trials included."
+              : `Saved selection (${selected.length} trial(s) active).`
+          );
+          await refreshIngestStep();
+          return true;
+        } catch (err) {
+          showToast(err.message, true);
+          return false;
+        }
+      },
+      {
+        busyLabel: "Saving...",
+        doneLabel: "Saved",
+        badgeId: "trial-selection-status",
+        savedBadgeText: "Selection saved",
+      }
+    );
   });
 
   // Step 6: Calibrate
+  const markCalibBoardDirty = () => {
+    setInlineSaveBadge("calib-board-save-status", "dirty", "Unsaved board edits");
+  };
   document.querySelectorAll("[data-calib-board]").forEach((btn) => {
-    btn.addEventListener("click", () => setCalibBoardType(btn.dataset.calibBoard));
+    btn.addEventListener("click", () => {
+      setCalibBoardType(btn.dataset.calibBoard);
+      markCalibBoardDirty();
+    });
   });
+  for (const calibFieldId of [
+    "calib-rows",
+    "calib-cols",
+    "calib-square-mm",
+    "calib-marker-mm",
+    "calib-marker-bits",
+    "calib-dict-num",
+    "calib-fisheye",
+  ]) {
+    document.getElementById(calibFieldId)?.addEventListener("input", markCalibBoardDirty);
+    document.getElementById(calibFieldId)?.addEventListener("change", markCalibBoardDirty);
+  }
 
   document.getElementById("btn-write-calib-toml").addEventListener("click", async () => {
     if (!state.activeConfigPath) return;
-    try {
-      const res = await saveCalibrationBoardConfig();
-      document.getElementById("cfg-calib-root").value = res.calibration_root;
-      showToast("Saved calibration board configuration.");
-      await refreshCalibrateStep();
-    } catch (err) {
-      showToast(`Could not save board configuration: ${err.message}`, true);
-    }
+    await runButtonAction(
+      "btn-write-calib-toml",
+      async () => {
+        try {
+          const res = await saveCalibrationBoardConfig();
+          lastCalibBoardSavedAt = formatActionTimestamp();
+          lastCalibBoardConfigPath = state.activeConfigPath;
+          document.getElementById("cfg-calib-root").value = res.calibration_root;
+          showToast("Saved calibration board configuration.");
+          await refreshCalibrateStep();
+          return true;
+        } catch (err) {
+          showToast(`Could not save board configuration: ${err.message}`, true);
+          return false;
+        }
+      },
+      {
+        busyLabel: "Saving...",
+        doneLabel: "Saved",
+        badgeId: "calib-board-save-status",
+        savedBadgeText: "Board saved",
+      }
+    );
   });
 
   document.getElementById("btn-run-calibrate").addEventListener("click", async () => {
@@ -2114,20 +2266,31 @@ function bindRigWizardEvents() {
       showToast("Open a workspace first.", true);
       return;
     }
-    try {
-      const saved = await saveCalibrationBoardConfig();
-      document.getElementById("cfg-calib-root").value = saved.calibration_root;
-      const res = await apiPost("/api/pipeline/run", {
-        config_path: state.activeConfigPath,
-        target_type: "step",
-        target_name: "calibrate",
-        force: document.getElementById("calib-force").checked,
-      });
-      showToast("Started camera calibration.");
-      await focusJobInTerminal(res.job);
-    } catch (err) {
-      showToast(`Calibration failed to start: ${err.message}`, true);
-    }
+    await runButtonAction(
+      "btn-run-calibrate",
+      async () => {
+        try {
+          const saved = await saveCalibrationBoardConfig();
+          lastCalibBoardSavedAt = formatActionTimestamp();
+          lastCalibBoardConfigPath = state.activeConfigPath;
+          setInlineSaveBadge("calib-board-save-status", "saved", "Board saved");
+          document.getElementById("cfg-calib-root").value = saved.calibration_root;
+          const res = await apiPost("/api/pipeline/run", {
+            config_path: state.activeConfigPath,
+            target_type: "step",
+            target_name: "calibrate",
+            force: document.getElementById("calib-force").checked,
+          });
+          showToast("Started camera calibration.");
+          await focusJobInTerminal(res.job);
+          return true;
+        } catch (err) {
+          showToast(`Calibration failed to start: ${err.message}`, true);
+          return false;
+        }
+      },
+      { busyLabel: "Starting..." }
+    );
   });
 
   document.getElementById("btn-ingest-calib-videos").addEventListener("click", async () => {
@@ -2141,26 +2304,34 @@ function bindRigWizardEvents() {
       showToast("Choose the Calibration Recordings Folder first.", true);
       return;
     }
-    try {
-      const [{ config }, calibration] = await Promise.all([
-        getWorkspaceConfig(configPath),
-        apiGet(`/api/calibration/config?config_path=${encodeURIComponent(configPath)}`),
-      ]);
-      if (!config.cameras?.length) {
-        showToast("Save the camera rig before importing calibration videos.", true);
-        return;
-      }
-      const res = await apiPost("/api/ingest", {
-        config_path: configPath,
-        calibration_source: calibSrc,
-        calibration_root: calibration.calibration_root,
-        force: document.getElementById("calib-force").checked,
-      });
-      showToast("Importing calibration videos...");
-      await focusJobInTerminal(res.job);
-    } catch (err) {
-      showToast(err.message, true);
-    }
+    await runButtonAction(
+      "btn-ingest-calib-videos",
+      async () => {
+        try {
+          const [{ config }, calibration] = await Promise.all([
+            getWorkspaceConfig(configPath),
+            apiGet(`/api/calibration/config?config_path=${encodeURIComponent(configPath)}`),
+          ]);
+          if (!config.cameras?.length) {
+            showToast("Save the camera rig before importing calibration videos.", true);
+            return false;
+          }
+          const res = await apiPost("/api/ingest", {
+            config_path: configPath,
+            calibration_source: calibSrc,
+            calibration_root: calibration.calibration_root,
+            force: document.getElementById("calib-force").checked,
+          });
+          showToast("Importing calibration videos...");
+          await focusJobInTerminal(res.job);
+          return true;
+        } catch (err) {
+          showToast(err.message, true);
+          return false;
+        }
+      },
+      { busyLabel: "Importing..." }
+    );
   });
 }
 

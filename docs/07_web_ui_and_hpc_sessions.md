@@ -25,20 +25,20 @@ behavior-pipeline ui --host 127.0.0.1 --port 8765 --open-browser
 | 1 | reaching_cohort_01 | Open an existing experiment workspace or create a new configuration folder |
 | 2 | Tag: cohort1 (Multi-View) | Switch the active recording dataset, model tag namespace, or multi-view/single-view mode |
 | 3 | Console | Toggle the live background process log drawer |
-| 4 | System | System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs |
-| 5 | Start | Open the workflow chooser. |
+| 4 | System | System ready (Conda, ffmpeg, and ffprobe detected) — click to manage Conda environments and GPUs |
+| 5 | Start | Return to the workflow chooser |
 | 6 | 1. Rig | Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions |
-| 7 | 2. Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
+| 7 | 2 Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
-| 9 | 4 Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
+| 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
-| 14 | Track new recordings Import or reuse videos, then use an existing model to track them. | Open this workflow and show its relevant steps. |
+| 14 | Track new recordings Import or reuse recordings, then use an existing model to track them. | Open this workflow and show its relevant steps. |
 | 15 | Train a new model Set up the rig, label frames, and train a pose model. | Open this workflow and show its relevant steps. |
 | 16 | Convert videos only Save MP4 copies to a folder, with no tracking setup needed. | Open this workflow and show its relevant steps. |
-| 17 | Continue with the current dataset | Go to Track using the active dataset and saved model. |
+| 17 | Continue with the current dataset | Resume 2D tracking on the currently active dataset and trained model |
 
 </details>
 
@@ -50,7 +50,7 @@ behavior-pipeline ui --host 127.0.0.1 --port 8765 --open-browser
 | **Train a new model** | Opens Rig and follows Rig, Ingest, Label, and Train. | Save the rig, then use synchronized recordings to extract training frames. |
 | **Convert videos only** | Opens standalone conversion. A workspace and sync setup are optional. | Choose a source and destination, then click Convert Videos. |
 
-The browser reads `GET /api/pipeline/status` for the active workspace and selected trials. FastAPI starts local subprocesses, records jobs in `~/.behavior_pipeline/web_state.db`, and streams status and logs over `/ws/events`. Detached remote jobs run on their configured server or scheduler.
+The browser reads `GET /api/pipeline/status` for the active workspace and selected trials. FastAPI starts local subprocesses, records jobs in `~/.behavior_pipeline/web_state.db`, and streams status and logs over `/ws/events`. Detached remote jobs run on their configured server or scheduler. Configuration cards display live inline persistence badges (`Unsaved changes` -> `Saving...` -> `Saved`) next to their save/apply buttons alongside a viewport-pinned top-right notification banner (`#global-toast`, click to dismiss) so confirmation feedback remains visible regardless of scroll depth or open modals.
 
 ## Workspace, folders, and run context
 
@@ -63,7 +63,7 @@ The browser reads `GET /api/pipeline/status` for the active workspace and select
 | --- | --- | --- |
 | 1 | Close | Close modal (Esc) |
 | 2 | Recent Workspaces | Switch immediately to a previously opened experiment workspace |
-| 3 | Workspace Folder or Configuration File | Path to an experiment workspace directory or an existing config.yml file |
+| 3 | Workspace Folder or config.yml File ? | Path to an experiment workspace directory (home of config.yml) or an existing config.yml file |
 | 4 | Browse | Browse local directories and config.yml files |
 | 5 | Project Name (Optional) | Optional human-readable label displayed in the top workspace selector |
 | 6 | Create a new project configuration automatically if this folder is empty | Create config.yml automatically when missing |
@@ -115,36 +115,37 @@ The browser reads `GET /api/pipeline/status` for the active workspace and select
 | 1 | reaching_cohort_01 | Open an existing experiment workspace or create a new configuration folder |
 | 2 | Tag: cohort1 (Multi-View) | Switch the active recording dataset, model tag namespace, or multi-view/single-view mode |
 | 3 | Console | Toggle the live background process log drawer |
-| 4 | System | System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs |
-| 5 | Start | Open the workflow chooser. |
+| 4 | System | System ready (Conda, ffmpeg, and ffprobe detected) — click to manage Conda environments and GPUs |
+| 5 | Start | Return to the workflow chooser |
 | 6 | 1. Rig | Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions |
-| 7 | 2. Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
+| 7 | 2 Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
-| 9 | 4 Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
+| 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
 | 11 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
 | 12 | Recording Dataset | Select which imported run_YYYYMMDD_HHMMSS dataset batch is active for downstream pipeline steps |
 | 13 | Model Tag | Base identifier that namespaces trained models, 2D predictions, and 3D trajectories (_mv or _sv is appended automatically) |
 | 14 | Tracking Mode | Multi-View applies cross-camera geometric constraints; Single-View trains an independent model per camera |
 | 15 | Apply | Save active dataset, model tag, and tracking mode to config.yml |
-| 16 | This Computer | Run the job on the machine or WSL environment where the UI was started. |
-| 17 | Cluster | Show server and job options for remote execution. |
-| 18 | Run Individual Sub-steps & Options | Show or hide these options. |
-| 19 | Kalman Smoothness Parameter | Set the smoothing strength passed to EKS. |
-| 20 | Re-run completed sub-steps | Run the selected tracking steps again even if their outputs already exist. |
-| 21 | 0 | Target model slot 0 when running the selected training or tracking action. |
-| 22 | 1 | Target model slot 1 when running the selected training or tracking action. |
-| 23 | 2 | Target model slot 2 when running the selected training or tracking action. |
-| 24 | 3 | Target model slot 3 when running the selected training or tracking action. |
-| 25 | 4 | Target model slot 4 when running the selected training or tracking action. |
-| 26 | Predict | Run pose inference for this selection with the active model. |
-| 27 | Smooth (EKS) | Smooth predicted 2D coordinates with the Ensemble Kalman Smoother. |
-| 28 | Format 2D | Write Anipose-compatible 2D pose files. |
-| 29 | Render Labeled Videos | Render videos with pose predictions overlaid. |
-| 30 | Track Selected Trials | Run prediction, smoothing, and 2D formatting in sequence. |
-| 31 | Cluster Jobs | Open the workspace’s remote jobs and backlog history. |
-| 32 | Previous: Import | Return to Import |
-| 33 | Continue to Reconstruct 3D | Proceed to Reconstruct 3D |
+| 16 | Folders | Open Step 1 (Rig) to inspect or separate the Trained Models Folder from the Run Folder |
+| 17 | This Computer | Run 2D pose prediction and Kalman smoothing on this machine |
+| 18 | Cluster | Run detached batch tracking or quota-aware backlog streaming on a remote SSH/HPC server |
+| 19 | Run Individual Sub-steps & Options | Expand to adjust EKS smoothness, target individual model slots, or run a single sub-step |
+| 20 | Kalman Smoothness Parameter ? | Temporal smoothing strength passed to Ensemble Kalman Smoother (default 10.0) |
+| 21 | Re-run completed sub-steps | Toggle forced re-execution of completed tracking sub-steps |
+| 22 | 0 | Target model slot 0 when running the selected training or tracking action. |
+| 23 | 1 | Target model slot 1 when running the selected training or tracking action. |
+| 24 | 2 | Target model slot 2 when running the selected training or tracking action. |
+| 25 | 3 | Target model slot 3 when running the selected training or tracking action. |
+| 26 | 4 | Target model slot 4 when running the selected training or tracking action. |
+| 27 | Predict | Run 2D keypoint inference only across selected trials |
+| 28 | Smooth (EKS) | Run Ensemble Kalman Smoothing only on existing model predictions |
+| 29 | Format 2D | Convert smoothed 2D CSVs into Anipose pose-2d H5 files ready for triangulation |
+| 30 | Render Labeled Videos | Render 2D keypoint overlay MP4s for visual quality inspection |
+| 31 | Track Selected Trials | Run Predict, Smooth (EKS), and Format 2D sequentially across all selected trials |
+| 32 | Cluster Jobs | View active and completed remote training and tracking jobs |
+| 33 | Previous: Import | Return to Import |
+| 34 | Continue to Reconstruct 3D | Proceed to Reconstruct 3D |
 
 </details>
 
@@ -164,38 +165,42 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 1 | reaching_cohort_01 | Open an existing experiment workspace or create a new configuration folder |
 | 2 | Tag: cohort1 (Multi-View) | Switch the active recording dataset, model tag namespace, or multi-view/single-view mode |
 | 3 | Console | Toggle the live background process log drawer |
-| 4 | System | System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs |
-| 5 | Start | Open the workflow chooser. |
+| 4 | System | System ready (Conda, ffmpeg, and ffprobe detected) — click to manage Conda environments and GPUs |
+| 5 | Start | Return to the workflow chooser |
 | 6 | 1. Rig | Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions |
-| 7 | 2. Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
+| 7 | 2 Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
-| 9 | 4 Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
+| 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
-| 14 | Change Dataset or Model | Open the run context. Apply saves the dataset, model, and view mode. |
-| 15 | Review Trials | Open the active dataset’s trial table. |
-| 16 | This Computer | Run the job on the machine or WSL environment where the UI was started. |
-| 17 | Cluster | Show server and job options for remote execution. |
-| 18 | Run Individual Sub-steps & Options | Show or hide these options. |
-| 19 | Kalman Smoothness Parameter | Set the smoothing strength passed to EKS. |
-| 20 | Re-run completed sub-steps | Run the selected tracking steps again even if their outputs already exist. |
-| 21 | 0 | Target model slot 0 when running the selected training or tracking action. |
-| 22 | 1 | Target model slot 1 when running the selected training or tracking action. |
-| 23 | 2 | Target model slot 2 when running the selected training or tracking action. |
-| 24 | 3 | Target model slot 3 when running the selected training or tracking action. |
-| 25 | 4 | Target model slot 4 when running the selected training or tracking action. |
-| 26 | Predict | Run pose inference for this selection with the active model. |
-| 27 | Smooth (EKS) | Smooth predicted 2D coordinates with the Ensemble Kalman Smoother. |
-| 28 | Format 2D | Write Anipose-compatible 2D pose files. |
-| 29 | Render Labeled Videos | Render videos with pose predictions overlaid. |
-| 30 | Track Selected Trials | Run prediction, smoothing, and 2D formatting in sequence. |
-| 31 | Running Prediction & Smoothing — completed | Select a current or recent background job to inspect its output |
-| 32 | Clear | Clear visible console text without deleting stored job logs |
-| 33 | Stop Job | Terminate the selected running or queued background job Unavailable in this example. |
-| 34 | Close | Hide the Console drawer while background jobs continue running |
-| 35 | Auto-scroll | Toggle automatic log scrolling |
+| 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
+| 15 | Review Trials | Open Step 2 (Ingest) to inspect synchronization status and choose included trials |
+| 16 | Folders | Open Step 1 (Rig) to inspect or separate the Trained Models Folder from the Run Folder |
+| 17 | This Computer | Run 2D pose prediction and Kalman smoothing on this machine |
+| 18 | Cluster | Run detached batch tracking or quota-aware backlog streaming on a remote SSH/HPC server |
+| 19 | Run Individual Sub-steps & Options | Expand to adjust EKS smoothness, target individual model slots, or run a single sub-step |
+| 20 | Kalman Smoothness Parameter ? | Temporal smoothing strength passed to Ensemble Kalman Smoother (default 10.0) |
+| 21 | Re-run completed sub-steps | Toggle forced re-execution of completed tracking sub-steps |
+| 22 | 0 | Target model slot 0 when running the selected training or tracking action. |
+| 23 | 1 | Target model slot 1 when running the selected training or tracking action. |
+| 24 | 2 | Target model slot 2 when running the selected training or tracking action. |
+| 25 | 3 | Target model slot 3 when running the selected training or tracking action. |
+| 26 | 4 | Target model slot 4 when running the selected training or tracking action. |
+| 27 | Predict | Run 2D keypoint inference only across selected trials |
+| 28 | Smooth (EKS) | Run Ensemble Kalman Smoothing only on existing model predictions |
+| 29 | Format 2D | Convert smoothed 2D CSVs into Anipose pose-2d H5 files ready for triangulation |
+| 30 | Render Labeled Videos | Render 2D keypoint overlay MP4s for visual quality inspection |
+| 31 | Track Selected Trials | Run Predict, Smooth (EKS), and Format 2D sequentially across all selected trials |
+| 32 | Cluster Jobs | View active and completed remote training and tracking jobs |
+| 33 | Previous: Import | Return to Import |
+| 34 | Continue to Reconstruct 3D | Proceed to Reconstruct 3D |
+| 35 | Running Prediction & Smoothing — completed | Select a current or recent background job to inspect its output |
+| 36 | Auto-scroll | Toggle automatic log scrolling |
+| 37 | Clear | Clear visible console text without deleting stored job logs |
+| 38 | Stop Job | Terminate the selected running or queued background job Unavailable in this example. |
+| 39 | Close | Hide the Console drawer while background jobs continue running |
 
 </details>
 
@@ -217,33 +222,33 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 1 | reaching_cohort_01 | Open an existing experiment workspace or create a new configuration folder |
 | 2 | Tag: cohort1 (Multi-View) | Switch the active recording dataset, model tag namespace, or multi-view/single-view mode |
 | 3 | Console | Toggle the live background process log drawer |
-| 4 | System | System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs |
-| 5 | Start | Open the workflow chooser. |
+| 4 | System | System ready (Conda, ffmpeg, and ffprobe detected) — click to manage Conda environments and GPUs |
+| 5 | Start | Return to the workflow chooser |
 | 6 | 1. Rig | Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions |
-| 7 | 2. Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
+| 7 | 2 Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
-| 9 | 4 Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
+| 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
-| 14 | Working Folder | Root workspace directory storing config.yml, imported trial runs, and exported 3D trajectories |
+| 14 | Workspace / Base Run Folder ? | Root workspace directory storing config.yml, imported run_YYYYMMDD_HHMMSS trial folders, and exported 3D trajectories |
 | 15 | Browse | Browse for the workspace working folder |
 | 16 | Remove SideCam | Remove camera |
 | 17 | Remove MirrorSideCam | Remove camera |
 | 18 | Remove FaceCam | Remove camera |
-| 19 | Reference Camera | Primary camera whose timestamps anchor multi-camera synchronization and synchronized frame sampling |
+| 19 | Reference Camera ? | Primary camera whose timestamps anchor multi-camera synchronization and synchronized frame sampling |
 | 20 | Remove FrontCam | Remove camera |
-| 21 | Cameras | Type a camera view identifier matching your recording filenames and press Enter or click Add |
-| 22 | Add | Add camera view identifier to the rig configuration |
+| 21 | Cameras ? | Type one or more camera identifiers (comma-separated or pasted) matching your recording filenames and press Enter or click Add |
+| 22 | Add | Add camera view identifier(s) to the rig configuration |
 | 23 | Remove snout | Remove keypoint |
 | 24 | Remove head_bar | Remove keypoint |
 | 25 | Remove left_paw | Remove keypoint |
 | 26 | Remove right_paw | Remove keypoint |
 | 27 | Remove tail_base | Remove keypoint |
-| 28 | Keypoints | Type an anatomical landmark name (case-sensitive across all camera views) and press Enter or click Add |
-| 29 | Add | Add anatomical landmark to the canonical keypoint list |
-| 30 | Skeleton Connections | Expand to connect pairs of keypoints into skeletal edges for labeling and 3D plots |
+| 28 | Keypoints ? | Type one or more anatomical landmark names (comma-separated or pasted, case-sensitive) and press Enter or click Add |
+| 29 | Add | Add anatomical landmark(s) to the canonical keypoint list |
+| 30 | Skeleton Connections | Expand to connect pairs of keypoints into skeletal edges for labeling overlays and 3D trajectory plots |
 | 31 | × | Remove connection |
 | 32 | × | Remove connection |
 | 33 | × | Remove connection |
@@ -251,16 +256,18 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 35 | First landmark | Select the first landmark of the skeleton edge |
 | 36 | Second landmark | Select the second landmark of the skeleton edge |
 | 37 | Connect Landmarks | Add an anatomical connection between the two selected landmarks |
-| 38 | Custom Folder Overrides | Expand to customize default directories for raw recordings, training projects, calibration, or scorer name |
-| 39 | Raw Video Source Folder | Optional default source directory pre-filled in Step 2 (Ingest) |
-| 40 | Browse | Browse for default raw video source folder |
-| 41 | Training Projects Folder | Directory storing extracted annotation frames, CollectedData CSVs, and Lightning Pose datasets |
-| 42 | Browse | Browse for training projects folder |
-| 43 | Calibration Folder | Directory storing calibration videos, board config.toml, and solved calibration.toml |
-| 44 | Browse | Browse for camera calibration folder |
-| 45 | Annotator Name | Scorer label written into CollectedData_&lt;scorer>.csv annotation headers |
-| 46 | Save Rig Configuration | Save workspace folders, camera list, reference camera, keypoints, and skeleton edges to config.yml |
-| 47 | Continue to Ingest | Proceed to Ingest |
+| 38 | Storage Locations — Raw Data, Training Labels, Trained Models & Calibration | Configure where raw recordings, training datasets/labels, trained model checkpoints, and camera calibration files are stored |
+| 39 | Raw Video Source Folder ? | Optional default source directory pre-filled in Step 2 (Ingest); original recordings are never modified |
+| 40 | Browse | Browse for default raw recordings source folder |
+| 41 | Training Datasets & Labels Folder ? | Directory storing extracted annotation frames, CollectedData CSVs, and Lightning Pose training datasets |
+| 42 | Browse | Browse for training datasets and labels folder |
+| 43 | Trained Models Folder ? | Directory storing trained Lightning Pose checkpoints (&lt;model_dir>/&lt;model_tag>/); can be placed anywhere separate from trial run folders |
+| 44 | Calibration Folder ? | Directory storing calibration recordings, board config.toml, and solved calibration.toml |
+| 45 | Browse | Browse for a dedicated trained models folder |
+| 46 | Browse | Browse for camera calibration folder |
+| 47 | Annotator Name ? | Scorer label written into CollectedData_&lt;scorer>.csv annotation headers |
+| 48 | Save Rig Configuration | Save workspace folders, trained models folder, camera list, reference camera, keypoints, and skeleton edges to config.yml |
+| 49 | Continue to Ingest | Proceed to Ingest |
 
 </details>
 
@@ -269,7 +276,7 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | **Browse**, camera and keypoint **Add**, and chip **×** | Set **Workspace / Base Run Folder** (`config.yml` home and base directory for new `run_YYYYMMDD_HHMMSS` imports), add case-sensitive camera or keypoint names (single items, comma- or semicolon-separated lists, or pasted multi-line lists split into individual chips automatically), or remove entries from the draft. **Reference Camera** sets the sync anchor. | Check the camera identifiers and landmark list before saving. Any un-added text remaining in the camera or keypoint inputs is committed automatically when saving. |
 | **Skeleton Connections** and **Connect Landmarks** | Add pairs used for drawing the skeleton in the labeler and diagnostic plots. Remove a pair with its **×**. | Save the rig to apply the draft. |
 | **Storage Locations — Raw Data, Training Labels, Trained Models & Calibration** | Configure separate paths for **Raw Video Source Folder** (`paths.raw_root`), **Training Datasets & Labels Folder** (`paths.projects_root`), **Trained Models Folder** (`paths.model_dir`, allowing trained checkpoints `<model_dir>/<tag>/` to reside completely outside `run_YYYYMMDD_HHMMSS` trial folders and be shared across datasets), **Calibration Folder** (`paths.calibration_root`), and **Annotator Name**. The live **Resolved Folder Layout** box displays exact target paths as fields are edited, and Steps 4 (`Train`) and 5 (`Track`) surface the active model and run directories at the top of the page. | The raw folder pre-fills Step 2 (Ingest), while `paths.model_dir` decouples trained model checkpoints from individual run folders. |
-| **Save Rig Configuration** | Auto-commits pending camera/keypoint input text, creates or opens the workspace if needed, and saves cameras, landmarks, separated storage folders, and skeleton edges through `PUT /api/config`. | Go to Ingest or define virtual views first. |
+| **Save Rig Configuration** | Auto-commits pending camera/keypoint input text, creates or opens the workspace if needed, and saves cameras, landmarks, separated storage folders, and skeleton edges through `PUT /api/config`. An inline status badge (`Not saved yet` -> `Unsaved changes` -> `Saving...` -> `Saved`) and timestamped caption (`Saved to config.yml at HH:MM:SS`) confirm persistence. | Go to Ingest or define virtual views first. |
 
 ![Virtual camera crop editor with numbered actions](images/ui_step1_virtual_cameras.png)
 
@@ -281,35 +288,35 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 1 | reaching_cohort_01 | Open an existing experiment workspace or create a new configuration folder |
 | 2 | Tag: cohort1 (Multi-View) | Switch the active recording dataset, model tag namespace, or multi-view/single-view mode |
 | 3 | Console | Toggle the live background process log drawer |
-| 4 | System | System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs |
-| 5 | Start | Open the workflow chooser. |
+| 4 | System | System ready (Conda, ffmpeg, and ffprobe detected) — click to manage Conda environments and GPUs |
+| 5 | Start | Return to the workflow chooser |
 | 6 | 1. Rig | Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions |
-| 7 | 2. Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
+| 7 | 2 Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
-| 9 | 4 Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
+| 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
-| 14 | Working Folder | Root workspace directory storing config.yml, imported trial runs, and exported 3D trajectories |
+| 14 | Workspace / Base Run Folder ? | Root workspace directory storing config.yml, imported run_YYYYMMDD_HHMMSS trial folders, and exported 3D trajectories |
 | 15 | Browse | Browse for the workspace working folder |
-| 16 | Reference Camera | Primary camera whose timestamps anchor multi-camera synchronization and synchronized frame sampling |
+| 16 | Reference Camera ? | Primary camera whose timestamps anchor multi-camera synchronization and synchronized frame sampling |
 | 17 | Remove SideCam | Remove camera |
 | 18 | Remove MirrorSideCam | Remove camera |
 | 19 | Remove FaceCam | Remove camera |
 | 20 | Remove FrontCam | Remove camera |
-| 21 | Cameras | Type a camera view identifier matching your recording filenames and press Enter or click Add |
-| 22 | Add | Add camera view identifier to the rig configuration |
+| 21 | Cameras ? | Type one or more camera identifiers (comma-separated or pasted) matching your recording filenames and press Enter or click Add |
+| 22 | Add | Add camera view identifier(s) to the rig configuration |
 | 23 | Remove snout | Remove keypoint |
 | 24 | Remove head_bar | Remove keypoint |
 | 25 | Remove left_paw | Remove keypoint |
 | 26 | Remove right_paw | Remove keypoint |
 | 27 | Remove tail_base | Remove keypoint |
-| 28 | Keypoints | Type an anatomical landmark name (case-sensitive across all camera views) and press Enter or click Add |
-| 29 | Add | Add anatomical landmark to the canonical keypoint list |
-| 30 | Skeleton Connections | Expand to connect pairs of keypoints into skeletal edges for labeling and 3D plots |
-| 31 | Custom Folder Overrides | Expand to customize default directories for raw recordings, training projects, calibration, or scorer name |
-| 32 | Save Rig Configuration | Save workspace folders, camera list, reference camera, keypoints, and skeleton edges to config.yml |
+| 28 | Keypoints ? | Type one or more anatomical landmark names (comma-separated or pasted, case-sensitive) and press Enter or click Add |
+| 29 | Add | Add anatomical landmark(s) to the canonical keypoint list |
+| 30 | Skeleton Connections | Expand to connect pairs of keypoints into skeletal edges for labeling overlays and 3D trajectory plots |
+| 31 | Storage Locations — Raw Data, Training Labels, Trained Models & Calibration | Configure where raw recordings, training datasets/labels, trained model checkpoints, and camera calibration files are stored |
+| 32 | Save Rig Configuration | Save workspace folders, trained models folder, camera list, reference camera, keypoints, and skeleton edges to config.yml |
 | 33 | Save Virtual Views | Save all configured virtual view bounding boxes and mirror flips to config.yml |
 | 34 | Sample Trial | Select an imported workspace trial from which to decode a sample frame |
 | 35 | Source Camera | Select the physical camera recording that contains the direct and/or mirror views |
@@ -338,7 +345,7 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | **Split a camera into virtual or mirror views** | Shows the crop editor using the current rig draft. | Select a sample trial and camera, or open **Load Custom Video File** and **Browse** for a sample. |
 | **Load Frame** | Decodes a frame through `GET /api/video/info` and `GET /api/video/frame`. | Draw a rectangle on the canvas or enter exact pixel bounds. |
 | Virtual View **Add**, **Remove**, and view selector | Create, remove, or select a derived view in the editor. Set the physical source camera and flip controls for mirrors. | Click **Preview** to check the crop and orientation in the browser. |
-| **Save Virtual Views** | Saves crop bounds, source cameras, and flips through `POST /api/virtual-cameras/save`. Downstream frame extraction, pose formatting, and calibration use these settings. | Verify camera names and start Ingest. |
+| **Save Virtual Views** | Saves crop bounds, source cameras, and flips through `POST /api/virtual-cameras/save`, transitioning the inline status pill from `Unsaved changes` to `Saved`. Downstream frame extraction, pose formatting, and calibration use these settings. | Verify camera names and start Ingest. |
 
 ## Ingest and verify
 
@@ -352,42 +359,43 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 1 | reaching_cohort_01 | Open an existing experiment workspace or create a new configuration folder |
 | 2 | Tag: cohort1 (Multi-View) | Switch the active recording dataset, model tag namespace, or multi-view/single-view mode |
 | 3 | Console | Toggle the live background process log drawer |
-| 4 | System | System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs |
-| 5 | Start | Open the workflow chooser. |
+| 4 | System | System ready (Conda, ffmpeg, and ffprobe detected) — click to manage Conda environments and GPUs |
+| 5 | Start | Return to the workflow chooser |
 | 6 | 1. Rig | Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions |
-| 7 | 2. Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
+| 7 | 2 Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
-| 9 | 4 Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
+| 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
-| 14 | Change Dataset or Model | Open the run context. Apply saves the dataset, model, and view mode. |
-| 15 | Import raw recordings | Choose conversion and synchronization verification. |
-| 16 | Use existing MP4s | Choose videos that are already converted. Verify them before activating the folder. |
-| 17 | Convert videos only | Choose MP4 conversion to an output folder with synchronization checks skipped. |
-| 18 | Raw Recordings Folder | Directory containing raw session recordings (.avi, .mp4, .mkv, or .mov at any folder depth) |
+| 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
+| 15 | Import raw recordings | Transcode raw recordings into a timestamped run_YYYYMMDD_HHMMSS folder and verify multi-camera synchronization |
+| 16 | Use existing MP4s | Verify synchronization on existing pre-converted MP4 trials in place without re-encoding |
+| 17 | Convert videos only | Transcode recordings into MP4s in a target folder without synchronization checks or workspace changes |
+| 18 | Raw Recordings Folder ? | Directory containing raw session recordings (.avi, .mp4, .mkv, or .mov at any folder depth) |
 | 19 | Browse | Browse for raw session recordings folder |
-| 20 | Scan | Scan the selected folder and count candidate trial directories before converting |
-| 21 | Synchronization Method | Choose how inter-camera frame alignment and temporal drift are validated |
-| 22 | Encoding & Sync Options | Expand to adjust H.264 video quality, keyframe interval, parallel workers, drift tolerance, and SSIM quality audit |
-| 23 | Video Quality (CRF) | H.264 Constant Rate Factor (0 = lossless, 15 = visually lossless default, higher = smaller files) |
-| 24 | Keyframe Interval | Keyframe GOP interval (1 = every frame is an I-frame for artifact-free random seeking) |
-| 25 | Parallel Workers | Number of concurrent FFmpeg transcoding workers |
-| 26 | Drift Tolerance (ms) | Maximum allowed inter-camera timestamp drift in milliseconds before flagging Sync Failed |
-| 27 | Repair dropped frames from hardware timestamps | Toggle hardware timestamp dropped-frame repair |
-| 28 | Re-import existing videos | Toggle forced video re-import |
-| 29 | Run SSIM Quality Audit | Compute grayscale Structural Similarity (SSIM >= 0.98 visually lossless) between raw .avi and converted .mp4 files |
-| 30 | Verify Sync | Re-run inter-camera synchronization preflight on imported trials without re-encoding |
-| 31 | Import & Verify Videos | Start parallel video import (or adoption) and synchronization verification |
-| 32 | Select All | Check all verified trials for inclusion in downstream steps |
-| 33 | Save Trial Selection | Save the checked trial subset for later processing |
-| 34 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
+| 20 | Scan | Scan the selected folder, count candidate trials, and auto-detect camera timestamp files and format |
+| 21 | Synchronization Template / Time Format ? | Choose how inter-camera frame alignment and timestamp files are parsed and validated |
+| 22 | Manual Pattern & Columns | Configure manual filename pattern, column separator, and 1-based column numbers |
+| 23 | Encoding & Sync Options | Expand to adjust H.264 video quality, keyframe interval, parallel workers, drift tolerance, and SSIM quality audit |
+| 24 | Video Quality (CRF) | H.264 Constant Rate Factor (0 = lossless, 15 = visually lossless default, higher = smaller files) |
+| 25 | Keyframe Interval | Keyframe GOP interval (1 = every frame is an I-frame for artifact-free random seeking) |
+| 26 | Parallel Workers | Number of concurrent FFmpeg transcoding workers |
+| 27 | Drift Tolerance (ms) | Maximum allowed inter-camera timestamp drift in milliseconds before flagging Sync Failed |
+| 28 | Repair dropped frames from hardware timestamps | Toggle hardware timestamp dropped-frame repair |
+| 29 | Re-import existing videos | Toggle forced video re-import |
+| 30 | Run SSIM Quality Audit | Compute grayscale Structural Similarity (SSIM >= 0.98 visually lossless) between raw .avi and converted .mp4 files |
+| 31 | Verify Sync | Re-run inter-camera synchronization preflight on imported trials without re-encoding |
+| 32 | Import & Verify Videos | Start parallel video import (or adoption) and synchronization verification |
+| 33 | Select All | Check all verified trials for inclusion in downstream steps |
+| 34 | Save Trial Selection | Save the checked trial subset for later processing |
 | 35 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
 | 36 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
-| 37 | Excluded automatically because synchronization verification failed | Fix the sync issue and verify the trial again before selecting it. Unavailable in this example. |
-| 38 | Previous: Rig | Return to Rig |
-| 39 | Continue to Label | Proceed to Label |
+| 37 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
+| 38 | Excluded automatically because synchronization verification failed | Fix the sync issue and verify the trial again before selecting it. Unavailable in this example. |
+| 39 | Previous: Rig | Return to Rig |
+| 40 | Continue to Label | Proceed to Label |
 
 </details>
 
@@ -397,7 +405,7 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | **Synchronization Template / Time Format** | Defaults to **AOL Rig Timestamp File (`{camera}-relative times.txt`)** (`aol_tsv`: Tab-separated 1-based Frame in Column 1, Relative ms in Column 2, and `DD-MM-YYYY;HH:MM:SS.ffff` wall-clock timestamp in Column 3). Also offers **Bonsai Timestamp CSV (`{camera}_timestamps.csv`)**, **Custom Timestamp Table (`.txt` / `.csv` / `.tsv`)**, **Spinnaker / Legacy Relative Times**, and **Externally Synchronized Videos** (which exposes `sync.externally_synchronized: true` required before 3D triangulation when no sidecar files exist). Manual controls support **Auto-detect**, **Tab (`\t`)**, **Comma (`,`)**, **Space / Whitespace**, **Semicolon (`;`)**, and **Custom** separators plus **1-based** **Frame Number Column** (`None` or `Column 1..N`) and **Timestamp Column** (`Column 1..N` or header name), translated automatically to 0-based indices in `config.yml`. | Confirm that the live 3-row preview highlights the intended `[Frame]` and `[Timestamp]` columns before importing. |
 | **Encoding & Sync Options** | Set video quality (CRF), keyframe interval, worker count, drift tolerance, dropped-frame repair, and re-import behavior. Timestamp-based repair requires usable timestamp data. | Keep the workspace settings unless the recordings need different values. |
 | **Import & Verify Videos** | `POST /api/ingest` launches FFmpeg conversion and scoped preflight. The pipeline saves a conversion ledger and activates the run after the applicable checks and config write succeed. | Read the import result and review the trial table. |
-| **Select All** and **Save Trial Selection** | Select eligible trial rows and persist the scope through `POST /api/config/active-run`. Failed trials are excluded automatically. | Confirm the selected and verified counts before Label or Track. |
+| **Select All** and **Save Trial Selection** | Select eligible trial rows and persist the scope through `POST /api/config/active-run` (updating the inline `Unsaved changes` -> `Selection saved` badge). Failed trials are excluded automatically. | Confirm the selected and verified counts before Label or Track. |
 | **Verify Sync** | Re-runs preflight through `POST /api/pipeline/run` against the active selection without re-encoding. | Inspect **Sync Status** and review a failed trial’s reason before trying again. |
 | **Run SSIM Quality Audit** | Compares supported source and converted recordings, then writes an SSIM report. | Open Export → Diagnostics to review the report. |
 
@@ -411,46 +419,48 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 1 | reaching_cohort_01 | Open an existing experiment workspace or create a new configuration folder |
 | 2 | Tag: cohort1 (Multi-View) | Switch the active recording dataset, model tag namespace, or multi-view/single-view mode |
 | 3 | Console | Toggle the live background process log drawer |
-| 4 | System | System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs |
-| 5 | Start | Open the workflow chooser. |
+| 4 | System | System ready (Conda, ffmpeg, and ffprobe detected) — click to manage Conda environments and GPUs |
+| 5 | Start | Return to the workflow chooser |
 | 6 | 1. Rig | Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions |
-| 7 | 2. Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
+| 7 | 2 Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
-| 9 | 4 Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
+| 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
-| 14 | Change Dataset or Model | Open the run context. Apply saves the dataset, model, and view mode. |
-| 15 | Import raw recordings | Choose conversion and synchronization verification. |
-| 16 | Use existing MP4s | Choose videos that are already converted. Verify them before activating the folder. |
-| 17 | Convert videos only | Choose MP4 conversion to an output folder with synchronization checks skipped. |
-| 18 | Raw Recordings Folder | Directory containing raw session recordings (.avi, .mp4, .mkv, or .mov at any folder depth) |
+| 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
+| 15 | Import raw recordings | Transcode raw recordings into a timestamped run_YYYYMMDD_HHMMSS folder and verify multi-camera synchronization |
+| 16 | Use existing MP4s | Verify synchronization on existing pre-converted MP4 trials in place without re-encoding |
+| 17 | Convert videos only | Transcode recordings into MP4s in a target folder without synchronization checks or workspace changes |
+| 18 | Raw Recordings Folder ? | Directory containing raw session recordings (.avi, .mp4, .mkv, or .mov at any folder depth) |
 | 19 | Browse | Browse for raw session recordings folder |
-| 20 | Scan | Scan the selected folder and count candidate trial directories before converting |
-| 21 | Synchronization Method | Choose how inter-camera frame alignment and temporal drift are validated |
-| 22 | Filename Pattern | Timestamp sidecar filename template using {camera} for the camera name |
-| 23 | Column Separator | Column delimiter character in the timestamp file (for example ',' or '\t') |
-| 24 | Timestamp Column | Zero-based column index or column header name containing frame timestamps |
-| 25 | Time Unit | Physical time unit of values recorded in the timestamp column |
-| 26 | Encoding & Sync Options | Expand to adjust H.264 video quality, keyframe interval, parallel workers, drift tolerance, and SSIM quality audit |
-| 27 | Video Quality (CRF) | H.264 Constant Rate Factor (0 = lossless, 15 = visually lossless default, higher = smaller files) |
-| 28 | Keyframe Interval | Keyframe GOP interval (1 = every frame is an I-frame for artifact-free random seeking) |
-| 29 | Parallel Workers | Number of concurrent FFmpeg transcoding workers |
-| 30 | Drift Tolerance (ms) | Maximum allowed inter-camera timestamp drift in milliseconds before flagging Sync Failed |
-| 31 | Repair dropped frames from hardware timestamps | Toggle hardware timestamp dropped-frame repair |
-| 32 | Re-import existing videos | Toggle forced video re-import |
-| 33 | Run SSIM Quality Audit | Compute grayscale Structural Similarity (SSIM >= 0.98 visually lossless) between raw .avi and converted .mp4 files |
-| 34 | Verify Sync | Re-run inter-camera synchronization preflight on imported trials without re-encoding |
-| 35 | Import & Verify Videos | Start parallel video import (or adoption) and synchronization verification |
-| 36 | Select All | Check all verified trials for inclusion in downstream steps |
-| 37 | Save Trial Selection | Save the checked trial subset for later processing |
-| 38 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
-| 39 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
+| 20 | Scan | Scan the selected folder, count candidate trials, and auto-detect camera timestamp files and format |
+| 21 | Synchronization Template / Time Format ? | Choose how inter-camera frame alignment and timestamp files are parsed and validated |
+| 22 | Manual Pattern & Columns | Configure manual filename pattern, column separator, and 1-based column numbers |
+| 23 | Filename Pattern ? | Timestamp sidecar filename template using {camera} for the camera name (for example, {camera}-relative times.txt or {camera}_timestamps.csv) |
+| 24 | Column Separator ? | Choose the column separator character or leave on Auto-detect |
+| 25 | Timestamp Column (1-based) ? | Select which 1-based column holds frame timestamps (Column 1 = leftmost column) |
+| 26 | Time Unit ? | Physical time unit of numeric values recorded in the timestamp column |
+| 27 | Frame Number Column (1-based) ? | Select which 1-based column holds frame numbers, or None to number rows sequentially 1..N |
+| 28 | Encoding & Sync Options | Expand to adjust H.264 video quality, keyframe interval, parallel workers, drift tolerance, and SSIM quality audit |
+| 29 | Video Quality (CRF) | H.264 Constant Rate Factor (0 = lossless, 15 = visually lossless default, higher = smaller files) |
+| 30 | Keyframe Interval | Keyframe GOP interval (1 = every frame is an I-frame for artifact-free random seeking) |
+| 31 | Parallel Workers | Number of concurrent FFmpeg transcoding workers |
+| 32 | Drift Tolerance (ms) | Maximum allowed inter-camera timestamp drift in milliseconds before flagging Sync Failed |
+| 33 | Repair dropped frames from hardware timestamps | Toggle hardware timestamp dropped-frame repair |
+| 34 | Re-import existing videos | Toggle forced video re-import |
+| 35 | Run SSIM Quality Audit | Compute grayscale Structural Similarity (SSIM >= 0.98 visually lossless) between raw .avi and converted .mp4 files |
+| 36 | Verify Sync | Re-run inter-camera synchronization preflight on imported trials without re-encoding |
+| 37 | Import & Verify Videos | Start parallel video import (or adoption) and synchronization verification |
+| 38 | Select All | Check all verified trials for inclusion in downstream steps |
+| 39 | Save Trial Selection | Save the checked trial subset for later processing |
 | 40 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
-| 41 | Excluded automatically because synchronization verification failed | Fix the sync issue and verify the trial again before selecting it. Unavailable in this example. |
-| 42 | Previous: Rig | Return to Rig |
-| 43 | Continue to Label | Proceed to Label |
+| 41 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
+| 42 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
+| 43 | Excluded automatically because synchronization verification failed | Fix the sync issue and verify the trial again before selecting it. Unavailable in this example. |
+| 44 | Previous: Rig | Return to Rig |
+| 45 | Continue to Label | Proceed to Label |
 
 </details>
 
@@ -464,40 +474,42 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 1 | reaching_cohort_01 | Open an existing experiment workspace or create a new configuration folder |
 | 2 | Tag: cohort1 (Multi-View) | Switch the active recording dataset, model tag namespace, or multi-view/single-view mode |
 | 3 | Console | Toggle the live background process log drawer |
-| 4 | System | System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs |
-| 5 | Start | Open the workflow chooser. |
+| 4 | System | System ready (Conda, ffmpeg, and ffprobe detected) — click to manage Conda environments and GPUs |
+| 5 | Start | Return to the workflow chooser |
 | 6 | 1. Rig | Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions |
-| 7 | 2. Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
+| 7 | 2 Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
-| 9 | 4 Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
+| 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
-| 14 | Change Dataset or Model | Open the run context. Apply saves the dataset, model, and view mode. |
-| 15 | Import raw recordings | Choose conversion and synchronization verification. |
-| 16 | Use existing MP4s | Choose videos that are already converted. Verify them before activating the folder. |
-| 17 | Convert videos only | Choose MP4 conversion to an output folder with synchronization checks skipped. |
-| 18 | Existing MP4 Trials Folder | Directory containing pre-converted per-trial MP4 files |
+| 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
+| 15 | Import raw recordings | Transcode raw recordings into a timestamped run_YYYYMMDD_HHMMSS folder and verify multi-camera synchronization |
+| 16 | Use existing MP4s | Verify synchronization on existing pre-converted MP4 trials in place without re-encoding |
+| 17 | Convert videos only | Transcode recordings into MP4s in a target folder without synchronization checks or workspace changes |
+| 18 | Existing MP4 Trials Folder ? | Directory containing pre-converted per-trial MP4 files |
 | 19 | Browse | Browse for pre-converted MP4 trials folder |
-| 20 | Synchronization Method | Choose how inter-camera frame alignment and temporal drift are validated |
-| 21 | Encoding & Sync Options | Expand to adjust H.264 video quality, keyframe interval, parallel workers, drift tolerance, and SSIM quality audit |
-| 22 | Video Quality (CRF) | H.264 Constant Rate Factor (0 = lossless, 15 = visually lossless default, higher = smaller files) |
-| 23 | Keyframe Interval | Keyframe GOP interval (1 = every frame is an I-frame for artifact-free random seeking) |
-| 24 | Parallel Workers | Number of concurrent FFmpeg transcoding workers |
-| 25 | Drift Tolerance (ms) | Maximum allowed inter-camera timestamp drift in milliseconds before flagging Sync Failed |
-| 26 | Run SSIM Quality Audit | Compute grayscale Structural Similarity (SSIM >= 0.98 visually lossless) between raw .avi and converted .mp4 files |
-| 27 | Re-import existing videos | Toggle forced video re-import |
-| 28 | Verify Sync | Re-run inter-camera synchronization preflight on imported trials without re-encoding |
-| 29 | Use These MP4s | Start parallel video import (or adoption) and synchronization verification |
-| 30 | Select All | Check all verified trials for inclusion in downstream steps |
-| 31 | Save Trial Selection | Save the checked trial subset for later processing |
-| 32 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
-| 33 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
+| 20 | Scan | Scan the selected MP4 folder and auto-detect camera timestamp files and time format |
+| 21 | Synchronization Template / Time Format ? | Choose how inter-camera frame alignment and timestamp files are parsed and validated |
+| 22 | Manual Pattern & Columns | Configure manual filename pattern, column separator, and 1-based column numbers |
+| 23 | Encoding & Sync Options | Expand to adjust H.264 video quality, keyframe interval, parallel workers, drift tolerance, and SSIM quality audit |
+| 24 | Video Quality (CRF) | H.264 Constant Rate Factor (0 = lossless, 15 = visually lossless default, higher = smaller files) |
+| 25 | Keyframe Interval | Keyframe GOP interval (1 = every frame is an I-frame for artifact-free random seeking) |
+| 26 | Parallel Workers | Number of concurrent FFmpeg transcoding workers |
+| 27 | Drift Tolerance (ms) | Maximum allowed inter-camera timestamp drift in milliseconds before flagging Sync Failed |
+| 28 | Run SSIM Quality Audit | Compute grayscale Structural Similarity (SSIM >= 0.98 visually lossless) between raw .avi and converted .mp4 files |
+| 29 | Re-import existing videos | Toggle forced video re-import |
+| 30 | Verify Sync | Re-run inter-camera synchronization preflight on imported trials without re-encoding |
+| 31 | Use These MP4s | Start parallel video import (or adoption) and synchronization verification |
+| 32 | Select All | Check all verified trials for inclusion in downstream steps |
+| 33 | Save Trial Selection | Save the checked trial subset for later processing |
 | 34 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
-| 35 | Excluded automatically because synchronization verification failed | Fix the sync issue and verify the trial again before selecting it. Unavailable in this example. |
-| 36 | Previous: Rig | Return to Rig |
-| 37 | Continue to Label | Proceed to Label |
+| 35 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
+| 36 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
+| 37 | Excluded automatically because synchronization verification failed | Fix the sync issue and verify the trial again before selecting it. Unavailable in this example. |
+| 38 | Previous: Rig | Return to Rig |
+| 39 | Continue to Label | Proceed to Label |
 
 </details>
 
@@ -513,23 +525,23 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 1 | reaching_cohort_01 | Open an existing experiment workspace or create a new configuration folder |
 | 2 | Tag: cohort1 (Multi-View) | Switch the active recording dataset, model tag namespace, or multi-view/single-view mode |
 | 3 | Console | Toggle the live background process log drawer |
-| 4 | System | System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs |
-| 5 | Start | Open the workflow chooser. |
+| 4 | System | System ready (Conda, ffmpeg, and ffprobe detected) — click to manage Conda environments and GPUs |
+| 5 | Start | Return to the workflow chooser |
 | 6 | 1. Rig | Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions |
-| 7 | 2. Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
+| 7 | 2 Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
-| 9 | 4 Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
+| 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
 | 14 | Convert videos | Return to the conversion form. |
-| 15 | Import raw recordings | Choose conversion and synchronization verification. |
-| 16 | Use existing MP4s | Choose videos that are already converted. Verify them before activating the folder. |
-| 17 | Convert videos only | Choose MP4 conversion to an output folder with synchronization checks skipped. |
-| 18 | Raw Recordings Folder | Directory containing raw session recordings (.avi, .mp4, .mkv, or .mov at any folder depth) |
+| 15 | Import raw recordings | Transcode raw recordings into a timestamped run_YYYYMMDD_HHMMSS folder and verify multi-camera synchronization |
+| 16 | Use existing MP4s | Verify synchronization on existing pre-converted MP4 trials in place without re-encoding |
+| 17 | Convert videos only | Transcode recordings into MP4s in a target folder without synchronization checks or workspace changes |
+| 18 | Raw Recordings Folder ? | Directory containing raw session recordings (.avi, .mp4, .mkv, or .mov at any folder depth) |
 | 19 | Browse | Browse for raw session recordings folder |
-| 20 | Scan | Scan the selected folder and count candidate trial directories before converting |
+| 20 | Scan | Scan the selected folder, count candidate trials, and auto-detect camera timestamp files and format |
 | 21 | Destination Output Folder | Target folder where converted H.264 MP4 trials and conversion_ledger.csv will be written |
 | 22 | Browse | Browse for destination output folder |
 | 23 | Encoding & Sync Options | Expand to adjust H.264 video quality, keyframe interval, parallel workers, drift tolerance, and SSIM quality audit |
@@ -556,35 +568,41 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 1 | reaching_cohort_01 | Open an existing experiment workspace or create a new configuration folder |
 | 2 | Tag: cohort1 (Multi-View) | Switch the active recording dataset, model tag namespace, or multi-view/single-view mode |
 | 3 | Console | Toggle the live background process log drawer |
-| 4 | System | System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs |
-| 5 | Start | Open the workflow chooser. |
+| 4 | System | System ready (Conda, ffmpeg, and ffprobe detected) — click to manage Conda environments and GPUs |
+| 5 | Start | Return to the workflow chooser |
 | 6 | 1. Rig | Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions |
-| 7 | 2. Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
+| 7 | 2 Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
-| 9 | 4 Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
+| 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
-| 14 | Change Dataset or Model | Open the run context. Apply saves the dataset, model, and view mode. |
-| 15 | Import raw recordings | Choose conversion and synchronization verification. |
-| 16 | Use existing MP4s | Choose videos that are already converted. Verify them before activating the folder. |
-| 17 | Convert videos only | Choose MP4 conversion to an output folder with synchronization checks skipped. |
-| 18 | Raw Recordings Folder | Directory containing raw session recordings (.avi, .mp4, .mkv, or .mov at any folder depth) |
+| 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
+| 15 | Import raw recordings | Transcode raw recordings into a timestamped run_YYYYMMDD_HHMMSS folder and verify multi-camera synchronization |
+| 16 | Use existing MP4s | Verify synchronization on existing pre-converted MP4 trials in place without re-encoding |
+| 17 | Convert videos only | Transcode recordings into MP4s in a target folder without synchronization checks or workspace changes |
+| 18 | Raw Recordings Folder ? | Directory containing raw session recordings (.avi, .mp4, .mkv, or .mov at any folder depth) |
 | 19 | Browse | Browse for raw session recordings folder |
-| 20 | Scan | Scan the selected folder and count candidate trial directories before converting |
-| 21 | Synchronization Method | Choose how inter-camera frame alignment and temporal drift are validated |
-| 22 | Encoding & Sync Options | Expand to adjust H.264 video quality, keyframe interval, parallel workers, drift tolerance, and SSIM quality audit |
-| 23 | Verify Sync | Re-run inter-camera synchronization preflight on imported trials without re-encoding |
-| 24 | Import & Verify Videos | Start parallel video import (or adoption) and synchronization verification |
-| 25 | Select All | Check all verified trials for inclusion in downstream steps |
-| 26 | Save Trial Selection | Save the checked trial subset for later processing |
-| 27 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
+| 20 | Scan | Scan the selected folder, count candidate trials, and auto-detect camera timestamp files and format |
+| 21 | Synchronization Template / Time Format ? | Choose how inter-camera frame alignment and timestamp files are parsed and validated |
+| 22 | Manual Pattern & Columns | Configure manual filename pattern, column separator, and 1-based column numbers |
+| 23 | Encoding & Sync Options | Expand to adjust H.264 video quality, keyframe interval, parallel workers, drift tolerance, and SSIM quality audit |
+| 24 | Verify Sync | Re-run inter-camera synchronization preflight on imported trials without re-encoding |
+| 25 | Import & Verify Videos | Start parallel video import (or adoption) and synchronization verification |
+| 26 | Select All | Check all verified trials for inclusion in downstream steps |
+| 27 | Save Trial Selection | Save the checked trial subset for later processing |
 | 28 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
 | 29 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
-| 30 | Excluded automatically because synchronization verification failed | Fix the sync issue and verify the trial again before selecting it. Unavailable in this example. |
-| 31 | Previous: Rig | Return to Rig |
-| 32 | Continue to Label | Proceed to Label |
+| 30 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
+| 31 | Excluded automatically because synchronization verification failed | Fix the sync issue and verify the trial again before selecting it. Unavailable in this example. |
+| 32 | Previous: Rig | Return to Rig |
+| 33 | Continue to Label | Proceed to Label |
+| 34 | Running Prediction & Smoothing — completed | Select a current or recent background job to inspect its output |
+| 35 | Clear | Clear visible console text without deleting stored job logs |
+| 36 | Stop Job | Terminate the selected running or queued background job Unavailable in this example. |
+| 37 | Close | Hide the Console drawer while background jobs continue running |
+| 38 | Auto-scroll | Toggle automatic log scrolling |
 
 </details>
 
@@ -602,23 +620,23 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 1 | reaching_cohort_01 | Open an existing experiment workspace or create a new configuration folder |
 | 2 | Tag: cohort1 (Multi-View) | Switch the active recording dataset, model tag namespace, or multi-view/single-view mode |
 | 3 | Console | Toggle the live background process log drawer |
-| 4 | System | System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs |
-| 5 | Start | Open the workflow chooser. |
+| 4 | System | System ready (Conda, ffmpeg, and ffprobe detected) — click to manage Conda environments and GPUs |
+| 5 | Start | Return to the workflow chooser |
 | 6 | 1. Rig | Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions |
-| 7 | 2. Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
+| 7 | 2 Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
-| 9 | 4 Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
+| 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
-| 14 | Change Dataset or Model | Open the run context. Apply saves the dataset, model, and view mode. |
-| 15 | Review Trials | Open the active dataset’s trial table. |
-| 16 | Number of Frames | Set how many synchronized frames to extract from the selected trials. |
-| 17 | Sampling Options | Show or hide these options. |
-| 18 | Sampling Strategy | Choose how the extractor distributes samples across time and appearance. |
-| 19 | Re-extract existing frames | Allow extraction to replace previously sampled frames. |
-| 20 | Extract Frames | Sample synchronized frames from the selected trials. |
+| 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
+| 15 | Review Trials | Open Step 2 (Ingest) to inspect synchronization status and choose included trials |
+| 16 | Number of Frames ? | Total number of synchronized multi-camera frame sets to extract for manual labeling |
+| 17 | Sampling Options | Expand to select K-Means diversity, uniform temporal sampling, or forced re-extraction |
+| 18 | Sampling Strategy ? | Choose how candidate frames are sampled across trial timelines |
+| 19 | Re-extract existing frames | Toggle forced frame re-extraction |
+| 20 | Extract Frames | Sample synchronized frames across all camera views into the Training Datasets & Labels folder |
 | 21 | Previous: Ingest | Return to Ingest |
 | 22 | Continue to Train | Proceed to Train |
 
@@ -636,46 +654,50 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 1 | reaching_cohort_01 | Open an existing experiment workspace or create a new configuration folder |
 | 2 | Tag: cohort1 (Multi-View) | Switch the active recording dataset, model tag namespace, or multi-view/single-view mode |
 | 3 | Console | Toggle the live background process log drawer |
-| 4 | System | System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs |
-| 5 | Start | Open the workflow chooser. |
+| 4 | System | System ready (Conda, ffmpeg, and ffprobe detected) — click to manage Conda environments and GPUs |
+| 5 | Start | Return to the workflow chooser |
 | 6 | 1. Rig | Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions |
-| 7 | 2. Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
+| 7 | 2 Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
-| 9 | 4 Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
+| 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
-| 14 | Change Dataset or Model | Open the run context. Apply saves the dataset, model, and view mode. |
-| 15 | Review Trials | Open the active dataset’s trial table. |
-| 16 | Session | Open another extracted trial or outlier session. |
-| 17 | Active frame | Open a synchronized frame across all camera views. |
-| 18 | Previous frame (&#91;) | Save pending edits and open the previous synchronized frame. |
-| 19 | Next frame (&#93;) | Save pending edits and open the next synchronized frame. |
-| 20 | Save | Save the current frame to the annotation CSV files. |
-| 21 | Prepare Training Dataset | Build Lightning Pose training datasets from the saved labels. |
-| 22 | Camera canvas | Click to place a landmark. Right-click to mark it occluded. Scroll to zoom. |
-| 23 | Camera canvas | Click to place a landmark. Right-click to mark it occluded. Scroll to zoom. |
-| 24 | Occlude | Mark active keypoint occluded in active view |
-| 25 | Image Adjustments | Show or hide these options. |
-| 26 | Brightness | Adjust the display brightness of the camera views. |
+| 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
+| 15 | Review Trials | Open Step 2 (Ingest) to inspect synchronization status and choose included trials |
+| 16 | Session | Select a trial annotation session to inspect or label |
+| 17 | Active frame | Jump directly to a specific extracted frame in this session |
+| 18 | First frame | Jump directly to the first frame in this session |
+| 19 | Previous frame | Previous frame (Left Arrow or &#91;); loops from first frame to last |
+| 20 | Next frame | Next frame (Right Arrow or &#93;); loops from last frame to first |
+| 21 | Last frame | Jump directly to the last frame in this session |
+| 22 | Camera view filter | Display all synchronized camera views side by side or focus on a single camera |
+| 23 | Undo | Undo last keypoint placement or occlusion (Ctrl+Z) Unavailable in this example. |
+| 24 | Save | Save annotations on the current frame to CollectedData CSV (Ctrl+S) |
+| 25 | Prepare Training Dataset | Compile all labeled frames across sessions into a Lightning Pose training dataset ready for Step 4 (Train) |
+| 26 | Camera canvas | Click to place a landmark. Right-click to mark it occluded. Scroll to zoom. |
 | 27 | Camera canvas | Click to place a landmark. Right-click to mark it occluded. Scroll to zoom. |
-| 28 | Camera canvas | Click to place a landmark. Right-click to mark it occluded. Scroll to zoom. |
-| 29 | Contrast | Adjust the display contrast of the camera views. |
-| 30 | Session Filter | Show all sessions or only sessions with extracted outliers. |
-| 31 | Show skeleton lines | Display the saved connections between visible keypoints. |
-| 32 | Auto-advance keypoint | Select the next keypoint after placing the current one. |
-| 33 | Reset Zoom & Pan | Restore the original framing of the camera canvases. |
-| 34 | Extract More / Outlier Frames | Show or hide these options. |
-| 35 | Add Frames per Trial | Set how many additional synchronized frames to sample per trial. |
-| 36 | Add | Extract additional frames per trial while preserving existing labels. |
-| 37 | Sampling | Choose how to sample the additional frames. |
-| 38 | Confidence &lt; | Flag predictions below this confidence when extracting outliers. |
-| 39 | Jump (px) > | Flag predictions that move more than this threshold when extracting outliers. |
-| 40 | Extract Outlier Frames | Sample prediction frames that need review based on confidence and motion. |
-| 41 | Keyboard Shortcuts | Show or hide these options. |
-| 42 | Previous: Ingest | Return to Ingest |
-| 43 | Continue to Train | Proceed to Train |
+| 28 | Occlude | Mark the selected keypoint as occluded (NaN) in the active camera view (Right-click or Delete) |
+| 29 | Click Mode ? | Choose whether clicking a landmark advances to the next label, advances to the next frame, or stays on the current label |
+| 30 | Camera canvas | Click to place a landmark. Right-click to mark it occluded. Scroll to zoom. |
+| 31 | Camera canvas | Click to place a landmark. Right-click to mark it occluded. Scroll to zoom. |
+| 32 | Image Adjustments | Expand to adjust display brightness, contrast, skeleton overlay, or session filter |
+| 33 | Brightness | Adjust canvas preview brightness (display only; does not alter stored PNGs) |
+| 34 | Contrast | Adjust canvas preview contrast (display only; does not alter stored PNGs) |
+| 35 | Session Filter | Show all annotation sessions or filter to active-learning outlier sessions only |
+| 36 | Show skeleton lines | Toggle skeleton edge overlay |
+| 37 | Reset Zoom & Pan | Reset zoom and pan across all camera canvases to fit frame bounds |
+| 38 | Extract More / Outlier Frames | Expand to sample additional frames or run active-learning outlier extraction from model predictions |
+| 39 | Add Frames per Trial | Number of additional synchronized frame sets to append per trial |
+| 40 | Add | Extract additional synchronized frames into the current labeling workspace |
+| 41 | Sampling | Frame sampling strategy for newly added frames |
+| 42 | Confidence &lt; ? | Likelihood threshold below which predicted frames are flagged as low-confidence outliers |
+| 43 | Jump (px) > ? | Frame-to-frame pixel displacement threshold above which kinematic jumps are flagged as outliers |
+| 44 | Extract Outlier Frames | Scan existing 2D predictions using low-confidence, kinematic-jump, and K-Means diversity criteria to extract outlier frames |
+| 45 | Keyboard Shortcuts | Expand to view mouse and keyboard shortcuts for faster multi-camera labeling |
+| 46 | Previous: Ingest | Return to Ingest |
+| 47 | Continue to Train | Proceed to Train |
 
 </details>
 
@@ -701,39 +723,40 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 1 | reaching_cohort_01 | Open an existing experiment workspace or create a new configuration folder |
 | 2 | Tag: cohort1 (Multi-View) | Switch the active recording dataset, model tag namespace, or multi-view/single-view mode |
 | 3 | Console | Toggle the live background process log drawer |
-| 4 | System | System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs |
-| 5 | Start | Open the workflow chooser. |
+| 4 | System | System ready (Conda, ffmpeg, and ffprobe detected) — click to manage Conda environments and GPUs |
+| 5 | Start | Return to the workflow chooser |
 | 6 | 1. Rig | Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions |
-| 7 | 2. Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
+| 7 | 2 Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
-| 9 | 4 Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
+| 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
-| 14 | Change Dataset or Model | Open the run context. Apply saves the dataset, model, and view mode. |
-| 15 | Review Trials | Open the active dataset’s trial table. |
-| 16 | This Computer | Run the job on the machine or WSL environment where the UI was started. |
-| 17 | Cluster | Show server and job options for remote execution. |
-| 18 | Multi-View | Use a model with cross-camera constraints. |
-| 19 | Single-View | Use independent per-camera models. |
-| 20 | Ensemble Size (Models) | Set the number of Lightning Pose models in the ensemble. |
-| 21 | Advanced Training Options | Show or hide these options. |
-| 22 | Maximum Epochs | Set the training epoch limit for each model. |
-| 23 | Backbone Network | Choose the feature extractor used by Lightning Pose. |
-| 24 | Image Size (Height x Width) | Set the training input image height in pixels. |
-| 25 | cfg-lp-w | Set the training input image width in pixels. |
-| 26 | 0 | Target model slot 0 when running the selected training or tracking action. |
-| 27 | 1 | Target model slot 1 when running the selected training or tracking action. |
-| 28 | 2 | Target model slot 2 when running the selected training or tracking action. |
-| 29 | 3 | Target model slot 3 when running the selected training or tracking action. |
-| 30 | 4 | Target model slot 4 when running the selected training or tracking action. |
-| 31 | Re-train completed models | Train the selected models again even if checkpoints already exist. |
-| 32 | Rebuild LP Dataset | Refresh the Lightning Pose dataset from the current labels. |
-| 33 | Train Pose Model | Start local Lightning Pose training for the active model. |
-| 34 | Cluster Jobs | Open the workspace’s remote jobs and backlog history. |
-| 35 | Previous: Label | Return to Label |
-| 36 | Continue to Track | Proceed to Track |
+| 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
+| 15 | Review Trials | Open Step 2 (Ingest) to inspect synchronization status and choose included trials |
+| 16 | Change Folders in Rig | Open Step 1 (Rig) to change where trained models or training datasets are stored |
+| 17 | This Computer | Train directly on this machine's local GPU |
+| 18 | Cluster | Stage training inputs over SSH and submit a detached Slurm or tmux job on a remote GPU server |
+| 19 | Multi-View | Joint multi-camera model leveraging cross-view geometric consistency (_mv) |
+| 20 | Single-View | Independent 2D network per camera view (_sv) |
+| 21 | Ensemble Size (Models) ? | Number of independent random-seed models (1-5) to train for EKS smoothing (3+ recommended) |
+| 22 | Advanced Training Options | Expand to configure maximum epochs, ResNet/ViT backbone, input resolution, or individual model slots |
+| 23 | Maximum Epochs | Upper bound on training epochs per model slot (early stopping halts sooner if validation plateaus) |
+| 24 | Backbone Network | Pretrained Lightning Pose feature extractor (for example, resnet50_animal_ap10k or resnet50) |
+| 25 | Image Size (Height x Width) | Resized input frame height in pixels (multiple of 32) |
+| 26 | Image width | Resized input frame width in pixels (multiple of 32) |
+| 27 | 0 | Target model slot 0 when running the selected training or tracking action. |
+| 28 | 1 | Target model slot 1 when running the selected training or tracking action. |
+| 29 | 2 | Target model slot 2 when running the selected training or tracking action. |
+| 30 | 3 | Target model slot 3 when running the selected training or tracking action. |
+| 31 | 4 | Target model slot 4 when running the selected training or tracking action. |
+| 32 | Re-train completed models | Toggle forced model retraining |
+| 33 | Rebuild LP Dataset | Save modified architecture/image-size settings and regenerate the Lightning Pose training scaffold |
+| 34 | Train Pose Model | Start training the pose ensemble and save checkpoints into the Trained Models Folder |
+| 35 | Cluster Jobs | View active and completed remote training and tracking jobs |
+| 36 | Previous: Label | Return to Label |
+| 37 | Continue to Track | Proceed to Track |
 
 </details>
 
@@ -747,51 +770,52 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 1 | reaching_cohort_01 | Open an existing experiment workspace or create a new configuration folder |
 | 2 | Tag: cohort1 (Multi-View) | Switch the active recording dataset, model tag namespace, or multi-view/single-view mode |
 | 3 | Console | Toggle the live background process log drawer |
-| 4 | System | System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs |
-| 5 | Start | Open the workflow chooser. |
+| 4 | System | System ready (Conda, ffmpeg, and ffprobe detected) — click to manage Conda environments and GPUs |
+| 5 | Start | Return to the workflow chooser |
 | 6 | 1. Rig | Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions |
-| 7 | 2. Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
+| 7 | 2 Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
-| 9 | 4 Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
+| 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
-| 14 | Change Dataset or Model | Open the run context. Apply saves the dataset, model, and view mode. |
-| 15 | Review Trials | Open the active dataset’s trial table. |
-| 16 | This Computer | Run the job on the machine or WSL environment where the UI was started. |
-| 17 | Cluster | Show server and job options for remote execution. |
-| 18 | Training target server | Choose the compute profile that will run training. |
-| 19 | Connect | Open SSH or show the terminal login command for interactive authentication. |
-| 20 | Manage Servers... | Open server profiles and SSH settings. |
-| 21 | Session persistence mode | Choose how the remote training process stays active after disconnecting. |
-| 22 | Upload local training inputs | Stage training projects and dependencies before submitting the remote job. |
-| 23 | Multi-View | Use a model with cross-camera constraints. |
-| 24 | Single-View | Use independent per-camera models. |
-| 25 | Ensemble Size (Models) | Set the number of Lightning Pose models in the ensemble. |
-| 26 | Advanced Training Options | Show or hide these options. |
-| 27 | Maximum Epochs | Set the training epoch limit for each model. |
-| 28 | Backbone Network | Choose the feature extractor used by Lightning Pose. |
-| 29 | Image Size (Height x Width) | Set the training input image height in pixels. |
-| 30 | cfg-lp-w | Set the training input image width in pixels. |
-| 31 | 0 | Target model slot 0 when running the selected training or tracking action. |
-| 32 | 1 | Target model slot 1 when running the selected training or tracking action. |
-| 33 | 2 | Target model slot 2 when running the selected training or tracking action. |
-| 34 | 3 | Target model slot 3 when running the selected training or tracking action. |
-| 35 | 4 | Target model slot 4 when running the selected training or tracking action. |
-| 36 | Re-train completed models | Train the selected models again even if checkpoints already exist. |
-| 37 | Rebuild LP Dataset | Refresh the Lightning Pose dataset from the current labels. |
-| 38 | Submit Detached Training | Stage training inputs as configured and start a durable remote job. |
-| 39 | Cluster Jobs | Open the workspace’s remote jobs and backlog history. |
-| 40 | Previous: Label | Return to Label |
-| 41 | Continue to Track | Proceed to Track |
+| 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
+| 15 | Review Trials | Open Step 2 (Ingest) to inspect synchronization status and choose included trials |
+| 16 | Change Folders in Rig | Open Step 1 (Rig) to change where trained models or training datasets are stored |
+| 17 | This Computer | Train directly on this machine's local GPU |
+| 18 | Cluster | Stage training inputs over SSH and submit a detached Slurm or tmux job on a remote GPU server |
+| 19 | Training target server | Choose the configured SSH GPU server or HPC cluster profile |
+| 20 | Connect | Establish or verify the multiplexed SSH session to this server |
+| 21 | Manage Servers... | Open Compute Server Profiles to add or edit SSH and Slurm settings |
+| 22 | Session persistence mode | Choose how the remote training job stays alive when disconnected |
+| 23 | Upload local training inputs | Toggle pre-submission upload of local training dataset |
+| 24 | Multi-View | Joint multi-camera model leveraging cross-view geometric consistency (_mv) |
+| 25 | Single-View | Independent 2D network per camera view (_sv) |
+| 26 | Ensemble Size (Models) ? | Number of independent random-seed models (1-5) to train for EKS smoothing (3+ recommended) |
+| 27 | Advanced Training Options | Expand to configure maximum epochs, ResNet/ViT backbone, input resolution, or individual model slots |
+| 28 | Maximum Epochs | Upper bound on training epochs per model slot (early stopping halts sooner if validation plateaus) |
+| 29 | Backbone Network | Pretrained Lightning Pose feature extractor (for example, resnet50_animal_ap10k or resnet50) |
+| 30 | Image Size (Height x Width) | Resized input frame height in pixels (multiple of 32) |
+| 31 | Image width | Resized input frame width in pixels (multiple of 32) |
+| 32 | 0 | Target model slot 0 when running the selected training or tracking action. |
+| 33 | 1 | Target model slot 1 when running the selected training or tracking action. |
+| 34 | 2 | Target model slot 2 when running the selected training or tracking action. |
+| 35 | 3 | Target model slot 3 when running the selected training or tracking action. |
+| 36 | 4 | Target model slot 4 when running the selected training or tracking action. |
+| 37 | Re-train completed models | Toggle forced model retraining |
+| 38 | Rebuild LP Dataset | Save modified architecture/image-size settings and regenerate the Lightning Pose training scaffold |
+| 39 | Submit Detached Training | Start training the pose ensemble and save checkpoints into the Trained Models Folder |
+| 40 | Cluster Jobs | View active and completed remote training and tracking jobs |
+| 41 | Previous: Label | Return to Label |
+| 42 | Continue to Track | Proceed to Track |
 
 </details>
 
 | Action | What it does | Next |
 | --- | --- | --- |
 | **This Computer** or **Cluster** | Choose the local GPU environment or a remote server. On Cluster, select the target and session mode. **Connect** checks SSH and **Manage Servers** opens the server profiles. | Confirm the runtime and whether local training inputs should be uploaded. |
-| **Multi-View**, **Single-View**, **Ensemble Size**, and **Advanced Training Options** | Set the view mode and number of Lightning Pose models. Advanced options control epochs, backbone, image size, individual slots, and rerunning completed models. | Review the model tag before submitting or replacing checkpoints. |
+| **Multi-View**, **Single-View**, **Ensemble Size**, and **Advanced Training Options** | Set the view mode and number of Lightning Pose models. Advanced options control epochs, backbone, image size, individual slots, and rerunning completed models. When view mode, backbone, or image dimensions differ from the built dataset, the inline status badge switches to `Rebuild LP dataset needed`. | Review the model tag and dataset status badge before submitting or replacing checkpoints. |
 | **Rebuild LP Dataset** | Rebuilds the datasets from the current labels before training. | Confirm it completed and then launch training. |
 | **Train Pose Model** | Saves the training settings and starts local training through `POST /api/pipeline/run`. | Watch Console and the Training Convergence plot, which reads `metrics.csv`. |
 | **Submit Detached Training** | Saves settings and calls `POST /api/compute/sessions/launch`. The selected profile stages the configured inputs and starts the remote scheduler or detached session. | Check **Cluster Jobs**, then download results when the job finishes. |
@@ -808,36 +832,37 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 1 | reaching_cohort_01 | Open an existing experiment workspace or create a new configuration folder |
 | 2 | Tag: cohort1 (Multi-View) | Switch the active recording dataset, model tag namespace, or multi-view/single-view mode |
 | 3 | Console | Toggle the live background process log drawer |
-| 4 | System | System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs |
-| 5 | Start | Open the workflow chooser. |
+| 4 | System | System ready (Conda, ffmpeg, and ffprobe detected) — click to manage Conda environments and GPUs |
+| 5 | Start | Return to the workflow chooser |
 | 6 | 1. Rig | Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions |
-| 7 | 2. Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
+| 7 | 2 Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
-| 9 | 4 Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
+| 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
-| 14 | Change Dataset or Model | Open the run context. Apply saves the dataset, model, and view mode. |
-| 15 | Review Trials | Open the active dataset’s trial table. |
-| 16 | This Computer | Run the job on the machine or WSL environment where the UI was started. |
-| 17 | Cluster | Show server and job options for remote execution. |
-| 18 | Run Individual Sub-steps & Options | Show or hide these options. |
-| 19 | Kalman Smoothness Parameter | Set the smoothing strength passed to EKS. |
-| 20 | Re-run completed sub-steps | Run the selected tracking steps again even if their outputs already exist. |
-| 21 | 0 | Target model slot 0 when running the selected training or tracking action. |
-| 22 | 1 | Target model slot 1 when running the selected training or tracking action. |
-| 23 | 2 | Target model slot 2 when running the selected training or tracking action. |
-| 24 | 3 | Target model slot 3 when running the selected training or tracking action. |
-| 25 | 4 | Target model slot 4 when running the selected training or tracking action. |
-| 26 | Predict | Run pose inference for this selection with the active model. |
-| 27 | Smooth (EKS) | Smooth predicted 2D coordinates with the Ensemble Kalman Smoother. |
-| 28 | Format 2D | Write Anipose-compatible 2D pose files. |
-| 29 | Render Labeled Videos | Render videos with pose predictions overlaid. |
-| 30 | Track Selected Trials | Run prediction, smoothing, and 2D formatting in sequence. |
-| 31 | Cluster Jobs | Open the workspace’s remote jobs and backlog history. |
-| 32 | Previous: Import | Return to Import |
-| 33 | Continue to Reconstruct 3D | Proceed to Reconstruct 3D |
+| 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
+| 15 | Review Trials | Open Step 2 (Ingest) to inspect synchronization status and choose included trials |
+| 16 | Folders | Open Step 1 (Rig) to inspect or separate the Trained Models Folder from the Run Folder |
+| 17 | This Computer | Run 2D pose prediction and Kalman smoothing on this machine |
+| 18 | Cluster | Run detached batch tracking or quota-aware backlog streaming on a remote SSH/HPC server |
+| 19 | Run Individual Sub-steps & Options | Expand to adjust EKS smoothness, target individual model slots, or run a single sub-step |
+| 20 | Kalman Smoothness Parameter ? | Temporal smoothing strength passed to Ensemble Kalman Smoother (default 10.0) |
+| 21 | Re-run completed sub-steps | Toggle forced re-execution of completed tracking sub-steps |
+| 22 | 0 | Target model slot 0 when running the selected training or tracking action. |
+| 23 | 1 | Target model slot 1 when running the selected training or tracking action. |
+| 24 | 2 | Target model slot 2 when running the selected training or tracking action. |
+| 25 | 3 | Target model slot 3 when running the selected training or tracking action. |
+| 26 | 4 | Target model slot 4 when running the selected training or tracking action. |
+| 27 | Predict | Run 2D keypoint inference only across selected trials |
+| 28 | Smooth (EKS) | Run Ensemble Kalman Smoothing only on existing model predictions |
+| 29 | Format 2D | Convert smoothed 2D CSVs into Anipose pose-2d H5 files ready for triangulation |
+| 30 | Render Labeled Videos | Render 2D keypoint overlay MP4s for visual quality inspection |
+| 31 | Track Selected Trials | Run Predict, Smooth (EKS), and Format 2D sequentially across all selected trials |
+| 32 | Cluster Jobs | View active and completed remote training and tracking jobs |
+| 33 | Previous: Import | Return to Import |
+| 34 | Continue to Reconstruct 3D | Proceed to Reconstruct 3D |
 
 </details>
 
@@ -857,36 +882,37 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 1 | reaching_cohort_01 | Open an existing experiment workspace or create a new configuration folder |
 | 2 | Tag: cohort1 (Multi-View) | Switch the active recording dataset, model tag namespace, or multi-view/single-view mode |
 | 3 | Console | Toggle the live background process log drawer |
-| 4 | System | System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs |
-| 5 | Start | Open the workflow chooser. |
+| 4 | System | System ready (Conda, ffmpeg, and ffprobe detected) — click to manage Conda environments and GPUs |
+| 5 | Start | Return to the workflow chooser |
 | 6 | 1. Rig | Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions |
-| 7 | 2. Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
+| 7 | 2 Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
-| 9 | 4 Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
+| 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
-| 14 | Change Dataset or Model | Open the run context. Apply saves the dataset, model, and view mode. |
-| 15 | Review Trials | Open the active dataset’s trial table. |
-| 16 | This Computer | Run the job on the machine or WSL environment where the UI was started. |
-| 17 | Cluster | Show server and job options for remote execution. |
-| 18 | One Job | Configure a detached remote tracking job. |
-| 19 | Process a Backlog | Configure batches of untracked recordings within available scratch space. |
-| 20 | Remote tracking server | Choose the compute profile that will run tracking. |
-| 21 | Connect | Open SSH or show the terminal login command for interactive authentication. |
-| 22 | Manage Servers... | Open server profiles and SSH settings. |
-| 23 | Tracking session persistence mode | Choose how the remote tracking process stays active after disconnecting. |
-| 24 | Upload local trials and dependencies | Stage the selected trials and their dependencies before starting tracking. |
-| 25 | Predict | Run pose inference for this selection with the active model. |
-| 26 | Smooth (EKS) | Smooth predicted 2D coordinates with the Ensemble Kalman Smoother. |
-| 27 | Format 2D | Write Anipose-compatible 2D pose files. |
-| 28 | Triangulate 3D | Include 3D reconstruction in the remote job after the selected 2D steps. |
-| 29 | Force re-run | Rerun the selected remote steps even if earlier results exist. |
-| 30 | Submit Tracking Job | Stage inputs as configured and queue the selected tracking steps. |
-| 31 | Cluster Jobs | Open the workspace’s remote jobs and backlog history. |
-| 32 | Previous: Import | Return to Import |
-| 33 | Continue to Reconstruct 3D | Proceed to Reconstruct 3D |
+| 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
+| 15 | Review Trials | Open Step 2 (Ingest) to inspect synchronization status and choose included trials |
+| 16 | Folders | Open Step 1 (Rig) to inspect or separate the Trained Models Folder from the Run Folder |
+| 17 | This Computer | Run 2D pose prediction and Kalman smoothing on this machine |
+| 18 | Cluster | Run detached batch tracking or quota-aware backlog streaming on a remote SSH/HPC server |
+| 19 | One Job | Submit a single detached Slurm or tmux tracking session for the active dataset |
+| 20 | Process a Backlog | Automatically stream untracked trials in disk-quota-bounded batches, pull results, and optionally clean remote scratch |
+| 21 | Remote tracking server | Choose the compute profile that will run tracking. |
+| 22 | Connect | Establish or verify the multiplexed SSH connection to this server |
+| 23 | Manage Servers... | Open Compute Server Profiles to add or edit remote SSH/HPC servers |
+| 24 | Tracking session persistence mode | Select how the remote tracking session persists when disconnected |
+| 25 | Upload local trials and dependencies | Toggle pre-submission upload of local trials and model checkpoints |
+| 26 | Predict | Run pose inference for this selection with the active model. |
+| 27 | Smooth (EKS) | Smooth predicted 2D coordinates with the Ensemble Kalman Smoother. |
+| 28 | Format 2D | Write Anipose-compatible 2D pose files. |
+| 29 | Triangulate 3D | Include 3D reconstruction in the remote job after the selected 2D steps. |
+| 30 | Force re-run | Toggle forced remote re-execution |
+| 31 | Submit Tracking Job | Stage inputs and submit a disconnect-safe remote tracking job |
+| 32 | Cluster Jobs | View active and completed remote training and tracking jobs |
+| 33 | Previous: Import | Return to Import |
+| 34 | Continue to Reconstruct 3D | Proceed to Reconstruct 3D |
 
 </details>
 
@@ -897,8 +923,8 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 
 | No. | Control | Detail |
 | --- | --- | --- |
-| 1 | Refresh Jobs | Poll the cluster and update the status of recorded or discovered jobs. |
-| 2 | Close | Dismiss this panel. |
+| 1 | Refresh Jobs | Query remote SSH and cluster profiles to update job states |
+| 2 | Close | Close modal (Esc) |
 | 3 | Reuse Settings | Load the server and batch settings for review before starting. |
 | 4 | Logs | Open the selected remote job’s log viewer. |
 | 5 | Download Results | This session has no recorded result destination. Unavailable in this example. |
@@ -937,8 +963,8 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 
 | No. | Control | Detail |
 | --- | --- | --- |
-| 1 | Refresh Jobs | Poll the cluster and update the status of recorded or discovered jobs. |
-| 2 | Close | Dismiss this panel. |
+| 1 | Refresh Jobs | Query remote SSH and cluster profiles to update job states |
+| 2 | Close | Close modal (Esc) |
 | 3 | Reuse Settings | Load the server and batch settings for review before starting. |
 | 4 | Logs | Open the selected remote job’s log viewer. |
 | 5 | Download Results | This session has no recorded result destination. Unavailable in this example. |
@@ -962,39 +988,40 @@ Detached scheduler and tmux jobs continue when you close the browser. If the loc
 | 1 | reaching_cohort_01 | Open an existing experiment workspace or create a new configuration folder |
 | 2 | Tag: cohort1 (Multi-View) | Switch the active recording dataset, model tag namespace, or multi-view/single-view mode |
 | 3 | Console | Toggle the live background process log drawer |
-| 4 | System | System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs |
-| 5 | Start | Open the workflow chooser. |
+| 4 | System | System ready (Conda, ffmpeg, and ffprobe detected) — click to manage Conda environments and GPUs |
+| 5 | Start | Return to the workflow chooser |
 | 6 | 1. Rig | Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions |
-| 7 | 2. Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
+| 7 | 2 Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
-| 9 | 4 Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
+| 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
-| 14 | Change Dataset or Model | Open the run context. Apply saves the dataset, model, and view mode. |
-| 15 | Review Trials | Open the active dataset’s trial table. |
-| 16 | This Computer | Run the job on the machine or WSL environment where the UI was started. |
-| 17 | Cluster | Show server and job options for remote execution. |
-| 18 | One Job | Configure a detached remote tracking job. |
-| 19 | Process a Backlog | Configure batches of untracked recordings within available scratch space. |
-| 20 | Backlog target server | Choose the cluster profile and scratch location for batch processing. |
-| 21 | Connect | Open SSH or show the terminal login command for interactive authentication. |
-| 22 | Manage Servers... | Open server profiles and SSH settings. |
-| 23 | Batch Policy | Limit each batch by upload size, trials per experiment, or the remaining backlog. |
-| 24 | Maximum Trial Upload per Batch (GiB) | Cap the recording data selected for upload in one batch. |
-| 25 | Preview the first batch without connecting | Run the backlog in preview mode using the local trial selection. |
-| 26 | Remote Disk Cleanup | Show or hide these options. |
-| 27 | Cleanup workspace | Choose the remote workspace whose eligible videos will be audited. |
-| 28 | 1. Run Cleanup Audit | Preview eligible remote videos and their reclaimable size. This records an approval. |
-| 29 | 2. Confirm Delete Verified Videos | Apply the recorded approval after rechecking the file set and 3D results. |
-| 30 | Discard Approval | Remove the saved cleanup approval. |
-| 31 | Allow this backlog to remove remote videos after local 3D verification | Allow automatic cleanup for this backlog after verifying the batch’s downloaded 3D results. |
-| 32 | Preview Batch | Estimate the first batch from local recordings, sizes, and the chosen policy. |
-| 33 | Start or Resume Backlog | Start processing or use a matching dataset, model, and server checkpoint. |
-| 34 | Cluster Jobs | Open the workspace’s remote jobs and backlog history. |
-| 35 | Previous: Import | Return to Import |
-| 36 | Continue to Reconstruct 3D | Proceed to Reconstruct 3D |
+| 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
+| 15 | Review Trials | Open Step 2 (Ingest) to inspect synchronization status and choose included trials |
+| 16 | Folders | Open Step 1 (Rig) to inspect or separate the Trained Models Folder from the Run Folder |
+| 17 | This Computer | Run 2D pose prediction and Kalman smoothing on this machine |
+| 18 | Cluster | Run detached batch tracking or quota-aware backlog streaming on a remote SSH/HPC server |
+| 19 | One Job | Submit a single detached Slurm or tmux tracking session for the active dataset |
+| 20 | Process a Backlog | Automatically stream untracked trials in disk-quota-bounded batches, pull results, and optionally clean remote scratch |
+| 21 | Backlog target server | Choose the remote HPC profile used to stream untracked trial batches |
+| 22 | Connect | Establish or verify the multiplexed SSH session to this server |
+| 23 | Manage Servers... | Open Compute Server Profiles to add or edit remote SSH/HPC servers |
+| 24 | Batch Policy ? | Choose how untracked trials are partitioned into upload batches |
+| 25 | Maximum Trial Upload per Batch (GiB) | Maximum total MP4 size uploaded in a single HPC batch (GiB) |
+| 26 | Preview the first batch without connecting | Toggle local dry-run batch preview |
+| 27 | Remote Disk Cleanup | Expand to audit and delete remote raw MP4s only after verified 3D trajectories are saved locally |
+| 28 | Cleanup workspace | Select the remote batch workspace or server data root to audit for cleanup |
+| 29 | 1. Run Cleanup Audit | Step 1: Verify byte-for-byte local 3D trajectory provenance before approving any remote MP4 deletion |
+| 30 | 2. Confirm Delete Verified Videos | Step 2: Permanently delete only remote MP4s that passed the cleanup audit |
+| 31 | Discard Approval | Cancel the pending cleanup approval without deleting remote files |
+| 32 | Allow this backlog to remove remote videos after local 3D verification | Toggle automatic post-verification remote MP4 cleanup |
+| 33 | Preview Batch | Inspect which untracked trials and total GiB will be included in the next batch |
+| 34 | Start or Resume Backlog | Start or resume automated quota-bounded batch upload, remote tracking, and result download |
+| 35 | Cluster Jobs | View active and completed remote training and tracking jobs |
+| 36 | Previous: Import | Return to Import |
+| 37 | Continue to Reconstruct 3D | Proceed to Reconstruct 3D |
 
 </details>
 
@@ -1019,18 +1046,18 @@ Detached scheduler and tmux jobs continue when you close the browser. If the loc
 | 1 | reaching_cohort_01 | Open an existing experiment workspace or create a new configuration folder |
 | 2 | Tag: cohort1 (Multi-View) | Switch the active recording dataset, model tag namespace, or multi-view/single-view mode |
 | 3 | Console | Toggle the live background process log drawer |
-| 4 | System | System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs |
-| 5 | Start | Open the workflow chooser. |
+| 4 | System | System ready (Conda, ffmpeg, and ffprobe detected) — click to manage Conda environments and GPUs |
+| 5 | Start | Return to the workflow chooser |
 | 6 | 1. Rig | Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions |
-| 7 | 2. Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
+| 7 | 2 Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
-| 9 | 4 Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
+| 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
-| 14 | Change Dataset or Model | Open the run context. Apply saves the dataset, model, and view mode. |
-| 15 | Review Trials | Open the active dataset’s trial table. |
+| 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
+| 15 | Review Trials | Open Step 2 (Ingest) to inspect synchronization status and choose included trials |
 | 16 | Checkerboard | Standard checkerboard pattern parameterized by inner corner intersections |
 | 17 | ChArUco | ChArUco board combining checkerboard corners with ArUco markers for partial-occlusion robustness |
 | 18 | Board rows | Number of inner corner rows (Checkerboard) or grid square rows (ChArUco) |
@@ -1041,19 +1068,18 @@ Detached scheduler and tmux jobs continue when you close the browser. If the loc
 | 23 | Browse | Browse for raw calibration recordings folder |
 | 24 | Import Videos | Transcode calibration recordings into &lt;calibration_root>/calibration/ and write a starter config.toml |
 | 25 | Lens & Board File Options | Expand for fisheye distortion modeling, forced re-calibration, or writing config.toml without solving |
-| 26 | Save Board Config Only | Write board parameters to &lt;calibration_root>/config.toml without running calibration yet |
-| 27 | Fisheye lens distortion model | Toggle fisheye lens distortion model |
-| 28 | Re-calibrate from scratch | Toggle forced re-calibration |
-| 29 | Use Saved Calibration | Continue to 3D reconstruction using the existing calibration. |
-| 30 | Recalibrate Cameras | Save board configuration and solve camera calibration |
-| 31 | Previous: Track | Return to Track |
-| 32 | Continue to Triangulate | Proceed to Triangulate |
+| 26 | Fisheye lens distortion model | Toggle fisheye lens distortion model |
+| 27 | Re-calibrate from scratch | Toggle forced re-calibration |
+| 28 | Save Board Config Only | Write board parameters to &lt;calibration_root>/config.toml without running calibration yet |
+| 29 | Calibrate Cameras | Save board configuration and solve camera calibration |
+| 30 | Previous: Track | Return to Track |
+| 31 | Continue to Triangulate | Proceed to Triangulate |
 
 </details>
 
 | Action | What it does | Next |
 | --- | --- | --- |
-| **Checkerboard** or **ChArUco**, geometry fields, and **Lens & Board File Options** | Set the board type, dimensions, and lens settings used by Anipose. **Save Board Config Only** writes `config.toml` through `POST /api/calibration/config`. | Double-check measured board dimensions and units before solving. |
+| **Checkerboard** or **ChArUco**, geometry fields, and **Lens & Board File Options** | Set the board type, dimensions, and lens settings used by Anipose. Editing board fields flips the inline badge to `Unsaved board edits`; **Save Board Config Only** writes `config.toml` through `POST /api/calibration/config` and confirms `Board saved` with a timestamp. | Double-check measured board dimensions and units before solving. |
 | **Import Raw Calibration Videos**, **Browse**, and **Import Videos** | Sends recordings and the configured calibration destination to `POST /api/ingest`. A video re-import preserves board settings. | Confirm the calibration video folder, then solve. |
 | **Calibrate Cameras** or **Recalibrate Cameras** | Saves board settings and queues Anipose calibration through `POST /api/pipeline/run`. A successful solve publishes `calibration.toml`. | If a solve fails, inspect the job log and use the previously saved calibration if appropriate. |
 | **Use Saved Calibration** | Opens the 3D stage with the calibration already configured for the workspace. | Confirm 2D poses exist for the selected trials. |
@@ -1068,18 +1094,18 @@ Detached scheduler and tmux jobs continue when you close the browser. If the loc
 | 1 | reaching_cohort_01 | Open an existing experiment workspace or create a new configuration folder |
 | 2 | Tag: cohort1 (Multi-View) | Switch the active recording dataset, model tag namespace, or multi-view/single-view mode |
 | 3 | Console | Toggle the live background process log drawer |
-| 4 | System | System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs |
-| 5 | Start | Open the workflow chooser. |
+| 4 | System | System ready (Conda, ffmpeg, and ffprobe detected) — click to manage Conda environments and GPUs |
+| 5 | Start | Return to the workflow chooser |
 | 6 | 1. Rig | Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions |
-| 7 | 2. Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
+| 7 | 2 Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
-| 9 | 4 Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
+| 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
-| 14 | Change Dataset or Model | Open the run context. Apply saves the dataset, model, and view mode. |
-| 15 | Review Trials | Open the active dataset’s trial table. |
+| 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
+| 15 | Review Trials | Open Step 2 (Ingest) to inspect synchronization status and choose included trials |
 | 16 | Checkerboard | Standard checkerboard pattern parameterized by inner corner intersections |
 | 17 | ChArUco | ChArUco board combining checkerboard corners with ArUco markers for partial-occlusion robustness |
 | 18 | Board rows | Number of inner corner rows (Checkerboard) or grid square rows (ChArUco) |
@@ -1093,13 +1119,12 @@ Detached scheduler and tmux jobs continue when you close the browser. If the loc
 | 26 | Browse | Browse for raw calibration recordings folder |
 | 27 | Import Videos | Transcode calibration recordings into &lt;calibration_root>/calibration/ and write a starter config.toml |
 | 28 | Lens & Board File Options | Expand for fisheye distortion modeling, forced re-calibration, or writing config.toml without solving |
-| 29 | Save Board Config Only | Write board parameters to &lt;calibration_root>/config.toml without running calibration yet |
-| 30 | Fisheye lens distortion model | Toggle fisheye lens distortion model |
-| 31 | Re-calibrate from scratch | Toggle forced re-calibration |
-| 32 | Use Saved Calibration | Continue to 3D reconstruction using the existing calibration. |
-| 33 | Recalibrate Cameras | Save board configuration and solve camera calibration |
-| 34 | Previous: Track | Return to Track |
-| 35 | Continue to Triangulate | Proceed to Triangulate |
+| 29 | Fisheye lens distortion model | Toggle fisheye lens distortion model |
+| 30 | Re-calibrate from scratch | Toggle forced re-calibration |
+| 31 | Save Board Config Only | Write board parameters to &lt;calibration_root>/config.toml without running calibration yet |
+| 32 | Calibrate Cameras | Save board configuration and solve camera calibration |
+| 33 | Previous: Track | Return to Track |
+| 34 | Continue to Triangulate | Proceed to Triangulate |
 
 </details>
 
@@ -1113,26 +1138,27 @@ Detached scheduler and tmux jobs continue when you close the browser. If the loc
 | 1 | reaching_cohort_01 | Open an existing experiment workspace or create a new configuration folder |
 | 2 | Tag: cohort1 (Multi-View) | Switch the active recording dataset, model tag namespace, or multi-view/single-view mode |
 | 3 | Console | Toggle the live background process log drawer |
-| 4 | System | System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs |
-| 5 | Start | Open the workflow chooser. |
+| 4 | System | System ready (Conda, ffmpeg, and ffprobe detected) — click to manage Conda environments and GPUs |
+| 5 | Start | Return to the workflow chooser |
 | 6 | 1. Rig | Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions |
-| 7 | 2. Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
+| 7 | 2 Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
-| 9 | 4 Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
+| 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
-| 14 | Change Dataset or Model | Open the run context. Apply saves the dataset, model, and view mode. |
-| 15 | Review Trials | Open the active dataset’s trial table. |
-| 16 | Also generate static 3D trajectory plots | Queue the plots after reconstructing the selected trials. |
-| 17 | Triangulation Options | Show or hide these options. |
-| 18 | Confidence Threshold | Set the minimum 2D prediction confidence used for 3D reconstruction. |
-| 19 | Run Static Plots Only | Generate plots from already reconstructed coordinates. |
-| 20 | Re-run completed trials | Regenerate 3D results for selected trials that already have reconstruction output. |
-| 21 | Reconstruct 3D | Triangulate selected trials using formatted 2D poses and camera calibration. |
-| 22 | Previous: Calibrate | Return to Calibrate |
-| 23 | Continue to Export | Proceed to Export |
+| 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
+| 15 | Review Trials | Open Step 2 (Ingest) to inspect synchronization status and choose included trials |
+| 16 | Also generate static 3D trajectory plots | Toggle static 3D trajectory figure generation |
+| 17 | Triangulation Options | Expand to adjust minimum 2D keypoint confidence threshold, force re-triangulation, or render static 3D plots only |
+| 18 | Confidence Threshold ? | Minimum 2D confidence score &#91;0.0, 1.0&#93; required to include a camera view in 3D triangulation |
+| 19 | Run Static Plots Only | Regenerate static 3D orthographic figures from existing 3D CSVs without re-running triangulation |
+| 20 | Re-run completed trials | Toggle forced 3D re-triangulation |
+| 21 | Calibrate Cameras | Open Step 6 (Calibrate) to solve camera intrinsics and extrinsics |
+| 22 | Reconstruct 3D | Triangulate calibrated 3D world coordinates across all selected trials |
+| 23 | Previous: Calibrate | Return to Calibrate |
+| 24 | Continue to Export | Proceed to Export |
 
 </details>
 
@@ -1150,34 +1176,35 @@ Detached scheduler and tmux jobs continue when you close the browser. If the loc
 | 1 | reaching_cohort_01 | Open an existing experiment workspace or create a new configuration folder |
 | 2 | Tag: cohort1 (Multi-View) | Switch the active recording dataset, model tag namespace, or multi-view/single-view mode |
 | 3 | Console | Toggle the live background process log drawer |
-| 4 | System | System ready (Conda and FFmpeg detected) — click to manage Conda environments and GPUs |
-| 5 | Start | Open the workflow chooser. |
+| 4 | System | System ready (Conda, ffmpeg, and ffprobe detected) — click to manage Conda environments and GPUs |
+| 5 | Start | Return to the workflow chooser |
 | 6 | 1. Rig | Step 1 (Rig): Define workspace folder, cameras, keypoints, skeleton, and virtual mirror regions |
-| 7 | 2. Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
+| 7 | 2 Ingest | Step 2 (Ingest): Import raw recordings or adopt existing MP4s and verify inter-camera synchronization |
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
-| 9 | 4 Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
+| 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
-| 14 | Change Dataset or Model | Open the run context. Apply saves the dataset, model, and view mode. |
-| 15 | Review Trials | Open the active dataset’s trial table. |
-| 16 | Copy Export Folder | Copy the local export folder path. |
-| 17 | Export 3D Trajectories | Write trajectory CSVs and the avialsync manifest into the export folder. |
-| 18 | Diagnostics | Show or hide these options. |
-| 19 | Run Evaluation Plots | Generate evaluation diagnostics from available data. |
+| 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
+| 15 | Review Trials | Open Step 2 (Ingest) to inspect synchronization status and choose included trials |
+| 16 | Copy Export Folder | Copy the tracking_export/ directory path to the clipboard |
+| 17 | Export 3D Trajectories | Validate and package current 3D trajectories and camera manifests into tracking_export/ |
+| 18 | Diagnostics | Expand to view 3D evaluation figures, conversion ledgers, and SSIM quality audit reports |
+| 19 | Run Evaluation Plots | Generate 2D/3D tracking accuracy and smoothing diagnostic figures |
 | 20 | 3D Trajectory Static Plots: date-2026-11-15__experiment-reaching__trial-trial_01__camera-3D__tag-cohort1_mv__filter-eks__static.png | Open this figure in the larger preview. |
 | 21 | Evaluation Raincloud & Error Plots: SideCam_multiview_error_plot.png | Open this figure in the larger preview. |
-| 22 | Repository Summary Plots: frame_loss_scatter.png | Open this figure in the larger preview. |
-| 23 | Sync & Quality Ledgers | Show or hide these options. |
-| 24 | Run SSIM Quality Audit | Compare source and converted image quality where both videos are available. |
-| 25 | Previous: Triangulate | Return to Triangulate |
+| 22 | Repository Evaluation Outputs: FaceCam_singleview_error_plot.png | Open this figure in the larger preview. |
+| 23 | Repository Summary Plots: frame_loss_scatter.png | Open this figure in the larger preview. |
+| 24 | Sync & Quality Ledgers | Expand to inspect per-file transcoding records and grayscale SSIM scores |
+| 25 | Run SSIM Quality Audit | Compute Structural Similarity (SSIM >= 0.98 visually lossless) between raw source files and converted MP4s |
+| 26 | Previous: Triangulate | Return to Triangulate |
 
 </details>
 
 | Action | What it does | Next |
 | --- | --- | --- |
-| **Export 3D Trajectories** | `POST /api/reports/export-avialsync` writes trajectory CSVs and `avialsync_manifest.json` under `tracking_export/`. | Check the result count and export folder. |
+| **Export 3D Trajectories** | `POST /api/reports/export-avialsync` writes trajectory CSVs and `avialsync_manifest.json` under `tracking_export/` and records a `Last exported at HH:MM:SS` timestamp. | Check the result count and export folder. |
 | **Copy Export Folder** | Copies the local folder path. | Open the bundle in avialsync separately. [avialsync user documentation](https://avialsync.readthedocs.io/en/stable/index.html) |
 | **Diagnostics**, figure tile, and **Close** | Loads reports with `GET /api/reports/summary` and serves plot images through `GET /api/reports/image`. Clicking a tile opens the selected image. | Close the preview to return to the reports. |
 | **Run Evaluation Plots**, **Sync & Quality Ledgers**, **Run SSIM Quality Audit** | Runs the requested diagnostic job or shows saved conversion and image quality records. | Inspect the ledger for the affected trial before rerunning work. |
@@ -1310,7 +1337,7 @@ Detached scheduler and tmux jobs continue when you close the browser. If the loc
 | **Connect SSH Session**, **Copy Login Command**, **Disconnect** | Opens or closes a reusable SSH connection. For interactive 2FA, copy the terminal command and finish authentication in the environment hosting the SSH client. | Return to the browser and refresh or continue the job. |
 | **Scan HPC Envs** and **Remote Conda Environments** | Saves usable profile details, queries the remote environments, and fills the activation command for a chosen environment. | Set the pipeline role mappings in System when needed. |
 | **Update Script Preview** and step checkboxes | Sends the draft profile and selected steps to `POST /api/compute/preview-script`. The preview shows the scheduler script without submitting compute. | Check module loads and resource requests, then save. |
-| **Save Profile**, **Test SSH & Cluster**, **Delete** | Creates or edits the profile, verifies connectivity, or removes the saved profile using the compute-profile API. | Select the saved profile in Train or Track. Use Cluster Jobs to stop a running job. |
+| **Save Profile**, **Test SSH & Cluster**, **Delete** | Creates or edits the profile (updating the inline `Unsaved edits` -> `Profile saved` pill), verifies connectivity, or removes the saved profile using the compute-profile API. | Select the saved profile in Train or Track. Use Cluster Jobs to stop a running job. |
 
 ## Operational follow-up
 

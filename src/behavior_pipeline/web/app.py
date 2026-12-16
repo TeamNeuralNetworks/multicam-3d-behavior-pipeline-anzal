@@ -1524,12 +1524,20 @@ def create_app(
             cams_cfg = list(cfg.get("cameras") or [])
             sv_dir = model_tag_dir / "single"
             if cams_cfg and sv_dir.exists():
+                slot_dirs = [d for d in sorted(sv_dir.glob("model_*")) if d.is_dir()]
                 has_trained_model = all(
-                    (sv_dir / cam).exists()
-                    and any(
-                        _hw._is_training_complete(slot_dir, max_epochs=max_ep)
-                        for slot_dir in sorted((sv_dir / cam).glob("model_*"))
-                        if slot_dir.is_dir()
+                    any(
+                        (slot_dir / cam).is_dir()
+                        and _hw._is_training_complete(slot_dir / cam, max_epochs=max_ep)
+                        for slot_dir in slot_dirs
+                    )
+                    or (
+                        (sv_dir / cam).is_dir()
+                        and any(
+                            _hw._is_training_complete(legacy_slot, max_epochs=max_ep)
+                            for legacy_slot in sorted((sv_dir / cam).glob("model_*"))
+                            if legacy_slot.is_dir()
+                        )
                     )
                     for cam in cams_cfg
                 )

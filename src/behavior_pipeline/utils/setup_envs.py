@@ -69,10 +69,16 @@ def _maybe_apply_wsl2_dali_patch(package_name: str, env_prefix: Path) -> None:
         return
     candidates = sorted((env_prefix / "lib").glob("python*/site-packages/lightning_pose/data/dali.py"))
     if not candidates:
+        print(
+            f"Warning: Could not find lightning_pose/data/dali.py under {env_prefix} "
+            "to apply the WSL2 CPU video reader patch."
+        )
         return
     res = set_wsl2_dali_patch(enable=True, dali_py_path=candidates[0])
     if res.get("ok"):
         print(f"WSL2 detected: automatically applied NVIDIA DALI CPU video reader patch ({candidates[0]}).")
+    else:
+        print(f"Warning: Could not apply WSL2 DALI patch ({candidates[0]}): {res.get('error')}")
 
 
 def create_new_env(package_name):

@@ -4,10 +4,12 @@ import {
   copyPath,
   escapeHtml,
   focusJobInTerminal,
+  formatActionTimestamp,
   openComputeProfilesModal,
   openLightbox,
   refreshPipelineStatus,
   renderStepFooter,
+  runButtonAction,
   showToast,
   state,
   updateStepperAndProgress,
@@ -19,6 +21,8 @@ let envScope = "local"; // "local" | "remote"
 let cachedLocalEnvInfo = null;
 let remoteEnvProfiles = [];
 let selectedRemoteEnvProfileId = "";
+let lastExportedAt = null;
+let lastExportedConfigPath = null;
 
 export function initReportsAndEnvs() {
   mountStep7Triangulate();
@@ -325,8 +329,12 @@ export async function refreshExportStep(exportResult = null) {
     }
 
     const ready3d = (status && status.pose3d_ready_trials) || 0;
+    const exportTimeSuffix =
+      lastExportedAt && lastExportedConfigPath === configPath
+        ? ` · Last exported at ${lastExportedAt}`
+        : "";
     document.getElementById("export-ready-note").textContent =
-      `${ready3d} reconstructed 3D trial(s) available for export.`;
+      `${ready3d} reconstructed 3D trial(s) available for export.${exportTimeSuffix}`;
 
     renderPlotGallery(summary.plots || []);
     renderCsvPreview("ledger-table-wrap", summary.conversion_ledger, "No conversion ledger generated yet.");
@@ -735,29 +743,38 @@ export async function scanRemoteEnvironments() {
         if (selEl.value) pyInp.value = selEl.value;
       });
 
-      rowCard.querySelector(".btn-save-remote-map").addEventListener("click", async () => {
+      const mapRemoteBtn = rowCard.querySelector(".btn-save-remote-map");
+      mapRemoteBtn.addEventListener("click", async () => {
         const pyPath = pyInp.value.trim();
         if (!pyPath) {
           showToast("Select a remote Conda environment or enter its Python binary path.", true);
           return;
         }
-        try {
-          const mapRes = await apiPost(
-            `/api/compute/profiles/${encodeURIComponent(profileId)}/environments/map`,
-            {
-              role: def.key,
-              python_path: pyPath,
-              config_path: state.activeConfigPath,
+        await runButtonAction(
+          mapRemoteBtn,
+          async () => {
+            try {
+              const mapRes = await apiPost(
+                `/api/compute/profiles/${encodeURIComponent(profileId)}/environments/map`,
+                {
+                  role: def.key,
+                  python_path: pyPath,
+                  config_path: state.activeConfigPath,
+                }
+              );
+              if (mapRes && mapRes.ok === false) {
+                throw new Error(mapRes.error || mapRes.message || "Failed to save remote mapping.");
+              }
+              showToast(`Saved remote ${def.defaultLabel} mapping to ~/.behavior_pipeline_envs.json.`);
+              await scanRemoteEnvironments();
+              return true;
+            } catch (err) {
+              showToast(`Remote mapping failed: ${err.message}`, true);
+              return false;
             }
-          );
-          if (mapRes && mapRes.ok === false) {
-            throw new Error(mapRes.error || mapRes.message || "Failed to save remote mapping.");
-          }
-          showToast(`Saved remote ${def.defaultLabel} mapping to ~/.behavior_pipeline_envs.json.`);
-          await scanRemoteEnvironments();
-        } catch (err) {
-          showToast(`Remote mapping failed: ${err.message}`, true);
-        }
+          },
+          { busyLabel: "Saving...", doneLabel: "Saved" }
+        );
       });
 
       rolesContainer.appendChild(rowCard);
@@ -861,29 +878,47 @@ export async function refreshEnvsView() {
         if (sel.value) pyInp.value = sel.value;
       });
 
-      rowCard.querySelector(".btn-map-env").addEventListener("click", async () => {
+      const mapLocalBtn = rowCard.querySelector(".btn-map-env");
+      mapLocalBtn.addEventListener("click", async () => {
         const pyPath = pyInp.value.trim();
         if (!pyPath) {
           showToast("Provide a Python interpreter path.", true);
           return;
         }
-        try {
-          await apiPost("/api/environments/map", { role_key: roleKey, python_path: pyPath });
-          showToast(`Mapped ${role.label}.`);
-          await refreshEnvsView();
-        } catch (err) {
-          showToast(err.message, true);
-        }
+        await runButtonAction(
+          mapLocalBtn,
+          async () => {
+            try {
+              await apiPost("/api/environments/map", { role_key: roleKey, python_path: pyPath });
+              showToast(`Mapped ${role.label}.`);
+              await refreshEnvsView();
+              return true;
+            } catch (err) {
+              showToast(err.message, true);
+              return false;
+            }
+          },
+          { busyLabel: "Saving...", doneLabel: "Saved" }
+        );
       });
 
-      rowCard.querySelector(".btn-prov-env").addEventListener("click", async () => {
-        try {
-          const res = await apiPost("/api/environments/provision", { role_key: roleKey });
-          showToast(`Provisioning ${role.label} in background...`);
-          await focusJobInTerminal(res.job);
-        } catch (err) {
-          showToast(err.message, true);
-        }
+      const provBtn = rowCard.querySelector(".btn-prov-env");
+      provBtn.addEventListener("click", async () => {
+        await runButtonAction(
+          provBtn,
+          async () => {
+            try {
+              const res = await apiPost("/api/environments/provision", { role_key: roleKey });
+              showToast(`Provisioning ${role.label} in background...`);
+              await focusJobInTerminal(res.job);
+              return true;
+            } catch (err) {
+              showToast(err.message, true);
+              return false;
+            }
+          },
+          { busyLabel: "Starting..." }
+        );
       });
 
       rolesContainer.appendChild(rowCard);
@@ -945,53 +980,76 @@ function bindReportsAndEnvsEvents() {
     const withPlots = document.getElementById("triangulate-with-plots").checked;
     const force = document.getElementById("triangulate-force").checked;
 
-    try {
-      if (withPlots) {
-        const res = await apiPost("/api/pipeline/run-sequence", {
-          config_path: state.activeConfigPath,
-          steps: ["triangulate", "visualize-3d"],
-          score_threshold: scoreThreshold,
-          static_only: true,
-          force,
-        });
-        showToast("Reconstructing 3D trajectories and generating static 3D plots...");
-        await focusJobInTerminal(res.job);
-      } else {
-        const res = await apiPost("/api/pipeline/run", {
-          config_path: state.activeConfigPath,
-          target_type: "step",
-          target_name: "triangulate",
-          score_threshold: scoreThreshold,
-          force,
-        });
-        showToast("Reconstructing 3D trajectories...");
-        await focusJobInTerminal(res.job);
-      }
-    } catch (err) {
-      showToast(`Triangulation failed to start: ${err.message}`, true);
-    }
+    await runButtonAction(
+      "btn-run-triangulate",
+      async () => {
+        try {
+          if (withPlots) {
+            const res = await apiPost("/api/pipeline/run-sequence", {
+              config_path: state.activeConfigPath,
+              steps: ["triangulate", "visualize-3d"],
+              score_threshold: scoreThreshold,
+              static_only: true,
+              force,
+            });
+            showToast("Reconstructing 3D trajectories and generating static 3D plots...");
+            await focusJobInTerminal(res.job);
+          } else {
+            const res = await apiPost("/api/pipeline/run", {
+              config_path: state.activeConfigPath,
+              target_type: "step",
+              target_name: "triangulate",
+              score_threshold: scoreThreshold,
+              force,
+            });
+            showToast("Reconstructing 3D trajectories...");
+            await focusJobInTerminal(res.job);
+          }
+          return true;
+        } catch (err) {
+          showToast(`Triangulation failed to start: ${err.message}`, true);
+          return false;
+        }
+      },
+      { busyLabel: "Starting..." }
+    );
   });
 
   document.getElementById("btn-run-static-plots-only").addEventListener("click", async () => {
     if (!state.activeConfigPath) return;
-    try {
-      const res = await apiPost("/api/pipeline/run", {
-        config_path: state.activeConfigPath,
-        target_type: "step",
-        target_name: "visualize-3d",
-        static_only: true,
-        force: document.getElementById("triangulate-force").checked,
-      });
-      showToast("Generating static 3D orthographic plots...");
-      await focusJobInTerminal(res.job);
-    } catch (err) {
-      showToast(err.message, true);
-    }
+    await runButtonAction(
+      "btn-run-static-plots-only",
+      async () => {
+        try {
+          const res = await apiPost("/api/pipeline/run", {
+            config_path: state.activeConfigPath,
+            target_type: "step",
+            target_name: "visualize-3d",
+            static_only: true,
+            force: document.getElementById("triangulate-force").checked,
+          });
+          showToast("Generating static 3D orthographic plots...");
+          await focusJobInTerminal(res.job);
+          return true;
+        } catch (err) {
+          showToast(err.message, true);
+          return false;
+        }
+      },
+      { busyLabel: "Starting..." }
+    );
   });
 
   // Step 8: Export & Diagnostics
-  document.getElementById("btn-copy-export-folder").addEventListener("click", () => {
-    copyPath(document.getElementById("avialsync-export-folder").textContent);
+  document.getElementById("btn-copy-export-folder").addEventListener("click", async () => {
+    await runButtonAction(
+      "btn-copy-export-folder",
+      async () => {
+        await copyPath(document.getElementById("avialsync-export-folder").textContent);
+        return true;
+      },
+      { busyLabel: "Copying...", doneLabel: "Copied", doneMs: 1400 }
+    );
   });
   document.getElementById("btn-export-avialsync").addEventListener("click", async () => {
     const configPath = state.activeConfigPath;
@@ -999,48 +1057,80 @@ function bindReportsAndEnvsEvents() {
       showToast("Open a workspace first.", true);
       return;
     }
-    try {
-      const result = await apiPost("/api/reports/export-avialsync", { config_path: configPath });
-      if (configPath !== state.activeConfigPath) return;
-      const trialCount = new Set(result.trials.map((trial) => trial.trial_dir)).size;
-      showExportReceipt(result.tracking_export_dir, result.exported_count, trialCount);
-      showToast(result.exported_count ? "Results exported for avialsync." : "Reconstruct 3D trajectories before exporting.");
-      await refreshExportStep(result);
-    } catch (err) {
-      showToast(`Export failed: ${err.message}`, true);
-    }
+    await runButtonAction(
+      "btn-export-avialsync",
+      async () => {
+        try {
+          const result = await apiPost("/api/reports/export-avialsync", { config_path: configPath });
+          if (configPath !== state.activeConfigPath) return false;
+          const trialCount = new Set(result.trials.map((trial) => trial.trial_dir)).size;
+          if (result.exported_count) {
+            lastExportedAt = formatActionTimestamp();
+            lastExportedConfigPath = configPath;
+          }
+          showExportReceipt(result.tracking_export_dir, result.exported_count, trialCount);
+          showToast(
+            result.exported_count
+              ? "Results exported for avialsync."
+              : "Reconstruct 3D trajectories before exporting."
+          );
+          await refreshExportStep(result);
+          return Boolean(result.exported_count);
+        } catch (err) {
+          showToast(`Export failed: ${err.message}`, true);
+          return false;
+        }
+      },
+      { busyLabel: "Exporting...", doneLabel: "Exported" }
+    );
   });
 
-  const runEvaluate = async () => {
+  const runEvaluate = async (btnId) => {
     if (!state.activeConfigPath) return;
-    try {
-      const res = await apiPost("/api/pipeline/run", {
-        config_path: state.activeConfigPath,
-        target_type: "evaluate",
-        camera_comparison: true,
-        export_errors_csv: true,
-      });
-      showToast("Generating evaluation error figures...");
-      await focusJobInTerminal(res.job);
-    } catch (err) {
-      showToast(err.message, true);
-    }
+    await runButtonAction(
+      btnId,
+      async () => {
+        try {
+          const res = await apiPost("/api/pipeline/run", {
+            config_path: state.activeConfigPath,
+            target_type: "evaluate",
+            camera_comparison: true,
+            export_errors_csv: true,
+          });
+          showToast("Generating evaluation error figures...");
+          await focusJobInTerminal(res.job);
+          return true;
+        } catch (err) {
+          showToast(err.message, true);
+          return false;
+        }
+      },
+      { busyLabel: "Starting..." }
+    );
   };
-  document.getElementById("btn-run-evaluate").addEventListener("click", runEvaluate);
-  document.getElementById("btn-run-evaluate-populated").addEventListener("click", runEvaluate);
+  document.getElementById("btn-run-evaluate").addEventListener("click", () => runEvaluate("btn-run-evaluate"));
+  document.getElementById("btn-run-evaluate-populated").addEventListener("click", () => runEvaluate("btn-run-evaluate-populated"));
 
   document.getElementById("btn-run-ssim").addEventListener("click", async () => {
     if (!state.activeConfigPath) return;
-    try {
-      const res = await apiPost("/api/pipeline/run", {
-        config_path: state.activeConfigPath,
-        target_type: "ssim-audit",
-      });
-      showToast("Running SSIM quality audit...");
-      await focusJobInTerminal(res.job);
-    } catch (err) {
-      showToast(err.message, true);
-    }
+    await runButtonAction(
+      "btn-run-ssim",
+      async () => {
+        try {
+          const res = await apiPost("/api/pipeline/run", {
+            config_path: state.activeConfigPath,
+            target_type: "ssim-audit",
+          });
+          showToast("Running SSIM quality audit...");
+          await focusJobInTerminal(res.job);
+          return true;
+        } catch (err) {
+          showToast(err.message, true);
+          return false;
+        }
+      },
+      { busyLabel: "Starting..." }
+    );
   });
 
   // System Sheet controls (Local / WSL vs Remote Server / HPC)
@@ -1072,22 +1162,38 @@ function bindReportsAndEnvsEvents() {
   });
 
   document.getElementById("btn-dali-apply").addEventListener("click", async () => {
-    try {
-      await apiPost("/api/environments/dali", { enable: true });
-      showToast("Enabled WSL2 DALI CPU video reader patch.");
-      await refreshEnvsView();
-    } catch (err) {
-      showToast(`Could not apply DALI patch: ${err.message}`, true);
-    }
+    await runButtonAction(
+      "btn-dali-apply",
+      async () => {
+        try {
+          await apiPost("/api/environments/dali", { enable: true });
+          showToast("Enabled WSL2 DALI CPU video reader patch.");
+          await refreshEnvsView();
+          return true;
+        } catch (err) {
+          showToast(`Could not apply DALI patch: ${err.message}`, true);
+          return false;
+        }
+      },
+      { busyLabel: "Applying...", doneLabel: "Applied" }
+    );
   });
 
   document.getElementById("btn-dali-revert").addEventListener("click", async () => {
-    try {
-      await apiPost("/api/environments/dali", { enable: false });
-      showToast("Restored native GPU DALI video reader.");
-      await refreshEnvsView();
-    } catch (err) {
-      showToast(`Could not revert DALI patch: ${err.message}`, true);
-    }
+    await runButtonAction(
+      "btn-dali-revert",
+      async () => {
+        try {
+          await apiPost("/api/environments/dali", { enable: false });
+          showToast("Restored native GPU DALI video reader.");
+          await refreshEnvsView();
+          return true;
+        } catch (err) {
+          showToast(`Could not revert DALI patch: ${err.message}`, true);
+          return false;
+        }
+      },
+      { busyLabel: "Restoring...", doneLabel: "Restored" }
+    );
   });
 }

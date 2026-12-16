@@ -83,7 +83,7 @@ conda activate behavior-pipeline
 behavior-pipeline setup-envs
 ```
 
-*(On WSL2 hosts, `setup-envs` automatically applies the NVIDIA DALI CPU video-reader patch for Lightning Pose. See [`docs/environments.md`](docs/environments.md) for manual specifications and [`docs/known_issues.md`](docs/known_issues.md) for troubleshooting.)*
+*(On WSL2 hosts, `setup-envs`, the **System** menu, and the `train` / `predict` launchers automatically apply the NVIDIA DALI CPU video-reader patch and prioritize `/usr/lib/wsl/lib` CUDA drivers. See [`docs/environments.md`](docs/environments.md) for manual specifications and [`docs/known_issues.md`](docs/known_issues.md) for troubleshooting.)*
 
 ---
 
@@ -114,7 +114,7 @@ The top navigation bar organizes the full pipeline into eight stages:
 7. **Triangulate** — Reconstruct calibrated 3D coordinates (`x, y, z`) and generate 3-view trajectory plots ([`docs/03_anipose_and_3d_rendering.md`](docs/03_anipose_and_3d_rendering.md)).
 8. **Export** — Export verified 3D CSVs and manifests for `avialsync` playback and inspect evaluation plots ([`docs/05_analytics_and_plots.md`](docs/05_analytics_and_plots.md), [`docs/06_file_layout.md`](docs/06_file_layout.md)).
 
-Starting any background job automatically opens the **Console** drawer with live progress and log output.
+Configuration forms display live persistence badges (`Unsaved changes` -> `Saving...` -> `Saved`) and viewport-pinned notifications, and starting any background job automatically opens the **Console** drawer with live subprocess milestones and error diagnostics.
 
 ![Synchronized multi-camera labeling studio](docs/images/ui_preview_label.png)
 
@@ -344,7 +344,7 @@ virtual_cameras:
 During calibration and 2D formatting (`eks2anipose`), the pipeline automatically splits and reflects these views into their respective camera coordinate frames.
 
 ### Manual WSL2 NVIDIA DALI Patch Check
-WSL2 does not expose hardware NVDEC video decoding to NVIDIA DALI. `behavior-pipeline setup-envs` and the **System** menu in `behavior-pipeline ui` apply the CPU-decode patch automatically when creating `bp_lightning-pose-eks` on WSL2. When mapping a pre-existing `bp_lightning-pose-eks` environment manually on WSL2, apply and verify the patch once:
+WSL2 does not expose hardware NVDEC video decoding to NVIDIA DALI. `behavior-pipeline setup-envs`, the **System** menu in `behavior-pipeline ui`, and the `step train` / `step predict` launchers all verify and apply the CPU-decode patch automatically on WSL2 (leaving native Linux and HPC NVDEC untouched). To inspect or test DALI video decoding manually inside a custom `bp_lightning-pose-eks` environment on WSL2:
 
 ```bash
 conda activate bp_lightning-pose-eks

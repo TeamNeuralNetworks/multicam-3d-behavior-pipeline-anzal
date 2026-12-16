@@ -131,12 +131,29 @@ def _build_env_command(module_name: str, step: str, env_pkg_name: str, registry_
     )
 
     current_path = env.get("PATH", "")
-    env["PATH"] = os.pathsep.join([*(str(path) for path in env_bins), *([current_path] if current_path else [])])
+    wsl_driver_dir = Path("/usr/lib/wsl/lib")
+    has_wsl_drivers = os.name != "nt" and wsl_driver_dir.is_dir()
+    path_entries = [str(path) for path in env_bins]
+    if current_path:
+        path_entries.append(current_path)
+    if has_wsl_drivers and str(wsl_driver_dir) not in current_path.split(os.pathsep):
+        path_entries.append(str(wsl_driver_dir))
+    env["PATH"] = os.pathsep.join(path_entries)
 
     if os.name != "nt":
         env_lib = str(env_root / "lib")
         current_ld = env.get("LD_LIBRARY_PATH", "")
-        env["LD_LIBRARY_PATH"] = f"{env_lib}{os.pathsep}{current_ld}" if current_ld else env_lib
+        ld_parts: list[str] = []
+        # On WSL2, host-paravirtualized libcuda.so.1 / libnvidia-ml.so.1 live in
+        # /usr/lib/wsl/lib and must precede <conda_env>/lib so Conda CUDA stub
+        # libraries never shadow the real WSL2 GPU driver.
+        if has_wsl_drivers:
+            ld_parts.append(str(wsl_driver_dir))
+        ld_parts.append(env_lib)
+        for existing in current_ld.split(os.pathsep):
+            if existing and existing not in ld_parts:
+                ld_parts.append(existing)
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(ld_parts)
 
     # Inject PYTHONPATH exposing strictly behavior_pipeline without leaking base site-packages
     src_dir = _isolated_package_pythonpath(Path(__file__).resolve().parents[2])

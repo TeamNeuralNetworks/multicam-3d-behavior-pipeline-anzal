@@ -42,10 +42,10 @@ conda install -n behavior-pipeline -c conda-forge ffmpeg rsync openssh tmux -y
 
 | Role | Recommended Conda Name | Registry Key | Primary Packages | Steps Executed in Environment |
 |---|---|---|---|---|
-| **Orchestrator & Web UI (Base)** | `behavior-pipeline` | *(active shell)* | `behavior-pipeline`, `fastapi`, `uvicorn`, `websockets`, `python-multipart`, `pyyaml`, `fasteners`, `pandas`, `numpy<2.0`, `scipy`, `opencv-python`, `scikit-learn`, `tables`, `matplotlib` | `ui`, `ingest`, `adopt`, `preflight`, `dlc-setup` *(native)*, `build-secondary` *(native)*, `repath-dlc`, `extract-outliers`, `build-lp`, `eks2anipose`, `label-videos`, `visualize-3d`, `ssim-audit`, `render`, `evaluate`, `status` |
+| **Orchestrator & Web UI (Base)** | `behavior-pipeline` | *(active shell)* | `behavior-pipeline`, `fastapi`, `uvicorn`, `websockets`, `python-multipart`, `pyyaml`, `fasteners`, `pandas`, `numpy<2.0`, `scipy`, `opencv-python`, `scikit-learn`, `tables`, `matplotlib` | `ui`, `ingest`, `adopt`, `preflight`, `dlc-setup` *(native)*, `build-secondary` *(native)*, `repath-dlc`, `extract-outliers`, `build-lp`, `label-videos`, `visualize-3d`, `ssim-audit`, `render`, `evaluate`, `status` |
 | **DeepLabCut *(Optional)*** | `bp_deeplabcut` | `DEEPLABCUT` | `deeplabcut[gui]`, `napari-deeplabcut` | Legacy Napari CLI steps (`dlc-label`, `label-<camera>`, and DLC-backed `dlc-setup` / `build-secondary`); unnecessary when using the native browser annotator in `behavior-pipeline ui` |
 | **Lightning Pose + EKS** | `bp_lightning-pose-eks` | `lightning-pose` | `lightning-pose`, `ensemble-kalman-smoother` | `train`, `predict`, `eks` |
-| **Anipose** | `bp_anipose` | `anipose` | `anipose`, `aniposelib`, `tables` | `calibrate`, `triangulate` |
+| **Anipose** | `bp_anipose` | `anipose` | `anipose`, `aniposelib`, `tables` | `eks2anipose`, `calibrate`, `triangulate` |
 
 ---
 
@@ -101,7 +101,7 @@ Opening **System** in `behavior-pipeline ui` exposes a segmented host selector (
 
 When an orchestrator step invokes `_require_env(module_name, step, env_pkg_name)`:
 1. It attempts `__import__(module_name)` in the current interpreter.
-2. On `ImportError`, it reads `~/.behavior_pipeline_envs.json`, prepends `<env_root>/bin` to `PATH`, `<env_root>/lib` to `LD_LIBRARY_PATH`, and `<repo_root>/src` to `PYTHONPATH` (so `behavior_pipeline` does not need to be `pip install`ed inside every sub-environment), and replaces the current process via `os.execve(python_bin, [python_bin, "-m", "behavior_pipeline.cli", ...], env)`.
+2. On `ImportError`, it reads `~/.behavior_pipeline_envs.json`, prepends `<env_root>/bin` to `PATH`, configures `LD_LIBRARY_PATH` (placing `/usr/lib/wsl/lib` ahead of `<env_root>/lib` on WSL2 so Conda CUDA stub libraries never shadow WSL2's host `libcuda.so.1`, and appending `/usr/lib/wsl/lib` to `PATH` when needed), and injects an isolated `PYTHONPATH` bridge exposing strictly `behavior_pipeline` without leaking base `site-packages`. Single-step invocations replace the process via `os.execve(...)`, whereas multi-step `phase` commands execute just the isolated step in a child subprocess (`EnvSubprocessCompleted`) so subsequent orchestrator steps continue in `behavior-pipeline`.
 3. If `sys.executable` already matches `python_bin` and `ImportError` still occurs, `_build_env_command()` aborts immediately with a diagnostic error to prevent infinite re-exec loops.
 
 ---
@@ -126,7 +126,7 @@ pip install lightning-pose ensemble-kalman-smoother
 python -c "import lightning_pose, eks; print('LP and EKS OK')"
 ```
 
-**WSL2 GPU Requirement**: On Windows Subsystem for Linux (WSL2), apply the FFmpeg CPU DALI reader patch after installing `lightning-pose`:
+**WSL2 GPU Requirement**: On Windows Subsystem for Linux (WSL2), `setup-envs`, `System & Environments`, and the `train` / `predict` launchers apply the CPU DALI video-reader patch automatically. If pre-patching an offline environment image manually:
 ```bash
 conda activate bp_lightning-pose-eks
 python scripts/patch_dali_wsl2.py

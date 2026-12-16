@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -377,13 +378,29 @@ def _discover_conda_envs() -> tuple[bool, list[dict[str, Any]]]:
     return bool(cli_ok or conda_exe), discovered
 
 
+def _find_nvidia_smi_binary() -> str | None:
+    """Locate nvidia-smi across standard Linux, HPC, and WSL2 driver paths."""
+    if shutil.which("nvidia-smi"):
+        return "nvidia-smi"
+    for candidate in (
+        "/usr/lib/wsl/lib/nvidia-smi",
+        "/usr/bin/nvidia-smi",
+        "/usr/local/nvidia/bin/nvidia-smi",
+    ):
+        cand_path = Path(candidate)
+        if cand_path.is_file() and os.access(cand_path, os.X_OK):
+            return str(cand_path)
+    return None
+
+
 def _query_nvidia_gpus() -> list[dict[str, Any]]:
-    if not shutil.which("nvidia-smi"):
+    smi_bin = _find_nvidia_smi_binary()
+    if not smi_bin:
         return []
     try:
         proc = subprocess.run(
             [
-                "nvidia-smi",
+                smi_bin,
                 "--query-gpu=index,name,memory.total,memory.free,driver_version",
                 "--format=csv,noheader,nounits",
             ],
@@ -717,13 +734,27 @@ def provision_environment(
     }
 
 
+_GENERIC_GPU_READER_RE = re.compile(
+    r"(?m)^(?P<indent>[ \t]*)video\s*=\s*fn\.readers\.video\(\s*\n"
+    r"(?:[^\n]*\n){0,20}?[ \t]*device\s*=\s*[\"']gpu[\"'][^\n]*\n"
+    r"(?:[^\n]*\n){0,20}?[ \t]*\)\s*\n"
+    r"[ \t]*orig_size\s*=\s*fn\.shapes\(video\)"
+)
+
+
 def detect_dali_patch_state(source_text: str) -> str:
     """Classify the state of ``lightning_pose/data/dali.py`` source text."""
     if CORRECT_DALI_PATCH_BLOCK in source_text:
         return "patched"
+    if "fn.experimental.readers.video(" in source_text and (
+        'device="cpu"' in source_text or "device='cpu'" in source_text
+    ):
+        return "patched"
     if WRONG_DALI_PATCH_BLOCK in source_text:
         return "wrong_patch"
     if ORIGINAL_DALI_BLOCK in source_text:
+        return "original"
+    if _GENERIC_GPU_READER_RE.search(source_text):
         return "original"
     return "unknown"
 
@@ -915,7 +946,26 @@ def set_wsl2_dali_patch(
                 "error": None,
             }
         source_block = ORIGINAL_DALI_BLOCK if prev_state == "original" else WRONG_DALI_PATCH_BLOCK
-        updated = text.replace(source_block, CORRECT_DALI_PATCH_BLOCK, 1)
+        if source_block in text:
+            updated = text.replace(source_block, CORRECT_DALI_PATCH_BLOCK, 1)
+        else:
+            match = _GENERIC_GPU_READER_RE.search(text)
+            if not match:
+                return {
+                    "ok": False,
+                    "patched": False,
+                    "state": "unknown",
+                    "previous_state": prev_state,
+                    "changed": False,
+                    "dali_py_path": str(dali_path),
+                    "error": f"Could not match GPU video reader block in {dali_path}.",
+                }
+            indent = match.group("indent")
+            reindented = "\n".join(
+                (indent + ln.lstrip()) if ln.strip() else ln
+                for ln in CORRECT_DALI_PATCH_BLOCK.splitlines()
+            )
+            updated = text[: match.start()] + reindented + text[match.end() :]
         _atomic_write_text(dali_path, updated)
         return {
             "ok": True,

@@ -359,9 +359,12 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
 def _query_gpu_vram(gpu_idx: str) -> tuple[int, int]:
     """Return (used_mib, total_mib) for a specific GPU index via nvidia-smi."""
     import subprocess as _sp
+    from behavior_pipeline.core.hardware import find_nvidia_smi
+
+    smi_bin = find_nvidia_smi() or "nvidia-smi"
     try:
         out = _sp.check_output(
-            ["nvidia-smi", f"--id={gpu_idx}",
+            [smi_bin, f"--id={gpu_idx}",
              "--query-gpu=memory.used,memory.total",
              "--format=csv,noheader,nounits"],
             text=True, timeout=10,
@@ -375,9 +378,12 @@ def _query_gpu_vram(gpu_idx: str) -> tuple[int, int]:
 def _query_all_gpus() -> list:
     """Return [(idx, free_mib, total_mib)] for every GPU visible to nvidia-smi."""
     import subprocess as _sp
+    from behavior_pipeline.core.hardware import find_nvidia_smi
+
+    smi_bin = find_nvidia_smi() or "nvidia-smi"
     try:
         out = _sp.check_output(
-            ["nvidia-smi", "--query-gpu=index,memory.free,memory.total",
+            [smi_bin, "--query-gpu=index,memory.free,memory.total",
              "--format=csv,noheader,nounits"],
             text=True, timeout=10,
         )
@@ -398,9 +404,12 @@ def _query_all_gpus() -> list:
 def _query_process_vram() -> dict:
     """Return {pid: used_mib} for every compute process across all GPUs."""
     import subprocess as _sp
+    from behavior_pipeline.core.hardware import find_nvidia_smi
+
+    smi_bin = find_nvidia_smi() or "nvidia-smi"
     try:
         out = _sp.check_output(
-            ["nvidia-smi", "--query-compute-apps=pid,used_memory",
+            [smi_bin, "--query-compute-apps=pid,used_memory",
              "--format=csv,noheader,nounits"],
             text=True, timeout=10,
         )
@@ -420,47 +429,143 @@ def _query_process_vram() -> dict:
         return {}
 
 
+_INTERESTING_SUBPROC_LOG_TOKENS = (
+    "[wsl2]",
+    "[dali]",
+    "[lp-train]",
+    "[1/",
+    "[2/",
+    "[3/",
+    "[4/",
+    "[5/",
+    "[6/",
+    "[7/",
+    "[8/",
+    "[9/",
+    "predicting ",
+    "completed ",
+    "model directory:",
+    "output directory:",
+    "videos to predict:",
+    "gpu available:",
+    "epoch ",
+    "val_supervised_loss",
+    "earlystopping",
+    "unfreezing",
+    "warning",
+    "error",
+    "exception",
+    "traceback",
+    "cannot fit pca",
+    "outofmemory",
+    "out of memory",
+)
+
+
+def _emit_new_log_lines(prefix: str, log_path: Path, offsets: dict[Path, int], *, flush_partial: bool = False) -> None:
+    """Stream newly appended milestone lines from a subprocess log file into the main logger."""
+    if not log_path.is_file():
+        return
+    try:
+        data = log_path.read_bytes()
+    except OSError:
+        return
+    start = offsets.get(log_path, 0)
+    if start > len(data):
+        start = 0
+    chunk = data[start:]
+    if not chunk:
+        return
+    if not flush_partial:
+        last_nl = chunk.rfind(b"\n")
+        if last_nl < 0:
+            return
+        chunk = chunk[: last_nl + 1]
+    offsets[log_path] = start + len(chunk)
+    text = chunk.decode("utf-8", errors="replace")
+    for raw_line in text.splitlines():
+        segments = [seg.strip() for seg in raw_line.split("\r") if seg.strip()]
+        if not segments:
+            continue
+        clean = segments[-1]
+        lower = clean.lower()
+        # Filter noisy intermediate tqdm redraw bars while keeping summary/milestone lines
+        if "%|" in clean and "100%|" not in clean:
+            continue
+        if any(tok in lower for tok in _INTERESTING_SUBPROC_LOG_TOKENS):
+            logger.info("[%s] %s", prefix, clean)
+
+
+def _log_subprocess_failure_tail(step_name: str, label: str, log_path: Path, max_lines: int = 40) -> None:
+    """Emit the trailing lines of a failed subprocess log plus actionable remediation hints."""
+    if not log_path.is_file():
+        return
+    try:
+        raw_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return
+    cleaned: list[str] = []
+    for raw_line in raw_lines:
+        segs = [s.strip() for s in raw_line.split("\r") if s.strip()]
+        if segs:
+            cleaned.append(segs[-1])
+    tail = cleaned[-max_lines:]
+    if not tail:
+        return
+    joined = "\n  ".join(tail)
+    logger.error("[%s] Last %d line(s) from %s (%s):\n  %s", step_name, len(tail), label, log_path, joined)
+
+    lower_blob = "\n".join(tail).lower()
+    if any(tok in lower_blob for tok in ("cuvid", "nvdec", "nvcuvid", "dali")) and (
+        "video" in lower_blob or "decoder" in lower_blob or "device" in lower_blob
+    ):
+        logger.error(
+            "[%s] Hint: NVIDIA DALI GPU hardware video decoding (NVDEC) failed. "
+            "On WSL2, open System & Environments in the UI (or run scripts/patch_dali_wsl2.py) "
+            "to enable the WSL2 DALI CPU video reader patch.",
+            step_name,
+        )
+    elif "out of memory" in lower_blob or "outofmemoryerror" in lower_blob:
+        logger.error(
+            "[%s] Hint: GPU ran out of VRAM. Lower lightning_pose.train_batch_size or "
+            "image_resize_dims in config.yml, or close other GPU applications.",
+            step_name,
+        )
+    elif "cannot fit pca" in lower_blob:
+        logger.error(
+            "[%s] Hint: Too few labeled frames to fit semi-supervised PCA keypoint constraints. "
+            "Label additional frames or disable pca losses in config.yml.",
+            step_name,
+        )
+    elif "must have at least two labeled frames" in lower_blob:
+        logger.error(
+            "[%s] Hint: At least 2 labeled frames (1 train + 1 validation) are required per camera.",
+            step_name,
+        )
+
+
 def _wait_for_vram_settle(
     orchestrator,
     gpu_idx: str,
-    poll_interval: int = 10,
-    timeout: int = 600,
+    poll_interval: int = 5,
+    timeout: int = 180,
     proc: subprocess.Popen | None = None,
+    log_path: Path | None = None,
+    log_offsets: dict[Path, int] | None = None,
+    log_prefix: str = "train",
 ) -> None:
-    """Block until the freshly launched training process has fully loaded onto the GPU.
-
-    Pins monitoring to *gpu_idx* (the GPU the job was launched on) so readings
-    are not confused by activity on other GPUs in a multi-GPU system.
-
-    Waits until BOTH conditions hold:
-      1. Used VRAM has risen by at least 6 GB from baseline (actual model weights
-         loaded, not just the CUDA runtime context which is only ~3 GB).
-      2. Consecutive readings differ by less than 1 GB (allocation has plateaued).
-
-    LP allocates in two phases: CUDA context (~3 GB, fast) then model weights
-    (~8-12 GB, slower). Without condition 1 the gate fires after phase 1 and the
-    next model launches before the GPU is actually full. Without condition 2 we
-    might exit mid-load. Both together reliably detect peak allocation.
-
-    The zero-delta early exit (VRAM unchanged for 2 polls) is gated behind a 30 s
-    minimum so it only fires for genuinely crashed processes, not for slow startup
-    under swap/HDD pressure where Python imports alone can hold VRAM at baseline
-    for 20-60 s before CUDA is even initialised.
-
-    Hard timeout: 10 minutes — covers swap-bound HPC startup (60-180 s) with
-    headroom. On fast systems (SSD, no swap) the plateau condition exits in 30-90 s
-    well before the timeout.
-    """
+    """Block until a newly launched training process has claimed and stabilized its GPU memory."""
     used_before, total_vram = _query_gpu_vram(gpu_idx)
     if total_vram < 6000:
-        # GPU too small to ever reach the 6 GB claimed threshold — the VRAM gate
-        # already handled this case (batch-size halving). Skip settle.
         return
+    claim_target = min(5000, max(1800, total_vram // 4))
     prev_used = used_before
-    zero_delta_streak = 0
+    low_delta_streak = 0
     start_time = time.time()
     deadline = start_time + timeout
     while time.time() < deadline:
+        if log_path is not None and log_offsets is not None:
+            _emit_new_log_lines(log_prefix, log_path, log_offsets)
         if proc is not None and proc.poll() is not None:
             logger.debug("[train] Training subprocess exited before VRAM settle completed.")
             return
@@ -469,21 +574,17 @@ def _wait_for_vram_settle(
         claimed   = used_now - used_before
         delta     = abs(used_now - prev_used)
         prev_used = used_now
-        if claimed >= 6000 and delta < 1000:
+        if claimed >= claim_target and delta < 1000:
             logger.info("[train] VRAM plateaued at ~%d MiB claimed — handing off to VRAM gate.", claimed)
             return
-        # Only allow the zero-delta early exit after 30 s have elapsed — Python +
-        # CUDA initialisation takes 5-60 s under swap pressure and holds VRAM at
-        # baseline the whole time. Firing before then would launch the next camera
-        # before this one has touched the GPU.
         elapsed = time.time() - start_time
-        if elapsed >= 30 and delta == 0:
-            zero_delta_streak += 1
-            if zero_delta_streak >= 2:
-                logger.debug("[train] VRAM unchanged for 2 polls after %.0f s — process likely crashed, handing off.", elapsed)
+        if elapsed >= 25 and delta < 250:
+            low_delta_streak += 1
+            if low_delta_streak >= 2:
+                logger.debug("[train] VRAM stabilized (delta=%d MiB) after %.0f s — handing off.", delta, elapsed)
                 return
-        elif delta > 0:
-            zero_delta_streak = 0
+        else:
+            low_delta_streak = 0
         logger.debug("[train] VRAM settle: claimed=%d MiB, delta=%d MiB, elapsed=%.0f s", claimed, delta, elapsed)
     logger.info("[train] VRAM settle timeout (%.0f s) — handing off to VRAM gate.", timeout)
 
@@ -604,22 +705,44 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
             for slot in selected_slots:
                 tasks.append((slot, lp_cfg_path, base_model_dir))
 
+    from behavior_pipeline.compute.env_manager import _detect_wsl2
+
+    _is_wsl2 = _detect_wsl2()
+    _visible_gpus = _query_all_gpus()
+    log_offsets: dict[Path, int] = {}
+
     current_slot_for_barrier = None
 
+    def _wait_and_drain_train_procs(target_procs: list) -> None:
+        pending = list(target_procs)
+        while pending:
+            still_running = []
+            for c, p, log_fh, out_dir, g_idx in pending:
+                t_log = out_dir / "train.log"
+                _emit_new_log_lines(f"train:{c}", t_log, log_offsets)
+                if p.poll() is None:
+                    still_running.append((c, p, log_fh, out_dir, g_idx))
+                else:
+                    if not log_fh.closed:
+                        log_fh.close()
+                    _emit_new_log_lines(f"train:{c}", t_log, log_offsets, flush_partial=True)
+                    if p.returncode != 0:
+                        logger.error("Training failed for %s. Check %s", c, t_log)
+                        _log_subprocess_failure_tail("train", c, t_log)
+                        raise subprocess.CalledProcessError(p.returncode, p.args)
+            pending = still_running
+            if pending:
+                time.sleep(2)
+
     try:
-        for slot, lp_cfg_path, base_model_dir in tasks:
+        for task_idx, (slot, lp_cfg_path, base_model_dir) in enumerate(tasks):
             cam = base_model_dir[1] or "Multiview"
             
             if training_mode == "serial-slots":
                 if current_slot_for_barrier is not None and slot != current_slot_for_barrier:
                     # Enforce hard barrier: wait for all cameras in the previous slot to finish
                     logger.info("--- Waiting for all %s models to finish before starting %s ---", orchestrator._model_slot_label(current_slot_for_barrier), orchestrator._model_slot_label(slot))
-                    for c, p, log_fh, out_dir in procs:
-                        p.wait()
-                        log_fh.close()
-                        if p.returncode != 0:
-                            logger.error("Training failed for %s. Check %s/train.log", c, out_dir)
-                            raise subprocess.CalledProcessError(p.returncode, p.args)
+                    _wait_and_drain_train_procs(procs)
                     procs = []
                 current_slot_for_barrier = slot
 
@@ -642,17 +765,23 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
             prompted_for_squeeze = False
             vram_wait_start = time.time()
             vram_wait_logged = False
+            allow_multi_train_on_gpu = False
 
             while True:
-                # Clean up finished processes and check for silent failures!
+                # Clean up finished processes, stream live logs, and check for failures!
                 active_procs = []
-                for c, p, fh, out in procs:
+                for c, p, fh, out, g_idx in procs:
+                    t_log = out / "train.log"
+                    _emit_new_log_lines(f"train:{c}", t_log, log_offsets)
                     if p.poll() is None:
-                        active_procs.append((c, p, fh, out))
+                        active_procs.append((c, p, fh, out, g_idx))
                     else:
-                        fh.close()
+                        if not fh.closed:
+                            fh.close()
+                        _emit_new_log_lines(f"train:{c}", t_log, log_offsets, flush_partial=True)
                         if p.returncode != 0:
-                            logger.error("Training failed for %s. Check %s/train.log", c, out)
+                            logger.error("Training failed for %s. Check %s", c, t_log)
+                            _log_subprocess_failure_tail("train", c, t_log)
                             raise subprocess.CalledProcessError(p.returncode, p.args)
                 procs = active_procs
 
@@ -661,11 +790,33 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
                 if total_vram == 0:
                     raise RuntimeError("No GPU detected or nvidia-smi failed. Lightning Pose training requires a GPU.")
 
-                # Dynamic threshold: half the GPU's total VRAM, floored at 6 GB.
-                # Prevents a second training job from launching on 16 GB GPUs where
-                # a hardcoded 6 GB gate would fire after the first job's ~10 GB load
-                # leaves only 6 GB free — not enough for a second model.
-                # Examples: 32 GB → 16 GB threshold; 16 GB → 8 GB; 12 GB → 6 GB.
+                # Only pack >1 concurrent training process onto the same GPU when it has
+                # >=20 GiB total VRAM (and >=24 GiB on WSL2 where WDDM shares host display
+                # memory and nvidia-smi under-reports per-process Linux CUDA allocations).
+                # On 6-16 GiB GPUs, run strictly 1 training process per GPU at a time
+                # while still utilizing other idle GPUs on multi-GPU workstations.
+                allow_multi_train_on_gpu = (total_vram >= 20000) and not (_is_wsl2 and total_vram < 24000)
+                active_on_selected = sum(1 for *_, g in procs if g == gpu_idx)
+                if active_on_selected >= 1 and not allow_multi_train_on_gpu:
+                    alt_found = None
+                    for alt_idx, alt_free, alt_total in _query_all_gpus():
+                        if sum(1 for *_, g in procs if g == alt_idx) == 0 and alt_free >= max(6000, alt_total // 2):
+                            alt_found = (alt_idx, alt_free, alt_total)
+                            break
+                    if alt_found is not None:
+                        gpu_idx, free_vram, total_vram = alt_found
+                        allow_multi_train_on_gpu = (total_vram >= 20000) and not (_is_wsl2 and total_vram < 24000)
+                        break
+                    if not vram_wait_logged:
+                        logger.info(
+                            "[train] GPU %s (%d MiB total) has %d active training job — "
+                            "serializing next camera/slot to prevent GPU memory contention.",
+                            gpu_idx, total_vram, active_on_selected,
+                        )
+                        vram_wait_logged = True
+                    time.sleep(4)
+                    continue
+
                 train_vram_threshold = max(6000, total_vram // 2)
                 if free_vram >= train_vram_threshold:
                     if vram_wait_logged:
@@ -673,7 +824,7 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
                     break
 
                 # If hardware is physically incapable of 6000 MiB and we haven't asked yet
-                if 0 < total_vram < 6000 and not prompted_for_squeeze:
+                if 0 < total_vram < 6000 and not prompted_for_squeeze and active_on_selected == 0:
                     if sys.stdin.isatty():
                         print(f"\n[WARNING] GPU {gpu_idx} only has {total_vram} MiB total VRAM (Need ~6000 MiB).")
                         choice = input("Do you want to halve the training batch size to try squeezing into this GPU? (y/n): ").strip().lower()
@@ -695,7 +846,7 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
                     )
                     vram_wait_logged = True
 
-                time.sleep(15)
+                time.sleep(5)
 
                 elapsed = time.time() - vram_wait_start
                 if elapsed > max_vram_wait_s:
@@ -713,7 +864,11 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
                             "Set lightning_pose.max_vram_wait_minutes in config.yml to change the limit."
                         )
 
-            train_env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpu_idx}
+            train_env = {
+                **os.environ,
+                "CUDA_VISIBLE_DEVICES": gpu_idx,
+                "PYTHONUNBUFFERED": "1",
+            }
             training_seeds = _load_or_create_slot_training_seeds(base_model_dir[0], slot)
 
             logger.info("=" * 60)
@@ -742,43 +897,56 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
                 f"training.rng_seed_data_pt={training_seeds['rng_seed_data_pt']}",
                 f"training.rng_seed_model_pt={training_seeds['rng_seed_model_pt']}",
             ]
-            if batch_size_divisor > 1:
-                configured_bs = 4
+            parsed_lp_training: dict = {}
+            if batch_size_divisor > 1 or max_epochs is not None:
                 try:
-                    with open(lp_cfg_path, "r", encoding="utf-8") as _bs_fh:
-                        configured_bs = int((yaml.safe_load(_bs_fh) or {}).get("training", {}).get("train_batch_size", 4))
+                    with open(lp_cfg_path, "r", encoding="utf-8") as _lp_fh:
+                        parsed_lp_training = dict((yaml.safe_load(_lp_fh) or {}).get("training") or {})
                 except Exception:
-                    configured_bs = 4
+                    parsed_lp_training = {}
+            if batch_size_divisor > 1:
+                configured_bs = int(parsed_lp_training.get("train_batch_size", 4) or 4)
                 cmd.append(f"training.train_batch_size={max(1, configured_bs // batch_size_divisor)}")
             if max_epochs is not None:
                 cmd.append(f"training.max_epochs={max_epochs}")
+                cfg_min_ep = int(parsed_lp_training.get("min_epochs", max_epochs) or max_epochs)
+                if cfg_min_ep > max_epochs:
+                    cmd.append(f"training.min_epochs={max_epochs}")
+                cfg_val_every = int(parsed_lp_training.get("check_val_every_n_epoch", 1) or 1)
+                if cfg_val_every > max_epochs:
+                    cmd.append(f"training.check_val_every_n_epoch={max(1, max_epochs)}")
                 logger.info("  max_epochs overridden to %d for this run.", max_epochs)
             if cfg.get("paths", {}).get("portable_workspace"):
                 cmd.extend(["--portable-model-root", str(paths["model_dir"])])
                 
             # Redirect stdout/stderr so parallel logs don't scramble the console
-            log_fh = open(output_dir / "train.log", "w", encoding="utf-8")
+            train_log_path = output_dir / "train.log"
+            log_offsets[train_log_path] = 0
+            log_fh = open(train_log_path, "w", encoding="utf-8")
             p = subprocess.Popen(
                 cmd,
                 env=train_env,
                 stdout=log_fh,
                 stderr=subprocess.STDOUT
             )
-            procs.append((cam, p, log_fh, output_dir))
+            procs.append((cam, p, log_fh, output_dir, gpu_idx))
 
-            # Poll until VRAM stops moving (settled) before considering the next
-            # camera — avoids launching a second job before the first has claimed
-            # its peak memory. Skip on GPUs smaller than 6000 MiB (batch-size squeeze path).
-            if total_vram >= 6000:
-                _wait_for_vram_settle(orchestrator, gpu_idx, proc=p)
+            # Only run post-launch VRAM settle when more tasks remain AND another job
+            # could potentially co-schedule onto this GPU (>=20 GiB) or a multi-GPU host.
+            has_more_tasks = task_idx < len(tasks) - 1
+            if has_more_tasks and (allow_multi_train_on_gpu or len(_visible_gpus) > 1) and total_vram >= 6000:
+                _wait_for_vram_settle(
+                    orchestrator,
+                    gpu_idx,
+                    proc=p,
+                    log_path=train_log_path,
+                    log_offsets=log_offsets,
+                    log_prefix=f"train:{cam}",
+                )
 
-        # Wait for all remaining processes to finish before returning
-        for cam, p, log_fh, output_dir in procs:
-            p.wait()
-            log_fh.close()
-            if p.returncode != 0:
-                logger.error("Training failed for %s. Check %s/train.log", cam, output_dir)
-                raise subprocess.CalledProcessError(p.returncode, p.args)
+        # Wait for all remaining processes to finish while streaming live milestones
+        _wait_and_drain_train_procs(procs)
+        procs = []
                 
         for slot, lp_cfg_path, base_model_dir in tasks:
             output_dir = orchestrator._model_slot_dir(base_model_dir, slot)
@@ -801,7 +969,7 @@ def run_train(cfg, paths, projects_root, cameras, force, train_n, training_mode,
     finally:
         # Prevent zombie PyTorch processes! If the orchestrator crashes (e.g. from a CalledProcessError),
         # forcefully terminate any background models that are still running.
-        for c, p, log_fh, out in procs:
+        for c, p, log_fh, out, *_ in procs:
             if p.poll() is None:
                 logger.warning("Forcefully terminating background PyTorch process for %s to prevent VRAM leak.", c)
                 p.kill()  # SIGKILL — SIGTERM is ignored by CUDA processes during cleanup
@@ -909,10 +1077,27 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                 ordered_videos = {c: videos[c] for c in ordered_mv_cameras} if multiview else {camera: videos[camera]}
                 tasks.append((camera, slot, trial, ordered_videos, outputs_root))
 
-    try:
-        max_concurrent_predictions = int(lp_cfg.get("max_concurrent_predictions", 16))
-    except (TypeError, ValueError):
+    from behavior_pipeline.compute.env_manager import _detect_wsl2
+
+    _is_wsl2 = _detect_wsl2()
+    _all_gpus = _query_all_gpus()
+    _single_gpu_mode = len(_all_gpus) <= 1
+    _primary_total_vram = max((t for _, _, t in _all_gpus), default=0)
+
+    explicit_concurrency = lp_cfg.get("max_concurrent_predictions")
+    if explicit_concurrency is not None:
+        try:
+            max_concurrent_predictions = int(explicit_concurrency)
+        except (TypeError, ValueError):
+            max_concurrent_predictions = 1
+    elif _single_gpu_mode and (_is_wsl2 or (0 < _primary_total_vram < 16000)):
+        # Single-GPU WSL2 and 6-12 GiB workstation GPUs share VRAM between DALI,
+        # PyTorch, and host display drivers (and WSL2 WDDM hides per-PID VRAM in
+        # nvidia-smi). One subprocess already batches all trials for a model slot
+        # without reloading weights, so serializing groups avoids OOM and settle stalls.
         max_concurrent_predictions = 1
+    else:
+        max_concurrent_predictions = 16
     max_concurrent_predictions = max(1, max_concurrent_predictions)
 
     import datetime
@@ -921,6 +1106,7 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
 
     publication_files = {trial: {} for trial in trial_videos}
     scratch_dirs = []
+    pred_log_offsets: dict[Path, int] = {}
 
     def _finish_prediction_group(
         cam: str,
@@ -933,6 +1119,9 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
     ) -> None:
         if not log_handle.closed:
             log_handle.close()
+        slot_label = orchestrator._model_slot_label(proc_slot)
+        cam_label = cam or "multiview"
+        _emit_new_log_lines(f"predict:{cam_label}:{slot_label}", log_path, pred_log_offsets, flush_partial=True)
         if proc.returncode != 0:
             oom = False
             try:
@@ -943,23 +1132,23 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                 )
             except OSError:
                 pass
-            slot_label = orchestrator._model_slot_label(proc_slot)
+            _log_subprocess_failure_tail("predict", f"{cam_label} {slot_label}", log_path)
             if oom:
                 logger.error(
                     "[OOM] predict %s %s: GPU ran out of memory (exit %s). "
                     "Reduce max_concurrent_predictions in config.yml or reduce image size. Log: %s",
-                    cam, slot_label, proc.returncode, log_path,
+                    cam_label, slot_label, proc.returncode, log_path,
                 )
                 raise RuntimeError(
-                    f"CUDA out-of-memory in prediction for {cam} {slot_label}. "
+                    f"CUDA out-of-memory in prediction for {cam_label} {slot_label}. "
                     f"Reduce max_concurrent_predictions or image size. Log: {log_path}"
                 )
             logger.error(
                 "[FAIL] predict %s %s: exit %s (log: %s)",
-                cam, slot_label, proc.returncode, log_path,
+                cam_label, slot_label, proc.returncode, log_path,
             )
             raise RuntimeError(
-                f"Prediction subprocess for {cam} {slot_label} "
+                f"Prediction subprocess for {cam_label} {slot_label} "
                 f"failed with exit {proc.returncode}. Log: {log_path}"
             )
 
@@ -1000,7 +1189,7 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
         for key, grp in groupby(tasks, key=lambda task: (task[0], task[1], task[4]))
     ]
 
-    settle_timeout_s = lp_cfg.get("predict_settle_timeout_s", 300)
+    settle_timeout_s = lp_cfg.get("predict_settle_timeout_s", 90)
     # Two-level VRAM footprint calibration:
     #   _observed_model_vram — from the post-launch settle (weights landing, ~6 GB for LP)
     #   _peak_model_vram     — polled from running PIDs; reflects true inference peak (~10 GB)
@@ -1010,19 +1199,15 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
     _peak_model_vram: int = 0
     _pid_peak_vram: dict = {}  # {pid: max_mib_seen_so_far}
 
-    # Detect single-GPU systems (WSL, laptops) once — they get a tighter multiplier
-    # to avoid fitting two models that would OOM when both peak simultaneously.
-    _all_gpus = _query_all_gpus()
-    _single_gpu_mode = len(_all_gpus) <= 1
-
     procs: list = []
     try:
         for group_idx, ((cam, slot, outputs_root), group_tasks) in enumerate(task_groups):
             slot_label = orchestrator._model_slot_label(slot)
+            cam_label = cam or "multiview"
             n_trials = len(group_tasks)
             logger.info(
                 "Predicting %s %s — %d trial(s) in one subprocess",
-                cam, slot_label, n_trials,
+                cam_label, slot_label, n_trials,
             )
 
             trial_infos = []
@@ -1042,10 +1227,15 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
             _last_concurrency_log = 0.0
             _last_vram_log = 0.0
             while True:
-                # --- Reap finished processes; harvest their peak VRAM reading ---
+                # --- Reap finished processes; stream live logs; harvest peak VRAM ---
                 active_procs = []
                 for entry in procs:
                     c_, slot_, p_, out_root, t_infos, log_fh_, log_path_, gpu_ = entry
+                    _emit_new_log_lines(
+                        f"predict:{c_ or 'multiview'}:{orchestrator._model_slot_label(slot_)}",
+                        log_path_,
+                        pred_log_offsets,
+                    )
                     if p_.poll() is None:
                         active_procs.append(entry)
                     else:
@@ -1056,18 +1246,18 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                         _finish_prediction_group(c_, slot_, p_, out_root, t_infos, log_fh_, log_path_)
                 procs = active_procs
 
-                # --- Hard safety cap (user-configured ceiling) ---
+                # --- Hard safety cap (user-configured or hardware-safe ceiling) ---
                 if len(procs) >= max_concurrent_predictions:
                     _now = time.time()
                     if _now - _last_concurrency_log >= 60:
                         for c_, slot_, p_, out_root, t_infos, log_fh_, log_path_, gpu_ in procs:
                             logger.info(
                                 "Predicting %s %s — %d trial(s) in progress (log: %s)",
-                                c_, orchestrator._model_slot_label(slot_),
+                                c_ or "multiview", orchestrator._model_slot_label(slot_),
                                 len(t_infos), log_path_,
                             )
                         _last_concurrency_log = _now
-                    time.sleep(5)
+                    time.sleep(2)
                     continue
 
                 # --- Poll running PIDs to track inference-peak VRAM ---
@@ -1134,6 +1324,7 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                 **os.environ,
                 "CUDA_VISIBLE_DEVICES": gpu_idx,
                 "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD": "1",
+                "PYTHONUNBUFFERED": "1",
             }
             cmd = [
                 sys.executable,
@@ -1146,8 +1337,9 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
 
             if multiview:
                 cmd.extend(["--views", *view_names])
-            log_path = outputs_root / "prediction_logs" / f"predict_{cam or 'multiview'}_{slot_label}.log"
+            log_path = outputs_root / "prediction_logs" / f"predict_{cam_label}_{slot_label}.log"
             log_path.parent.mkdir(parents=True, exist_ok=True)
+            pred_log_offsets[log_path] = 0
             log_fh = log_path.open("w", encoding="utf-8")
             pre_launch_used, _ = _query_gpu_vram(gpu_idx)
             try:
@@ -1158,46 +1350,49 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
             # Tuple: (cam, slot, proc, outputs_root, trial_infos, log_fh, log_path, gpu_idx)
             procs.append((cam, slot, p, outputs_root, trial_infos, log_fh, log_path, gpu_idx))
 
-            # Settle: wait for this subprocess to claim enough VRAM that the next
-            # GPU selection sees an accurate picture of what's free. Skip for the
-            # last group — there's nothing left to schedule.
+            # Settle: only needed when concurrent prediction groups (>1) may co-schedule
+            # and there is still another group left to launch.
             is_last_group = (group_idx == len(task_groups) - 1)
-            if not is_last_group:
-                settle_rise = min(6000, max(2000, total_vram // 5))
+            if not is_last_group and max_concurrent_predictions > 1:
+                settle_rise = min(5000, max(1500, total_vram // 5))
                 _settle_deadline = time.time() + settle_timeout_s
                 _settle_last = pre_launch_used
                 _settle_unchanged = 0
                 _settle_start = time.time()
-                logger.info("[predict] Waiting for %s %s to claim VRAM on GPU %s…", cam, slot_label, gpu_idx)
+                logger.info("[predict] Waiting for %s %s to claim VRAM on GPU %s...", cam_label, slot_label, gpu_idx)
                 while time.time() < _settle_deadline:
+                    _emit_new_log_lines(f"predict:{cam_label}:{slot_label}", log_path, pred_log_offsets)
                     if p.poll() is not None:
-                        logger.debug("[predict] %s %s exited before VRAM settle completed.", cam, slot_label)
+                        logger.debug("[predict] %s %s exited before VRAM settle completed.", cam_label, slot_label)
                         break
-                    time.sleep(5)
+                    time.sleep(4)
                     _settle_now, _ = _query_gpu_vram(gpu_idx)
-                    _rise = _settle_now - pre_launch_used
+                    _rise = max(0, _settle_now - pre_launch_used)
+                    if _rise > 0:
+                        _observed_model_vram = max(_observed_model_vram, _rise)
                     _elapsed = time.time() - _settle_start
-                    if _rise >= settle_rise and _elapsed >= 15:
+                    if _rise >= settle_rise and _elapsed >= 12:
                         logger.info(
                             "[predict] GPU %s VRAM settled: +%d MiB claimed by %s %s",
-                            gpu_idx, _rise, cam, slot_label,
+                            gpu_idx, _rise, cam_label, slot_label,
                         )
-                        _observed_model_vram = max(_observed_model_vram, _rise)
                         break
-                    if _settle_now == _settle_last:
+                    if abs(_settle_now - _settle_last) < 150:
                         _settle_unchanged += 1
-                        if _settle_unchanged >= 2 and _elapsed >= 60:
+                        if _settle_unchanged >= 2 and _elapsed >= 25:
                             logger.info(
                                 "[predict] GPU %s VRAM plateau after %.0fs (+%d MiB)",
                                 gpu_idx, _elapsed, _rise,
                             )
-                            if _rise > 0:
-                                _observed_model_vram = max(_observed_model_vram, _rise)
+                            if _observed_model_vram == 0:
+                                _observed_model_vram = max(base_threshold, total_vram // 3)
                             break
                     else:
                         _settle_unchanged = 0
                     _settle_last = _settle_now
                 else:
+                    if _observed_model_vram == 0:
+                        _observed_model_vram = max(base_threshold, total_vram // 3)
                     logger.warning(
                         "[predict] VRAM settle timeout after %ds on GPU %s — proceeding anyway",
                         settle_timeout_s, gpu_idx,
@@ -1206,7 +1401,7 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
         # --- Drain remaining processes ---
         if procs:
             still = [
-                f"{c} {orchestrator._model_slot_label(sl_)}"
+                f"{c or 'multiview'} {orchestrator._model_slot_label(sl_)}"
                 for c, sl_, *_ in procs
             ]
             logger.info(
@@ -1219,6 +1414,11 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
             active = []
             for entry in procs:
                 c_, slot_, p_, out_root, t_infos, log_fh_, log_path_, gpu_ = entry
+                _emit_new_log_lines(
+                    f"predict:{c_ or 'multiview'}:{orchestrator._model_slot_label(slot_)}",
+                    log_path_,
+                    pred_log_offsets,
+                )
                 if p_.poll() is None:
                     active.append(entry)
                 else:
@@ -1232,7 +1432,7 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                 _now = time.time()
                 if _now - _drain_last_log >= 60:
                     still = [
-                        f"{c_} {orchestrator._model_slot_label(sl_)}"
+                        f"{c_ or 'multiview'} {orchestrator._model_slot_label(sl_)}"
                         for c_, sl_, *_ in procs
                     ]
                     logger.info(
@@ -1240,7 +1440,7 @@ def run_predict(cfg, paths, projects_root, analysis_root, cameras_list, force, l
                         ", ".join(still),
                     )
                     _drain_last_log = _now
-                time.sleep(10)
+                time.sleep(2)
 
         for trial, files in publication_files.items():
             publish_files(files, trial / "predictions" / pred_dir_name)

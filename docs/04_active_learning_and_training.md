@@ -116,7 +116,8 @@ behavior-pipeline step train --force 0,2                  # Force retrain slots 
 - **Early Stopping**: Enabled by default in `config_template.yml` (`early_stopping: true`, `early_stop_patience: 3` under `singleview_overrides` and `multiview_overrides`).
 - **Temporal Loss (`--use-temporal`)**: Appending `--use-temporal` writes `losses_to_use: ["pca_multiview", "temporal"]` into `lightning_pose.multiview_overrides` in `config.yml`.
 - **Persistent Random Seeds**: Each slot receives a unique pair of `(rng_seed_data_pt, rng_seed_model_pt)` persisted in `outputs/<tag>/<mode>/training_seeds.json`, guaranteeing distinct initializations across ensemble members while keeping forced slot reruns reproducible.
-- **Dynamic GPU VRAM Gate**: `train` waits for `free_vram >= max(6000 MiB, total_vram // 2)` and monitors post-launch VRAM allocation until weights settle before launching additional jobs. On GPUs with `< 6000 MiB` total VRAM, `train` halves `train_batch_size`.
+- **Dynamic GPU VRAM Gate & Per-GPU Serialization**: `train` enforces 1 active training subprocess per GPU on `< 20 GiB` devices (`< 24 GiB` on WSL2) while scaling across multiple GPUs when available, waits for `free_vram >= max(6000 MiB, total_vram // 2)` before packing larger server GPUs, and halves `train_batch_size` automatically on `< 6000 MiB` GPUs.
+- **Smoke-Test Epoch, Short-Clip DALI, & PCA Dimensionality Guards**: Passing `--max-epochs N` automatically clamps `training.min_epochs` and `training.check_val_every_n_epoch` to `<= N` so validation checkpointing always executes. At runtime, `lp_train_skip_eval` clamps DALI `sequence_length` when unlabeled clips are shorter than 32 frames and automatically disables `pca_singleview` or `pca_multiview` (falling back to supervised training with an explicit log notice) whenever the training split has fewer labeled samples than `2 * num_keypoints` PCA dimensions.
 
 ---
 

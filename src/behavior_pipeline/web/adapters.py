@@ -1635,12 +1635,15 @@ def cleanup_remote_tracked_videos(
 
 def query_local_gpus() -> Dict[str, Any]:
     """Query `nvidia-smi` for local GPU utilization and memory telemetry."""
-    if not shutil.which("nvidia-smi"):
+    from behavior_pipeline.core.hardware import find_nvidia_smi
+
+    smi_bin = find_nvidia_smi()
+    if not smi_bin:
         return {"available": False, "gpus": []}
     try:
         out = subprocess.check_output(
             [
-                "nvidia-smi",
+                smi_bin,
                 "--query-gpu=index,name,utilization.gpu,memory.used,memory.free,memory.total,temperature.gpu",
                 "--format=csv,noheader,nounits",
             ],

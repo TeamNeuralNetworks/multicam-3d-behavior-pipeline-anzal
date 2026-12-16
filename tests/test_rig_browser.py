@@ -236,10 +236,17 @@ def test_comma_lists_separate_model_dir_and_smart_sync_1based_picker_in_browser(
                     };
 
                     await app.switchView('step-setup');
+                    assert(getComputedStyle(get('global-toast')).position === 'fixed',
+                        'Global toast notification must be fixed to the viewport');
+                    assert(get('rig-save-status').textContent.includes('Not saved'),
+                        'Initial rig save pill did not show Not saved yet: ' + get('rig-save-status').textContent);
+
                     // 1. Comma/semicolon multi-camera entry + trailing-comma live chip + auto-commit un-added keypoints on Save
                     get('rig-new-camera').value = 'FaceCam, FrontCam; SideCam, FaceCam';
                     get('btn-rig-add-camera').click();
                     assert(get('rig-cameras-chips').children.length === 3, 'Comma/semicolon cameras did not split/deduplicate');
+                    assert(get('rig-save-status').textContent.includes('Unsaved'),
+                        'Adding cameras did not flip rig-save-status to Unsaved changes');
 
                     const bpInput = get('rig-new-bodypart');
                     bpInput.value = 'head_bar,';
@@ -257,6 +264,12 @@ def test_comma_lists_separate_model_dir_and_smart_sync_1based_picker_in_browser(
 
                     get('btn-save-full-config').click();
                     await wait(() => Boolean(app.state.activeConfigPath), 'Workspace did not save');
+                    await wait(() => get('rig-save-status').textContent.trim() === 'Saved',
+                        'Rig save badge did not confirm Saved: ' + get('rig-save-status').textContent);
+                    assert(get('rig-save-caption').textContent.includes('Saved to config.yml at'),
+                        'Rig save caption did not show saved timestamp: ' + get('rig-save-caption').textContent);
+                    assert(!get('global-toast').classList.contains('hidden') && get('global-toast').textContent.includes('Rig configuration saved'),
+                        'Global toast did not confirm Rig configuration saved');
                     const snap1 = await app.apiGet('/api/config');
                     assert(JSON.stringify(snap1.config.cameras) === JSON.stringify(['FaceCam', 'FrontCam', 'SideCam']),
                         'Saved cameras mismatch: ' + JSON.stringify(snap1.config.cameras));
@@ -265,17 +278,35 @@ def test_comma_lists_separate_model_dir_and_smart_sync_1based_picker_in_browser(
                     assert(snap1.config.paths.model_dir === input.shared_models,
                         'Separate paths.model_dir was not persisted');
 
-                    // 2. Verify Train & Track surface the separated Trained Models Folder
+                    // 2. Verify Train & Track surface the separated Trained Models Folder + Train dirty rebuild indicator
                     await app.switchView('step-train');
                     await wait(() => get('train-storage-strip').textContent.includes('shared_models'),
                         'Train step did not display separated Trained Models Folder');
+                    get('cfg-lp-h').value = '384';
+                    get('cfg-lp-h').dispatchEvent(new Event('input', {bubbles: true}));
+                    assert(get('train-config-status').textContent.includes('Rebuild LP dataset needed'),
+                        'Changing image size did not indicate Rebuild LP dataset needed');
                     await app.switchView('step-track');
                     await wait(() => get('track-storage-strip').textContent.includes('shared_models'),
                         'Track step did not display separated Trained Models Folder');
 
-                    // 3. Comma-separated Environment Modules in Compute Server Profiles
+                    // 2b. Step 6 (Calibrate) board save status feedback
+                    await app.switchView('step-calibrate');
+                    get('calib-square-mm').value = '25.0';
+                    get('calib-square-mm').dispatchEvent(new Event('input', {bubbles: true}));
+                    assert(get('calib-board-save-status').textContent.includes('Unsaved'),
+                        'Editing square size did not mark calib-board-save-status dirty');
+                    get('btn-write-calib-toml').click();
+                    await wait(() => get('calib-board-save-status').textContent.includes('Board saved'),
+                        'Saving calibration board config did not confirm Board saved');
+                    assert(get('calib-path-caption').textContent.includes('saved at'),
+                        'Calibration path caption did not show saved timestamp');
+
+                    // 3. Comma-separated Environment Modules & inline save feedback in Compute Server Profiles
                     await app.openComputeProfilesModal();
                     get('btn-hpc-new-profile').click();
+                    assert(get('prof-save-status').textContent.includes('Unsaved'),
+                        'New server profile did not display Unsaved status badge');
                     get('prof-id').value = 'comma-hpc';
                     get('prof-name').value = 'Comma HPC';
                     get('prof-kind').value = 'hpc';
@@ -288,6 +319,8 @@ def test_comma_lists_separate_model_dir_and_smart_sync_1based_picker_in_browser(
                         const found = profs.find((p) => p.id === 'comma-hpc');
                         return found && JSON.stringify(found.module_loads) === JSON.stringify(['cuda/12.1', 'gcc/11.4', 'cudnn/8.9']);
                     }, 'Comma-separated HPC modules were not split and deduplicated');
+                    await wait(() => get('prof-save-status').textContent.includes('Profile saved'),
+                        'Compute profile save badge did not confirm Profile saved');
                     document.querySelector('[data-close-modal="modal-compute-profiles"]').click();
 
                     // 4. Step 2 (Ingest): AOL default preset, candidate picker, auto-detection & 1-based -> 0-based column save

@@ -333,6 +333,20 @@ def build_demo_workspace(root_dir: Path) -> Dict[str, Any]:
         ("2026-11-15/reaching_block_B/trial_04_drift", False, "Inter-camera drift 4.8 ms exceeds tolerance 2.0 ms"),
     ]
 
+    # Calibration config.toml + solved calibration.toml (created before trial provenance sidecars)
+    (calib_dir / "config.toml").write_text(
+        'nesting = 0\n\n[calibration]\nboard_type = "checkerboard"\nboard_size = [6, 9]\nboard_square_side_length = 20.0\nfisheye = false\n',
+        encoding="utf-8",
+    )
+    calib_toml_path = calib_dir / "calibration.toml"
+    calib_toml_path.write_text(
+        '[cam_0]\nname = "SideCam"\nsize = [720, 540]\nmatrix = [[820.0, 0.0, 360.0], [0.0, 820.0, 270.0], [0.0, 0.0, 1.0]]\ndistortions = [0.0, 0.0, 0.0, 0.0]\nrotation = [0.0, 0.0, 0.0]\ntranslation = [0.0, 0.0, 0.0]\n\n[metadata]\nerror = 0.38\n',
+        encoding="utf-8",
+    )
+
+    from behavior_pipeline.core.provenance import input_identity
+    from behavior_pipeline.utils.file_io import file_digest
+
     tag = "cohort1_mv"
     for rel_path, preflight_ok, err_msg in trial_specs:
         tdir = run_dir / rel_path
@@ -368,21 +382,44 @@ def build_demo_workspace(root_dir: Path) -> Dict[str, Any]:
                 (pred_dir / f"{cam}_eks.csv").write_text("scorer,x,y,likelihood\n0,310.1,240.4,0.99\n", encoding="utf-8")
                 (pose2d_dir / f"{cam}.h5").write_bytes(b"HDF5_PLACEHOLDER")
 
-            p3d_cols = []
+            p3d_cols = ["fnum", "frame_time_s"]
             for bp in bodyparts:
-                p3d_cols.extend([f"{bp}_x", f"{bp}_y", f"{bp}_z", f"{bp}_score"])
+                p3d_cols.extend([f"{bp}_x", f"{bp}_y", f"{bp}_z", f"{bp}_error", f"{bp}_ncams", f"{bp}_score"])
             p3d_rows = [",".join(p3d_cols)]
-            for r_i in range(25):
-                vals = []
+            for r_i in range(6):
+                vals = [str(r_i), f"{r_i * 0.01:.6f}"]
                 for bp_i in range(len(bodyparts)):
                     vals.extend([
                         f"{12.4 + bp_i * 4.0 + 0.3 * r_i:.3f}",
                         f"{-5.2 + bp_i * 2.1:.3f}",
                         f"{18.0 + 0.4 * r_i:.3f}",
-                        "0.42",
+                        "0.38",
+                        "4",
+                        "0.94",
                     ])
                 p3d_rows.append(",".join(vals))
-            (pose3d_dir / f"{tdir.name}.csv").write_text("\n".join(p3d_rows) + "\n", encoding="utf-8")
+            pose3d_csv = pose3d_dir / f"{tdir.name}.csv"
+            pose3d_csv.write_text("\n".join(p3d_rows) + "\n", encoding="utf-8")
+            pose3d_csv.with_suffix(".metadata.json").write_text(
+                json.dumps(
+                    {
+                        "pipeline_step": "triangulate",
+                        "environment_role": "anipose",
+                        "model_tag": tag,
+                        "frames": 6,
+                        "fps": 100.0,
+                        "acquisition_sync": "timestamps_verified",
+                        "bodyparts": bodyparts,
+                        "output_sha256": file_digest(pose3d_csv),
+                        "inputs": [
+                            input_identity(calib_toml_path),
+                            *(input_identity(pose2d_dir / f"{cam}.h5") for cam in cameras),
+                        ],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
         else:
             (tdir / ".preflight_failed").write_text(f"{err_msg}\n", encoding="utf-8")
 
@@ -439,19 +476,9 @@ def build_demo_workspace(root_dir: Path) -> Dict[str, Any]:
             rows.append(f"{ep},{tr_loss:.5f},{va_loss:.5f}")
         (slot_dir / "metrics.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
         (slot_dir / "train_status.json").write_text(
-            json.dumps({"status": "COMPLETED", "epochs_completed": 150}),
+            json.dumps({"status": "COMPLETED", "progress": {"completed": 150, "total": 150}, "epochs_completed": 150}),
             encoding="utf-8",
         )
-
-    # Calibration config.toml + solved calibration.toml
-    (calib_dir / "config.toml").write_text(
-        'nesting = 0\n\n[calibration]\nboard_type = "checkerboard"\nboard_size = [6, 9]\nboard_square_side_length = 20.0\nfisheye = false\n',
-        encoding="utf-8",
-    )
-    (calib_dir / "calibration.toml").write_text(
-        '[cam_0]\nname = "SideCam"\nsize = [720, 540]\nmatrix = [[820.0, 0.0, 360.0], [0.0, 820.0, 270.0], [0.0, 0.0, 1.0]]\ndistortions = [0.0, 0.0, 0.0, 0.0]\nrotation = [0.0, 0.0, 0.0]\ntranslation = [0.0, 0.0, 0.0]\n\n[metadata]\nerror = 0.38\n',
-        encoding="utf-8",
-    )
 
     # Hardware conversion_ledger.csv & ssim_report.csv
     hw_dir = run_dir / "outputs" / "hardware_analysis"
@@ -1375,6 +1402,8 @@ async def capture_all_scenes(
               if (banner) banner.classList.add('hidden');
               const badge = document.getElementById('header-console-badge');
               if (badge) badge.classList.add('hidden');
+              const toast = document.getElementById('global-toast');
+              if (toast) toast.classList.add('hidden');
             })()
             """
         )

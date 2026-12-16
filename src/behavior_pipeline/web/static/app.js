@@ -109,11 +109,138 @@ let toastTimer = null;
 export function showToast(message, isError = false) {
   const el = document.getElementById("global-toast");
   if (!el) return;
+  const errFlag = Boolean(isError);
+  const lower = String(message || "").toLowerCase();
+  const isInProgress =
+    !errFlag &&
+    (lower.endsWith("...") ||
+      lower.startsWith("started ") ||
+      lower.startsWith("starting ") ||
+      lower.startsWith("running ") ||
+      lower.startsWith("rebuilding ") ||
+      lower.startsWith("verifying ") ||
+      lower.startsWith("importing ") ||
+      lower.startsWith("extracting ") ||
+      lower.startsWith("sampling ") ||
+      lower.startsWith("provisioning ") ||
+      lower.startsWith("stopping "));
   el.textContent = message;
-  el.classList.toggle("toast-error", Boolean(isError));
+  el.classList.toggle("toast-error", errFlag);
+  el.classList.toggle("toast-info", isInProgress);
+  el.title = "Click to dismiss notification";
   el.classList.remove("hidden");
   if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add("hidden"), isError ? 7000 : 4000);
+  toastTimer = setTimeout(() => el.classList.add("hidden"), errFlag ? 7000 : 4200);
+}
+
+export function formatActionTimestamp(date = new Date()) {
+  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+export function setInlineSaveBadge(badgeOrId, mode, customText = null) {
+  const el = typeof badgeOrId === "string" ? document.getElementById(badgeOrId) : badgeOrId;
+  if (!el) return;
+  if (mode === "hidden") {
+    el.classList.add("hidden");
+    return;
+  }
+  el.classList.remove("hidden");
+  if (mode === "dirty") {
+    el.className = "hig-pill pill-pending";
+    el.textContent = customText || "Unsaved changes";
+  } else if (mode === "saving") {
+    el.className = "hig-pill pill-running";
+    el.textContent = customText || "Saving...";
+  } else if (mode === "saved") {
+    el.className = "hig-pill pill-done";
+    el.textContent = customText || "Saved";
+  } else {
+    el.className = "hig-pill pill-neutral";
+    el.textContent = customText || "Not saved yet";
+  }
+}
+
+const buttonFeedbackTimers = new WeakMap();
+
+export async function runButtonAction(
+  btnOrId,
+  actionFn,
+  {
+    busyLabel = "Working...",
+    doneLabel = null,
+    doneMs = 1800,
+    badgeId = null,
+    savingBadgeText = "Saving...",
+    savedBadgeText = "Saved",
+    revertBadgeOnError = "dirty",
+  } = {}
+) {
+  const btn = typeof btnOrId === "string" ? document.getElementById(btnOrId) : btnOrId;
+  if (!btn) return actionFn();
+  if (btn.dataset.actionBusy === "true") return false;
+
+  const priorTimer = buttonFeedbackTimers.get(btn);
+  if (priorTimer) {
+    clearTimeout(priorTimer);
+    buttonFeedbackTimers.delete(btn);
+  }
+  btn.classList.remove("btn-confirmed");
+
+  const restingLabel = btn.dataset.restingLabel || btn.textContent;
+  btn.dataset.restingLabel = restingLabel;
+  btn.dataset.actionBusy = "true";
+  btn.disabled = true;
+  btn.classList.add("is-busy");
+  if (busyLabel) btn.textContent = busyLabel;
+  if (badgeId) setInlineSaveBadge(badgeId, "saving", savingBadgeText);
+
+  let succeeded = false;
+  try {
+    const result = await actionFn();
+    succeeded = result !== false;
+    return result;
+  } catch (err) {
+    succeeded = false;
+    throw err;
+  } finally {
+    delete btn.dataset.actionBusy;
+    btn.classList.remove("is-busy");
+    btn.disabled = false;
+
+    if (succeeded) {
+      if (badgeId) setInlineSaveBadge(badgeId, "saved", savedBadgeText);
+      if (doneLabel) {
+        // If actionFn changed the button label dynamically (e.g. Calibrate -> Recalibrate), capture it
+        const postActionLabel =
+          btn.textContent && btn.textContent !== busyLabel ? btn.textContent : restingLabel;
+        btn.dataset.restingLabel = postActionLabel;
+        btn.textContent = doneLabel;
+        btn.classList.add("btn-confirmed");
+        const timer = setTimeout(() => {
+          btn.classList.remove("btn-confirmed");
+          if (btn.textContent === doneLabel) {
+            btn.textContent = btn.dataset.restingLabel || postActionLabel;
+          }
+          delete btn.dataset.restingLabel;
+          buttonFeedbackTimers.delete(btn);
+        }, doneMs);
+        buttonFeedbackTimers.set(btn, timer);
+      } else {
+        if (btn.textContent === busyLabel) {
+          btn.textContent = restingLabel;
+        }
+        delete btn.dataset.restingLabel;
+      }
+    } else {
+      if (badgeId && revertBadgeOnError) {
+        setInlineSaveBadge(badgeId, revertBadgeOnError);
+      }
+      if (btn.textContent === busyLabel) {
+        btn.textContent = restingLabel;
+      }
+      delete btn.dataset.restingLabel;
+    }
+  }
 }
 
 export async function copyPath(path) {
@@ -931,6 +1058,15 @@ window.addEventListener("DOMContentLoaded", async () => {
   initHpcCoordinator();
   initReportsAndEnvs();
 
+  // Click-to-dismiss floating toast notification
+  const globalToastEl = document.getElementById("global-toast");
+  if (globalToastEl) {
+    globalToastEl.addEventListener("click", () => {
+      globalToastEl.classList.add("hidden");
+      if (toastTimer) clearTimeout(toastTimer);
+    });
+  }
+
   // Stepper tab clicks
   document.querySelectorAll(".step-tab[data-view]").forEach((btn) => {
     btn.addEventListener("click", () => switchView(btn.dataset.view));
@@ -1031,18 +1167,26 @@ window.addEventListener("DOMContentLoaded", async () => {
       showToast("Choose a workspace folder first.", true);
       return;
     }
-    try {
-      await apiPost("/api/projects/open", {
-        config_path: cfgPath,
-        name: document.getElementById("modal-project-name").value.trim() || null,
-        create_if_missing: document.getElementById("modal-create-missing").checked,
-      });
-      document.getElementById("modal-project").classList.add("hidden");
-      showToast("Workspace opened.");
-      await reloadWorkspace();
-    } catch (err) {
-      showToast(err.message, true);
-    }
+    await runButtonAction(
+      "btn-confirm-open-project",
+      async () => {
+        try {
+          await apiPost("/api/projects/open", {
+            config_path: cfgPath,
+            name: document.getElementById("modal-project-name").value.trim() || null,
+            create_if_missing: document.getElementById("modal-create-missing").checked,
+          });
+          document.getElementById("modal-project").classList.add("hidden");
+          showToast("Workspace opened.");
+          await reloadWorkspace();
+          return true;
+        } catch (err) {
+          showToast(err.message, true);
+          return false;
+        }
+      },
+      { busyLabel: "Opening...", doneLabel: "Opened" }
+    );
   });
 
   // Apply Active Model Tag & Tracking Mode
@@ -1050,38 +1194,46 @@ window.addEventListener("DOMContentLoaded", async () => {
     if (!state.activeConfigPath) return;
     if (!await saveCurrentFrameAnnotations(true)) return;
     const configPath = state.activeConfigPath;
-    try {
-      const runSel = document.getElementById("active-run-select");
-      const { config } = await getWorkspaceConfig(configPath);
-      const paths = { ...config.paths };
-      if (!runSel.disabled) {
-        if ((paths.active_analysis_root || "") !== runSel.value) {
-          if (runSel.value) paths.active_analysis_root = runSel.value;
-          else delete paths.active_analysis_root;
-          delete paths.selected_trials;
-          delete paths.trial_scope;
+    await runButtonAction(
+      "btn-apply-run-context",
+      async () => {
+        try {
+          const runSel = document.getElementById("active-run-select");
+          const { config } = await getWorkspaceConfig(configPath);
+          const paths = { ...config.paths };
+          if (!runSel.disabled) {
+            if ((paths.active_analysis_root || "") !== runSel.value) {
+              if (runSel.value) paths.active_analysis_root = runSel.value;
+              else delete paths.active_analysis_root;
+              delete paths.selected_trials;
+              delete paths.trial_scope;
+            }
+          }
+          paths.active_model_tag = (document.getElementById("header-model-tag").value.trim() || "default")
+            .replace(/_(mv|sv)$/, "");
+          delete paths.model_tag;
+          await apiPut("/api/config", {
+            config_path: configPath,
+            baseline: config,
+            config: {
+              paths,
+              lightning_pose: {
+                ...config.lightning_pose,
+                multiview: document.getElementById("header-view-mode").value === "multiview",
+              },
+            },
+          });
+          tagPopover.classList.add("hidden");
+          showToast("Updated the active run and model settings.");
+          await reloadWorkspace();
+          return true;
+        } catch (err) {
+          showToast(err.message, true);
+          return false;
         }
-      }
-      paths.active_model_tag = (document.getElementById("header-model-tag").value.trim() || "default")
-        .replace(/_(mv|sv)$/, "");
-      delete paths.model_tag;
-      await apiPut("/api/config", {
-        config_path: configPath,
-        baseline: config,
-        config: {
-          paths,
-          lightning_pose: {
-            ...config.lightning_pose,
-            multiview: document.getElementById("header-view-mode").value === "multiview",
-          },
-        },
-      });
-      tagPopover.classList.add("hidden");
-      showToast("Updated the active run and model settings.");
-      await reloadWorkspace();
-    } catch (err) {
-      showToast(err.message, true);
-    }
+      },
+      { busyLabel: "Applying...", doneLabel: "Applied" }
+    );
   });
 
   // Header Console & System triggers

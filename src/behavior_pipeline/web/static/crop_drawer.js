@@ -4,6 +4,8 @@ import {
   escapeHtml,
   openFolderBrowser,
   reloadWorkspace,
+  runButtonAction,
+  setInlineSaveBadge,
   showToast,
   state,
 } from "./app.js";
@@ -35,7 +37,10 @@ export function mountCropDrawer(container) {
           <h3>Virtual &amp; Mirror Camera Regions</h3>
           <p class="field-hint">Load a sample frame and drag crop regions for split or mirror camera views.</p>
         </div>
-        <button id="btn-save-virtual-cams" class="btn btn-primary btn-sm" type="button" title="Save all configured virtual view bounding boxes and mirror flips to config.yml">Save Virtual Views</button>
+        <div class="save-feedback-group">
+          <span id="crop-save-status" class="hig-pill pill-neutral" role="status" aria-live="polite" title="Shows whether virtual camera crop bounds are saved to config.yml">Saved</span>
+          <button id="btn-save-virtual-cams" class="btn btn-primary btn-sm" type="button" title="Save all configured virtual view bounding boxes and mirror flips to config.yml">Save Virtual Views</button>
+        </div>
       </div>
 
       <div class="inline-row" style="margin-bottom: 16px;">
@@ -197,6 +202,11 @@ export async function syncCropDrawerFromConfig(snapshot, trialsList) {
   renderViewSelector();
   populateActiveViewInputs();
   redrawCropCanvas();
+  setInlineSaveBadge(
+    "crop-save-status",
+    viewNames.length > 0 ? "saved" : "neutral",
+    viewNames.length > 0 ? "Saved" : "No views saved"
+  );
 }
 
 function renderViewSelector() {
@@ -435,6 +445,7 @@ function bindCropDrawerEvents() {
     };
     drawerState.activeViewName = vname;
     nameInput.value = "";
+    setInlineSaveBadge("crop-save-status", "dirty", "Unsaved changes");
     renderViewSelector();
     populateActiveViewInputs();
     redrawCropCanvas();
@@ -445,6 +456,7 @@ function bindCropDrawerEvents() {
     if (!drawerState.activeViewName) return;
     delete drawerState.views[drawerState.activeViewName];
     drawerState.activeViewName = Object.keys(drawerState.views)[0] || "";
+    setInlineSaveBadge("crop-save-status", "dirty", "Unsaved changes");
     renderViewSelector();
     populateActiveViewInputs();
     redrawCropCanvas();
@@ -453,6 +465,7 @@ function bindCropDrawerEvents() {
   for (const id of ["crop-view-source", "crop-x1", "crop-y1", "crop-x2", "crop-y2", "crop-flip-h", "crop-flip-v"]) {
     document.getElementById(id).addEventListener("change", () => {
       readInputsIntoActiveView();
+      setInlineSaveBadge("crop-save-status", "dirty", "Unsaved changes");
       renderViewSelector();
       redrawCropCanvas();
       refreshSplitPreview();
@@ -511,6 +524,7 @@ function bindCropDrawerEvents() {
     if (!drawerState.dragging) return;
     drawerState.dragging = false;
     drawerState.dragStart = null;
+    setInlineSaveBadge("crop-save-status", "dirty", "Unsaved changes");
     refreshSplitPreview();
   });
 
@@ -520,16 +534,30 @@ function bindCropDrawerEvents() {
       return;
     }
     readInputsIntoActiveView();
-    try {
-      await apiPost("/api/virtual-cameras/save", {
-        config_path: state.activeConfigPath,
-        virtual_cameras: drawerState.views,
-        sync_cameras_list: true,
-      });
-      showToast("Virtual camera views saved.");
-      await reloadWorkspace();
-    } catch (err) {
-      showToast(`Could not save virtual views: ${err.message}`, true);
-    }
+    await runButtonAction(
+      "btn-save-virtual-cams",
+      async () => {
+        try {
+          await apiPost("/api/virtual-cameras/save", {
+            config_path: state.activeConfigPath,
+            virtual_cameras: drawerState.views,
+            sync_cameras_list: true,
+          });
+          showToast("Virtual camera views saved.");
+          await reloadWorkspace();
+          setInlineSaveBadge("crop-save-status", "saved", "Saved");
+          return true;
+        } catch (err) {
+          showToast(`Could not save virtual views: ${err.message}`, true);
+          return false;
+        }
+      },
+      {
+        busyLabel: "Saving...",
+        doneLabel: "Saved",
+        badgeId: "crop-save-status",
+        savedBadgeText: "Saved",
+      }
+    );
   });
 }

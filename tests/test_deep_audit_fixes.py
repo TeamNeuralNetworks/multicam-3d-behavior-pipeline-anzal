@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import cv2
@@ -1075,4 +1076,564 @@ def test_bulk_annotator_session_and_cached_o1_image_endpoint(
         )
         assert uncached_img.status_code == 200
         assert "no-cache" in uncached_img.headers.get("cache-control", "")
+
+
+def test_wsl2_nvidia_smi_discovery_and_driver_ld_library_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from behavior_pipeline.core import env as core_env
+    from behavior_pipeline.core import hardware
+
+    fake_wsl_smi = tmp_path / "nvidia-smi"
+    fake_wsl_smi.write_text("#!/bin/sh\necho 0\n", encoding="utf-8")
+    fake_wsl_smi.chmod(0o755)
+
+    monkeypatch.setattr(hardware.shutil, "which", lambda _name: None)
+    orig_is_file = Path.is_file
+    orig_access = os.access
+
+    def fake_is_file(self: Path) -> bool:
+        if str(self) == "/usr/lib/wsl/lib/nvidia-smi":
+            return True
+        return orig_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", fake_is_file)
+    monkeypatch.setattr(
+        hardware.os,
+        "access",
+        lambda p, mode: True if str(p) == "/usr/lib/wsl/lib/nvidia-smi" else orig_access(p, mode),
+    )
+    assert hardware.find_nvidia_smi() == "/usr/lib/wsl/lib/nvidia-smi"
+
+    # Verify _build_env_command places /usr/lib/wsl/lib ahead of <conda_env>/lib on POSIX WSL2
+    if os.name != "nt":
+        reg = tmp_path / "envs.json"
+        fake_env_root = tmp_path / "envs" / "bp_lp"
+        fake_py = fake_env_root / "bin" / "python"
+        fake_py.parent.mkdir(parents=True)
+        fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+        fake_py.chmod(0o755)
+        reg.write_text(json.dumps({"lightning-pose": {"name": "bp_lp", "path": str(fake_py)}}), encoding="utf-8")
+
+        orig_is_dir = Path.is_dir
+        monkeypatch.setattr(
+            Path,
+            "is_dir",
+            lambda self: True if str(self) == "/usr/lib/wsl/lib" else orig_is_dir(self),
+        )
+        _, _, built_env = core_env._build_env_command("lightning_pose", "train", "lightning-pose", registry_path=reg)
+        ld_parts = built_env["LD_LIBRARY_PATH"].split(os.pathsep)
+        assert ld_parts[0] == "/usr/lib/wsl/lib"
+        assert str(fake_env_root / "lib") in ld_parts[1:]
+        assert "/usr/lib/wsl/lib" in built_env["PATH"].split(os.pathsep)
+
+
+def test_wsl2_dali_runtime_autopatch_and_regex_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from behavior_pipeline.compute import env_manager
+    from behavior_pipeline.pipeline import wsl2_dali_guard
+
+    # Slightly varied formatting from upstream Lightning Pose to exercise regex fallback
+    dali_py = tmp_path / "dali.py"
+    dali_py.write_text(
+        "def video_pipe(filenames):\n"
+        "    for f, filename_list in enumerate(filenames):\n"
+        "        video = fn.readers.video(\n"
+        "            device='gpu',\n"
+        "            filenames=filename_list,\n"
+        "            sequence_length=sequence_length,\n"
+        "            skip_vfr_check=True,\n"
+        "        )\n"
+        "        orig_size = fn.shapes(video)\n"
+        "        return video, orig_size\n",
+        encoding="utf-8",
+    )
+    assert env_manager.detect_dali_patch_state(dali_py.read_text(encoding="utf-8")) == "original"
+
+    fake_spec = type("FakeSpec", (), {"origin": str(dali_py)})()
+    monkeypatch.setattr(wsl2_dali_guard.importlib.util, "find_spec", lambda _name: fake_spec)
+
+    # Non-WSL2 Linux / HPC leaves hardware NVDEC untouched
+    monkeypatch.setattr(env_manager, "_detect_wsl2", lambda: False)
+    assert wsl2_dali_guard.ensure_wsl2_dali_compatible() == "not_wsl2"
+    assert "fn.readers.video(" in dali_py.read_text(encoding="utf-8")
+
+    # WSL2 automatically upgrades to CPU experimental reader + GPU transfer
+    monkeypatch.setattr(env_manager, "_detect_wsl2", lambda: True)
+    assert wsl2_dali_guard.ensure_wsl2_dali_compatible() == "patched_disk"
+    patched_src = dali_py.read_text(encoding="utf-8")
+    assert "fn.experimental.readers.video(" in patched_src
+    assert "video = video.gpu()" in patched_src
+    assert wsl2_dali_guard.ensure_wsl2_dali_compatible() == "already_patched"
+
+
+def test_lp_train_sanitize_clamps_epochs_short_video_dali_and_underdetermined_pca(
+    tmp_path: Path,
+) -> None:
+    from behavior_pipeline.pipeline.lp_train_skip_eval import _sanitize_training_cfg
+
+    proj = tmp_path / "LP_FaceCam_default_sv"
+    vids = proj / "videos"
+    vids.mkdir(parents=True)
+    _make_video(vids / "short_clip.mp4", frames=12)
+
+    # Create 5 labeled frames with 6 keypoints (12 PCA dims > 4 train samples)
+    kps = [f"kp{i}" for i in range(6)]
+    cols = pd.MultiIndex.from_tuples([("scorer", kp, coord) for kp in kps for coord in ("x", "y")])
+    df = pd.DataFrame(
+        np.ones((5, 12), dtype=float),
+        index=[f"labeled-data/trial/img0000{i}.png" for i in range(5)],
+        columns=cols,
+    )
+    csv_path = proj / "CollectedData_FaceCam.csv"
+    df.to_csv(csv_path)
+
+    cfg = {
+        "data": {
+            "data_dir": str(proj),
+            "video_dir": "videos",
+            "csv_file": "CollectedData_FaceCam.csv",
+            "num_keypoints": 6,
+            "columns_for_singleview_pca": list(range(6)),
+        },
+        "training": {
+            "max_epochs": 5,
+            "min_epochs": 50,
+            "check_val_every_n_epoch": 10,
+            "train_prob": 0.8,
+            "val_prob": 0.1,
+        },
+        "model": {"losses_to_use": ["pca_singleview"]},
+        "dali": {
+            "base": {"train": {"sequence_length": 32}},
+            "context": {"train": {"batch_size": 16}},
+        },
+    }
+    _sanitize_training_cfg(cfg, proj)
+    assert cfg["training"]["min_epochs"] == 5
+    assert cfg["training"]["check_val_every_n_epoch"] == 5
+    assert cfg["dali"]["base"]["train"]["sequence_length"] == 12
+    assert cfg["dali"]["context"]["train"]["batch_size"] == 12
+    assert cfg["model"]["losses_to_use"] == []
+
+
+def test_run_train_serializes_8gb_gpu_slots_and_surfaces_failure_log_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import subprocess as sp
+    from behavior_pipeline.pipeline import orchestrator
+    from behavior_pipeline.pipeline.steps import lp as lp_step
+
+    monkeypatch.setattr(lp_step, "_require_env", lambda *_a, **_kw: None)
+    monkeypatch.setattr(lp_step, "_query_all_gpus", lambda: [("0", 7895, 8151)])
+    monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 7895, 8151))
+    monkeypatch.setattr(lp_step.time, "sleep", lambda _s: None)
+
+    projects_root = tmp_path / "projects"
+    lp_proj = projects_root / "LP_FaceCam_default_sv"
+    lp_proj.mkdir(parents=True)
+    (lp_proj / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "data": {"keypoint_names": ["nose"], "num_keypoints": 1},
+                "training": {"max_epochs": 300, "min_epochs": 50, "check_val_every_n_epoch": 10},
+                "model": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    active_count = 0
+    max_concurrent_observed = 0
+    captured_cmds: list[list[str]] = []
+    captured_envs: list[dict] = []
+
+    class _TwoPollProc:
+        def __init__(self, cmd, out_dir: Path, fail: bool = False):
+            self.args = cmd
+            self.returncode = 1 if fail else 0
+            self._polls = 0
+            self._out_dir = out_dir
+            self._fail = fail
+
+        def poll(self):
+            nonlocal active_count
+            self._polls += 1
+            if self._polls < 2:
+                return None
+            if self._polls == 2:
+                active_count = max(0, active_count - 1)
+                if not self._fail:
+                    ckpt = self._out_dir / "tb_logs" / "v0" / "checkpoints" / "epoch=4.ckpt"
+                    ckpt.parent.mkdir(parents=True, exist_ok=True)
+                    ckpt.write_bytes(b"ckpt")
+            return self.returncode
+
+        def kill(self):
+            pass
+
+    def fake_popen(cmd, env=None, stdout=None, stderr=None):
+        nonlocal active_count, max_concurrent_observed
+        cmd_list = [str(c) for c in cmd]
+        captured_cmds.append(cmd_list)
+        captured_envs.append(dict(env or {}))
+        out_dir = Path(cmd_list[cmd_list.index("--output_dir") + 1])
+        active_count += 1
+        max_concurrent_observed = max(max_concurrent_observed, active_count)
+        if stdout is not None:
+            stdout.write("Epoch 4: val_supervised_loss=0.012\n")
+            stdout.flush()
+        return _TwoPollProc(cmd_list, out_dir, fail=False)
+
+    # Settle must NOT even be invoked on a single 8 GiB GPU
+    def forbid_settle(*_a, **_kw):
+        raise AssertionError("_wait_for_vram_settle must not block single 8 GiB GPU training")
+
+    monkeypatch.setattr(lp_step, "_wait_for_vram_settle", forbid_settle)
+    monkeypatch.setattr(lp_step.subprocess, "Popen", fake_popen)
+
+    cfg = {
+        "cameras": ["FaceCam"],
+        "bodyparts": ["nose"],
+        "lightning_pose": {"multiview": False},
+        "paths": {"model_tag": "default_sv"},
+    }
+    paths = {"analysis_root": tmp_path, "projects_root": projects_root, "model_dir": tmp_path / "Models"}
+    assert (
+        lp_step.run_train(
+            cfg,
+            paths,
+            projects_root,
+            ["FaceCam"],
+            force="0,1",
+            train_n=2,
+            training_mode="parallel",
+            max_epochs=5,
+        )
+        is True
+    )
+    assert len(captured_cmds) == 2
+    assert max_concurrent_observed == 1
+    for cmd_item, env_item in zip(captured_cmds, captured_envs):
+        assert "training.max_epochs=5" in cmd_item
+        assert "training.min_epochs=5" in cmd_item
+        assert "training.check_val_every_n_epoch=5" in cmd_item
+        assert env_item.get("PYTHONUNBUFFERED") == "1"
+
+    # Also verify failure surfaces the train.log traceback & DALI hint directly in logger.error
+    def failing_popen(cmd, env=None, stdout=None, stderr=None):
+        cmd_list = [str(c) for c in cmd]
+        out_dir = Path(cmd_list[cmd_list.index("--output_dir") + 1])
+        if stdout is not None:
+            stdout.write("RuntimeError: DALI video decoder cuvidCreateVideoParser failed on GPU device\n")
+            stdout.flush()
+        return _TwoPollProc(cmd_list, out_dir, fail=True)
+
+    monkeypatch.setattr(lp_step.subprocess, "Popen", failing_popen)
+    with caplog.at_level("ERROR"):
+        with pytest.raises(sp.CalledProcessError):
+            lp_step.run_train(
+                cfg,
+                paths,
+                projects_root,
+                ["FaceCam"],
+                force="0",
+                train_n=1,
+                training_mode="parallel",
+                max_epochs=5,
+            )
+    assert "cuvidCreateVideoParser failed" in caplog.text
+    assert "WSL2 DALI CPU video reader patch" in caplog.text
+
+
+def test_run_predict_serializes_8gb_wsl2_groups_and_surfaces_failure_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from behavior_pipeline.compute import env_manager
+    from behavior_pipeline.core.provenance import input_identity
+    from behavior_pipeline.pipeline import orchestrator
+    from behavior_pipeline.pipeline.steps import lp as lp_step
+    from tests.pose_fixtures import write_prediction
+
+    monkeypatch.setattr(lp_step, "_require_env", lambda *_a, **_kw: None)
+    monkeypatch.setattr(env_manager, "_detect_wsl2", lambda: True)
+    monkeypatch.setattr(lp_step, "_query_all_gpus", lambda: [("0", 7800, 8151)])
+    monkeypatch.setattr(lp_step, "_query_process_vram", lambda: {})
+    monkeypatch.setattr(lp_step, "_query_gpu_vram", lambda _idx: (350, 8151))
+    monkeypatch.setattr(orchestrator, "_select_free_gpu", lambda: ("0", 7800, 8151))
+    monkeypatch.setattr(lp_step.time, "sleep", lambda _s: None)
+    monkeypatch.setattr("behavior_pipeline.pipeline.batch_convert.probe_frames_fast", lambda _v: 2)
+
+    analysis_root = tmp_path / "run"
+    trial = analysis_root / "trial_01"
+    trial.mkdir(parents=True)
+    (trial / "FaceCam.mp4").write_bytes(b"mp4")
+
+    model_dir = tmp_path / "Models"
+    for slot in (0, 1):
+        sdir = model_dir / "default_sv" / "single" / f"model_{slot}" / "FaceCam"
+        sdir.mkdir(parents=True)
+        (sdir / "config.yaml").write_text("data:\n  keypoint_names: [a, b]\n", encoding="utf-8")
+        (sdir / "train_status.json").write_text(
+            '{"status": "COMPLETED", "progress": {"completed": 1, "total": 1}}',
+            encoding="utf-8",
+        )
+        (sdir / "best.ckpt").write_bytes(b"ckpt")
+
+    active_count = 0
+    max_concurrent_observed = 0
+    popen_envs: list[dict] = []
+
+    class _TwoPollPredProc:
+        def __init__(self, fail: bool = False):
+            self.returncode = 1 if fail else 0
+            self._polls = 0
+            self._fail = fail
+            self.pid = 4242
+
+        def poll(self):
+            nonlocal active_count
+            self._polls += 1
+            if self._polls < 2:
+                return None
+            if self._polls == 2:
+                active_count = max(0, active_count - 1)
+            return self.returncode
+
+        def kill(self):
+            pass
+
+        def wait(self):
+            return self.returncode
+
+    def fake_popen(cmd, env=None, stdout=None, stderr=None):
+        nonlocal active_count, max_concurrent_observed
+        cmd_list = [str(c) for c in cmd]
+        popen_envs.append(dict(env or {}))
+        active_count += 1
+        max_concurrent_observed = max(max_concurrent_observed, active_count)
+        out_idx = cmd_list.index("--output_dirs")
+        end_idx = cmd_list.index("--skip_viz")
+        videos = [Path(p) for p in cmd_list[4:out_idx]]
+        outs = [Path(p) for p in cmd_list[out_idx + 1 : end_idx]]
+        for vp, od in zip(videos, outs):
+            od.mkdir(parents=True, exist_ok=True)
+            write_prediction(od / f"{vp.stem}.csv")
+            (od / "prediction_inputs.json").write_text(
+                json.dumps({"inputs": [input_identity(vp)]}),
+                encoding="utf-8",
+            )
+        if stdout is not None:
+            stdout.write("[1/1] Predicting trial_01/FaceCam.mp4\n[1/1] Completed 'trial_01' in 0.2s.\n")
+            stdout.flush()
+        return _TwoPollPredProc(fail=False)
+
+    monkeypatch.setattr(lp_step.subprocess, "Popen", fake_popen)
+    cfg = {
+        "cameras": ["FaceCam"],
+        "reference_camera": "FaceCam",
+        "paths": {"model_tag": "default_sv"},
+        "lightning_pose": {"multiview": False},
+    }
+    paths = {"analysis_root": analysis_root, "projects_root": tmp_path / "projects", "model_dir": model_dir}
+    assert lp_step.run_predict(cfg, paths, tmp_path / "projects", analysis_root, ["FaceCam"], True, cfg["lightning_pose"]) is True
+    assert len(popen_envs) == 2
+    assert max_concurrent_observed == 1
+    assert all(e.get("PYTHONUNBUFFERED") == "1" for e in popen_envs)
+
+    # Verify non-zero exit logs the trailing lines of predict_*.log and CUDA OOM hint
+    def failing_pred_popen(cmd, env=None, stdout=None, stderr=None):
+        if stdout is not None:
+            stdout.write("torch.OutOfMemoryError: CUDA out of memory while allocating DALI buffer\n")
+            stdout.flush()
+        return _TwoPollPredProc(fail=True)
+
+    monkeypatch.setattr(lp_step.subprocess, "Popen", failing_pred_popen)
+    with caplog.at_level("ERROR"):
+        with pytest.raises(RuntimeError, match="CUDA out-of-memory"):
+            lp_step.run_predict(cfg, paths, tmp_path / "projects", analysis_root, ["FaceCam"], "0", cfg["lightning_pose"])
+    assert "CUDA out of memory while allocating DALI buffer" in caplog.text
+
+
+def test_lp_predict_video_bypasses_redundant_multiview_datamodule_and_clamps_short_dali(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+    from behavior_pipeline.pipeline import lp_predict_video
+
+    ckpt = tmp_path / "tb_logs" / "demo" / "version_0" / "checkpoints" / "epoch=1.ckpt"
+    ckpt.parent.mkdir(parents=True)
+    ckpt.write_bytes(b"ckpt")
+    (tmp_path / "config.yaml").write_text("model:\n  model_name: demo\n", encoding="utf-8")
+
+    short_mp4 = tmp_path / "trial_a" / "Combined.mp4"
+    _make_video(short_mp4, frames=14)
+    out_dir = tmp_path / "preds_a"
+
+    datamodule_called = False
+
+    def forbidden_build_datamodule(*_a, **_kw):
+        nonlocal datamodule_called
+        datamodule_called = True
+        raise FileNotFoundError("Original training data_dir does not exist on inference machine")
+
+    dali_dict = {
+        "base": {"predict": {"sequence_length": 96}},
+        "context": {"predict": {"sequence_length": 96}},
+    }
+
+    class FakeMultiviewModel:
+        cfg = types.SimpleNamespace(
+            data=types.SimpleNamespace(view_names=["Left", "Right"]),
+            model=types.SimpleNamespace(model_name="demo"),
+            dali=dali_dict,
+        )
+
+        @classmethod
+        def from_dir2(cls, _mdir, hydra_overrides=None):
+            return cls()
+
+        def predict_on_video_file_multiview(self, video_file_per_view, output_dir, **kwargs):
+            # Simulate upstream Lightning Pose 2.0 calling _build_datamodule_pred unconditionally
+            res = sys.modules["lightning_pose.api.model"]._build_datamodule_pred(self.cfg)
+            assert res is None
+
+    fake_api_model = types.SimpleNamespace(
+        Model=FakeMultiviewModel,
+        load_model_from_checkpoint=lambda **kw: kw["ckpt_file"],
+        _build_datamodule_pred=forbidden_build_datamodule,
+    )
+    monkeypatch.setitem(sys.modules, "lightning_pose", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "lightning_pose.api", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "lightning_pose.api.model", fake_api_model)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "lp_predict_video",
+            str(tmp_path),
+            str(short_mp4),
+            str(short_mp4),
+            "--output_dirs",
+            str(out_dir),
+            "--skip_viz",
+            "--views",
+            "Left",
+            "Right",
+        ],
+    )
+
+    assert lp_predict_video.main() == 0
+    assert datamodule_called is False
+    assert dali_dict["base"]["predict"]["sequence_length"] == 14
+    assert dali_dict["context"]["predict"]["sequence_length"] == 14
+
+
+def test_wsl2_dali_in_memory_fallback_when_disk_unpatchable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+    from behavior_pipeline.compute import env_manager
+    from behavior_pipeline.pipeline import wsl2_dali_guard
+
+    calls: list[tuple[str, dict]] = []
+
+    class _FakeNode:
+        def gpu(self):
+            calls.append(("gpu_transfer", {}))
+            return "GPU_VIDEO_NODE"
+
+    fake_fn = types.SimpleNamespace(
+        readers=types.SimpleNamespace(
+            video=lambda *a, **kw: calls.append(("orig_gpu_reader", kw)) or "ORIG"
+        ),
+        experimental=types.SimpleNamespace(
+            readers=types.SimpleNamespace(
+                video=lambda *a, **kw: calls.append(("cpu_exp_reader", kw)) or "CPU_RAW"
+            )
+        ),
+        cast=lambda node, dtype=None: calls.append(("cast_float", {"node": node, "dtype": dtype})) or _FakeNode(),
+    )
+    fake_types = types.SimpleNamespace(DALIDataType=types.SimpleNamespace(FLOAT="FLOAT32"))
+    monkeypatch.setitem(sys.modules, "nvidia", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "nvidia.dali", types.SimpleNamespace(fn=fake_fn, types=fake_types))
+    monkeypatch.setitem(sys.modules, "nvidia.dali.fn", fake_fn)
+    monkeypatch.setitem(sys.modules, "nvidia.dali.types", fake_types)
+    monkeypatch.setattr(env_manager, "_detect_wsl2", lambda: True)
+    monkeypatch.setattr(wsl2_dali_guard.importlib.util, "find_spec", lambda _name: None)
+
+    assert wsl2_dali_guard.ensure_wsl2_dali_compatible() == "patched_memory"
+    result = fake_fn.readers.video(device="gpu", filenames=["a.mp4"], sequence_length=16, pad_sequences=True)
+    assert result == "GPU_VIDEO_NODE"
+    assert [c[0] for c in calls] == ["cpu_exp_reader", "cast_float", "gpu_transfer"]
+    assert calls[0][1]["device"] == "cpu"
+    assert calls[0][1]["pad_mode"] == "constant"
+
+
+def test_pipeline_status_detects_completed_multiview_and_singleview_model_slots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from behavior_pipeline.web.app import create_app
+
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True)
+    models = ws / "Models"
+
+    # 1. Multiview slot: Models/cohort_mv/multiview/model_0
+    mv_slot = models / "cohort_mv" / "multiview" / "model_0"
+    mv_slot.mkdir(parents=True)
+    (mv_slot / "train_status.json").write_text(
+        json.dumps({"status": "COMPLETED", "progress": {"completed": 5, "total": 5}}),
+        encoding="utf-8",
+    )
+
+    # 2. Canonical single-view layout: Models/cohort_sv/single/model_0/<Cam>
+    for cam in ("FaceCam", "SideCam"):
+        sv_cam = models / "cohort_sv" / "single" / "model_0" / cam
+        sv_cam.mkdir(parents=True)
+        (sv_cam / "train_status.json").write_text(
+            json.dumps({"status": "COMPLETED", "progress": {"completed": 5, "total": 5}}),
+            encoding="utf-8",
+        )
+
+    cfg_path = ws / "config.yml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "paths": {
+                    "analysis_root": str(ws),
+                    "projects_root": str(ws / "projects"),
+                    "model_dir": str(models),
+                    "active_model_tag": "cohort",
+                },
+                "cameras": ["FaceCam", "SideCam"],
+                "reference_camera": "FaceCam",
+                "bodyparts": ["nose"],
+                "lightning_pose": {"multiview": True, "max_epochs": 5},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("BEHAVIOR_COMPUTE_PROFILES", str(tmp_path / "profiles.json"))
+    app = create_app(default_config=cfg_path, db_path=tmp_path / "status.db")
+    with TestClient(app) as client:
+        r_mv = client.get("/api/pipeline/status", params={"config_path": str(cfg_path)})
+        assert r_mv.status_code == 200
+        mv_data = r_mv.json()
+        assert mv_data["has_trained_model"] is True
+
+        # Switch to single-view and verify single/model_0/<Cam> is recognized without TypeError
+        cfg_data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        cfg_data["lightning_pose"]["multiview"] = False
+        cfg_path.write_text(yaml.safe_dump(cfg_data), encoding="utf-8")
+
+        r_sv = client.get("/api/pipeline/status", params={"config_path": str(cfg_path)})
+        assert r_sv.status_code == 200
+        sv_data = r_sv.json()
+        assert sv_data["has_trained_model"] is True
+
+
+
 
