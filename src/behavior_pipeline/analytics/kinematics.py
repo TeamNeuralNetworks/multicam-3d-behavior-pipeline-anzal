@@ -533,23 +533,29 @@ def _render_serial(
     """Serial FuncAnimation render — mirrors plot_3d_trajectory.py exactly."""
     limits = _compute_axis_limits(coords, bodyparts)
 
+    from behavior_pipeline.pipeline.batch_convert import resolve_fftool
+
+    matplotlib.rcParams["animation.ffmpeg_path"] = resolve_fftool("ffmpeg")
     fig = plt.figure(figsize=(18, 6))
-    panels = _init_trajectory_view_artists(fig, limits, bodyparts, include_legend=True)
+    try:
+        panels = _init_trajectory_view_artists(fig, limits, bodyparts, include_legend=True)
 
-    def _update(frame_idx: int):
-        if frame_idx % 1000 == 0:
-            logger.info(f"Rendering frame {frame_idx}/{num_frames}")
-        return _update_trajectory_view_artists(
-            panels, coords, bodyparts, frame_idx, trail_len, metadata=metadata
-        )
+        def _update(frame_idx: int):
+            if frame_idx % 1000 == 0:
+                logger.info(f"Rendering frame {frame_idx}/{num_frames}")
+            return _update_trajectory_view_artists(
+                panels, coords, bodyparts, frame_idx, trail_len, metadata=metadata
+            )
 
-    ani = animation.FuncAnimation(fig, _update, frames=num_frames, blit=False)
-    out_vid = Path(output_path) if output_path is not None else out_dir / "3d_trajectory.mp4"
-    out_vid.parent.mkdir(parents=True, exist_ok=True)
-    logger.info(f"Saving video to {out_vid}…")
-    ani.save(str(out_vid), writer="ffmpeg", fps=fps,
-             extra_args=_FFMPEG_ENCODE_ARGS)
-    logger.info("Serial render done.")
+        ani = animation.FuncAnimation(fig, _update, frames=num_frames, blit=False)
+        out_vid = Path(output_path) if output_path is not None else out_dir / "3d_trajectory.mp4"
+        out_vid.parent.mkdir(parents=True, exist_ok=True)
+        logger.info(f"Saving video to {out_vid}…")
+        ani.save(str(out_vid), writer="ffmpeg", fps=fps,
+                 extra_args=_FFMPEG_ENCODE_ARGS)
+        logger.info("Serial render done.")
+    finally:
+        plt.close(fig)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -798,6 +804,16 @@ def plot_3d_trajectory(
     # ── Dispatch to serial or parallel render ─────────────────────────────────
     if fps is None:
         fps = (metadata or {}).get("fps")
+    if (fps is None or not np.isfinite(fps) or fps <= 0) and input_csv.is_file():
+        try:
+            ts_df = pd.read_csv(input_csv, usecols=["frame_time_s"])
+            ts = pd.to_numeric(ts_df["frame_time_s"], errors="coerce").dropna().to_numpy(dtype=float)
+            if len(ts) >= 2:
+                dt = float(np.median(np.diff(ts)))
+                if np.isfinite(dt) and dt > 0:
+                    fps = round(1.0 / dt, 3)
+        except Exception:
+            pass
     if fps is None or not np.isfinite(fps) or fps <= 0:
         raise ValueError("A positive acquisition frame rate is required. Set --fps or use a pose CSV with FPS metadata.")
 

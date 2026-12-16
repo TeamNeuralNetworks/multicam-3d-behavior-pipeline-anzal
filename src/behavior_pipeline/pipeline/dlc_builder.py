@@ -54,6 +54,7 @@ from __future__ import annotations
 import logging
 import copy
 import re as _re
+import shutil
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import List, Optional

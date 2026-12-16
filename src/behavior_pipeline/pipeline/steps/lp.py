@@ -150,17 +150,55 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
 
     holdout_folders = {}
     camera_labels = {}
+    recorded_source_trials: dict[str, Path] = {}
     explicit = bool(configured_trial_selectors(cfg)) or (cfg.get("paths") or {}).get("trial_scope") is not None
     for cam in cameras:
         dlc_cfg_path = _find_camera_dlc_config(dlc_root, cam)
         if dlc_cfg_path:
             folders = _lp.dlc_label_folders(dlc_cfg_path, trial_dirs, paths["analysis_root"], explicit=explicit)
             camera_labels[cam] = (dlc_cfg_path, folders)
+            for folder in folders:
+                tjson = folder / "trial.json"
+                if tjson.is_file():
+                    try:
+                        tpayload = json.loads(tjson.read_text(encoding="utf-8"))
+                        raw_src = tpayload.get("source_trial_dir")
+                        raw_rel = tpayload.get("trial") or tpayload.get("trial_dir")
+                        if raw_src:
+                            src_p = Path(str(raw_src))
+                            if src_p.is_dir() and not (src_p / ".preflight_failed").exists():
+                                key = str(raw_rel or src_p.name).strip("/")
+                                recorded_source_trials.setdefault(key, src_p.resolve())
+                    except (OSError, ValueError):
+                        pass
             if held_out:
-                holdout_folders[cam] = _lp.dlc_label_folders(dlc_cfg_path, sorted(held_out), paths["analysis_root"],
-                                                          explicit=True)
+                holdout_folders[cam] = _lp.dlc_label_folders(
+                    dlc_cfg_path,
+                    sorted(held_out),
+                    paths["analysis_root"],
+                    explicit=True,
+                    strict_only=True,
+                )
                 if not holdout_folders[cam] or not (set(folders) - set(holdout_folders[cam])):
                     raise ValueError(f"{cam} needs labels in both training and held-out trials.")
+
+    if recorded_source_trials:
+        held_resolved = {h.resolve() for h in held_out}
+        reanchored: list[Path] = []
+        seen_resolved: set[Path] = set()
+        for td in training_trials:
+            rel_key = td.relative_to(paths["analysis_root"]).as_posix() if td.is_relative_to(paths["analysis_root"]) else td.name
+            preferred = recorded_source_trials.get(rel_key) or recorded_source_trials.get(td.name) or td
+            pref_res = preferred.resolve()
+            if pref_res not in seen_resolved and pref_res not in held_resolved:
+                seen_resolved.add(pref_res)
+                reanchored.append(preferred)
+        for src_td in recorded_source_trials.values():
+            src_res = src_td.resolve()
+            if src_res not in seen_resolved and src_res not in held_resolved:
+                seen_resolved.add(src_res)
+                reanchored.append(src_td)
+        training_trials = reanchored
 
     if not canonical_bodyparts:
         ordered_lookup = ([ref_cam] if ref_cam in camera_labels else []) + [

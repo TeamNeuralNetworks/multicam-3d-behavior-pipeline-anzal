@@ -187,6 +187,7 @@ def extract_diverse_outliers(
             out_dir.mkdir(parents=True)
             (out_dir / "trial.json").write_text(json.dumps({
                 "trial": trial_dir.relative_to(analysis_root).as_posix(),
+                "source_trial_dir": str(trial_dir.resolve()),
                 "camera": cam,
             }), encoding="utf-8")
             

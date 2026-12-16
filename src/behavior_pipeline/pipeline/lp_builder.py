@@ -557,8 +557,9 @@ def auto_build_lp(
 # ══════════════════════════════════════════════════════════════════════════════
 
 def dlc_label_folders(dlc_config: Path, trials: Sequence[Path] | None = None,
-                      analysis_root: Path | None = None, *, explicit: bool = False) -> list[Path]:
-    """Collect DLC labeled sessions that belong to the requested trials."""
+                      analysis_root: Path | None = None, *, explicit: bool = False,
+                      strict_only: bool = False) -> list[Path]:
+    """Collect DLC labeled sessions that belong to the requested trials (plus external training runs unless strict_only)."""
     from behavior_pipeline.pipeline.annotation_store import sync_collected_data_pair
 
     labeled_root = dlc_config.parent / "labeled-data"
@@ -578,8 +579,9 @@ def dlc_label_folders(dlc_config: Path, trials: Sequence[Path] | None = None,
     from behavior_pipeline.utils.path_utils import get_trial_dirs
 
     candidates = get_trial_dirs(analysis_root)
+    all_candidates = {cand.resolve() for cand in candidates}
     eligible = {trial.resolve() for trial in trials}
-    if not explicit and eligible == {trial.resolve() for trial in candidates}:
+    if not explicit and eligible == all_candidates:
         return folders
     with dlc_config.open(encoding="utf-8") as handle:
         cfg = yaml.safe_load(handle) or {}
@@ -590,13 +592,24 @@ def dlc_label_folders(dlc_config: Path, trials: Sequence[Path] | None = None,
         if trial_record.is_file():
             import json
 
-            payload = json.loads(trial_record.read_text(encoding="utf-8"))
+            try:
+                payload = json.loads(trial_record.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                payload = {}
             raw_trial = payload.get("trial") or payload.get("trial_dir")
+            raw_src = payload.get("source_trial_dir")
             if raw_trial:
                 trial_path = Path(str(raw_trial))
                 trial = trial_path if trial_path.is_absolute() else (analysis_root / trial_path)
-                if trial.resolve() in eligible:
-                    result.append(folder)
+                resolved_trial = trial.resolve() if trial.exists() else trial
+                if resolved_trial in all_candidates:
+                    if resolved_trial in eligible:
+                        result.append(folder)
+                    continue
+                if not strict_only:
+                    src_dir = Path(str(raw_src)) if raw_src else (trial_path if trial_path.is_absolute() else None)
+                    if src_dir is None or not (src_dir / ".preflight_failed").exists():
+                        result.append(folder)
                 continue
         try:
             trial, _ = _match_ref_folder_to_trial(
@@ -609,7 +622,10 @@ def dlc_label_folders(dlc_config: Path, trials: Sequence[Path] | None = None,
                 analysis_root=analysis_root,
             )
         except RuntimeError as exc:
-            logger.warning("%s", exc)
+            if not strict_only and "Ambiguous" not in str(exc):
+                result.append(folder)
+            else:
+                logger.warning("%s", exc)
             continue
         if trial.resolve() in eligible:
             result.append(folder)

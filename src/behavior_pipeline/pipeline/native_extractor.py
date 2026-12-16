@@ -718,7 +718,11 @@ def _write_trial_record(
             trial_ref = resolved_td.relative_to(analysis_root.resolve()).as_posix()
         except ValueError:
             trial_ref = str(resolved_td)
-    payload = {"trial": trial_ref, "camera": str(camera)}
+    payload = {
+        "trial": trial_ref,
+        "source_trial_dir": str(resolved_td),
+        "camera": str(camera),
+    }
     (frame_dir / "trial.json").write_text(json.dumps(payload), encoding="utf-8")
 
 

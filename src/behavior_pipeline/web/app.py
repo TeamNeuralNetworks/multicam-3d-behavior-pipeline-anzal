@@ -2535,7 +2535,7 @@ def create_app(
                         f"[backlog] Selected {len(sel['selected'])} of {sel['total_untracked']} untracked trial(s) "
                         f"({sel['selected_bytes']} bytes)."
                     )
-                    if req.dry_run or combined_stop.is_set():
+                    if req.dry_run or job_cancel_ev.is_set():
                         summary = {"ok": True, "dry_run": True, **sel}
                         batches = 1 if sel["selected"] else 0
                         trials_done = 0

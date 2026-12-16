@@ -88,12 +88,7 @@ def _open_ffmpeg_pipe(
     """
     from behavior_pipeline.pipeline.batch_convert import resolve_fftool
 
-    if frame_w % 2 != 0 or frame_h % 2 != 0:
-        raise RuntimeError(
-            f"H.264 (yuv420p) requires even width and height; "
-            f"got {frame_w}×{frame_h}. "
-            "Contact the pipeline maintainer if this is unexpected."
-        )
+    need_even_pad = (frame_w % 2 != 0) or (frame_h % 2 != 0)
     safe_fps = float(fps) if fps and 0.0 < float(fps) <= 1000.0 else 30.0
     cmd = [
         resolve_fftool("ffmpeg"), "-y",
@@ -102,10 +97,14 @@ def _open_ffmpeg_pipe(
         "-s", f"{frame_w}x{frame_h}",
         "-r", str(safe_fps),
         "-i", "pipe:0",
+    ]
+    if need_even_pad:
+        cmd.extend(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"])
+    cmd.extend([
         "-c:v", "libx264",
         "-pix_fmt", "yuv420p",
         "-crf", str(crf),
-    ]
+    ])
     if gop is not None:
         cmd.extend(["-g", str(int(gop))])
     cmd.extend([
@@ -575,6 +574,8 @@ def overlay_label_layers(
     dot_radius: int = 5,
     show_labels: bool = True,
     fps_override: Optional[float] = None,
+    crf: int = 18,
+    gop: Optional[int] = None,
 ) -> Path:
     """Render several pose CSV layers onto one diagnostic video.
 

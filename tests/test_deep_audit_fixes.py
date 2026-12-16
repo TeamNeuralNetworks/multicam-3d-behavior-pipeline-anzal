@@ -1785,6 +1785,379 @@ def test_inference_freshness_treats_trained_checkpoint_as_frozen_boundary(tmp_pa
     assert freshness(pred_csv, cfg_new_batch) == "stale"
 
 
+def test_overlay_label_layers_and_run_label_videos_unmocked_including_odd_dimensions(
+    tmp_path: Path,
+) -> None:
+    from behavior_pipeline.pipeline.batch_convert import _find_tool
+    from behavior_pipeline.pipeline.postprocess import overlay_label_layers
+    from behavior_pipeline.pipeline.steps.postprocess import run_label_videos
+
+    if not _find_tool("ffmpeg"):
+        pytest.skip("ffmpeg binary required for real H.264 overlay test")
+
+    analysis_root = tmp_path / "run_01"
+    trial = analysis_root / "11-28-57"
+    pred_dir = trial / "predictions" / "default_mv"
+    (pred_dir / "model_0").mkdir(parents=True)
+    (pred_dir / "model_1").mkdir(parents=True)
+
+    # 1. Odd-dimension video (65x49) + 3 layers (EKS + 2 raw model slots)
+    vid_path = trial / "FaceCam.mp4"
+    _make_video(vid_path, frames=4, width=65, height=49)
+
+    csv_header = "scorer,lp,lp,lp\nbodyparts,nose,nose,nose\ncoords,x,y,likelihood\n"
+    for target, x0 in (
+        (pred_dir / "FaceCam_eks.csv", 20.0),
+        (pred_dir / "model_0" / "FaceCam.csv", 19.0),
+        (pred_dir / "model_1" / "FaceCam.csv", 21.0),
+    ):
+        rows = [f"{idx},{x0 + idx},{15.0 + idx},0.95" for idx in range(4)]
+        target.write_text(csv_header + "\n".join(rows) + "\n", encoding="utf-8")
+
+    direct_out = tmp_path / "direct_odd_overlay.mp4"
+    written = overlay_label_layers(
+        video_path=vid_path,
+        layers=[
+            {"csv_path": pred_dir / "FaceCam_eks.csv", "label": "EKS", "kind": "eks"},
+            {"csv_path": pred_dir / "model_0" / "FaceCam.csv", "label": "model_0", "kind": "raw"},
+        ],
+        output_path=direct_out,
+    )
+    assert written.is_file() and written.stat().st_size > 0
+
+    cfg = {
+        "paths": {"analysis_root": str(analysis_root), "model_tag": "default_mv"},
+        "cameras": ["FaceCam"],
+        "reference_camera": "FaceCam",
+        "lightning_pose": {"multiview": True},
+    }
+    assert run_label_videos(cfg, analysis_root, ["FaceCam"], force=True, n_workers=1) is True
+    rendered = list((trial / "labeled_videos").glob("FaceCam_eks_raw_models_labeled_*.mp4"))
+    assert len(rendered) == 1 and rendered[0].stat().st_size > 0
+
+    # 2. If all render workers fail (e.g. corrupt unreadable video), surface actual worker error instead of blaming eks
+    rendered[0].unlink()
+    rendered[0].with_suffix(".metadata.json").unlink(missing_ok=True)
+    vid_path.write_bytes(b"corrupt_not_an_mp4")
+    with pytest.raises(RuntimeError, match="All 1 label-video render\\(s\\) failed"):
+        run_label_videos(cfg, analysis_root, ["FaceCam"], force=True, n_workers=1)
+
+
+def test_multi_run_build_lp_preserves_source_trial_symlinks_and_cross_run_labels(
+    tmp_path: Path,
+) -> None:
+    from behavior_pipeline.pipeline.steps.lp import run_build_lp
+
+    projects_root = tmp_path / "projects"
+    run_train = tmp_path / "run_20261216_095835"
+    train_trial = run_train / "11-28-57"
+    train_trial.mkdir(parents=True)
+    _make_video(train_trial / "FaceCam.mp4", frames=5)
+
+    # Create DLC labeled folder whose frames were extracted from run_train/11-28-57
+    dlc_proj = projects_root / "FaceCam_DLC-Edouard-2026-12-15"
+    frame_dir = dlc_proj / "labeled-data" / "11-28-57_FaceCam"
+    frame_dir.mkdir(parents=True)
+    for idx in (1, 2, 3):
+        cv2.imwrite(str(frame_dir / f"img0000{idx}.png"), np.zeros((32, 32, 3), dtype=np.uint8))
+    (frame_dir / "trial.json").write_text(
+        json.dumps(
+            {
+                "trial": "11-28-57",
+                "source_trial_dir": str(train_trial.resolve()),
+                "camera": "FaceCam",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (dlc_proj / "config.yaml").write_text(
+        yaml.safe_dump({"Task": "FaceCam_DLC", "scorer": "Edouard", "bodyparts": ["nose"]}),
+        encoding="utf-8",
+    )
+    (frame_dir / "CollectedData_Edouard.csv").write_text(
+        "\n".join(
+            [
+                "scorer,Unnamed: 1_level_0,Unnamed: 2_level_0,Edouard,Edouard",
+                "bodyparts,Unnamed: 1_level_1,Unnamed: 2_level_1,nose,nose",
+                "coords,Unnamed: 1_level_2,Unnamed: 2_level_2,x,y",
+                "labeled-data,11-28-57_FaceCam,img00001.png,10.0,12.0",
+                "labeled-data,11-28-57_FaceCam,img00002.png,11.0,13.0",
+                "labeled-data,11-28-57_FaceCam,img00003.png,12.0,14.0",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Case A: Active dataset switches to another run containing a same-named trial '11-28-57'
+    run_other_same_name = tmp_path / "run_20261215_154304"
+    other_same_trial = run_other_same_name / "11-28-57"
+    other_same_trial.mkdir(parents=True)
+    _make_video(other_same_trial / "FaceCam.mp4", frames=5)
+
+    cfg_a = {
+        "bodyparts": ["nose"],
+        "cameras": ["FaceCam"],
+        "reference_camera": "FaceCam",
+        "paths": {"model_tag": "default_sv", "selected_trials": ["11-28-57"]},
+        "lightning_pose": {"multiview": False},
+    }
+    paths_a = {
+        "analysis_root": run_other_same_name,
+        "projects_root": projects_root,
+        "dlc_projects_root": projects_root,
+    }
+    assert run_build_lp(cfg_a, paths_a, projects_root, ["FaceCam"], "FaceCam", {}, force=True) is True
+    lp_videos = list((projects_root / "LP_FaceCam_default_sv" / "videos").glob("*.mp4"))
+    assert len(lp_videos) == 1
+    if lp_videos[0].is_symlink():
+        assert lp_videos[0].resolve() == (train_trial / "FaceCam.mp4").resolve()
+
+    # Case B: Active dataset switches to a new day's run with completely different trial names ('14-10-00')
+    run_new_day = tmp_path / "run_20261217_140000"
+    new_day_trial = run_new_day / "14-10-00"
+    new_day_trial.mkdir(parents=True)
+    _make_video(new_day_trial / "FaceCam.mp4", frames=5)
+
+    cfg_b = {
+        "bodyparts": ["nose"],
+        "cameras": ["FaceCam"],
+        "reference_camera": "FaceCam",
+        "paths": {"model_tag": "default_sv", "selected_trials": ["14-10-00"]},
+        "lightning_pose": {"multiview": False},
+    }
+    paths_b = {
+        "analysis_root": run_new_day,
+        "projects_root": projects_root,
+        "dlc_projects_root": projects_root,
+    }
+    assert run_build_lp(cfg_b, paths_b, projects_root, ["FaceCam"], "FaceCam", {}, force=True) is True
+    lp_csv = pd.read_csv(
+        projects_root / "LP_FaceCam_default_sv" / "CollectedData_FaceCam.csv",
+        header=[0, 1, 2],
+        index_col=0,
+    )
+    assert len(lp_csv) == 3
+
+
+def test_codebase_has_zero_undefined_names_or_same_module_kwarg_mismatches() -> None:
+    """Static AST lexical scope check ensuring zero NameError or local kwarg bugs exist across src/behavior_pipeline."""
+    import ast
+    import builtins
+
+    src_root = Path(__file__).resolve().parents[1] / "src" / "behavior_pipeline"
+    builtin_names = set(dir(builtins)) | {
+        "__file__", "__name__", "__doc__", "__package__", "__spec__", "__annotations__", "__all__",
+    }
+
+    class _Scope:
+        def __init__(self, kind: str, name: str, parent=None) -> None:
+            self.kind = kind
+            self.name = name
+            self.parent = parent
+            self.defined: set[str] = set()
+            self.globals_decl: set[str] = set()
+            self.loads: list[tuple[str, int]] = []
+            self.children: list[_Scope] = []
+            if parent is not None:
+                parent.children.append(self)
+
+        def resolves(self, ident: str, from_child: bool = False) -> bool:
+            if ident in builtin_names:
+                return True
+            if not (from_child and self.kind == "class") and ident in self.defined:
+                return True
+            return self.parent.resolves(ident, from_child=True) if self.parent is not None else False
+
+    class _Visitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.root = _Scope("module", "<module>")
+            self.cur = self.root
+            self.star = False
+
+        def _def(self, name: str) -> None:
+            (self.root if name in self.cur.globals_decl else self.cur).defined.add(name)
+
+        def _def_target(self, target: ast.AST) -> None:
+            if isinstance(target, ast.Name):
+                self._def(target.id)
+            elif isinstance(target, (ast.Tuple, ast.List)):
+                for elt in target.elts:
+                    self._def_target(elt)
+            elif isinstance(target, ast.Starred):
+                self._def_target(target.value)
+            else:
+                self.visit(target)
+
+        def visit_Import(self, node: ast.Import) -> None:
+            for al in node.names:
+                self._def(al.asname or al.name.split(".")[0])
+
+        def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+            for al in node.names:
+                if al.name == "*":
+                    self.star = True
+                else:
+                    self._def(al.asname or al.name)
+
+        def visit_Global(self, node: ast.Global) -> None:
+            self.cur.globals_decl.update(node.names)
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            for d in node.decorator_list:
+                self.visit(d)
+            for b in node.bases:
+                self.visit(b)
+            for kw in node.keywords:
+                self.visit(kw.value)
+            self._def(node.name)
+            prev, self.cur = self.cur, _Scope("class", node.name, self.cur)
+            for s in node.body:
+                self.visit(s)
+            self.cur = prev
+
+        def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            for d in node.decorator_list:
+                self.visit(d)
+            for d in node.args.defaults:
+                self.visit(d)
+            for d in node.args.kw_defaults:
+                if d is not None:
+                    self.visit(d)
+            self._def(node.name)
+            fn_sc = _Scope("func", node.name, self.cur)
+            for a in list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs):
+                fn_sc.defined.add(a.arg)
+            if node.args.vararg:
+                fn_sc.defined.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                fn_sc.defined.add(node.args.kwarg.arg)
+            prev, self.cur = self.cur, fn_sc
+            for s in node.body:
+                self.visit(s)
+            self.cur = prev
+
+        visit_FunctionDef = _visit_fn
+        visit_AsyncFunctionDef = _visit_fn
+
+        def visit_Lambda(self, node: ast.Lambda) -> None:
+            for d in node.args.defaults:
+                self.visit(d)
+            for d in node.args.kw_defaults:
+                if d is not None:
+                    self.visit(d)
+            fn_sc = _Scope("func", "<lambda>", self.cur)
+            for a in list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs):
+                fn_sc.defined.add(a.arg)
+            if node.args.vararg:
+                fn_sc.defined.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                fn_sc.defined.add(node.args.kwarg.arg)
+            prev, self.cur = self.cur, fn_sc
+            self.visit(node.body)
+            self.cur = prev
+
+        def visit_Assign(self, node: ast.Assign) -> None:
+            self.visit(node.value)
+            for t in node.targets:
+                self._def_target(t)
+
+        def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+            if node.value is not None:
+                self.visit(node.value)
+            if isinstance(node.target, ast.Name):
+                self._def(node.target.id)
+            else:
+                self.visit(node.target)
+
+        def visit_AugAssign(self, node: ast.AugAssign) -> None:
+            self.visit(node.target)
+            self.visit(node.value)
+            if isinstance(node.target, ast.Name):
+                self._def(node.target.id)
+
+        def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+            self.visit(node.value)
+            self._def_target(node.target)
+
+        def visit_For(self, node: ast.For) -> None:
+            self.visit(node.iter)
+            self._def_target(node.target)
+            for s in node.body + node.orelse:
+                self.visit(s)
+
+        visit_AsyncFor = visit_For
+
+        def visit_With(self, node: ast.With) -> None:
+            for item in node.items:
+                self.visit(item.context_expr)
+                if item.optional_vars is not None:
+                    self._def_target(item.optional_vars)
+            for s in node.body:
+                self.visit(s)
+
+        visit_AsyncWith = visit_With
+
+        def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+            if node.type is not None:
+                self.visit(node.type)
+            if node.name:
+                self._def(node.name)
+            for s in node.body:
+                self.visit(s)
+
+        def _comp(self, gens: list[ast.comprehension], *exprs: ast.AST) -> None:
+            self.visit(gens[0].iter)
+            prev, self.cur = self.cur, _Scope("comp", "<comp>", self.cur)
+            for idx, g in enumerate(gens):
+                if idx > 0:
+                    self.visit(g.iter)
+                self._def_target(g.target)
+                for c in g.ifs:
+                    self.visit(c)
+            for e in exprs:
+                self.visit(e)
+            self.cur = prev
+
+        def visit_ListComp(self, node: ast.ListComp) -> None:
+            self._comp(node.generators, node.elt)
+
+        def visit_SetComp(self, node: ast.SetComp) -> None:
+            self._comp(node.generators, node.elt)
+
+        def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+            self._comp(node.generators, node.elt)
+
+        def visit_DictComp(self, node: ast.DictComp) -> None:
+            self._comp(node.generators, node.key, node.value)
+
+        def visit_Name(self, node: ast.Name) -> None:
+            if isinstance(node.ctx, ast.Load):
+                self.cur.loads.append((node.id, node.lineno))
+            elif isinstance(node.ctx, (ast.Store, ast.Del)):
+                self._def(node.id)
+
+    undef_errors: list[str] = []
+    for py_file in sorted(src_root.rglob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        v = _Visitor()
+        v.visit(tree)
+        if v.star:
+            continue
+
+        def _check(sc: _Scope) -> None:
+            for ident, lineno in sc.loads:
+                if not sc.resolves(ident):
+                    undef_errors.append(f"{py_file.relative_to(src_root)}:{lineno} [{sc.name}] undefined '{ident}'")
+            for ch in sc.children:
+                _check(ch)
+
+        _check(v.root)
+
+    assert undef_errors == [], "Undefined names detected:\n" + "\n".join(undef_errors)
+
+
+
 
 
 

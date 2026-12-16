@@ -313,6 +313,12 @@ def run_label_videos(cfg, analysis_root, cameras, force: bool = False, n_workers
 
     total_done = rendered_count + skipped_existing
     if total_done == 0:
+        if failures:
+            first = failures[0]
+            raise RuntimeError(
+                f"All {len(failures)} label-video render(s) failed "
+                f"(first error: {first['trial']} / {first['cam']}: {first['error']})."
+            )
         raise FileNotFoundError(
             "No label videos were produced and no existing outputs found. "
             "Run `behavior-pipeline step eks` first."
