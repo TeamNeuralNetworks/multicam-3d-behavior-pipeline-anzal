@@ -1,4 +1,5 @@
 import {
+  activeWorkspaceJob,
   apiGet,
   apiPost,
   apiPut,
@@ -8,9 +9,11 @@ import {
   getWorkspaceConfig,
   openFolderBrowser,
   refreshPipelineStatus,
+  registerGateSync,
   reloadWorkspace,
   renderStepFooter,
   runButtonAction,
+  setButtonGate,
   setInlineSaveBadge,
   setWideStudio,
   showToast,
@@ -80,6 +83,8 @@ export function initRigWizard() {
   syncCropDrawerCameras(localCameras);
   syncStandaloneIngestControls();
   renderResolvedFolderLayout();
+  registerGateSync(syncRigIngestCalibGates);
+  syncRigIngestCalibGates();
 }
 
 function mountStep1Rig() {
@@ -869,6 +874,7 @@ export async function refreshCalibrateStep() {
     document.getElementById("calib-path-caption").textContent = calibInfo.calibration_root
       ? `Calibration folder: ${calibInfo.calibration_root}${savedSuffix}`
       : "Solves camera intrinsics and extrinsics across all views.";
+    syncRigIngestCalibGates();
   } catch (err) {
     showToast(`Could not load calibration status: ${err.message}`, true);
   }
@@ -951,6 +957,7 @@ function renderIngestTrialsTable(trials) {
     verifyBtn.classList.add("hidden");
     statusLine.textContent = ingestMode === "convert" ? "" : "No imported trials in this workspace yet.";
     tbody.innerHTML = "";
+    syncRigIngestCalibGates();
     return;
   }
 
@@ -1003,9 +1010,102 @@ function renderIngestTrialsTable(trials) {
     `;
     tr.querySelector(".trial-scope-cb")?.addEventListener("change", () => {
       setInlineSaveBadge("trial-selection-status", "dirty", "Unsaved changes");
+      syncTrialScopeButtons();
     });
     tbody.appendChild(tr);
   }
+  syncRigIngestCalibGates();
+}
+
+function syncTrialScopeButtons() {
+  const busyJob = Boolean(activeWorkspaceJob());
+  const busyReason = "Wait for the active background process to finish.";
+  const hasConfig = Boolean(state.activeConfigPath);
+  const eligibleCbs = Array.from(document.querySelectorAll(".trial-scope-cb:not(:disabled)"));
+  const checkedCbs = eligibleCbs.filter((cb) => cb.checked);
+
+  const canSelectAll = !busyJob && eligibleCbs.length > 0 && checkedCbs.length < eligibleCbs.length;
+  const selectAllReason = busyJob
+    ? busyReason
+    : (eligibleCbs.length === 0
+      ? "No eligible trials available to select."
+      : "All eligible trials are already selected.");
+  setButtonGate("btn-select-all-trials", canSelectAll, selectAllReason);
+
+  let saveSelReason = "";
+  if (!hasConfig) saveSelReason = "Open or save a workspace in Step 1 (Rig) first.";
+  else if (checkedCbs.length === 0) saveSelReason = "Check at least one trial to include in the active run.";
+  else if (busyJob) saveSelReason = busyReason;
+  setButtonGate("btn-save-trial-selection", !saveSelReason, saveSelReason);
+}
+
+export function syncRigIngestCalibGates() {
+  const busyJob = Boolean(activeWorkspaceJob());
+  const busyReason = "Wait for the active background process to finish.";
+  const hasConfig = Boolean(state.activeConfigPath);
+  const status = state.pipelineStatus || {};
+  const cfg = (state.configSnapshot && state.configSnapshot.config) || {};
+  const savedCamsCount = status.cameras_count ?? (Array.isArray(cfg.cameras) ? cfg.cameras.length : 0);
+  const totalTrials = status.total_trials ?? ((status.trials && status.trials.length) || 0);
+
+  // Step 1
+  setButtonGate("btn-save-full-config", !busyJob, busyReason);
+
+  // Step 2
+  let launchReason = "";
+  if (ingestMode === "convert") {
+    if (busyJob) launchReason = busyReason;
+  } else if (!hasConfig) {
+    launchReason = "Save your Step 1 (Rig) configuration before importing or adopting workspace trials.";
+  } else if (savedCamsCount < 1) {
+    launchReason = "Add and save at least one camera in Step 1 (Rig) first.";
+  } else if (busyJob) {
+    launchReason = busyReason;
+  }
+  setButtonGate("btn-launch-ingest", !launchReason, launchReason);
+
+  let verifyReason = "";
+  if (!hasConfig) verifyReason = "Open or save a workspace in Step 1 (Rig) first.";
+  else if (savedCamsCount < 1) verifyReason = "Save at least one camera in Step 1 (Rig) first.";
+  else if (totalTrials < 1) verifyReason = "Import or adopt trial videos before verifying synchronization.";
+  else if (busyJob) verifyReason = busyReason;
+  setButtonGate("btn-verify-sync", !verifyReason, verifyReason);
+
+  let ingestSsimReason = "";
+  if (!hasConfig) ingestSsimReason = "Open or save a workspace in Step 1 (Rig) first.";
+  else if (totalTrials < 1) ingestSsimReason = "Import trial videos before running an SSIM conversion quality audit.";
+  else if (busyJob) ingestSsimReason = busyReason;
+  setButtonGate("btn-ingest-ssim", !ingestSsimReason, ingestSsimReason);
+
+  syncTrialScopeButtons();
+
+  // Step 6
+  let boardSaveReason = "";
+  if (!hasConfig) boardSaveReason = "Create or open a workspace in Step 1 (Rig) first.";
+  else if (savedCamsCount < 1) boardSaveReason = "Save your camera names in Step 1 (Rig) before saving board settings.";
+  else if (busyJob) boardSaveReason = busyReason;
+  setButtonGate("btn-write-calib-toml", !boardSaveReason, boardSaveReason);
+  setButtonGate(
+    "btn-ingest-calib-videos",
+    !boardSaveReason,
+    !hasConfig
+      ? "Create or open a workspace in Step 1 (Rig) first."
+      : (savedCamsCount < 1
+        ? "Save your camera names in Step 1 (Rig) before importing calibration videos."
+        : busyReason)
+  );
+
+  const hasCalibVideos = Boolean(status.has_calibration_videos) || Boolean(status.calibrated);
+  let runCalibReason = "";
+  if (!hasConfig) runCalibReason = "Create or open a workspace in Step 1 (Rig) first.";
+  else if (savedCamsCount < 2) {
+    runCalibReason = "Multi-camera 3D calibration requires at least 2 cameras saved in Step 1 (Rig).";
+  } else if (!hasCalibVideos) {
+    runCalibReason = "Import calibration board recordings above before running Anipose calibration.";
+  } else if (busyJob) {
+    runCalibReason = busyReason;
+  }
+  setButtonGate("btn-run-calibrate", !runCalibReason, runCalibReason);
 }
 
 function renderTaxonomyLists(preferredRefCam = null) {
@@ -2109,7 +2209,7 @@ function bindRigWizardEvents() {
     } catch (err) {
       showToast(`Import failed: ${err.message}`, true);
     } finally {
-      button.disabled = false;
+      syncRigIngestCalibGates();
     }
   });
 
@@ -2171,6 +2271,7 @@ function bindRigWizardEvents() {
     if (changed) {
       setInlineSaveBadge("trial-selection-status", "dirty", "Unsaved changes");
     }
+    syncTrialScopeButtons();
   });
 
   document.getElementById("btn-save-trial-selection").addEventListener("click", async () => {

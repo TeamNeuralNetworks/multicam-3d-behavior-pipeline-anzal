@@ -339,10 +339,19 @@ def build_demo_workspace(root_dir: Path) -> Dict[str, Any]:
         encoding="utf-8",
     )
     calib_toml_path = calib_dir / "calibration.toml"
-    calib_toml_path.write_text(
-        '[cam_0]\nname = "SideCam"\nsize = [720, 540]\nmatrix = [[820.0, 0.0, 360.0], [0.0, 820.0, 270.0], [0.0, 0.0, 1.0]]\ndistortions = [0.0, 0.0, 0.0, 0.0]\nrotation = [0.0, 0.0, 0.0]\ntranslation = [0.0, 0.0, 0.0]\n\n[metadata]\nerror = 0.38\n',
-        encoding="utf-8",
-    )
+    calib_blocks = []
+    for c_idx, cname in enumerate(cameras):
+        calib_blocks.append(
+            f"[cam_{c_idx}]\n"
+            f'name = "{cname}"\n'
+            "size = [720, 540]\n"
+            "matrix = [[820.0, 0.0, 360.0], [0.0, 820.0, 270.0], [0.0, 0.0, 1.0]]\n"
+            "distortions = [0.0, 0.0, 0.0, 0.0]\n"
+            f"rotation = [0.0, {c_idx * 0.12:.2f}, 0.0]\n"
+            f"translation = [{c_idx * 48.0:.1f}, 0.0, 320.0]\n"
+        )
+    calib_blocks.append("[metadata]\nerror = 0.38\n")
+    calib_toml_path.write_text("\n".join(calib_blocks), encoding="utf-8")
 
     from behavior_pipeline.core.provenance import input_identity
     from behavior_pipeline.utils.file_io import file_digest
@@ -465,7 +474,11 @@ def build_demo_workspace(root_dir: Path) -> Dict[str, Any]:
             encoding="utf-8",
         )
 
-    # Lightning Pose per-slot metrics.csv for Training Convergence plot
+    # Compiled Lightning Pose multiview dataset config + per-slot metrics.csv for Training Convergence plot
+    lp_mv_dir = projects_dir / f"multiview_{tag}"
+    lp_mv_dir.mkdir(parents=True, exist_ok=True)
+    (lp_mv_dir / "config.yaml").write_text("data:\n  view_names: [SideCam, MirrorSideCam, FaceCam, FrontCam]\n", encoding="utf-8")
+
     for slot_idx, scale in enumerate((1.0, 0.92, 1.07)):
         slot_dir = outputs_dir / tag / "multiview" / f"model_{slot_idx}"
         slot_dir.mkdir(parents=True, exist_ok=True)
@@ -569,7 +582,7 @@ def build_demo_workspace(root_dir: Path) -> Dict[str, Any]:
         },
         "lightning_pose": {
             "multiview": True,
-            "max_epochs": 300,
+            "max_epochs": 150,
             "backbone": "resnet50_animal_ap10k",
             "image_height": 256,
             "image_width": 256,
@@ -1099,30 +1112,141 @@ class CdpBrowserSession:
     async def screenshot(self, dst_path: Path, min_height: int = 860, *, annotate: bool = False) -> List[Dict[str, str]]:
         await self.set_viewport(self.width, min_height)
         await asyncio.sleep(0.12)
-        measured_h = await self.evaluate(
-            """
-            (() => {
-              const openModal = document.querySelector('.hig-backdrop:not(.hidden) .hig-sheet');
-              if (openModal) {
-                openModal.style.maxHeight = 'none';
-                const body = openModal.querySelector('.sheet-body');
-                if (body) body.style.maxHeight = 'none';
-                const rect = openModal.getBoundingClientRect();
-                return Math.ceil(rect.height + 120);
-              }
-              return Math.ceil(Math.max(document.body.scrollHeight, document.documentElement.scrollHeight) + 28);
-            })()
-            """
-        )
-        target_h = max(int(min_height), min(int(measured_h or min_height), 2400))
-        await self.set_viewport(self.width, target_h)
-        await asyncio.sleep(0.18)
-        actions = await self.evaluate(ANNOTATE_CONTROLS_JS) if annotate else []
         try:
+            measured_h = await self.evaluate(
+                """
+                (() => {
+                  window.scrollTo(0, 0);
+                  document.documentElement.classList.add('screenshot-capture-mode');
+
+                  const skipTags = new Set(['HTML', 'BODY', 'CANVAS', 'IMG', 'SVG', 'INPUT', 'SELECT', 'BUTTON', 'TEXTAREA']);
+                  const isExcluded = (el) =>
+                    !el ||
+                    skipTags.has(el.tagName) ||
+                    Boolean(el.closest('#console-drawer')) ||
+                    el.classList.contains('cam-canvas-wrap') ||
+                    el.classList.contains('crop-preview-box') ||
+                    el.classList.contains('stepper-progress-track') ||
+                    el.classList.contains('hig-progress-track');
+
+                  const openBackdrop = [...document.querySelectorAll('.hig-backdrop:not(.hidden)')].at(-1) || null;
+                  const openModal = openBackdrop ? openBackdrop.querySelector('.hig-sheet') : null;
+                  const rootScope = openModal || document.querySelector('.app-shell') || document.body;
+
+                  const rememberStyle = (el) => {
+                    if (!el.hasAttribute('data-shot-orig-style')) {
+                      el.setAttribute('data-shot-orig-style', el.getAttribute('style') ?? '__NONE__');
+                    }
+                  };
+
+                  if (openBackdrop) {
+                    rememberStyle(openBackdrop);
+                    openBackdrop.style.setProperty('position', 'fixed', 'important');
+                    openBackdrop.style.setProperty('align-items', 'flex-start', 'important');
+                    openBackdrop.style.setProperty('overflow-y', 'visible', 'important');
+                  }
+                  if (openModal) {
+                    rememberStyle(openModal);
+                    openModal.style.setProperty('max-height', 'none', 'important');
+                    openModal.style.setProperty('overflow', 'visible', 'important');
+                  }
+
+                  for (const el of rootScope.querySelectorAll('*')) {
+                    if (isExcluded(el)) continue;
+                    const cs = window.getComputedStyle(el);
+                    if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+
+                    if (cs.position === 'sticky') {
+                      rememberStyle(el);
+                      el.style.setProperty('position', 'static', 'important');
+                      el.style.setProperty('top', 'auto', 'important');
+                    }
+
+                    const scrollableY = cs.overflowY === 'auto' || cs.overflowY === 'scroll';
+                    const clampedY = el.scrollHeight > el.clientHeight + 2 && cs.maxHeight && cs.maxHeight !== 'none';
+                    if (scrollableY || clampedY) {
+                      rememberStyle(el);
+                      el.style.setProperty('max-height', 'none', 'important');
+                      el.style.setProperty('overflow-y', 'visible', 'important');
+                      if (el.scrollHeight > el.clientHeight + 2) {
+                        el.style.setProperty('height', 'auto', 'important');
+                      }
+                    }
+                  }
+
+                  if (openModal) {
+                    const rect = openModal.getBoundingClientRect();
+                    return Math.ceil(Math.max(rect.bottom + 48, rect.height + 96));
+                  }
+
+                  let maxBottom = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
+                  const activePanel = document.querySelector('.step-panel.active');
+                  if (activePanel) {
+                    const pRect = activePanel.getBoundingClientRect();
+                    maxBottom = Math.max(maxBottom, pRect.bottom + 44);
+                    for (const child of activePanel.querySelectorAll('.hig-card, .step-footer-nav, details[open]')) {
+                      const cRect = child.getBoundingClientRect();
+                      if (cRect.height > 0) {
+                        maxBottom = Math.max(maxBottom, cRect.bottom + 44);
+                      }
+                    }
+                  }
+                  const drawer = document.getElementById('console-drawer');
+                  if (drawer && !drawer.classList.contains('hidden')) {
+                    const dRect = drawer.getBoundingClientRect();
+                    maxBottom += Math.ceil(dRect.height + 24);
+                  }
+                  return Math.ceil(maxBottom);
+                })()
+                """
+            )
+            target_h = max(int(min_height), min(int(measured_h or min_height), 12000))
+            await self.set_viewport(self.width, target_h)
+            await asyncio.sleep(0.18)
+
+            clip_issue = await self.evaluate(
+                """
+                (() => {
+                  const openBackdrop = [...document.querySelectorAll('.hig-backdrop:not(.hidden)')].at(-1) || null;
+                  const openModal = openBackdrop ? openBackdrop.querySelector('.hig-sheet') : null;
+                  if (openModal) {
+                    const mRect = openModal.getBoundingClientRect();
+                    if (mRect.bottom > window.innerHeight + 2) {
+                      return `Modal ${openModal.id || openModal.className} bottom ${Math.round(mRect.bottom)} exceeds viewport ${window.innerHeight}`;
+                    }
+                    return '';
+                  }
+                  const activePanel = document.querySelector('.step-panel.active');
+                  if (activePanel) {
+                    const pRect = activePanel.getBoundingClientRect();
+                    if (pRect.bottom > window.innerHeight + 4) {
+                      return `Active panel ${activePanel.id} bottom ${Math.round(pRect.bottom)} exceeds viewport ${window.innerHeight}`;
+                    }
+                  }
+                  return '';
+                })()
+                """
+            )
+            if clip_issue:
+                raise RuntimeError(f"Screenshot vertical clipping detected for {dst_path.name}: {clip_issue}")
+
+            actions = await self.evaluate(ANNOTATE_CONTROLS_JS) if annotate else []
             shot = await self.call("Page.captureScreenshot", {"format": "png", "fromSurface": True})
         finally:
-            if annotate:
-                await self.evaluate("document.getElementById('docs-action-callouts')?.remove()")
+            await self.evaluate(
+                """
+                (() => {
+                  document.getElementById('docs-action-callouts')?.remove();
+                  document.documentElement.classList.remove('screenshot-capture-mode');
+                  for (const el of document.querySelectorAll('[data-shot-orig-style]')) {
+                    const orig = el.getAttribute('data-shot-orig-style');
+                    el.removeAttribute('data-shot-orig-style');
+                    if (orig === '__NONE__') el.removeAttribute('style');
+                    else el.setAttribute('style', orig);
+                  }
+                })()
+                """
+            )
         png_bytes = base64.b64decode(shot["data"])
         dst_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = dst_path.with_suffix(".png.tmp")
@@ -1280,7 +1404,7 @@ ACTION_HELP = {
     "Active frame": "Open a synchronized frame across all camera views.",
     "Brightness": "Adjust the display brightness of the camera views.",
     "Contrast": "Adjust the display contrast of the camera views.",
-    "Session Filter": "Show all sessions or only sessions with extracted outliers.",
+    "Session Filter": "Show all frames across selected sessions, only frames that still need labeling, or outlier sessions only.",
     "Show skeleton lines": "Display the saved connections between visible keypoints.",
     "Auto-advance keypoint": "Select the next keypoint after placing the current one.",
     "Add Frames per Trial": "Set how many additional synchronized frames to sample per trial.",

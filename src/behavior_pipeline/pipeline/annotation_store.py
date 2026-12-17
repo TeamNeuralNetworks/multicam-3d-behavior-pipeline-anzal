@@ -816,6 +816,7 @@ def list_annotation_sessions(projects_root: Path, cfg: dict) -> list[dict]:
     bodyparts, skeleton, default_scorer = _resolve_metadata_from_cfg_and_projects(projects_root, cfg, cameras)
     sessions_map: Dict[str, dict] = {}
     cam_frames_by_sid: Dict[str, Dict[str, Set[str]]] = {}
+    cam_labeled_by_sid: Dict[str, Dict[str, Set[str]]] = {}
 
     for cam in cameras:
         proj_dir = _find_camera_project_dir(projects_root, cam)
@@ -838,11 +839,19 @@ def list_annotation_sessions(projects_root: Path, cfg: dict) -> list[dict]:
             image_names: Set[str] = set(disk_image_names)
 
             selected_csv = _select_collected_csv(sub, cam_scorer)
-            labeled_count = 0
+            labeled_names_for_cam: Set[str] = set()
             if selected_csv is not None:
                 _, _, rows_by_frame = _parse_existing_csv(selected_csv)
                 image_names |= set(rows_by_frame.keys())
-                labeled_count = _count_labeled_frames_in_map(rows_by_frame)
+                labeled_names_for_cam = {
+                    fname
+                    for fname, bp_map in rows_by_frame.items()
+                    if any(
+                        math.isfinite(x_val) and math.isfinite(y_val)
+                        for x_val, y_val in bp_map.values()
+                    )
+                }
+            labeled_count = len(labeled_names_for_cam)
 
             if not image_names:
                 continue
@@ -868,23 +877,31 @@ def list_annotation_sessions(projects_root: Path, cfg: dict) -> list[dict]:
                 record["cameras_present"].append(cam)
             record["_frame_set"].update(image_names)
             cam_frames_by_sid.setdefault(sid, {}).setdefault(cam, set()).update(disk_image_names)
+            cam_labeled_by_sid.setdefault(sid, {}).setdefault(cam, set()).update(labeled_names_for_cam)
             record["labeled_frames_by_camera"][cam] = (
                 record["labeled_frames_by_camera"].get(cam, 0) + labeled_count
             )
 
     analysis_root = _resolve_analysis_root_from_cfg(cfg)
-    if analysis_root is not None and cameras and bodyparts:
+    if analysis_root is not None:
         for sid, rec in sessions_map.items():
+            trial_dir = _resolve_trial_dir_for_session(projects_root, analysis_root, sid, cameras)
+            if trial_dir is not None:
+                try:
+                    rec["trial_rel_path"] = trial_dir.resolve().relative_to(analysis_root.resolve()).as_posix()
+                except ValueError:
+                    rec["trial_rel_path"] = None
+                if not rec["is_outlier"]:
+                    rec["trial_name"] = trial_dir.name
+            if not (cameras and bodyparts):
+                continue
             all_sid_frames = rec["_frame_set"]
             per_cam = cam_frames_by_sid.get(sid, {})
             cams_missing = [
                 cam for cam in cameras
                 if len(all_sid_frames - per_cam.get(cam, set())) > 0
             ]
-            if not cams_missing:
-                continue
-            trial_dir = _resolve_trial_dir_for_session(projects_root, analysis_root, sid, cameras)
-            if trial_dir is None:
+            if not cams_missing or trial_dir is None:
                 continue
             for cam in cams_missing:
                 missing_names = sorted(all_sid_frames - per_cam.get(cam, set()), key=_frame_sort_key)
@@ -914,13 +931,29 @@ def list_annotation_sessions(projects_root: Path, cfg: dict) -> list[dict]:
     for sid in ordered_sids:
         rec = sessions_map[sid]
         sorted_frames = sorted(rec["_frame_set"], key=_frame_sort_key)
+        per_cam_labeled = cam_labeled_by_sid.get(sid, {})
+        required_cams = list(rec["cameras_present"]) or list(cameras)
+        any_labeled_set: Set[str] = (
+            set(rec["_frame_set"]) & set().union(*per_cam_labeled.values())
+            if per_cam_labeled
+            else set()
+        )
+        fully_labeled_set: Set[str] = (
+            set(rec["_frame_set"])
+            & set.intersection(*(per_cam_labeled.get(c, set()) for c in required_cams))
+            if required_cams
+            else set()
+        )
         results.append(
             {
                 "session_id": rec["session_id"],
                 "trial_name": rec["trial_name"],
+                "trial_rel_path": rec.get("trial_rel_path"),
                 "is_outlier": rec["is_outlier"],
                 "cameras_present": rec["cameras_present"],
                 "frames": sorted_frames,
+                "fully_labeled_frames": [fn for fn in sorted_frames if fn in fully_labeled_set],
+                "any_labeled_frames": [fn for fn in sorted_frames if fn in any_labeled_set],
                 "labeled_frames_by_camera": rec["labeled_frames_by_camera"],
                 "total_frames": len(sorted_frames),
             }

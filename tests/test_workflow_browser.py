@@ -255,8 +255,40 @@ def test_failed_annotation_save_keeps_frame_and_blocks_dataset_build(workflow_br
     """)
 
 
-def test_training_rebuild_saves_form_and_force_targets_ensemble(workflow_browser):
+def _write_valid_calibration(calib_dir, cameras=("Left", "Right")):
+    calib_dir.mkdir(parents=True, exist_ok=True)
+    cam_tokens = ", ".join(f'"{c}"' for c in cameras)
+    (calib_dir / "config.toml").write_text(
+        f'nesting = 0\n\n[calibration]\nboard_type = "checkerboard"\nboard_size = [6, 9]\nboard_square_side_length = 20.0\n\n[cameras]\nnames = [{cam_tokens}]\n',
+        encoding="utf-8",
+    )
+    blocks = []
+    for idx, cam in enumerate(cameras):
+        tx = float(idx * 45)
+        blocks.append(
+            f"[cam_{idx}]\n"
+            f'name = "{cam}"\n'
+            "size = [32, 32]\n"
+            "matrix = [[50.0, 0.0, 16.0], [0.0, 50.0, 16.0], [0.0, 0.0, 1.0]]\n"
+            "distortions = [0.0, 0.0, 0.0, 0.0]\n"
+            f"rotation = [0.0, {idx * 0.15:.2f}, 0.0]\n"
+            f"translation = [{tx:.1f}, 0.0, 120.0]\n"
+        )
+    blocks.append("[metadata]\nerror = 0.35\n")
+    (calib_dir / "calibration.toml").write_text("\n".join(blocks), encoding="utf-8")
+
+
+def test_training_rebuild_saves_form_and_force_targets_ensemble(workflow_browser, tmp_path):
     exercise, _ = workflow_browser
+    exercise("""
+        await app.switchView('step-train');
+        check(get('btn-run-train').disabled && get('btn-train-rebuild-lp').disabled,
+              'Train buttons must be gated when no labeled frames or LP dataset exist');
+    """)
+    for cam in ("Left", "Right"):
+        lp_cfg = tmp_path / "projects" / f"LP_{cam}_default_sv" / "config.yaml"
+        lp_cfg.parent.mkdir(parents=True, exist_ok=True)
+        lp_cfg.write_text("data: {}\n", encoding="utf-8")
     exercise("""
         const calls = [];
         window.fetch = (url, opts) => {
@@ -270,7 +302,10 @@ def test_training_rebuild_saves_form_and_force_targets_ensemble(workflow_browser
             }
             return fetchActual(url, opts);
         };
+        await app.refreshPipelineStatus();
         await app.switchView('step-train');
+        check(!get('btn-run-train').disabled && !get('btn-train-rebuild-lp').disabled,
+              'Train buttons remained disabled after LP dataset became available');
         document.querySelector('[data-train-viewmode="multiview"]').click();
         get('cfg-lp-backbone').value = 'resnet50';
         get('cfg-lp-h').value = '320';
@@ -295,8 +330,27 @@ def test_training_rebuild_saves_form_and_force_targets_ensemble(workflow_browser
     """)
 
 
-def test_eks_and_triangulation_use_current_controls_without_dropping_config(workflow_browser):
+def test_eks_and_triangulation_use_current_controls_without_dropping_config(workflow_browser, tmp_path):
     exercise, _ = workflow_browser
+    exercise("""
+        await app.switchView('step-track');
+        check(document.querySelector('[data-track-substep="eks"]').disabled &&
+              document.querySelector('[data-track-substep="eks2anipose"]').disabled,
+              'EKS and Format 2D must be disabled before predictions exist');
+        await app.switchView('step-triangulate');
+        check(get('btn-run-triangulate').disabled,
+              'Triangulate must be disabled before calibration and 2D pose HDF5s exist');
+    """)
+    trial = tmp_path / "trial"
+    write_trial(trial, timestamps=True)
+    pred_dir = trial / "predictions" / "default_sv" / "model_0"
+    pose2d_dir = trial / "pose-2d" / "default_sv"
+    pred_dir.mkdir(parents=True, exist_ok=True)
+    pose2d_dir.mkdir(parents=True, exist_ok=True)
+    for cam in ("Left", "Right"):
+        (pred_dir / f"{cam}.csv").write_text("scorer,model,model\nbodyparts,nose,nose\ncoords,x,y\n0,1.0,2.0\n", encoding="utf-8")
+        (pose2d_dir / f"{cam}.h5").write_bytes(b"stub")
+    _write_valid_calibration(tmp_path / "calibration", ("Left", "Right"))
     exercise("""
         const calls = [];
         window.fetch = (url, opts) => {
@@ -310,7 +364,11 @@ def test_eks_and_triangulation_use_current_controls_without_dropping_config(work
             }
             return fetchActual(url, opts);
         };
+        await app.refreshPipelineStatus();
         await app.switchView('step-track');
+        check(!document.querySelector('[data-track-substep="eks"]').disabled &&
+              !document.querySelector('[data-track-substep="eks2anipose"]').disabled,
+              'EKS and Format 2D did not unlock once predictions existed');
         get('cfg-lp-smooth').value = '7.5';
         document.querySelector('[data-track-substep="eks"]').click();
         await wait(() => calls.length === 1, 'EKS did not submit');
@@ -321,6 +379,8 @@ def test_eks_and_triangulation_use_current_controls_without_dropping_config(work
         await wait(() => calls.length === 2, '2D formatting did not submit');
         check(!calls[1].body.slots && !calls[1].body.force, 'A prediction slot forced 2D formatting');
         await app.switchView('step-triangulate');
+        check(!get('btn-run-triangulate').disabled,
+              'Triangulate did not unlock once calibration and pose-2d HDF5s existed');
         get('triangulate-score-threshold').value = '0.55';
         get('btn-run-triangulate').click();
         await wait(() => calls.length === 3, 'Triangulation did not submit');
@@ -807,6 +867,346 @@ def test_labeling_studio_loop_first_last_single_camera_fast_cache_and_auto_conso
                          get('terminal-output').textContent.includes('Building LP dataset...'),
                    'Starting a background process did not automatically open Console drawer with live output');
     """)
+
+
+def test_labeling_studio_trial_subset_selection_and_unified_multi_trial_queue(workflow_browser, tmp_path):
+    exercise, config = workflow_browser
+    cfg = yaml.safe_load(config.read_text(encoding="utf-8"))
+    cfg["bodyparts"] = ["nose", "paw"]
+    cfg["paths"]["selected_trials"] = ["trial_a", "trial_b", "trial_c"]
+    config.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+
+    for tname in ("trial_a", "trial_b", "trial_c", "trial_bad"):
+        write_trial(tmp_path / tname)
+    (tmp_path / "trial_bad" / ".preflight_failed").write_text("Clock drift > 2.0 ms\n", encoding="utf-8")
+
+    exercise("""
+        await app.switchView('step-label');
+        await wait(() => !get('ann-empty-state').classList.contains('hidden') &&
+                         !get('ann-empty-trials-section').classList.contains('hidden'),
+                   'Empty-state training trial subset picker did not appear');
+
+        const emptyCbs = [...document.querySelectorAll('.ann-empty-trial-cb')];
+        check(emptyCbs.length === 4, 'Expected 4 discovered trials in picker, got ' + emptyCbs.length);
+        const badCb = emptyCbs.find(cb => cb.dataset.relPath === 'trial_bad');
+        check(badCb && badCb.disabled && !badCb.checked, 'Failed trial must be disabled and unchecked');
+        check(get('ann-empty-trials-badge').textContent.includes('3 of 3'),
+              'Initial verified badge mismatch: ' + get('ann-empty-trials-badge').textContent);
+
+        // 1. Uncheck trial_b so only trial_a and trial_c are sampled for training (2 frames each = 4 total)
+        const bCb = emptyCbs.find(cb => cb.dataset.relPath === 'trial_b');
+        bCb.checked = false;
+        bCb.dispatchEvent(new Event('change'));
+        check(get('ann-empty-trials-badge').textContent.includes('2 of 3'),
+              'Badge did not update after unchecking trial_b');
+
+        get('ann-empty-num-frames').value = '4';
+        get('ann-empty-mode').value = 'uniform';
+        get('btn-ann-empty-extract').click();
+
+        await wait(() => get('ann-multicam-grid').querySelector('canvas') &&
+                         get('ann-session-select').value === '__all__' &&
+                         get('ann-frame-counter').textContent === '1 / 4' &&
+                         get('ann-dirty-badge').textContent === 'Saved',
+                   'Unified multi-trial labeling queue did not open across all selected trials');
+        await new Promise(resolve => setTimeout(resolve, 40));
+
+        // Verify Step 5 tracking trials remain untouched while annotation.labeling_trials stores the 2-trial subset
+        const cfgSnap = await app.getWorkspaceConfig();
+        check(JSON.stringify(cfgSnap.config.paths.selected_trials) === '["trial_a","trial_b","trial_c"]',
+              'Extracting a training subset overwrote Step 5 paths.selected_trials');
+        check(JSON.stringify(cfgSnap.config.annotation.labeling_trials) === '["trial_a","trial_c"]',
+              'Training subset was not persisted to annotation.labeling_trials');
+
+        check(get('ann-active-trial-badge').textContent === 'Trial: trial_a',
+              'Active trial badge did not show trial_a on frame 1 / 4');
+        check(get('ann-frame-select').options.length === 4 &&
+              get('ann-frame-select').options[0].textContent.startsWith('trial_a / ') &&
+              get('ann-frame-select').options[2].textContent.startsWith('trial_c / '),
+              'Unified frame dropdown did not list frames from both trial_a and trial_c');
+
+        // 2. Step to frame 2 / 4 (last frame of trial_a), click in Next Frame on Click mode -> crosses into trial_c (3 / 4)!
+        get('btn-ann-next').click();
+        await wait(() => get('ann-frame-counter').textContent === '2 / 4', 'Did not advance to 2 / 4');
+        const trialALastFrame = get('ann-frame-select').selectedOptions[0].dataset.frameName;
+
+        get('ann-click-mode').value = 'next_frame';
+        get('ann-click-mode').dispatchEvent(new Event('change'));
+        const canvas = get('ann-multicam-grid').querySelector('canvas[data-cam="Left"]');
+        const rect = canvas.getBoundingClientRect();
+        canvas.dispatchEvent(new MouseEvent('mousedown', {
+            button: 0, clientX: rect.left + rect.width * 0.35, clientY: rect.top + rect.height * 0.35, bubbles: true
+        }));
+
+        await wait(() => get('ann-frame-counter').textContent === '3 / 4' &&
+                         get('ann-active-trial-badge').textContent === 'Trial: trial_c' &&
+                         get('ann-dirty-badge').textContent === 'Saved',
+                   'Next Frame on Click did not cross from trial_a into trial_c');
+
+        // 3. Advance to 4 / 4 (last frame of trial_c), place keypoint -> wraps cleanly back to 1 / 4 (trial_a)!
+        get('btn-ann-next').click();
+        await wait(() => get('ann-frame-counter').textContent === '4 / 4', 'Did not advance to 4 / 4');
+        const trialCLastFrame = get('ann-frame-select').selectedOptions[0].dataset.frameName;
+        canvas.dispatchEvent(new MouseEvent('mousedown', {
+            button: 0, clientX: rect.left + rect.width * 0.65, clientY: rect.top + rect.height * 0.65, bubbles: true
+        }));
+        await wait(() => get('ann-frame-counter').textContent === '1 / 4' &&
+                         get('ann-active-trial-badge').textContent === 'Trial: trial_a' &&
+                         get('ann-dirty-badge').textContent === 'Saved',
+                   'Next Frame on Click on last frame of trial_c did not loop back to 1 / 4 in trial_a');
+
+        // Verify both trial_a and trial_c persisted their respective annotations on disk
+        const diskA = await fetchActual('/api/annotator/frame?' + new URLSearchParams({
+            config_path: app.state.activeConfigPath, session_id: 'trial_a', frame_name: trialALastFrame
+        })).then(r => r.json());
+        const diskC = await fetchActual('/api/annotator/frame?' + new URLSearchParams({
+            config_path: app.state.activeConfigPath, session_id: 'trial_c', frame_name: trialCLastFrame
+        })).then(r => r.json());
+        check(Number.isFinite(diskA.cameras.Left.keypoints.nose.x) &&
+              Number.isFinite(diskC.cameras.Left.keypoints.nose.x),
+              'Cross-trial annotations were not saved to their respective trial sessions');
+
+        // 4. Cross-trial Ctrl+Z twice steps back 1/4 -> 4/4 (trial_c) -> 2/4 (trial_a) while keeping __all__ scope active!
+        window.dispatchEvent(new KeyboardEvent('keydown', {key: 'z', ctrlKey: true, bubbles: true, cancelable: true}));
+        await wait(() => get('ann-frame-counter').textContent === '4 / 4' &&
+                         get('ann-active-trial-badge').textContent === 'Trial: trial_c' &&
+                         get('ann-dirty-badge').textContent === 'Saved',
+                   'First cross-trial Ctrl+Z did not return to trial_c 4 / 4');
+        window.dispatchEvent(new KeyboardEvent('keydown', {key: 'z', ctrlKey: true, bubbles: true, cancelable: true}));
+        await wait(() => get('ann-frame-counter').textContent === '2 / 4' &&
+                         get('ann-active-trial-badge').textContent === 'Trial: trial_a' &&
+                         get('ann-session-select').value === '__all__' &&
+                         get('ann-dirty-badge').textContent === 'Saved',
+                   'Second cross-trial Ctrl+Z did not return to trial_a 2 / 4 in __all__ scope');
+
+        // 5. Filtering active training trials inside the studio disclosure narrows the unified queue immediately
+        const studioCbs = [...document.querySelectorAll('.ann-studio-trial-cb')];
+        const cStudioCb = studioCbs.find(cb => cb.dataset.relPath === 'trial_c');
+        cStudioCb.checked = false;
+        cStudioCb.dispatchEvent(new Event('change'));
+        get('btn-ann-apply-trials').click();
+        await wait(() => get('ann-frame-counter').textContent === '1 / 2' &&
+                         get('ann-session-select').value === 'trial_a' &&
+                         !get('btn-ann-apply-trials').disabled,
+                   'Applying 1-trial subset did not narrow labeling queue to trial_a');
+
+        // 6. Checking unextracted trial_b in Training Trials + Apply Trial Subset auto-extracts trial_b into concatenated queue!
+        const bStudioCb = [...document.querySelectorAll('.ann-studio-trial-cb')].find(cb => cb.dataset.relPath === 'trial_b');
+        bStudioCb.checked = true;
+        bStudioCb.dispatchEvent(new Event('change'));
+        get('btn-ann-apply-trials').click();
+        await wait(() => get('ann-session-select').value === '__all__' &&
+                         get('ann-frame-counter').textContent === '1 / 4' &&
+                         Array.from(get('ann-frame-select').options).some(o => o.textContent.startsWith('trial_b / ')),
+                   'Checking unextracted trial_b and clicking Apply Trial Subset did not auto-extract and concatenate trial_b');
+    """)
+
+
+def test_annotator_unlabeled_concatenated_cycling_and_prerequisite_gates(workflow_browser, tmp_path):
+    exercise, _ = workflow_browser
+
+    # Before importing any trials, verify prerequisite gates across Steps 2..8 AND non-linear exceptions
+    exercise("""
+        // Step 2: Verify Sync and SSIM disabled when 0 trials exist
+        await app.switchView('step-ingest');
+        check(get('btn-verify-sync').disabled && get('btn-ingest-ssim').disabled,
+              'Verify Sync / SSIM must be disabled when 0 trials exist');
+
+        // Step 3: Extract Frames disabled when 0 trials exist
+        await app.switchView('step-label');
+        check(get('btn-ann-empty-extract').disabled,
+              'Extract Frames must be disabled before importing trials');
+        check(get('btn-ann-empty-extract').title.includes('Step 2'),
+              'Disabled Extract Frames tooltip did not explain missing Step 2 trials: ' + get('btn-ann-empty-extract').title);
+
+        // Step 4: Local Train disabled without labeled frames, while Cluster Train without local upload unlocks when remote server exists
+        await app.apiPost('/api/compute/profiles', {profile: {
+            id: 'gpu-box', name: 'Lab GPU', kind: 'ssh', host: 'gpu.invalid', user: 'tester'
+        }});
+        await app.switchView('step-train');
+        check(get('btn-run-train').disabled && get('btn-train-rebuild-lp').disabled,
+              'Local training must be disabled when 0 frames are labeled');
+        document.querySelector('[data-train-runon="remote"]').click();
+        check(get('btn-run-train').disabled,
+              'Remote training with Upload local training inputs checked must remain disabled without local labels');
+        get('train-sync-before').checked = false;
+        get('train-sync-before').dispatchEvent(new Event('change'));
+        check(!get('btn-run-train').disabled,
+              'Remote training without local upload must be allowed when dataset already lives on cluster');
+        document.querySelector('[data-train-runon="local"]').click();
+
+        // Step 5: Local Track disabled without trials/checkpoint, while Cluster One Job without local sync unlocks
+        await app.switchView('step-track');
+        check(get('btn-run-track-sequence').disabled &&
+              document.querySelector('[data-track-substep="predict"]').disabled &&
+              document.querySelector('[data-track-substep="eks"]').disabled &&
+              document.querySelector('[data-track-substep="eks2anipose"]').disabled &&
+              document.querySelector('[data-track-substep="label-videos"]').disabled,
+              'Local tracking actions must be disabled without trials and trained model');
+        get('btn-track-cluster').click();
+        get('track-session-sync').checked = false;
+        get('track-session-sync').dispatchEvent(new Event('change'));
+        check(!get('btn-submit-detached-track').disabled,
+              'Remote detached tracking without local upload must stay available for cluster-resident trials/models');
+        document.querySelectorAll('.track-remote-step-cb').forEach(cb => {
+            cb.checked = false;
+            cb.dispatchEvent(new Event('change'));
+        });
+        check(get('btn-submit-detached-track').disabled,
+              'Remote detached tracking must disable when 0 remote steps are checked');
+
+        // Step 6: Board save & video import work independently right after Step 1, while Calibrate Cameras waits for calibration videos
+        await app.switchView('step-calibrate');
+        check(!get('btn-write-calib-toml').disabled && !get('btn-ingest-calib-videos').disabled,
+              'Step 6 board config and video import must be accessible right after Step 1');
+        check(get('btn-run-calibrate').disabled,
+              'Calibrate Cameras must be disabled before calibration videos exist');
+
+        // Step 7 & Step 8: Triangulate, Static Plots, Export, Evaluate, SSIM disabled on empty workspace
+        await app.switchView('step-triangulate');
+        check(get('btn-run-triangulate').disabled && get('btn-run-static-plots-only').disabled,
+              'Step 7 actions must be disabled before calibration and 2D/3D artifacts exist');
+        await app.switchView('step-export');
+        check(get('btn-export-avialsync').disabled &&
+              get('btn-run-evaluate').disabled &&
+              get('btn-run-ssim').disabled,
+              'Step 8 actions must be disabled before 3D trajectories / trials exist');
+    """)
+
+    # Seed 2 trials and test concatenated unlabeled-only cycling + Prepare Training Dataset gate unlock
+    write_trial(tmp_path / "trial_1", timestamps=True)
+    write_trial(tmp_path / "trial_2", timestamps=True)
+
+    exercise("""
+        await app.refreshPipelineStatus();
+        await app.switchView('step-label');
+        await wait(() => !get('btn-ann-empty-extract').disabled, 'Extract Frames did not unlock after trials arrived');
+
+        get('ann-empty-num-frames').value = '4';
+        get('ann-empty-mode').value = 'uniform';
+        get('btn-ann-empty-extract').click();
+
+        await wait(() => get('ann-multicam-grid').querySelector('canvas') &&
+                         get('ann-session-select').value === '__all__' &&
+                         get('ann-frame-counter').textContent === '1 / 4',
+                   'Concatenated 2-trial queue did not load');
+        await new Promise(resolve => setTimeout(resolve, 40));
+
+        // Prepare Training Dataset & Extract Outliers must be disabled when 0 frames are labeled and 0 predictions exist
+        check(get('btn-ann-build-lp').disabled,
+              'Prepare Training Dataset must be disabled when 0 frames are labeled');
+        check(get('btn-ann-outliers').disabled,
+              'Extract Outlier Frames must be disabled when 0 predictions exist');
+
+        // Place keypoints on BOTH Left and Right cameras of frame 1 / 4 (trial_1 first frame) so it is fully labeled
+        for (const camName of ['Left', 'Right']) {
+            const c = get('ann-multicam-grid').querySelector(`canvas[data-cam="${camName}"]`);
+            const r = c.getBoundingClientRect();
+            c.dispatchEvent(new MouseEvent('mousedown', {
+                button: 0, clientX: r.left + r.width * 0.5, clientY: r.top + r.height * 0.5, bubbles: true
+            }));
+        }
+        // As soon as a point is placed (dirty=true), Prepare Training Dataset unlocks!
+        check(!get('btn-ann-build-lp').disabled,
+              'Prepare Training Dataset did not unlock after placing first keypoint');
+
+        get('btn-ann-save').click();
+        await wait(() => get('ann-dirty-badge').textContent === 'Saved', 'Frame 1 save did not finish');
+
+        // Top Trials dropdown now offers Needs Labeling (3 frames across selected trials)
+        const unlOpt = Array.from(get('ann-session-select').options).find(o => o.value === '__unlabeled__');
+        check(unlOpt && unlOpt.textContent.includes('3 frames'),
+              'Needs Labeling option did not appear with 3 remaining frames: ' +
+              Array.from(get('ann-session-select').options).map(o => o.textContent).join(' | '));
+
+        get('ann-session-select').value = '__unlabeled__';
+        get('ann-session-select').dispatchEvent(new Event('change'));
+        await wait(() => get('ann-frame-counter').textContent === '1 / 3',
+                   'Selecting Needs Labeling did not filter concatenated queue to 3 remaining unlabeled frames');
+
+        // Label frame 1 / 3 and advance to next frame -> must NOT skip frame 2 / 3!
+        const secondFrameLabelBefore = get('ann-frame-select').options[1].textContent;
+        for (const camName of ['Left', 'Right']) {
+            const c = get('ann-multicam-grid').querySelector(`canvas[data-cam="${camName}"]`);
+            const r = c.getBoundingClientRect();
+            c.dispatchEvent(new MouseEvent('mousedown', {
+                button: 0, clientX: r.left + r.width * 0.4, clientY: r.top + r.height * 0.4, bubbles: true
+            }));
+        }
+        get('btn-ann-next').click();
+        await wait(() => get('ann-frame-counter').textContent === '2 / 3' &&
+                         get('ann-dirty-badge').textContent === 'Saved',
+                   'Did not advance cleanly to 2 / 3 in unlabeled queue');
+        check(get('ann-frame-select').selectedOptions[0].textContent === secondFrameLabelBefore,
+              'Stepping next in Needs Labeling skipped an unlabeled frame after saving');
+
+        // Verify standalone Convert Videos Only works even when no workspace is open
+        await app.switchView('step-workflow');
+        app.state.activeConfigPath = null;
+        app.state.configSnapshot = null;
+        app.state.pipelineStatus = null;
+        app.updateStepperAndProgress();
+        document.querySelector('[data-workflow="convert"]').click();
+        await wait(() => app.state.activeView === 'step-ingest', 'Did not switch to standalone convert view');
+        check(!get('btn-launch-ingest').disabled,
+              'Standalone Convert Videos button must stay enabled even without an open workspace');
+    """)
+
+
+def test_scrollable_sidebars_and_screenshot_full_expansion_mode(workflow_browser, tmp_path):
+    exercise, config = workflow_browser
+    cfg = yaml.safe_load(config.read_text(encoding="utf-8"))
+    # Configure 18 keypoints and 8 trials so the sidebar, keypoint palette, and trial list all overflow
+    cfg["bodyparts"] = [f"kp_{idx:02d}" for idx in range(18)]
+    config.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    for idx in range(8):
+        write_trial(tmp_path / f"trial_{idx:02d}", timestamps=True)
+
+    exercise("""
+        await app.refreshPipelineStatus();
+        await app.switchView('step-label');
+        await wait(() => !get('btn-ann-empty-extract').disabled, 'Extract button did not enable');
+
+        // Empty-state trial list must bound height and scroll vertically when 8 trials are listed
+        const emptyList = get('ann-empty-trials-list');
+        check(getComputedStyle(emptyList).overflowY === 'auto', 'Empty trial list must have overflow-y: auto');
+        check(emptyList.scrollHeight > emptyList.clientHeight,
+              'Empty trial list with 8 trials should scroll inside a bounded max-height');
+
+        get('ann-empty-num-frames').value = '16';
+        get('ann-empty-mode').value = 'uniform';
+        get('btn-ann-empty-extract').click();
+
+        await wait(() => get('ann-multicam-grid').querySelector('canvas'), 'Studio canvases did not mount');
+        document.querySelectorAll('#ann-studio-state details.hig-disclosure').forEach(d => { d.open = true; });
+        await new Promise(resolve => setTimeout(resolve, 50));
+
+        const sidebar = document.querySelector('.annotator-sidebar');
+        const palette = get('ann-bp-palette');
+        const studioList = get('ann-studio-trials-list');
+        check(sidebar && getComputedStyle(sidebar).overflowY === 'auto', 'Annotator sidebar must scroll independently');
+        check(sidebar.scrollHeight > sidebar.clientHeight,
+              'Annotator sidebar with 18 keypoints and all 4 disclosures open must bound height and scroll');
+        check(palette.scrollHeight > palette.clientHeight,
+              'Keypoint palette with 18 keypoints must scroll inside bounded max-height');
+        check(studioList.scrollHeight > studioList.clientHeight,
+              'Studio training trials list with 8 trials must scroll inside bounded max-height');
+
+        // Selecting keypoint #18 via keyboard/ArrowUp scrolls it into view inside the palette automatically
+        window.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowUp', bubbles: true, cancelable: true}));
+        await wait(() => palette.scrollTop > 0, 'Active keypoint at end of 18-keypoint list did not auto-scroll into view');
+
+        // Enabling screenshot-capture-mode unclamps all scrollable containers so zero controls are clipped
+        document.documentElement.classList.add('screenshot-capture-mode');
+        await new Promise(resolve => setTimeout(resolve, 40));
+        check(sidebar.scrollHeight <= sidebar.clientHeight + 2 &&
+              palette.scrollHeight <= palette.clientHeight + 2 &&
+              studioList.scrollHeight <= studioList.clientHeight + 2,
+              'screenshot-capture-mode left an inner container clipped');
+        document.documentElement.classList.remove('screenshot-capture-mode');
+    """)
+
+
 
 
 

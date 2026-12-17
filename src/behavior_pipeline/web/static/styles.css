@@ -810,6 +810,10 @@ body {
   flex-wrap: wrap;
   gap: 7px;
   margin-bottom: 10px;
+  max-height: 136px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
 }
 
 .sync-candidate-btn {
@@ -859,7 +863,9 @@ body {
 }
 
 .sync-preview-wrap {
-  overflow-x: auto;
+  overflow: auto;
+  max-height: 220px;
+  overscroll-behavior: contain;
   border: 1px solid var(--border-hairline);
   border-radius: 9px;
   background: #ffffff;
@@ -1262,6 +1268,10 @@ select:disabled {
   flex-wrap: wrap;
   gap: 6px;
   margin-bottom: 8px;
+  max-height: 148px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
 }
 
 .chip {
@@ -1596,6 +1606,7 @@ details.hig-disclosure[open] > summary::before {
   overflow-x: auto;
   max-height: 340px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   border: 1px solid var(--border-hairline);
   border-radius: 12px;
   background: #ffffff;
@@ -1634,6 +1645,20 @@ details.hig-disclosure[open] > summary::before {
   grid-template-columns: 1fr 320px;
   gap: 20px;
   align-items: start;
+}
+
+@media (min-width: 1101px) {
+  .crop-workspace > .canvas-stage {
+    position: sticky;
+    top: 108px;
+  }
+
+  .crop-workspace > .crop-sidebar {
+    max-height: calc(100vh - 128px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-right: 4px;
+  }
 }
 
 @media (max-width: 1100px) {
@@ -1688,9 +1713,36 @@ details.hig-disclosure[open] > summary::before {
 
 .annotator-layout {
   display: grid;
-  grid-template-columns: 248px 1fr;
+  grid-template-columns: 256px 1fr;
   gap: 16px;
   align-items: start;
+}
+
+@media (min-width: 1041px) {
+  .studio-toolbar {
+    position: sticky;
+    top: 96px;
+    z-index: 25;
+    background: rgba(255, 255, 255, 0.94);
+    backdrop-filter: saturate(180%) blur(14px);
+    -webkit-backdrop-filter: saturate(180%) blur(14px);
+  }
+
+  .annotator-sidebar,
+  .annotator-layout > .compact-card {
+    position: sticky;
+    top: 168px;
+    max-height: calc(100vh - 188px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
+    margin-bottom: 0;
+  }
+
+  body.console-drawer-open .annotator-sidebar,
+  body.console-drawer-open .annotator-layout > .compact-card {
+    max-height: max(280px, calc(100vh - 500px));
+  }
 }
 
 @media (max-width: 1040px) {
@@ -1703,6 +1755,10 @@ details.hig-disclosure[open] > summary::before {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  max-height: 240px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
 }
 
 .bp-item {
@@ -1826,11 +1882,110 @@ details.hig-disclosure[open] > summary::before {
   color: var(--text-secondary);
 }
 
+/* Training Trial Subset Picker (Empty State & Studio Disclosure) */
+.ann-trials-box {
+  margin-bottom: 16px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-card);
+}
+
+.ann-trials-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.ann-trials-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ann-trial-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 176px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+}
+
+#ann-empty-trials-list.ann-trial-picker-list {
+  max-height: 240px;
+}
+
+.ann-trial-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 9px;
+  background: #ffffff;
+  border: 1px solid var(--border-hairline);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.ann-trial-row:hover {
+  border-color: rgba(0, 113, 227, 0.35);
+}
+
+.ann-trial-row.is-disabled {
+  opacity: 0.62;
+  cursor: not-allowed;
+  background: #f5f5f7;
+}
+
+.ann-trial-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ann-trial-left input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  min-width: 15px;
+  margin: 0;
+  padding: 0;
+  flex: 0 0 15px;
+}
+
+.ann-trial-name {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ann-trial-row .hig-pill {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  padding: 2px 7px;
+}
+
 /* Plot Gallery & Code Preview */
 .plot-gallery {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
   gap: 14px;
+  max-height: 540px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 2px;
 }
 
 .plot-card {
@@ -1873,7 +2028,9 @@ details.hig-disclosure[open] > summary::before {
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.5;
-  overflow-x: auto;
+  max-height: 320px;
+  overflow: auto;
+  overscroll-behavior: contain;
   white-space: pre;
   margin: 0;
 }
@@ -1999,6 +2156,7 @@ body.console-drawer-open .app-shell {
   align-items: center;
   justify-content: center;
   padding: 24px;
+  overflow-y: auto;
 }
 
 .hig-sheet {
@@ -2060,6 +2218,7 @@ body.console-drawer-open .app-shell {
 .sheet-body {
   padding: 20px 24px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .sheet-footer {
@@ -2085,6 +2244,7 @@ body.console-drawer-open .app-shell {
   border-radius: 10px;
   max-height: 290px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .fs-entry {
@@ -2214,6 +2374,127 @@ body.console-drawer-open .app-shell {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  max-height: 360px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+}
+
+#env-roles-container,
+#remote-env-roles-container {
+  max-height: 360px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+}
+
+/* Subtle Thin Scrollbars Across All Scrollable Panels, Lists, Tables & Modals */
+.annotator-sidebar,
+.annotator-layout > .compact-card,
+.crop-sidebar,
+.bp-palette,
+.ann-trial-picker-list,
+.table-wrap,
+.fs-entries,
+.session-list,
+.chip-list,
+.sync-candidate-list,
+.sync-preview-wrap,
+.plot-gallery,
+.sheet-body,
+#env-roles-container,
+#remote-env-roles-container {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(0, 0, 0, 0.22) transparent;
+}
+
+.annotator-sidebar::-webkit-scrollbar,
+.annotator-layout > .compact-card::-webkit-scrollbar,
+.crop-sidebar::-webkit-scrollbar,
+.bp-palette::-webkit-scrollbar,
+.ann-trial-picker-list::-webkit-scrollbar,
+.table-wrap::-webkit-scrollbar,
+.fs-entries::-webkit-scrollbar,
+.session-list::-webkit-scrollbar,
+.chip-list::-webkit-scrollbar,
+.sync-candidate-list::-webkit-scrollbar,
+.sync-preview-wrap::-webkit-scrollbar,
+.plot-gallery::-webkit-scrollbar,
+.sheet-body::-webkit-scrollbar,
+#env-roles-container::-webkit-scrollbar,
+#remote-env-roles-container::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.annotator-sidebar::-webkit-scrollbar-thumb,
+.annotator-layout > .compact-card::-webkit-scrollbar-thumb,
+.crop-sidebar::-webkit-scrollbar-thumb,
+.bp-palette::-webkit-scrollbar-thumb,
+.ann-trial-picker-list::-webkit-scrollbar-thumb,
+.table-wrap::-webkit-scrollbar-thumb,
+.fs-entries::-webkit-scrollbar-thumb,
+.session-list::-webkit-scrollbar-thumb,
+.chip-list::-webkit-scrollbar-thumb,
+.sync-candidate-list::-webkit-scrollbar-thumb,
+.sync-preview-wrap::-webkit-scrollbar-thumb,
+.plot-gallery::-webkit-scrollbar-thumb,
+.sheet-body::-webkit-scrollbar-thumb,
+#env-roles-container::-webkit-scrollbar-thumb,
+#remote-env-roles-container::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.22);
+  border-radius: 999px;
+}
+
+.code-block,
+.console-body {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.28) transparent;
+}
+
+/* ============================================================================
+   Full-Expansion Documentation Screenshot Capture Mode
+   Unclamps all scrollable panels, lists, tables, sidebars, and modals so
+   documentation screenshots never clip overflowing controls or disclosures.
+   ============================================================================ */
+
+html.screenshot-capture-mode .hig-header,
+html.screenshot-capture-mode .studio-toolbar,
+html.screenshot-capture-mode .annotator-sidebar,
+html.screenshot-capture-mode .annotator-layout > .compact-card,
+html.screenshot-capture-mode .crop-workspace > .canvas-stage,
+html.screenshot-capture-mode .crop-workspace > .crop-sidebar,
+html.screenshot-capture-mode .data-table th {
+  position: static !important;
+  top: auto !important;
+}
+
+html.screenshot-capture-mode .annotator-sidebar,
+html.screenshot-capture-mode .annotator-layout > .compact-card,
+html.screenshot-capture-mode .crop-workspace > .crop-sidebar,
+html.screenshot-capture-mode .bp-palette,
+html.screenshot-capture-mode .ann-trial-picker-list,
+html.screenshot-capture-mode #ann-empty-trials-list.ann-trial-picker-list,
+html.screenshot-capture-mode .table-wrap,
+html.screenshot-capture-mode .fs-entries,
+html.screenshot-capture-mode .session-list,
+html.screenshot-capture-mode .chip-list,
+html.screenshot-capture-mode .sync-candidate-list,
+html.screenshot-capture-mode .sync-preview-wrap,
+html.screenshot-capture-mode .plot-gallery,
+html.screenshot-capture-mode .code-block,
+html.screenshot-capture-mode .hig-sheet,
+html.screenshot-capture-mode .sheet-body,
+html.screenshot-capture-mode #env-roles-container,
+html.screenshot-capture-mode #remote-env-roles-container {
+  max-height: none !important;
+  overflow-y: visible !important;
+}
+
+html.screenshot-capture-mode .hig-backdrop {
+  align-items: flex-start !important;
+  padding-top: 32px !important;
+  padding-bottom: 32px !important;
 }
 
 .session-row-card {

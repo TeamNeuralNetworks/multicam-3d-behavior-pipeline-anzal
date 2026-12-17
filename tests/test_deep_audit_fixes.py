@@ -2157,6 +2157,146 @@ def test_codebase_has_zero_undefined_names_or_same_module_kwarg_mismatches() -> 
     assert undef_errors == [], "Undefined names detected:\n" + "\n".join(undef_errors)
 
 
+def test_annotator_subset_extraction_and_build_lp_decoupled_from_tracking_trials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from behavior_pipeline.pipeline.steps.lp import run_build_lp
+    from behavior_pipeline.utils.path_utils import get_configured_trial_dirs
+    from behavior_pipeline.web.app import create_app
+
+    analysis_root = tmp_path / "run_01"
+    projects_root = tmp_path / "projects"
+    cameras = ["FaceCam", "SideCam"]
+
+    for tname in ("trial_01", "trial_02", "trial_03", "trial_04_bad"):
+        tdir = analysis_root / tname
+        tdir.mkdir(parents=True)
+        for cam in cameras:
+            _make_video(tdir / f"{cam}.mp4", frames=6)
+    (analysis_root / "trial_04_bad" / ".preflight_failed").write_text("Drift > 2.0 ms\n", encoding="utf-8")
+
+    cfg_path = tmp_path / "config.yml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "paths": {
+                    "analysis_root": str(analysis_root),
+                    "projects_root": str(projects_root),
+                    "active_model_tag": "subtag",
+                    "selected_trials": ["trial_01", "trial_02", "trial_03"],
+                },
+                "cameras": cameras,
+                "reference_camera": "SideCam",
+                "bodyparts": ["nose"],
+                "lightning_pose": {"multiview": False},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("BEHAVIOR_COMPUTE_PROFILES", str(tmp_path / "profiles.json"))
+    app = create_app(default_config=cfg_path, db_path=tmp_path / "ui.db")
+    with TestClient(app) as client:
+        catalog = client.get("/api/annotator/sessions", params={"config_path": str(cfg_path)}).json()
+        by_rel = {row["relative_path"]: row for row in catalog["available_trials"]}
+        assert set(by_rel.keys()) == {"trial_01", "trial_02", "trial_03", "trial_04_bad"}
+        assert by_rel["trial_04_bad"]["preflight_failed"] is True
+        assert by_rel["trial_04_bad"]["selected_for_labeling"] is False
+        assert all(by_rel[t]["selected_for_labeling"] is True for t in ("trial_01", "trial_02", "trial_03"))
+
+        # Empty subset is rejected cleanly without modifying config.yml
+        bad_resp = client.post("/api/annotator/trials", json={"config_path": str(cfg_path), "trials": []})
+        assert bad_resp.status_code == 400
+
+        # Extract frames strictly from a 2-trial training subset (trial_01, trial_03)
+        ext = client.post(
+            "/api/annotator/extract",
+            json={
+                "config_path": str(cfg_path),
+                "frame_selection": "uniform",
+                "num_frames": 6,
+                "trials": ["trial_01", "trial_03"],
+            },
+        )
+        assert ext.status_code == 200
+        ext_data = ext.json()
+        extracted_sids = [s["session_id"] for s in ext_data["sessions"]]
+        assert extracted_sids == ["trial_01", "trial_03"]
+        assert all(s["total_frames"] == 3 for s in ext_data["sessions"])
+
+        saved_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        # Training subset is persisted in annotation.labeling_trials while Step 5 tracking trials stay untouched!
+        assert saved_cfg["annotation"]["labeling_trials"] == ["trial_01", "trial_03"]
+        assert saved_cfg["paths"]["selected_trials"] == ["trial_01", "trial_02", "trial_03"]
+
+        # Now also extract trial_02, label all 3 trials, then narrow training subset back to ["trial_01", "trial_03"]
+        ext_t2 = client.post(
+            "/api/annotator/extract",
+            json={
+                "config_path": str(cfg_path),
+                "frame_selection": "uniform",
+                "add_frames": 2,
+                "trials": ["trial_02"],
+            },
+        )
+        assert ext_t2.status_code == 200
+        all_sessions = {s["session_id"]: s for s in ext_t2.json()["sessions"]}
+        assert set(all_sessions.keys()) == {"trial_01", "trial_02", "trial_03"}
+
+        for sid, sess in all_sessions.items():
+            for fname in sess["frames"][:2]:
+                sv = client.post(
+                    "/api/annotator/frame",
+                    json={
+                        "config_path": str(cfg_path),
+                        "session_id": sid,
+                        "frame_name": fname,
+                        "annotations_by_camera": {
+                            "FaceCam": {"nose": {"x": 14.0, "y": 16.0}},
+                            "SideCam": {"nose": {"x": 18.0, "y": 20.0}},
+                        },
+                    },
+                )
+                assert sv.status_code == 200
+
+        narrow = client.post(
+            "/api/annotator/trials",
+            json={"config_path": str(cfg_path), "trials": ["trial_01", "trial_03"]},
+        )
+        assert narrow.status_code == 200
+
+    final_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    assert [p.name for p in get_configured_trial_dirs(analysis_root, final_cfg)] == [
+        "trial_01",
+        "trial_02",
+        "trial_03",
+    ]
+
+    final_cfg["paths"]["model_tag"] = "subtag_sv"
+    run_build_lp(
+        cfg=final_cfg,
+        paths={"analysis_root": analysis_root, "dlc_projects_root": projects_root},
+        projects_root=projects_root,
+        cameras=cameras,
+        ref_cam="SideCam",
+        lp_cfg=final_cfg["lightning_pose"],
+        force=True,
+    )
+
+    for cam in cameras:
+        lp_dir = projects_root / f"LP_{cam}_subtag_sv"
+        collected_csv = next(lp_dir.glob("CollectedData*.csv"))
+        collected_txt = collected_csv.read_text(encoding="utf-8")
+        assert "trial_01" in collected_txt
+        assert "trial_03" in collected_txt
+        assert "trial_02" not in collected_txt
+        vid_names = sorted(p.name for p in (lp_dir / "videos").glob("*.mp4"))
+        assert vid_names == [f"trial_01_{cam}.mp4", f"trial_03_{cam}.mp4"]
+
+
+
 
 
 

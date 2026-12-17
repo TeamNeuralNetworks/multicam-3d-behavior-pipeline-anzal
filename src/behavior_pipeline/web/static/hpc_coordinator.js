@@ -1,4 +1,5 @@
 import {
+  activeWorkspaceJob,
   apiDelete,
   apiGet,
   apiPost,
@@ -9,10 +10,12 @@ import {
   getWorkspaceConfig,
   openComputeProfilesModal,
   refreshPipelineStatus,
+  registerGateSync,
   reloadWorkspace,
   renderStepFooter,
   runButtonAction,
   selectedTrials,
+  setButtonGate,
   setInlineSaveBadge,
   showToast,
   state,
@@ -42,6 +45,8 @@ export function initHpcCoordinator() {
   mountStep5Track();
   mountComputeProfilesSheet();
   bindHpcEvents();
+  registerGateSync(syncHpcPrerequisiteGates);
+  syncHpcPrerequisiteGates();
   setInterval(() => {
     if (!document.hidden && !document.getElementById("modal-cluster-jobs").classList.contains("hidden") &&
         remoteSessions.some((session) => !["COMPLETED", "FAILED", "CANCELLED"].includes(session.status))) {
@@ -841,6 +846,7 @@ function setTrainRunOn(mode) {
   if (trainRunOn === "remote") {
     refreshStripConnectionBadge("train-profile-select", "train-conn-pill");
   }
+  syncHpcPrerequisiteGates();
 }
 
 function setTrainViewMode(mode) {
@@ -867,6 +873,7 @@ function setTrackMode(mode) {
   } else if (trackMode === "hpc") {
     refreshStripConnectionBadge("backlog-profile-select", "backlog-conn-pill");
   }
+  syncHpcPrerequisiteGates();
 }
 
 function renderAllProfileDropdowns() {
@@ -927,6 +934,7 @@ function renderAllProfileDropdowns() {
   if (modalSel && hpcProfiles.some((p) => p.id === selectedProfileId)) {
     modalSel.value = selectedProfileId;
   }
+  syncHpcPrerequisiteGates();
 }
 
 async function refreshStripConnectionBadge(selectId, pillId) {
@@ -1098,6 +1106,180 @@ function toggleProfileKindSections() {
   document.getElementById("prof-ssh-section").classList.toggle("hidden", kind === "local");
   document.getElementById("prof-scheduler-section").classList.toggle("hidden", kind !== "hpc");
   document.getElementById("prof-script-disclosure").classList.toggle("hidden", kind === "local");
+  syncHpcPrerequisiteGates();
+}
+
+export function syncHpcPrerequisiteGates() {
+  const busyJob = Boolean(activeWorkspaceJob());
+  const busyReason = "Wait for the active background process to finish.";
+  const hasConfig = Boolean(state.activeConfigPath);
+  const status = state.pipelineStatus || {};
+  const cfg = (state.configSnapshot && state.configSnapshot.config) || {};
+  const camsCount = status.cameras_count ?? (Array.isArray(cfg.cameras) ? cfg.cameras.length : 0);
+  const bpsCount = status.bodyparts_count ?? (Array.isArray(cfg.bodyparts) ? cfg.bodyparts.length : 0);
+  const rigReady = hasConfig && (status.rig_ready ?? (camsCount >= 1 && bpsCount >= 1));
+  const rigReason = !hasConfig
+    ? "Create or open a workspace in Step 1 (Rig) first."
+    : "Save cameras and keypoints in Step 1 (Rig) first.";
+
+  const hasTrainingInputs =
+    Boolean(status.has_lp_dataset) ||
+    (status.labeled_frames_count || 0) > 0 ||
+    getStepStatus("build-lp") === "done";
+  const configuredTrials = status.configured_trials || 0;
+  const hasTrainedModel = Boolean(status.has_trained_model);
+  const predsReady = (status.predictions_ready_trials || 0) > 0;
+  const eksOrPredsReady = (status.eks_ready_trials || 0) > 0 || predsReady;
+
+  // Step 4: Train
+  setButtonGate(
+    "btn-train-refresh-sessions",
+    hasConfig,
+    "Open a workspace first to inspect its cluster jobs."
+  );
+
+  let rebuildReason = "";
+  if (!rigReady) rebuildReason = rigReason;
+  else if (!hasTrainingInputs) {
+    rebuildReason = "Label at least one synchronized frame in Step 3 (Label) before building the Lightning Pose dataset.";
+  } else if (busyJob) {
+    rebuildReason = busyReason;
+  }
+  setButtonGate("btn-train-rebuild-lp", !rebuildReason, rebuildReason);
+
+  let trainReason = "";
+  if (!rigReady) {
+    trainReason = rigReason;
+  } else if (trainRunOn === "remote") {
+    const trainProfId = document.getElementById("train-profile-select")?.value || "local";
+    const syncBefore = Boolean(document.getElementById("train-sync-before")?.checked);
+    if (!trainProfId || trainProfId === "local") {
+      trainReason = "Add and select a remote SSH or HPC server profile first.";
+    } else if (syncBefore && !hasTrainingInputs) {
+      trainReason =
+        "Label frames and prepare the Lightning Pose dataset in Step 3 (Label), or uncheck Upload local training inputs if the dataset is already on the remote server.";
+    } else if (busyJob) {
+      trainReason = busyReason;
+    }
+  } else if (!hasTrainingInputs) {
+    trainReason = "Label frames and prepare the Lightning Pose dataset in Step 3 (Label) before training.";
+  } else if (busyJob) {
+    trainReason = busyReason;
+  }
+  setButtonGate("btn-run-train", !trainReason, trainReason);
+
+  // Step 5: Track
+  setButtonGate(
+    "btn-track-refresh-sessions",
+    hasConfig,
+    "Open a workspace first to inspect its cluster jobs."
+  );
+
+  let localPredictReason = "";
+  if (!rigReady) localPredictReason = rigReason;
+  else if (configuredTrials < 1) {
+    localPredictReason = "Import and select at least one trial in Step 2 (Ingest) first.";
+  } else if (!hasTrainedModel) {
+    localPredictReason =
+      "Train a pose model in Step 4 (Train) — or point Trained Models Folder in Step 1 (Rig) to an existing model — before running local prediction.";
+  } else if (busyJob) {
+    localPredictReason = busyReason;
+  }
+  setButtonGate("btn-run-track-sequence", !localPredictReason, localPredictReason);
+  setButtonGate(
+    document.querySelector('[data-track-substep="predict"]'),
+    !localPredictReason,
+    localPredictReason
+  );
+
+  let localEksReason = "";
+  if (!rigReady) localEksReason = rigReason;
+  else if (configuredTrials < 1) {
+    localEksReason = "Import and select at least one trial in Step 2 (Ingest) first.";
+  } else if (!predsReady) {
+    localEksReason = "Run 2D Prediction first so ensemble prediction CSVs exist for Kalman smoothing.";
+  } else if (busyJob) {
+    localEksReason = busyReason;
+  }
+  setButtonGate(
+    document.querySelector('[data-track-substep="eks"]'),
+    !localEksReason,
+    localEksReason
+  );
+
+  let localFormatReason = "";
+  if (!rigReady) localFormatReason = rigReason;
+  else if (configuredTrials < 1) {
+    localFormatReason = "Import and select at least one trial in Step 2 (Ingest) first.";
+  } else if (!eksOrPredsReady) {
+    localFormatReason = "Run 2D Prediction (and optional Smooth EKS) before formatting 2D trajectories for Anipose.";
+  } else if (busyJob) {
+    localFormatReason = busyReason;
+  }
+  setButtonGate(
+    document.querySelector('[data-track-substep="eks2anipose"]'),
+    !localFormatReason,
+    localFormatReason
+  );
+  setButtonGate(
+    document.querySelector('[data-track-substep="label-videos"]'),
+    !localFormatReason,
+    !eksOrPredsReady && rigReady && configuredTrials >= 1
+      ? "Run 2D Prediction first before rendering labeled overlay videos."
+      : localFormatReason
+  );
+
+  const trackProfId = document.getElementById("track-session-profile-select")?.value || "local";
+  const chosenRemoteSteps = Array.from(document.querySelectorAll(".track-remote-step-cb:checked"));
+  const syncTrackBefore = Boolean(document.getElementById("track-session-sync")?.checked);
+  let remoteTrackReason = "";
+  if (!rigReady) remoteTrackReason = rigReason;
+  else if (!trackProfId || trackProfId === "local") {
+    remoteTrackReason = "Add and select a remote SSH or HPC server profile first.";
+  } else if (chosenRemoteSteps.length === 0) {
+    remoteTrackReason = "Check at least one remote tracking step to submit.";
+  } else if (syncTrackBefore && configuredTrials < 1) {
+    remoteTrackReason =
+      "Import and select at least one trial in Step 2 (Ingest), or uncheck Upload active run trial videos if trials are already on the server.";
+  } else if (busyJob) {
+    remoteTrackReason = busyReason;
+  }
+  setButtonGate("btn-submit-detached-track", !remoteTrackReason, remoteTrackReason);
+
+  const backlogProfId = document.getElementById("backlog-profile-select")?.value || "local";
+  const isDryRun = Boolean(document.getElementById("backlog-dry-run")?.checked);
+  let backlogPreviewReason = "";
+  if (!hasConfig) backlogPreviewReason = "Open a workspace first.";
+  else if (configuredTrials < 1) {
+    backlogPreviewReason = "Import and select trials in Step 2 (Ingest) before previewing batches.";
+  }
+  setButtonGate("btn-backlog-preview", !backlogPreviewReason, backlogPreviewReason);
+
+  let backlogStartReason = "";
+  if (!rigReady) backlogStartReason = rigReason;
+  else if (configuredTrials < 1) {
+    backlogStartReason = "Import and select trials in Step 2 (Ingest) before starting the batch loop.";
+  } else if (!isDryRun && (!backlogProfId || backlogProfId === "local")) {
+    backlogStartReason = "Select a remote SSH or HPC server profile (or enable Dry-run mode to test batching locally).";
+  } else if (busyJob) {
+    backlogStartReason = busyReason;
+  }
+  setButtonGate("btn-backlog-start", !backlogStartReason, backlogStartReason);
+
+  let cleanupDryReason = "";
+  if (!hasConfig) cleanupDryReason = "Open a workspace first.";
+  else if (!backlogProfId || backlogProfId === "local") {
+    cleanupDryReason = "Select a remote SSH or HPC server profile before auditing remote videos.";
+  }
+  setButtonGate("btn-cleanup-dryrun", !cleanupDryReason, cleanupDryReason);
+
+  // Compute Profiles Modal
+  const profKind = document.getElementById("prof-kind")?.value || "local";
+  setButtonGate(
+    "btn-prof-test",
+    profKind !== "local",
+    "Select SSH GPU Server or HPC Cluster to test remote SSH connectivity."
+  );
 }
 
 function readProfileForm() {
@@ -1551,7 +1733,9 @@ function bindHpcEvents() {
 
   document.getElementById("train-profile-select").addEventListener("change", () => {
     refreshStripConnectionBadge("train-profile-select", "train-conn-pill");
+    syncHpcPrerequisiteGates();
   });
+  document.getElementById("train-sync-before")?.addEventListener("change", syncHpcPrerequisiteGates);
   document.getElementById("btn-train-connect").addEventListener("click", () => {
     quickConnectFromStrip("train-profile-select", "train-conn-pill");
   });
@@ -1601,9 +1785,8 @@ function bindHpcEvents() {
       showToast(err.message, true);
       syncTrainConfigBadge();
     } finally {
-      rebuild.disabled = false;
       rebuild.textContent = origText;
-      train.disabled = false;
+      syncHpcPrerequisiteGates();
     }
   });
 
@@ -1716,6 +1899,11 @@ function bindHpcEvents() {
 
   document.getElementById("track-session-profile-select").addEventListener("change", () => {
     refreshStripConnectionBadge("track-session-profile-select", "track-session-conn-pill");
+    syncHpcPrerequisiteGates();
+  });
+  document.getElementById("track-session-sync")?.addEventListener("change", syncHpcPrerequisiteGates);
+  document.querySelectorAll(".track-remote-step-cb").forEach((cb) => {
+    cb.addEventListener("change", syncHpcPrerequisiteGates);
   });
   document.getElementById("btn-track-session-connect").addEventListener("click", () => {
     quickConnectFromStrip("track-session-profile-select", "track-session-conn-pill");
@@ -1727,7 +1915,9 @@ function bindHpcEvents() {
     document.getElementById("btn-cleanup-confirm").disabled = true;
     renderRemoteSessionsCards();
     refreshStripConnectionBadge("backlog-profile-select", "backlog-conn-pill");
+    syncHpcPrerequisiteGates();
   });
+  document.getElementById("backlog-dry-run")?.addEventListener("change", syncHpcPrerequisiteGates);
   document.getElementById("btn-backlog-connect").addEventListener("click", () => {
     quickConnectFromStrip("backlog-profile-select", "backlog-conn-pill");
   });

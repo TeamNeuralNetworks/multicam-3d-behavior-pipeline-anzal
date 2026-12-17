@@ -992,13 +992,15 @@ def scaffold_and_extract_reference(
             dlc_cfg = yaml.safe_load(fh) or {}
         scorer = str(dlc_cfg.get("scorer") or scorer)
         date_str = str(dlc_cfg.get("date") or date_str)
+        merged_video_sets = dict(dlc_cfg.get("video_sets") or {})
+        merged_video_sets.update(video_sets)
         dlc_cfg = ensure_canonical_dlc_config(
             dlc_cfg,
             task=f"{ref_cam}_DLC",
             scorer=scorer,
             date_str=date_str,
             project_dir=project_dir,
-            video_sets=video_sets,
+            video_sets=merged_video_sets,
             bodyparts=bodyparts,
             skeleton=skeleton,
             numframes2pick=int(frames_per_video),
@@ -1472,13 +1474,15 @@ def scaffold_and_extract_secondary(
             cam_scorer = str(sec_dlc_cfg.get("scorer") or scorer)
             cam_date = str(sec_dlc_cfg.get("date") or date_str)
             cam_task = str(sec_dlc_cfg.get("Task") or f"{sec_cam}_DLC")
+            merged_sec_video_sets = dict(sec_dlc_cfg.get("video_sets") or {})
+            merged_sec_video_sets.update(video_sets)
             sec_dlc_cfg = ensure_canonical_dlc_config(
                 sec_dlc_cfg,
                 task=cam_task,
                 scorer=cam_scorer,
                 date_str=cam_date,
                 project_dir=sec_project_dir,
-                video_sets=video_sets,
+                video_sets=merged_sec_video_sets,
                 bodyparts=bodyparts,
                 skeleton=skeleton,
                 numframes2pick=numframes2pick,

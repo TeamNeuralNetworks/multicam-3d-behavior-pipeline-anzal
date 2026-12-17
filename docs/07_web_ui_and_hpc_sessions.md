@@ -32,7 +32,7 @@ behavior-pipeline ui --host 127.0.0.1 --port 8765 --open-browser
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
 | 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
 | 14 | Track new recordings Import or reuse recordings, then use an existing model to track them. | Open this workflow and show its relevant steps. |
@@ -172,7 +172,7 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
 | 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
 | 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
@@ -197,10 +197,10 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 33 | Previous: Import | Return to Import |
 | 34 | Continue to Reconstruct 3D | Proceed to Reconstruct 3D |
 | 35 | Running Prediction & Smoothing — completed | Select a current or recent background job to inspect its output |
-| 36 | Auto-scroll | Toggle automatic log scrolling |
-| 37 | Clear | Clear visible console text without deleting stored job logs |
-| 38 | Stop Job | Terminate the selected running or queued background job Unavailable in this example. |
-| 39 | Close | Hide the Console drawer while background jobs continue running |
+| 36 | Clear | Clear visible console text without deleting stored job logs |
+| 37 | Stop Job | Terminate the selected running or queued background job Unavailable in this example. |
+| 38 | Close | Hide the Console drawer while background jobs continue running |
+| 39 | Auto-scroll | Toggle automatic log scrolling |
 
 </details>
 
@@ -229,7 +229,7 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
 | 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
 | 14 | Workspace / Base Run Folder ? | Root workspace directory storing config.yml, imported run_YYYYMMDD_HHMMSS trial folders, and exported 3D trajectories |
@@ -295,7 +295,7 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
 | 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
 | 14 | Workspace / Base Run Folder ? | Root workspace directory storing config.yml, imported run_YYYYMMDD_HHMMSS trial folders, and exported 3D trajectories |
@@ -366,7 +366,7 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
 | 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
 | 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
@@ -388,7 +388,7 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 30 | Run SSIM Quality Audit | Compute grayscale Structural Similarity (SSIM >= 0.98 visually lossless) between raw .avi and converted .mp4 files |
 | 31 | Verify Sync | Re-run inter-camera synchronization preflight on imported trials without re-encoding |
 | 32 | Import & Verify Videos | Start parallel video import (or adoption) and synchronization verification |
-| 33 | Select All | Check all verified trials for inclusion in downstream steps |
+| 33 | Select All | Unavailable: All eligible trials are already selected. Unavailable in this example. |
 | 34 | Save Trial Selection | Save the checked trial subset for later processing |
 | 35 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
 | 36 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
@@ -426,7 +426,7 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
 | 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
 | 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
@@ -453,7 +453,7 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 35 | Run SSIM Quality Audit | Compute grayscale Structural Similarity (SSIM >= 0.98 visually lossless) between raw .avi and converted .mp4 files |
 | 36 | Verify Sync | Re-run inter-camera synchronization preflight on imported trials without re-encoding |
 | 37 | Import & Verify Videos | Start parallel video import (or adoption) and synchronization verification |
-| 38 | Select All | Check all verified trials for inclusion in downstream steps |
+| 38 | Select All | Unavailable: All eligible trials are already selected. Unavailable in this example. |
 | 39 | Save Trial Selection | Save the checked trial subset for later processing |
 | 40 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
 | 41 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
@@ -481,7 +481,7 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
 | 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
 | 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
@@ -502,7 +502,7 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 29 | Re-import existing videos | Toggle forced video re-import |
 | 30 | Verify Sync | Re-run inter-camera synchronization preflight on imported trials without re-encoding |
 | 31 | Use These MP4s | Start parallel video import (or adoption) and synchronization verification |
-| 32 | Select All | Check all verified trials for inclusion in downstream steps |
+| 32 | Select All | Unavailable: All eligible trials are already selected. Unavailable in this example. |
 | 33 | Save Trial Selection | Save the checked trial subset for later processing |
 | 34 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
 | 35 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
@@ -532,7 +532,7 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
 | 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
 | 14 | Convert videos | Return to the conversion form. |
@@ -575,7 +575,7 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
 | 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
 | 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
@@ -590,7 +590,7 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 23 | Encoding & Sync Options | Expand to adjust H.264 video quality, keyframe interval, parallel workers, drift tolerance, and SSIM quality audit |
 | 24 | Verify Sync | Re-run inter-camera synchronization preflight on imported trials without re-encoding |
 | 25 | Import & Verify Videos | Start parallel video import (or adoption) and synchronization verification |
-| 26 | Select All | Check all verified trials for inclusion in downstream steps |
+| 26 | Select All | Unavailable: All eligible trials are already selected. Unavailable in this example. |
 | 27 | Save Trial Selection | Save the checked trial subset for later processing |
 | 28 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
 | 29 | Check to include this trial in downstream extraction, prediction, and 3D reconstruction | Include this trial when you save the selection. |
@@ -599,10 +599,10 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 32 | Previous: Rig | Return to Rig |
 | 33 | Continue to Label | Proceed to Label |
 | 34 | Running Prediction & Smoothing — completed | Select a current or recent background job to inspect its output |
-| 35 | Clear | Clear visible console text without deleting stored job logs |
-| 36 | Stop Job | Terminate the selected running or queued background job Unavailable in this example. |
-| 37 | Close | Hide the Console drawer while background jobs continue running |
-| 38 | Auto-scroll | Toggle automatic log scrolling |
+| 35 | Auto-scroll | Toggle automatic log scrolling |
+| 36 | Clear | Clear visible console text without deleting stored job logs |
+| 37 | Stop Job | Terminate the selected running or queued background job Unavailable in this example. |
+| 38 | Close | Hide the Console drawer while background jobs continue running |
 
 </details>
 
@@ -627,22 +627,28 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
 | 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
 | 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
 | 15 | Review Trials | Open Step 2 (Ingest) to inspect synchronization status and choose included trials |
-| 16 | Number of Frames ? | Total number of synchronized multi-camera frame sets to extract for manual labeling |
-| 17 | Sampling Options | Expand to select K-Means diversity, uniform temporal sampling, or forced re-extraction |
-| 18 | Sampling Strategy ? | Choose how candidate frames are sampled across trial timelines |
-| 19 | Re-extract existing frames | Toggle forced frame re-extraction |
-| 20 | Extract Frames | Sample synchronized frames across all camera views into the Training Datasets & Labels folder |
-| 21 | Previous: Ingest | Return to Ingest |
-| 22 | Continue to Train | Proceed to Train |
+| 16 | Select All | Unavailable: All eligible training trials are already checked. Unavailable in this example. |
+| 17 | Clear | Clear the training trial selection so you can pick a specific subset of trials |
+| 18 | Training trial 2026-11-15/reaching_block_A/trial_01 | Include 2026-11-15/reaching_block_A/trial_01 in synchronized frame extraction and Lightning Pose dataset preparation |
+| 19 | Training trial 2026-11-15/reaching_block_A/trial_02 | Include 2026-11-15/reaching_block_A/trial_02 in synchronized frame extraction and Lightning Pose dataset preparation |
+| 20 | Training trial 2026-11-15/reaching_block_B/trial_03 | Include 2026-11-15/reaching_block_B/trial_03 in synchronized frame extraction and Lightning Pose dataset preparation |
+| 21 | Training trial 2026-11-15/reaching_block_B/trial_04_drift | Excluded automatically because synchronization verification failed Unavailable in this example. |
+| 22 | Number of Frames ? | Total number of synchronized multi-camera frame sets to extract for manual labeling |
+| 23 | Sampling Options | Expand to select K-Means diversity, uniform temporal sampling, or forced re-extraction |
+| 24 | Sampling Strategy ? | Choose how candidate frames are sampled across trial timelines |
+| 25 | Re-extract existing frames | Toggle forced frame re-extraction |
+| 26 | Extract Frames | Sample synchronized frames across all camera views into the Training Datasets & Labels folder |
+| 27 | Previous: Ingest | Return to Ingest |
+| 28 | Continue to Train | Proceed to Train |
 
 </details>
 
-**Extract Frames** calls `POST /api/annotator/extract`. Open **Sampling Options** to choose uniform, appearance-diverse, or mixed frame sampling and whether to re-extract. The extractor reads synchronized camera frames from the selected trials, using virtual camera crops when configured. Wait for the studio to show the extracted sessions.
+Use **Training Trials** (`Select All`, `Clear`, or per-trial checkboxes) to choose a specific subset of verified trials to sample training frames from without changing the full set of trials selected for tracking in Step 2 (`Ingest`) and Step 5 (`Track`). **Extract Frames** calls `POST /api/annotator/extract`, persisting the chosen subset under `annotation.labeling_trials` in `config.yml`. Open **Sampling Options** to choose uniform, appearance-diverse, or mixed frame sampling and whether to re-extract. The extractor reads synchronized camera frames from the selected training trials, using virtual camera crops when configured, and opens the unified multi-trial labeling studio.
 
 ![Labeling studio with numbered annotation controls](images/ui_step3_label.png)
 
@@ -661,18 +667,18 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
 | 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
 | 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
 | 15 | Review Trials | Open Step 2 (Ingest) to inspect synchronization status and choose included trials |
-| 16 | Session | Select a trial annotation session to inspect or label |
-| 17 | Active frame | Jump directly to a specific extracted frame in this session |
-| 18 | First frame | Jump directly to the first frame in this session |
-| 19 | Previous frame | Previous frame (Left Arrow or &#91;); loops from first frame to last |
-| 20 | Next frame | Next frame (Right Arrow or &#93;); loops from last frame to first |
-| 21 | Last frame | Jump directly to the last frame in this session |
-| 22 | Camera view filter | Display all synchronized camera views side by side or focus on a single camera |
+| 16 | Trials | Label all selected training trials in one unified frame stream or focus on an individual trial session |
+| 17 | Active frame | Jump directly to any extracted frame across the selected training trials |
+| 18 | Camera view filter | Display all synchronized camera views side by side or focus on a single camera |
+| 19 | First frame | Jump directly to the first frame in the active labeling queue |
+| 20 | Previous frame | Previous frame (Left Arrow or &#91;); steps seamlessly across trials and loops from first frame to last |
+| 21 | Next frame | Next frame (Right Arrow or &#93;); steps seamlessly across trials and loops from last frame to first |
+| 22 | Last frame | Jump directly to the last frame in the active labeling queue |
 | 23 | Undo | Undo last keypoint placement or occlusion (Ctrl+Z) Unavailable in this example. |
 | 24 | Save | Save annotations on the current frame to CollectedData CSV (Ctrl+S) |
 | 25 | Prepare Training Dataset | Compile all labeled frames across sessions into a Lightning Pose training dataset ready for Step 4 (Train) |
@@ -685,31 +691,40 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 32 | Image Adjustments | Expand to adjust display brightness, contrast, skeleton overlay, or session filter |
 | 33 | Brightness | Adjust canvas preview brightness (display only; does not alter stored PNGs) |
 | 34 | Contrast | Adjust canvas preview contrast (display only; does not alter stored PNGs) |
-| 35 | Session Filter | Show all annotation sessions or filter to active-learning outlier sessions only |
+| 35 | Session Filter | Show all frames across selected sessions, only frames that still need labeling, or active-learning outlier sessions only |
 | 36 | Show skeleton lines | Toggle skeleton edge overlay |
 | 37 | Reset Zoom & Pan | Reset zoom and pan across all camera canvases to fit frame bounds |
-| 38 | Extract More / Outlier Frames | Expand to sample additional frames or run active-learning outlier extraction from model predictions |
-| 39 | Add Frames per Trial | Number of additional synchronized frame sets to append per trial |
-| 40 | Add | Extract additional synchronized frames into the current labeling workspace |
-| 41 | Sampling | Frame sampling strategy for newly added frames |
-| 42 | Confidence &lt; ? | Likelihood threshold below which predicted frames are flagged as low-confidence outliers |
-| 43 | Jump (px) > ? | Frame-to-frame pixel displacement threshold above which kinematic jumps are flagged as outliers |
-| 44 | Extract Outlier Frames | Scan existing 2D predictions using low-confidence, kinematic-jump, and K-Means diversity criteria to extract outlier frames |
-| 45 | Keyboard Shortcuts | Expand to view mouse and keyboard shortcuts for faster multi-camera labeling |
-| 46 | Previous: Ingest | Return to Ingest |
-| 47 | Continue to Train | Proceed to Train |
+| 38 | Training Trials 3 / 3 | Expand to choose which trials are included in the unified multi-trial labeling queue and training dataset |
+| 39 | Select All | Unavailable: All eligible training trials are already checked. Unavailable in this example. |
+| 40 | Clear | Uncheck all trials in the training subset picker |
+| 41 | Training trial 2026-11-15/reaching_block_A/trial_01 | Include 2026-11-15/reaching_block_A/trial_01 in the unified labeling queue and Lightning Pose training dataset |
+| 42 | Training trial 2026-11-15/reaching_block_A/trial_02 | Include 2026-11-15/reaching_block_A/trial_02 in the unified labeling queue and Lightning Pose training dataset |
+| 43 | Training trial 2026-11-15/reaching_block_B/trial_03 | Include 2026-11-15/reaching_block_B/trial_03 in the unified labeling queue and Lightning Pose training dataset |
+| 44 | Training trial 2026-11-15/reaching_block_B/trial_04_drift | Excluded automatically because synchronization verification failed Unavailable in this example. |
+| 45 | Apply Trial Subset | Save the checked training trial subset to config.yml and refresh the unified multi-trial frame queue |
+| 46 | Extract More / Outlier Frames | Expand to sample additional frames or run active-learning outlier extraction from model predictions |
+| 47 | Add Frames per Trial | Number of additional synchronized frame sets to append per trial |
+| 48 | Add | Extract additional synchronized frames into the current labeling workspace |
+| 49 | Sampling | Frame sampling strategy for newly added frames |
+| 50 | Confidence &lt; ? | Likelihood threshold below which predicted frames are flagged as low-confidence outliers |
+| 51 | Jump (px) > ? | Frame-to-frame pixel displacement threshold above which kinematic jumps are flagged as outliers |
+| 52 | Extract Outlier Frames | Scan existing 2D predictions using low-confidence, kinematic-jump, and K-Means diversity criteria to extract outlier frames |
+| 53 | Keyboard Shortcuts | Expand to view mouse and keyboard shortcuts for faster multi-camera labeling |
+| 54 | Previous: Ingest | Return to Ingest |
+| 55 | Continue to Train | Proceed to Train |
 
 </details>
 
 | Action | What it does | Next |
 | --- | --- | --- |
-| **Session**, frame selector, first (`<<`), previous (`<`), next (`>`), last (`>>`), and **View** menu | Preloads the session via `GET /api/annotator/session` and caches frame images via `GET /api/annotator/image` for fast cycling. Use **Left / Right Arrow** (or `[` / `]`) and `<` / `>` to step through frames (wrapping around from the last frame back to the first across all cameras), `<<` / `>>` to jump directly to the first or last frame, and the **View** selector to switch between **All Cameras** and a single-camera stage. | Confirm the frame and camera view before labeling. |
-| **Click Mode**, keypoint list, camera canvas, **Occlude** | Choose **Next Label on Click** (default, advances to the next unlabeled landmark in the clicked camera), **Next Frame on Click** (keeps the active landmark locked, auto-saves, and advances to the next frame on every click), or **Stay on Current Label**. Use **Up / Down Arrow** or `1-9` to select landmarks, click to place, or right-click / **Delete** / **Occlude** (`Shift+Occlude` across views) for obscured landmarks. | Review landmarks across cameras or sweep a single landmark across frames. |
-| **Undo** (`Ctrl+Z` / `Ctrl+Y`), **Image Adjustments**, **Reset Zoom & Pan** | **Undo** reverts the last placement or occlusion (including stepping back across frames after **Next Frame on Click**). Scroll wheel zooms toward the cursor, and **Middle-mouse drag** or **Shift + Drag** pans the canvas without scrolling the page. | Use **Reset Zoom & Pan** to restore default framing. |
-| **Save** or `Ctrl+S` | Atomically writes both `CollectedData_<scorer>.csv` and `CollectedData_<scorer>.h5` (`df_with_missing`) via `POST /api/annotator/frame` for full interoperability with CLI `dlc-label` (Napari). Moving between frames or sessions also saves pending edits. | If saving fails, stay on the frame and resolve the write error before continuing. |
-| **Add** in Extract More | Adds synchronized samples per trial through `POST /api/annotator/extract` while retaining existing labels. | Label the new frames. |
-| **Extract Outlier Frames** | Uses the confidence and motion thresholds with `POST /api/annotator/extract-outliers` after pilot predictions are available. | Filter to outlier sessions, correct labels, and save. |
-| **Prepare Training Dataset** | Builds Lightning Pose datasets from saved labels through `POST /api/annotator/build-lp`. | Go to Train when the job succeeds. |
+| **Trials** (`All Selected Trials`, `Needs Labeling`, or individual session), frame selector, first (`<<`), previous (`<`), next (`>`), last (`>>`), and **View** menu | Defaults to **All Selected Trials**, concatenating every extracted frame across all checked training trials into one unified, preloaded labeling stream (`GET /api/annotator/session` + cached `GET /api/annotator/image`). When some frames are already labeled, **Needs Labeling** appears directly in **Trials** (and under **Image Adjustments -> Session Filter**) so you can cycle continuously through only the remaining unlabeled frames across all selected trials without switching sessions manually. An inline `Trial: <id>` badge indicates the source trial of the active frame. Use **Left / Right Arrow** (or `[` / `]`) and `<` / `>` to step seamlessly across trial boundaries (looping from the last frame back to the first), `<<` / `>>` to jump to the start or end of the queue, and **View** to switch between **All Cameras** and a single-camera stage. | Confirm the active trial, frame, and camera view before labeling. |
+| **Click Mode**, keypoint list, camera canvas, **Occlude** | Choose **Next Label on Click** (default, advances to the next unlabeled landmark in the clicked camera), **Next Frame on Click** (keeps the active landmark locked, auto-saves, and advances to the next frame across all selected trials on every click), or **Stay on Current Label**. Use **Up / Down Arrow** or `1-9` to select landmarks, click to place, or right-click / **Delete** / **Occlude** (`Shift+Occlude` across views) for obscured landmarks. | Review landmarks across cameras or sweep a single landmark across the multi-trial queue. |
+| **Undo** (`Ctrl+Z` / `Ctrl+Y`), **Image Adjustments**, **Reset Zoom & Pan** | **Undo** reverts the last placement or occlusion (including stepping back across frame and trial boundaries after **Next Frame on Click** while remaining in **All Selected Trials** mode). **Session Filter** switches between **All Selected Frames**, **Needs Labeling Only**, and **Outlier Sessions Only**. Scroll wheel zooms toward the cursor, and **Middle-mouse drag** or **Shift + Drag** pans the canvas without scrolling the page. | Use **Reset Zoom & Pan** to restore default framing. |
+| **Save** or `Ctrl+S` | Atomically writes both `CollectedData_<scorer>.csv` and `CollectedData_<scorer>.h5` (`df_with_missing`) for the active frame's trial session via `POST /api/annotator/frame` for full interoperability with CLI `dlc-label` (Napari). Moving between frames or trials also saves pending edits automatically. | If saving fails, stay on the frame and resolve the write error before continuing. |
+| **Training Trials** and **Apply Trial Subset** | Filters which verified trials are included in **All Selected Trials** and in the Step 4 training dataset (`annotation.labeling_trials`), keeping `paths.selected_trials` untouched so Step 5 still tracks all verified trials. If any newly checked trials have no extracted frames yet, **Apply Trial Subset** automatically extracts their initial synchronized frames and concatenates them into **All Selected Trials** in one click. | Label the concatenated frames across the selected training trials. |
+| **Add** in Extract More | Adds additional synchronized samples per checked training trial through `POST /api/annotator/extract` while retaining existing labels. | Label the newly appended frames across the unified queue. |
+| **Extract Outlier Frames** | Uses the confidence and motion thresholds with `POST /api/annotator/extract-outliers` after pilot 2D predictions exist (disabled automatically until predictions are available). | Filter to outlier or unlabeled frames, correct labels, and save. |
+| **Prepare Training Dataset** | Unlocks once at least one frame has landmarks placed and builds Lightning Pose datasets from the checked training trial subset through `POST /api/annotator/build-lp`. Downstream workflow actions across Steps 4–8 likewise remain disabled with tooltip explanations until their required prior artifacts exist (while preserving non-linear entry points such as standalone video conversion, pre-trained tracking, independent camera calibration, and cluster-resident remote jobs). | Go to Train when the job succeeds. |
 
 ## Train a model
 
@@ -730,7 +745,7 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
 | 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
 | 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
@@ -777,7 +792,7 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
 | 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
 | 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
@@ -839,7 +854,7 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
 | 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
 | 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
@@ -889,7 +904,7 @@ The **Tag** button and **Change Dataset or Model** open the same settings. **Rec
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
 | 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
 | 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
@@ -995,7 +1010,7 @@ Detached scheduler and tmux jobs continue when you close the browser. If the loc
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
 | 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
 | 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
@@ -1053,7 +1068,7 @@ Detached scheduler and tmux jobs continue when you close the browser. If the loc
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
 | 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
 | 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
@@ -1071,9 +1086,10 @@ Detached scheduler and tmux jobs continue when you close the browser. If the loc
 | 26 | Fisheye lens distortion model | Toggle fisheye lens distortion model |
 | 27 | Re-calibrate from scratch | Toggle forced re-calibration |
 | 28 | Save Board Config Only | Write board parameters to &lt;calibration_root>/config.toml without running calibration yet |
-| 29 | Calibrate Cameras | Save board configuration and solve camera calibration |
-| 30 | Previous: Track | Return to Track |
-| 31 | Continue to Triangulate | Proceed to Triangulate |
+| 29 | Use Saved Calibration | Continue to 3D reconstruction using the existing calibration. |
+| 30 | Recalibrate Cameras | Save board configuration and solve camera calibration |
+| 31 | Previous: Track | Return to Track |
+| 32 | Continue to Triangulate | Proceed to Triangulate |
 
 </details>
 
@@ -1101,7 +1117,7 @@ Detached scheduler and tmux jobs continue when you close the browser. If the loc
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
 | 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
 | 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
@@ -1122,9 +1138,10 @@ Detached scheduler and tmux jobs continue when you close the browser. If the loc
 | 29 | Fisheye lens distortion model | Toggle fisheye lens distortion model |
 | 30 | Re-calibrate from scratch | Toggle forced re-calibration |
 | 31 | Save Board Config Only | Write board parameters to &lt;calibration_root>/config.toml without running calibration yet |
-| 32 | Calibrate Cameras | Save board configuration and solve camera calibration |
-| 33 | Previous: Track | Return to Track |
-| 34 | Continue to Triangulate | Proceed to Triangulate |
+| 32 | Use Saved Calibration | Continue to 3D reconstruction using the existing calibration. |
+| 33 | Recalibrate Cameras | Save board configuration and solve camera calibration |
+| 34 | Previous: Track | Return to Track |
+| 35 | Continue to Triangulate | Proceed to Triangulate |
 
 </details>
 
@@ -1145,7 +1162,7 @@ Detached scheduler and tmux jobs continue when you close the browser. If the loc
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
 | 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
 | 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
@@ -1155,10 +1172,9 @@ Detached scheduler and tmux jobs continue when you close the browser. If the loc
 | 18 | Confidence Threshold ? | Minimum 2D confidence score &#91;0.0, 1.0&#93; required to include a camera view in 3D triangulation |
 | 19 | Run Static Plots Only | Regenerate static 3D orthographic figures from existing 3D CSVs without re-running triangulation |
 | 20 | Re-run completed trials | Toggle forced 3D re-triangulation |
-| 21 | Calibrate Cameras | Open Step 6 (Calibrate) to solve camera intrinsics and extrinsics |
-| 22 | Reconstruct 3D | Triangulate calibrated 3D world coordinates across all selected trials |
-| 23 | Previous: Calibrate | Return to Calibrate |
-| 24 | Continue to Export | Proceed to Export |
+| 21 | Reconstruct 3D | Triangulate calibrated 3D world coordinates across all selected trials |
+| 22 | Previous: Calibrate | Return to Calibrate |
+| 23 | Continue to Export | Proceed to Export |
 
 </details>
 
@@ -1183,7 +1199,7 @@ Detached scheduler and tmux jobs continue when you close the browser. If the loc
 | 8 | 3. Label | Step 3 (Label): Extract synchronized frames, annotate landmarks across views, and build the training dataset |
 | 9 | 4. Train | Step 4 (Train): Train a Lightning Pose ensemble locally or submit a detached GPU/HPC job |
 | 10 | 5. Track | Step 5 (Track): Predict 2D keypoints, apply Ensemble Kalman Smoothing, and format Anipose 2D poses |
-| 11 | 6 Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
+| 11 | 6. Calibrate | Step 6 (Calibrate): Configure checkerboard or ChArUco board geometry and solve multi-camera calibration |
 | 12 | 7. Triangulate | Step 7 (Triangulate): Reconstruct calibrated 3D world coordinates and generate orthographic static plots |
 | 13 | 8. Export | Step 8 (Export): Export 3D trajectories and camera manifests for avialsync playback and review diagnostics |
 | 14 | Change Dataset or Model | Switch active run_YYYYMMDD_HHMMSS dataset batch, model tag, or Multi-View/Single-View tracking mode |
@@ -1245,8 +1261,8 @@ Detached scheduler and tmux jobs continue when you close the browser. If the loc
 | 14 | Provision | Create and install this Conda sub-environment automatically in a background job |
 | 15 | Discovered Conda environment | Choose a discovered local Conda environment to populate its Python binary path |
 | 16 | Python executable path | Full path to the Python interpreter for DeepLabCut (Optional Legacy) |
-| 17 | Apply WSL2 CPU Patch | Patch NVIDIA DALI in bp_lightning-pose-eks to decode frames on CPU before GPU transfer (required on WSL2) |
-| 18 | Use Native GPU Reader | Restore native GPU NVDEC frame decoding in NVIDIA DALI (use on Linux workstations and HPC clusters) |
+| 17 | Apply WSL2 CPU Patch | Unavailable: NVIDIA DALI was not detected in the mapped Lightning Pose environment. Unavailable in this example. |
+| 18 | Use Native GPU Reader | Unavailable: NVIDIA DALI was not detected in the mapped Lightning Pose environment. Unavailable in this example. |
 | 19 | Detected NVIDIA GPUs | Expand to view detected NVIDIA GPUs, VRAM usage, and temperature |
 
 </details>
@@ -1319,12 +1335,12 @@ Detached scheduler and tmux jobs continue when you close the browser. If the loc
 | 27 | Memory GB | System RAM in gigabytes requested per job |
 | 28 | Walltime | Maximum batch job duration formatted as HH:MM:SS |
 | 29 | Preview Generated Batch Script & Module Loads | Expand to specify module loads, custom scheduler flags, and preview the generated batch script |
-| 30 | Update Script Preview | Regenerate the scheduler batch script preview from the current profile fields |
-| 31 | Train | Toggle train in script preview |
-| 32 | Predict | Toggle predict in script preview |
-| 33 | Smooth (EKS) | Toggle eks in script preview |
-| 34 | Format 2D | Toggle eks2anipose in script preview |
-| 35 | Triangulate | Toggle triangulate in script preview |
+| 30 | Train | Toggle train in script preview |
+| 31 | Predict | Toggle predict in script preview |
+| 32 | Smooth (EKS) | Toggle eks in script preview |
+| 33 | Format 2D | Toggle eks2anipose in script preview |
+| 34 | Triangulate | Toggle triangulate in script preview |
+| 35 | Update Script Preview | Regenerate the scheduler batch script preview from the current profile fields |
 | 36 | Save Profile | Save this server profile to ~/.behavior_pipeline/compute_profiles.json |
 | 37 | Test SSH & Cluster | Verify non-interactive SSH connectivity and scheduler availability on the remote host |
 | 38 | Delete | Delete this remote server profile |

@@ -111,6 +111,19 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
     from behavior_pipeline.pipeline import lp_builder as _lp
     from behavior_pipeline.utils.path_utils import configured_trial_selectors, get_configured_trial_dirs
     trial_dirs = get_configured_trial_dirs(paths["analysis_root"], cfg)
+    ann_labeling_trials = (cfg.get("annotation") or {}).get("labeling_trials")
+    has_labeling_subset = isinstance(ann_labeling_trials, list) and len(ann_labeling_trials) > 0
+    if has_labeling_subset:
+        lp_scope_cfg = {
+            **cfg,
+            "paths": {
+                **(cfg.get("paths") or {}),
+                "selected_trials": list(ann_labeling_trials),
+            },
+        }
+        subset_trial_dirs = get_configured_trial_dirs(paths["analysis_root"], lp_scope_cfg)
+        if subset_trial_dirs:
+            trial_dirs = subset_trial_dirs
     if not trial_dirs:
         raise RuntimeError("No eligible trials for building LP projects.")
     # Always pass the full list so build_lp_from_dlc handles single- and multi-trial setups uniformly.
@@ -151,7 +164,11 @@ def run_build_lp(cfg, paths, projects_root, cameras, ref_cam, lp_cfg, force=Fals
     holdout_folders = {}
     camera_labels = {}
     recorded_source_trials: dict[str, Path] = {}
-    explicit = bool(configured_trial_selectors(cfg)) or (cfg.get("paths") or {}).get("trial_scope") is not None
+    explicit = (
+        bool(has_labeling_subset)
+        or bool(configured_trial_selectors(cfg))
+        or (cfg.get("paths") or {}).get("trial_scope") is not None
+    )
     for cam in cameras:
         dlc_cfg_path = _find_camera_dlc_config(dlc_root, cam)
         if dlc_cfg_path:

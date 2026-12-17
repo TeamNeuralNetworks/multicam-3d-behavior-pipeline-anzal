@@ -9,6 +9,7 @@ diagnostics, and `avialsync` tracking CSV export.
 from __future__ import annotations
 
 import asyncio
+import copy
 import csv
 import datetime
 import json
@@ -189,6 +190,13 @@ class ExtractFramesRequest(BaseModel):
     num_frames: Optional[int] = None
     add_frames: int = 0
     force: bool = False
+    trials: Optional[List[str]] = None
+    extract_only_trials: Optional[List[str]] = None
+
+
+class SaveLabelingTrialsRequest(BaseModel):
+    config_path: Optional[str] = None
+    trials: Optional[List[str]] = None
 
 
 class SaveFrameAnnotationsRequest(BaseModel):
@@ -1258,23 +1266,210 @@ def create_app(
 
     # -- Multi-Camera Synchronized Annotator & Active Learning -----------------
 
+    def _build_labeling_trial_catalog(
+        analysis_root: Path,
+        cfg: Dict[str, Any],
+        sessions: List[Dict[str, Any]],
+    ) -> Tuple[List[Dict[str, Any]], Optional[List[str]]]:
+        from behavior_pipeline.pipeline.native_extractor import _disambiguated_trial_labels
+        from behavior_pipeline.pipeline.preflight import current_preflight
+
+        raw_labeling_sel = (cfg.get("annotation") or {}).get("labeling_trials")
+        explicit_labeling: Optional[List[str]] = (
+            [str(item).strip() for item in raw_labeling_sel if str(item).strip()]
+            if isinstance(raw_labeling_sel, list)
+            else None
+        )
+        if not analysis_root.is_dir():
+            return [], explicit_labeling
+
+        all_raw = get_trial_dirs(analysis_root)
+        if not all_raw:
+            return [], explicit_labeling
+
+        disambiguated = _disambiguated_trial_labels(all_raw, analysis_root)
+        configured_tracking = {
+            t.resolve() for t in get_configured_trial_dirs(analysis_root, cfg, strict=False)
+        }
+        if explicit_labeling is not None:
+            subset_cfg = {
+                **cfg,
+                "paths": {
+                    **(cfg.get("paths") or {}),
+                    "selected_trials": list(explicit_labeling),
+                },
+            }
+            labeling_set = {
+                t.resolve() for t in get_configured_trial_dirs(analysis_root, subset_cfg, strict=False)
+            }
+        else:
+            labeling_set = set(configured_tracking)
+
+        non_outlier_by_rel: Dict[str, Dict[str, Any]] = {}
+        non_outlier_by_sid: Dict[str, Dict[str, Any]] = {}
+        for sess in sessions:
+            if sess.get("is_outlier"):
+                continue
+            s_rel = str(sess.get("trial_rel_path") or "").strip()
+            s_id = str(sess.get("session_id") or "").strip()
+            if s_rel and s_rel not in non_outlier_by_rel:
+                non_outlier_by_rel[s_rel] = sess
+            if s_id and s_id not in non_outlier_by_sid:
+                non_outlier_by_sid[s_id] = sess
+
+        rows: List[Dict[str, Any]] = []
+        for tdir in all_raw:
+            resolved_td = tdir.resolve()
+            failed_sentinel = tdir / ".preflight_failed"
+            is_failed = failed_sentinel.exists()
+            try:
+                rel_path = resolved_td.relative_to(analysis_root.resolve()).as_posix()
+            except ValueError:
+                rel_path = tdir.name
+            label = disambiguated.get(tdir) or disambiguated.get(resolved_td) or tdir.name
+            matched_sess = non_outlier_by_rel.get(rel_path) or non_outlier_by_sid.get(label)
+            if matched_sess is None and tdir.name not in disambiguated.values():
+                matched_sess = non_outlier_by_sid.get(tdir.name)
+
+            verification = {} if is_failed else current_preflight(tdir, cfg)
+            sync_verified = (
+                verification.get("status") in {"timestamps_verified", "repair_verified"}
+                or verification.get("acquisition_sync") == "externally_confirmed"
+            )
+            labeled_by_cam = (matched_sess or {}).get("labeled_frames_by_camera") or {}
+            rows.append(
+                {
+                    "name": tdir.name,
+                    "label": label,
+                    "relative_path": rel_path,
+                    "preflight_failed": is_failed,
+                    "preflight_error": (
+                        failed_sentinel.read_text(encoding="utf-8", errors="replace").strip()
+                        if is_failed
+                        else None
+                    ),
+                    "sync_verified": bool(sync_verified),
+                    "selected_for_tracking": resolved_td in configured_tracking,
+                    "selected_for_labeling": (not is_failed) and (resolved_td in labeling_set),
+                    "session_id": str((matched_sess or {}).get("session_id") or label),
+                    "extracted_frames": int((matched_sess or {}).get("total_frames") or 0),
+                    "labeled_frames": int(max(labeled_by_cam.values(), default=0)),
+                }
+            )
+        return rows, explicit_labeling
+
+    def _validate_and_persist_labeling_trials(
+        cfg_path: Path,
+        raw_trials: Optional[List[str]],
+    ) -> Dict[str, Any]:
+        if raw_trials is not None:
+            cleaned = list(dict.fromkeys(str(item).strip() for item in raw_trials if str(item).strip()))
+            if not cleaned:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Select at least one eligible trial for training and labeling.",
+                )
+            cfg_preview = _read_yaml_config(cfg_path)
+            paths_preview = _resolve_cfg_paths_anchored(cfg_preview, cfg_path)
+            analysis_preview = paths_preview["analysis_root"]
+            if analysis_preview.is_dir() and get_trial_dirs(analysis_preview):
+                check_cfg = {
+                    **cfg_preview,
+                    "paths": {
+                        **(cfg_preview.get("paths") or {}),
+                        "selected_trials": list(cleaned),
+                    },
+                }
+                matched_dirs = get_configured_trial_dirs(analysis_preview, check_cfg, strict=False)
+                if not matched_dirs:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="None of the selected training trials matched verified trial folders in the active dataset.",
+                    )
+            with edit_config(cfg_path) as cfg_mut:
+                cfg_mut.setdefault("annotation", {})["labeling_trials"] = cleaned
+        else:
+            with edit_config(cfg_path) as cfg_mut:
+                ann_block = cfg_mut.get("annotation")
+                if isinstance(ann_block, dict):
+                    ann_block.pop("labeling_trials", None)
+        return _read_yaml_config(cfg_path)
+
+    def _anchored_annotator_cfg(cfg: Dict[str, Any], paths_map: Dict[str, Path]) -> Dict[str, Any]:
+        return {
+            **cfg,
+            "paths": {
+                **(cfg.get("paths") or {}),
+                "analysis_root": str(paths_map["analysis_root"]),
+            },
+        }
+
+    @app.post("/api/annotator/trials")
+    def update_annotator_trials(req: SaveLabelingTrialsRequest) -> Dict[str, Any]:
+        cfg_path = _resolve_active_config(req.config_path)
+        cfg = _validate_and_persist_labeling_trials(cfg_path, req.trials)
+        paths_map = _resolve_cfg_paths_anchored(cfg, cfg_path)
+        sessions = adapters.list_annotation_sessions(
+            paths_map["projects_root"], _anchored_annotator_cfg(cfg, paths_map)
+        )
+        available_trials, labeling_trials = _build_labeling_trial_catalog(
+            paths_map["analysis_root"], cfg, sessions
+        )
+        return {
+            "ok": True,
+            "sessions": sessions,
+            "available_trials": available_trials,
+            "labeling_trials": labeling_trials,
+        }
+
     @app.post("/api/annotator/extract")
     def extract_annotator_frames(req: ExtractFramesRequest) -> Dict[str, Any]:
         cfg_path = _resolve_active_config(req.config_path)
-        cfg = _read_yaml_config(cfg_path)
+        if req.trials is not None:
+            cfg = _validate_and_persist_labeling_trials(cfg_path, req.trials)
+        else:
+            cfg = _read_yaml_config(cfg_path)
         paths_map = _resolve_cfg_paths_anchored(cfg, cfg_path)
+        extract_cfg = copy.deepcopy(cfg)
+        requested_extract_subset = (
+            req.extract_only_trials
+            if req.extract_only_trials is not None
+            else (cfg.get("annotation") or {}).get("labeling_trials")
+        )
+        if isinstance(requested_extract_subset, list) and requested_extract_subset:
+            subset_probe = {
+                **cfg,
+                "paths": {
+                    **(cfg.get("paths") or {}),
+                    "selected_trials": list(requested_extract_subset),
+                },
+            }
+            if paths_map["analysis_root"].is_dir() and get_configured_trial_dirs(
+                paths_map["analysis_root"], subset_probe, strict=False
+            ):
+                extract_cfg.setdefault("paths", {})["selected_trials"] = list(requested_extract_subset)
         try:
             summary = adapters.extract_synchronized_all_cameras(
                 analysis_root=paths_map["analysis_root"],
                 projects_root=paths_map["projects_root"],
-                cfg=cfg,
+                cfg=extract_cfg,
                 frame_selection=req.frame_selection,
                 num_frames=req.num_frames,
                 add_frames=req.add_frames,
                 force=req.force,
             )
-            sessions = adapters.list_annotation_sessions(paths_map["projects_root"], cfg)
-            return {"extraction": summary, "sessions": sessions}
+            sessions = adapters.list_annotation_sessions(
+                paths_map["projects_root"], _anchored_annotator_cfg(cfg, paths_map)
+            )
+            available_trials, labeling_trials = _build_labeling_trial_catalog(
+                paths_map["analysis_root"], cfg, sessions
+            )
+            return {
+                "extraction": summary,
+                "sessions": sessions,
+                "available_trials": available_trials,
+                "labeling_trials": labeling_trials,
+            }
         except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1283,12 +1478,20 @@ def create_app(
         cfg_path = _resolve_active_config(config_path)
         cfg = _read_yaml_config(cfg_path)
         paths_map = _resolve_cfg_paths_anchored(cfg, cfg_path)
-        sessions = adapters.list_annotation_sessions(paths_map["projects_root"], cfg)
+        sessions = adapters.list_annotation_sessions(
+            paths_map["projects_root"], _anchored_annotator_cfg(cfg, paths_map)
+        )
+        available_trials, labeling_trials = _build_labeling_trial_catalog(
+            paths_map["analysis_root"], cfg, sessions
+        )
         return {
             "projects_root": str(paths_map["projects_root"]),
+            "analysis_root": str(paths_map["analysis_root"]),
             "bodyparts": list(cfg.get("bodyparts") or []),
             "cameras": list(cfg.get("cameras") or []),
             "sessions": sessions,
+            "available_trials": available_trials,
+            "labeling_trials": labeling_trials,
         }
 
     @app.get("/api/annotator/session")
@@ -1495,23 +1698,62 @@ def create_app(
             phases_status[phase_name] = cards
 
         trials_info = get_trials(config_path=str(cfg_path), source_root=None)
+        trials_rows = list(trials_info["trials"] or [])
         calib_root = paths_map["calibration_root"]
         if calib_root == cfg_path.parent and not (calib_root / "config.toml").exists():
             calib_root = analysis_root / "calibration"
         is_calibrated = _calibration_is_ready(calib_root, analysis_root, cfg)
 
-        sessions_count = 0
+        calib_video_exts = {".mp4", ".avi", ".mkv", ".mov"}
+        has_calibration_videos = bool(is_calibrated)
+        if not has_calibration_videos:
+            for cdir in (calib_root, calib_root / "calibration"):
+                if cdir.is_dir():
+                    try:
+                        if any(p.is_file() and p.suffix.lower() in calib_video_exts for p in cdir.iterdir()):
+                            has_calibration_videos = True
+                            break
+                    except OSError:
+                        pass
+
+        sessions_list: List[Dict[str, Any]] = []
         if paths_map["projects_root"].exists():
             try:
-                sessions_count = len(adapters.list_annotation_sessions(paths_map["projects_root"], cfg))
+                sessions_list = adapters.list_annotation_sessions(
+                    paths_map["projects_root"], _anchored_annotator_cfg(cfg, paths_map)
+                )
             except Exception:
-                sessions_count = 0
+                sessions_list = []
+        sessions_count = len(sessions_list)
+        extracted_frames_count = sum(int(s.get("total_frames") or 0) for s in sessions_list)
+        labeled_frames_count = sum(
+            len(s.get("any_labeled_frames") or [])
+            or max((s.get("labeled_frames_by_camera") or {}).values(), default=0)
+            for s in sessions_list
+        )
+        fully_labeled_frames_count = sum(len(s.get("fully_labeled_frames") or []) for s in sessions_list)
 
         export_dir = analysis_root / "tracking_export"
         exported_csvs_count = len(_current_export_files(export_dir, tag))
         from behavior_pipeline.core import hardware as _hw
 
+        cams_cfg = [str(c).strip() for c in (cfg.get("cameras") or []) if str(c).strip()]
+        bps_cfg = [str(b).strip() for b in (cfg.get("bodyparts") or []) if str(b).strip()]
+        rig_ready = bool(cams_cfg and bps_cfg)
+
         is_mv = bool((cfg.get("lightning_pose") or {}).get("multiview", False))
+        projects_root_path = paths_map["projects_root"]
+        if is_mv:
+            has_lp_dataset = (projects_root_path / f"multiview_{tag}" / "config.yaml").is_file() or (
+                bool(cams_cfg)
+                and all((projects_root_path / f"LP_{c}_{tag}" / "config.yaml").is_file() for c in cams_cfg)
+            )
+        else:
+            has_lp_dataset = (
+                bool(cams_cfg)
+                and all((projects_root_path / f"LP_{c}_{tag}" / "config.yaml").is_file() for c in cams_cfg)
+            ) or (projects_root_path.is_dir() and any(projects_root_path.glob(f"LP_*_{tag}/config.yaml")))
+
         max_ep = int((cfg.get("lightning_pose") or {}).get("max_epochs", 300))
         model_tag_dir = paths_map["model_dir"] / tag
         if is_mv:
@@ -1522,7 +1764,6 @@ def create_app(
                 if slot_dir.is_dir()
             )
         else:
-            cams_cfg = list(cfg.get("cameras") or [])
             sv_dir = model_tag_dir / "single"
             if cams_cfg and sv_dir.exists():
                 slot_dirs = [d for d in sorted(sv_dir.glob("model_*")) if d.is_dir()]
@@ -1551,21 +1792,57 @@ def create_app(
         if not has_trained_model and model_tag_dir.exists() and not any(model_tag_dir.rglob("model_*")):
             has_trained_model = any(model_tag_dir.rglob("*.ckpt"))
 
+        total_trials_count = len(trials_rows)
+        eligible_trials_count = sum(1 for t in trials_rows if not t.get("preflight_failed"))
+        selected_eligible = [t for t in trials_rows if t.get("selected") and not t.get("preflight_failed")]
+        verified_selected_trials = sum(
+            1 for t in selected_eligible if (t.get("matrix") or {}).get("preflight") == "ready"
+        )
+        predictions_ready_trials = sum(
+            1 for t in selected_eligible if (t.get("matrix") or {}).get("predictions")
+        )
+        eks_ready_trials = sum(
+            1 for t in selected_eligible if (t.get("matrix") or {}).get("eks")
+        )
+        pose2d_ready_trials = sum(
+            1 for t in selected_eligible if (t.get("matrix") or {}).get("pose_2d")
+        )
+        any_trial_has_eval_outputs = any(
+            (t.get("matrix") or {}).get("predictions")
+            or (t.get("matrix") or {}).get("eks")
+            or (t.get("matrix") or {}).get("pose_3d")
+            for t in trials_rows
+            if not t.get("preflight_failed")
+        )
+
         return {
             "config_path": str(cfg_path),
             "analysis_root": str(analysis_root),
             "model_tag": tag,
-            "multiview": bool((cfg.get("lightning_pose") or {}).get("multiview", False)),
-            "cameras_count": len(cfg.get("cameras") or []),
-            "bodyparts_count": len(cfg.get("bodyparts") or []),
+            "multiview": is_mv,
+            "rig_ready": rig_ready,
+            "cameras_count": len(cams_cfg),
+            "bodyparts_count": len(bps_cfg),
             "annotation_sessions_count": sessions_count,
+            "extracted_frames_count": extracted_frames_count,
+            "labeled_frames_count": labeled_frames_count,
+            "fully_labeled_frames_count": fully_labeled_frames_count,
+            "has_lp_dataset": bool(has_lp_dataset),
             "calibrated": is_calibrated,
+            "has_calibration_videos": has_calibration_videos,
             "has_trained_model": has_trained_model,
             "exported_csvs_count": exported_csvs_count,
             "phases": phases_status,
+            "total_trials": total_trials_count,
+            "eligible_trials": eligible_trials_count,
             "configured_trials": trials_info["configured_count"],
+            "verified_selected_trials": verified_selected_trials,
+            "predictions_ready_trials": predictions_ready_trials,
+            "eks_ready_trials": eks_ready_trials,
+            "pose2d_ready_trials": pose2d_ready_trials,
             "pose3d_ready_trials": trials_info["pose3d_ready_count"],
-            "trials": trials_info["trials"],
+            "has_any_evaluation_inputs": bool(any_trial_has_eval_outputs),
+            "trials": trials_rows,
             "recent_jobs": db.list_jobs(limit=15),
         }
 

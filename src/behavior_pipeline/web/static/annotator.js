@@ -1,11 +1,14 @@
 import {
+  activeWorkspaceJob,
   apiGet,
   apiPost,
   escapeHtml,
   focusJobInTerminal,
   refreshPipelineStatus,
+  registerGateSync,
   renderStepFooter,
   runButtonAction,
+  setButtonGate,
   setInlineSaveBadge,
   setWideStudio,
   showToast,
@@ -26,11 +29,21 @@ const BODYPART_PALETTE = [
 ];
 
 const MAX_CACHED_IMAGES = 180;
+const ALL_TRIALS_SCOPE = "__all__";
+const UNLABELED_TRIALS_SCOPE = "__unlabeled__";
 
 const annState = {
   sessions: [],
   filteredSessions: [],
+  availableTrials: [],
+  selectedLabelingTrials: new Set(),
+  hasExplicitLabelingTrials: false,
+  trialSelectionDirty: false,
+  sessionScope: "",
+  preferCombinedScope: true,
+  retainedUnlabeledKeys: new Set(),
   activeSessionId: "",
+  queue: [],
   frames: [],
   frameIndex: 0,
   bodyparts: [],
@@ -78,6 +91,23 @@ export function initAnnotator() {
         </div>
       </div>
 
+      <div id="ann-empty-trials-section" class="ann-trials-box hidden">
+        <div class="ann-trials-header">
+          <div>
+            <span class="field-title">
+              Training Trials
+              <span class="help-tip" tabindex="0" data-tip="Choose which verified trials to sample training frames from and include in the Lightning Pose training dataset. Unchecked trials remain selected for tracking in Step 5.">?</span>
+            </span>
+            <span id="ann-empty-trials-badge" class="hig-pill pill-neutral" style="margin-left: 6px;">0 selected</span>
+          </div>
+          <div class="ann-trials-actions">
+            <button id="btn-ann-empty-trials-all" class="btn btn-secondary btn-sm" type="button" title="Select every verified trial in the active dataset for synchronized training frame extraction">Select All</button>
+            <button id="btn-ann-empty-trials-clear" class="btn btn-secondary btn-sm" type="button" title="Clear the training trial selection so you can pick a specific subset of trials">Clear</button>
+          </div>
+        </div>
+        <div id="ann-empty-trials-list" class="ann-trial-picker-list"></div>
+      </div>
+
       <div class="form-field" style="max-width: 240px;">
         <label for="ann-empty-num-frames">
           Number of Frames
@@ -121,21 +151,22 @@ export function initAnnotator() {
     <div id="ann-studio-state" class="hidden">
       <div class="hig-card studio-toolbar">
         <div class="inline-row">
-          <label for="ann-session-select" class="field-title">Session</label>
-          <select id="ann-session-select" style="min-width: 210px;" title="Select a trial annotation session to inspect or label"></select>
+          <label for="ann-session-select" class="field-title">Trials</label>
+          <select id="ann-session-select" style="min-width: 190px; max-width: 265px;" title="Label all selected training trials in one unified frame stream or focus on an individual trial session"></select>
 
-          <button id="btn-ann-first" class="btn btn-secondary btn-sm" type="button" aria-label="First frame" title="Jump directly to the first frame in this session">
+          <button id="btn-ann-first" class="btn btn-secondary btn-sm" type="button" aria-label="First frame" title="Jump directly to the first frame in the active labeling queue">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="11 17 6 12 11 7"></polyline><polyline points="18 17 13 12 18 7"></polyline></svg>
           </button>
-          <button id="btn-ann-prev" class="btn btn-secondary btn-sm" type="button" aria-label="Previous frame" title="Previous frame (Left Arrow or [); loops from first frame to last">
+          <button id="btn-ann-prev" class="btn btn-secondary btn-sm" type="button" aria-label="Previous frame" title="Previous frame (Left Arrow or [); steps seamlessly across trials and loops from first frame to last">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"></polyline></svg>
           </button>
-          <select id="ann-frame-select" style="min-width: 120px;" aria-label="Active frame" title="Jump directly to a specific extracted frame in this session"></select>
-          <span id="ann-frame-counter" class="hig-pill pill-neutral" title="Current frame position within the active session">0 / 0</span>
-          <button id="btn-ann-next" class="btn btn-secondary btn-sm" type="button" aria-label="Next frame" title="Next frame (Right Arrow or ]); loops from last frame to first">
+          <select id="ann-frame-select" style="min-width: 150px; max-width: 215px;" aria-label="Active frame" title="Jump directly to any extracted frame across the selected training trials"></select>
+          <span id="ann-frame-counter" class="hig-pill pill-neutral" title="Current frame position across all frames in the active selection">0 / 0</span>
+          <span id="ann-active-trial-badge" class="hig-pill pill-neutral hidden" title="Source trial session for the currently displayed frame"></span>
+          <button id="btn-ann-next" class="btn btn-secondary btn-sm" type="button" aria-label="Next frame" title="Next frame (Right Arrow or ]); steps seamlessly across trials and loops from last frame to first">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
           </button>
-          <button id="btn-ann-last" class="btn btn-secondary btn-sm" type="button" aria-label="Last frame" title="Jump directly to the last frame in this session">
+          <button id="btn-ann-last" class="btn btn-secondary btn-sm" type="button" aria-label="Last frame" title="Jump directly to the last frame in the active labeling queue">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="13 17 18 12 13 7"></polyline><polyline points="6 17 11 12 6 7"></polyline></svg>
           </button>
 
@@ -154,7 +185,7 @@ export function initAnnotator() {
       </div>
 
       <div class="annotator-layout">
-        <div class="hig-card compact-card">
+        <div class="hig-card compact-card annotator-sidebar">
           <div class="card-header-row" style="margin-bottom: 10px;">
             <h3>Keypoints</h3>
             <button id="btn-ann-occlude" class="btn btn-secondary btn-sm" type="button" title="Mark the selected keypoint as occluded (NaN) in the active camera view (Right-click or Delete)">Occlude</button>
@@ -188,8 +219,9 @@ export function initAnnotator() {
               </div>
               <div class="form-field">
                 <label for="ann-session-filter">Session Filter</label>
-                <select id="ann-session-filter" title="Show all annotation sessions or filter to active-learning outlier sessions only">
-                  <option value="all">All Sessions</option>
+                <select id="ann-session-filter" title="Show all frames across selected sessions, only frames that still need labeling, or active-learning outlier sessions only">
+                  <option value="all">All Selected Frames</option>
+                  <option value="unlabeled">Needs Labeling Only</option>
                   <option value="outliers">Outlier Sessions Only</option>
                 </select>
               </div>
@@ -200,6 +232,23 @@ export function initAnnotator() {
                 </label>
               </div>
               <button id="btn-ann-reset-view" class="btn btn-secondary btn-sm" type="button" style="width: 100%;" title="Reset zoom and pan across all camera canvases to fit frame bounds">Reset Zoom &amp; Pan</button>
+            </div>
+          </details>
+
+          <details id="ann-trials-disclosure" class="hig-disclosure">
+            <summary title="Expand to choose which trials are included in the unified multi-trial labeling queue and training dataset">
+              Training Trials <span id="ann-studio-trials-badge" class="hig-pill pill-neutral" style="margin-left: 6px;">All</span>
+            </summary>
+            <div class="disclosure-body">
+              <p class="ann-mode-hint" style="margin: 0 0 8px;">
+                Checked trials appear together in <strong>All Selected Trials</strong> and feed Step 4 training without changing Step 5 tracking trials.
+              </p>
+              <div class="ann-trials-actions" style="margin-bottom: 8px;">
+                <button id="btn-ann-studio-trials-all" class="btn btn-secondary btn-sm" type="button" title="Include every verified trial in the active dataset in the unified labeling queue">Select All</button>
+                <button id="btn-ann-studio-trials-clear" class="btn btn-secondary btn-sm" type="button" title="Uncheck all trials in the training subset picker">Clear</button>
+              </div>
+              <div id="ann-studio-trials-list" class="ann-trial-picker-list" style="margin-bottom: 8px;"></div>
+              <button id="btn-ann-apply-trials" class="btn btn-secondary btn-sm" type="button" style="width: 100%;" title="Save the checked training trial subset to config.yml and refresh the unified multi-trial frame queue">Apply Trial Subset</button>
             </div>
           </details>
 
@@ -266,11 +315,14 @@ export function initAnnotator() {
   `;
 
   bindAnnotatorEvents();
+  registerGateSync(syncAnnotatorPrerequisiteGates);
+  syncAnnotatorPrerequisiteGates();
 }
 
 export async function refreshAnnotator() {
   if (!state.activeConfigPath) {
     setStudioMode(false);
+    syncAnnotatorPrerequisiteGates();
     return;
   }
   if (annState.dirty || annState.saving || annState.navigating) return;
@@ -279,27 +331,232 @@ export async function refreshAnnotator() {
     const data = await apiGet(`/api/annotator/sessions?config_path=${encodeURIComponent(configPath)}`);
     if (configPath !== state.activeConfigPath || annState.dirty || annState.navigating) return;
     const sameWorkspace = annState.configPath === configPath;
+    const prevItem = sameWorkspace ? getCurrentQueueItem() : null;
     if (!sameWorkspace) {
+      annState.sessionScope = "";
+      annState.preferCombinedScope = true;
+      annState.retainedUnlabeledKeys = new Set();
       annState.activeSessionId = "";
+      annState.queue = [];
+      annState.frames = [];
+      annState.frameIndex = 0;
       annState.cameraViewFilter = "__all__";
       annState.undoStack = [];
       annState.redoStack = [];
+      annState.trialSelectionDirty = false;
       updateUndoUI();
       clearSessionCaches({ clearImages: true });
     } else {
       clearSessionCaches({ clearImages: false });
     }
     annState.configPath = configPath;
-    annState.sessions = data.sessions || [];
-    annState.bodyparts = data.bodyparts || [];
+    ingestAnnotatorCatalog(data);
     setStudioMode(annState.sessions.length > 0);
     if (annState.sessions.length > 0) {
-      await navigateAnnotation(() => applySessionFilter(sameWorkspace ? annState.frameIndex : 0));
+      await navigateAnnotation(() =>
+        applySessionFilter(
+          sameWorkspace ? annState.frameIndex : 0,
+          prevItem ? prevItem.sessionId : "",
+          prevItem ? prevItem.frameName : ""
+        )
+      );
     }
     await refreshPipelineStatus();
+    syncAnnotatorPrerequisiteGates();
   } catch (err) {
     showToast(`Could not load annotation sessions: ${err.message}`, true);
   }
+}
+
+function getCurrentQueueItem() {
+  if (!Array.isArray(annState.queue) || annState.queue.length === 0) return null;
+  return annState.queue[annState.frameIndex] || null;
+}
+
+function ingestAnnotatorCatalog(data) {
+  annState.sessions = data.sessions || [];
+  if (Array.isArray(data.bodyparts) && data.bodyparts.length > 0) {
+    annState.bodyparts = data.bodyparts;
+  }
+  if (Array.isArray(data.available_trials)) {
+    annState.availableTrials = data.available_trials;
+    annState.hasExplicitLabelingTrials = Array.isArray(data.labeling_trials);
+    const nextSelected = new Set();
+    for (const trial of annState.availableTrials) {
+      if (!trial.preflight_failed && trial.selected_for_labeling) {
+        nextSelected.add(trial.relative_path);
+      }
+    }
+    annState.selectedLabelingTrials = nextSelected;
+    annState.trialSelectionDirty = false;
+  }
+  renderTrialSubsetPickers();
+}
+
+function getEligibleAvailableTrials() {
+  return annState.availableTrials.filter((t) => !t.preflight_failed);
+}
+
+function getCheckedLabelingTrials() {
+  return getEligibleAvailableTrials()
+    .filter((t) => annState.selectedLabelingTrials.has(t.relative_path))
+    .map((t) => t.relative_path);
+}
+
+function updateTrialPickerBadges() {
+  const eligible = getEligibleAvailableTrials();
+  const checkedCount = eligible.filter((t) => annState.selectedLabelingTrials.has(t.relative_path)).length;
+  const emptyBadge = document.getElementById("ann-empty-trials-badge");
+  if (emptyBadge) {
+    emptyBadge.textContent = `${checkedCount} of ${eligible.length} verified selected`;
+    emptyBadge.className = `hig-pill ${checkedCount > 0 ? "pill-done" : "pill-pending"}`;
+  }
+  const studioBadge = document.getElementById("ann-studio-trials-badge");
+  if (studioBadge) {
+    studioBadge.textContent = eligible.length > 0 ? `${checkedCount} / ${eligible.length}` : "All";
+    studioBadge.className = `hig-pill ${eligible.length === 0 || checkedCount > 0 ? "pill-neutral" : "pill-pending"}`;
+  }
+}
+
+function syncTrialCheckboxesFromState() {
+  for (const cb of document.querySelectorAll(".ann-empty-trial-cb, .ann-studio-trial-cb")) {
+    const rel = cb.dataset.relPath || "";
+    if (!cb.disabled) {
+      cb.checked = annState.selectedLabelingTrials.has(rel);
+    }
+  }
+  updateTrialPickerBadges();
+  syncAnnotatorPrerequisiteGates();
+}
+
+function renderTrialListInto(containerId, prefix) {
+  const container = document.getElementById(containerId);
+  if (!container) return;
+  container.innerHTML = "";
+  if (annState.availableTrials.length === 0) {
+    const emptyMsg = document.createElement("p");
+    emptyMsg.className = "subtle-caption";
+    emptyMsg.style.margin = "2px 0";
+    emptyMsg.textContent = "All verified trials in the active run folder will be included.";
+    container.appendChild(emptyMsg);
+    return;
+  }
+
+  for (const trial of annState.availableTrials) {
+    const rel = trial.relative_path;
+    const isFailed = Boolean(trial.preflight_failed);
+    const isChecked = !isFailed && annState.selectedLabelingTrials.has(rel);
+    const isCompact = prefix === "studio";
+    let pillClass = "pill-neutral";
+    let pillText = trial.sync_verified ? "Verified" : "Ready";
+    if (isFailed) {
+      pillClass = "pill-failed";
+      pillText = isCompact ? "Failed" : "Sync Failed";
+    } else if (Number(trial.extracted_frames) > 0) {
+      const extCount = Number(trial.extracted_frames) || 0;
+      const lblCount = Number(trial.labeled_frames) || 0;
+      pillClass = lblCount > 0 ? "pill-done" : "pill-neutral";
+      if (isCompact) {
+        pillText = `${lblCount}/${extCount}`;
+      } else {
+        pillText = lblCount > 0 ? `${lblCount}/${extCount} labeled` : `${extCount} frames`;
+      }
+    }
+
+    const row = document.createElement("label");
+    row.className = `ann-trial-row ${isFailed ? "is-disabled" : ""}`;
+    const actionScope =
+      prefix === "empty"
+        ? "synchronized frame extraction and Lightning Pose dataset preparation"
+        : "the unified labeling queue and Lightning Pose training dataset";
+    const cbTitle = isFailed
+      ? "Excluded automatically because synchronization verification failed"
+      : `Include ${rel} in ${actionScope}`;
+    const displayName = prefix === "studio" ? (trial.label || trial.name || rel) : rel;
+    row.innerHTML = `
+      <span class="ann-trial-left">
+        <input
+          type="checkbox"
+          class="ann-${prefix}-trial-cb"
+          data-rel-path="${escapeHtml(rel)}"
+          aria-label="Training trial ${escapeHtml(rel)}"
+          title="${escapeHtml(cbTitle)}"
+          ${isChecked ? "checked" : ""}
+          ${isFailed ? "disabled" : ""}
+        />
+        <span class="ann-trial-name" title="${escapeHtml(rel)}">${escapeHtml(displayName)}</span>
+      </span>
+      <span class="hig-pill ${pillClass}" data-trial-pill="${escapeHtml(rel)}">${escapeHtml(pillText)}</span>
+    `;
+    const input = row.querySelector("input");
+    if (input && !isFailed) {
+      input.addEventListener("change", () => {
+        if (input.checked) {
+          annState.selectedLabelingTrials.add(rel);
+        } else {
+          annState.selectedLabelingTrials.delete(rel);
+        }
+        annState.trialSelectionDirty = true;
+        syncTrialCheckboxesFromState();
+      });
+    }
+    container.appendChild(row);
+  }
+}
+
+function renderTrialSubsetPickers() {
+  const emptySection = document.getElementById("ann-empty-trials-section");
+  if (emptySection) {
+    emptySection.classList.toggle("hidden", annState.availableTrials.length === 0);
+  }
+  renderTrialListInto("ann-empty-trials-list", "empty");
+  renderTrialListInto("ann-studio-trials-list", "studio");
+  updateTrialPickerBadges();
+  syncAnnotatorPrerequisiteGates();
+}
+
+function refreshTrialRowCountsFromSessions() {
+  if (annState.availableTrials.length === 0) return;
+  for (const trial of annState.availableTrials) {
+    if (trial.preflight_failed) continue;
+    const match = annState.sessions.find(
+      (s) => !s.is_outlier && (s.trial_rel_path === trial.relative_path || s.session_id === trial.session_id)
+    );
+    if (!match) continue;
+    const extCount = Number(match.total_frames) || 0;
+    const lblVals = Object.values(match.labeled_frames_by_camera || {}).map((v) => Number(v) || 0);
+    const lblCount = lblVals.length > 0 ? Math.max(...lblVals) : 0;
+    trial.extracted_frames = extCount;
+    trial.labeled_frames = lblCount;
+    for (const pill of document.querySelectorAll(`[data-trial-pill]`)) {
+      if (pill.getAttribute("data-trial-pill") === trial.relative_path && extCount > 0) {
+        pill.className = `hig-pill ${lblCount > 0 ? "pill-done" : "pill-neutral"}`;
+        const inStudio = Boolean(pill.closest("#ann-studio-trials-list"));
+        pill.textContent = inStudio
+          ? `${lblCount}/${extCount}`
+          : (lblCount > 0 ? `${lblCount}/${extCount} labeled` : `${extCount} frames`);
+      }
+    }
+  }
+}
+
+function sessionMatchesSelectedTrials(s) {
+  if (annState.availableTrials.length === 0) return true;
+  const knownRelPaths = new Set(annState.availableTrials.map((t) => t.relative_path));
+  const knownSessionIds = new Set(annState.availableTrials.map((t) => t.session_id));
+  const selectedTrials = getEligibleAvailableTrials().filter((t) =>
+    annState.selectedLabelingTrials.has(t.relative_path)
+  );
+  const selectedRelPaths = new Set(selectedTrials.map((t) => t.relative_path));
+  const selectedSessionIds = new Set(selectedTrials.map((t) => t.session_id));
+
+  if (s.trial_rel_path && knownRelPaths.has(s.trial_rel_path)) {
+    return selectedRelPaths.has(s.trial_rel_path);
+  }
+  if (!s.is_outlier && knownSessionIds.has(s.session_id)) {
+    return selectedSessionIds.has(s.session_id);
+  }
+  return true;
 }
 
 function setStudioMode(hasSessions) {
@@ -307,6 +564,64 @@ function setStudioMode(hasSessions) {
   document.getElementById("ann-empty-state").classList.toggle("hidden", isStudio);
   document.getElementById("ann-studio-state").classList.toggle("hidden", !isStudio);
   setWideStudio("label", isStudio);
+}
+
+function isFrameFullyLabeledInSession(sess, frameName) {
+  if (Array.isArray(sess.fully_labeled_frames)) {
+    return sess.fully_labeled_frames.includes(frameName);
+  }
+  const total = Number(sess.total_frames) || (sess.frames ? sess.frames.length : 0);
+  if (total <= 0) return false;
+  const counts = Object.values(sess.labeled_frames_by_camera || {}).map((v) => Number(v) || 0);
+  return counts.length > 0 && counts.every((c) => c >= total);
+}
+
+function countSessionAnyLabeledFrames(sess) {
+  if (Array.isArray(sess.any_labeled_frames)) {
+    return sess.any_labeled_frames.length;
+  }
+  const counts = Object.values(sess.labeled_frames_by_camera || {}).map((v) => Number(v) || 0);
+  return counts.length > 0 ? Math.max(...counts) : 0;
+}
+
+function countUnlabeledFramesInSessions(sessions) {
+  let count = 0;
+  for (const s of sessions) {
+    for (const fname of s.frames || []) {
+      if (!isFrameFullyLabeledInSession(s, fname)) {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}
+
+function formatAllSessionsOptionText(sessions) {
+  const totalFrames = sessions.reduce(
+    (acc, s) => acc + (Number(s.total_frames) || (s.frames ? s.frames.length : 0)),
+    0
+  );
+  let totalLabeled = 0;
+  for (const s of sessions) {
+    totalLabeled += countSessionAnyLabeledFrames(s);
+  }
+  const remaining = countUnlabeledFramesInSessions(sessions);
+  const noun = sessions.every((s) => !s.is_outlier) ? "trials" : "sessions";
+  let labeledPart = "";
+  if (totalLabeled > 0) {
+    labeledPart = remaining > 0
+      ? ` · ${totalLabeled}/${totalFrames} labeled · ${remaining} to label`
+      : ` · ${totalLabeled}/${totalFrames} labeled`;
+  }
+  return `All Selected Trials (${totalFrames} frames · ${sessions.length} ${noun}${labeledPart})`;
+}
+
+function formatUnlabeledScopeOptionText(sessions) {
+  const remaining = countUnlabeledFramesInSessions(sessions);
+  const noun = remaining === 1 ? "frame" : "frames";
+  return sessions.length > 1
+    ? `Needs Labeling (${remaining} ${noun} across selected trials)`
+    : `Needs Labeling (${remaining} ${noun})`;
 }
 
 function formatSessionOptionText(s) {
@@ -321,91 +636,248 @@ function rebuildSessionSelectOptions() {
   const sel = document.getElementById("ann-session-select");
   if (!sel) return;
   sel.innerHTML = "";
+  const totalFrames = annState.filteredSessions.reduce(
+    (acc, s) => acc + (Number(s.total_frames) || (s.frames ? s.frames.length : 0)),
+    0
+  );
+  const remaining = countUnlabeledFramesInSessions(annState.filteredSessions);
+  const showUnlabeledOpt =
+    (remaining > 0 && remaining < totalFrames) || annState.sessionScope === UNLABELED_TRIALS_SCOPE;
+
+  if (annState.filteredSessions.length > 1) {
+    const allOpt = document.createElement("option");
+    allOpt.value = ALL_TRIALS_SCOPE;
+    allOpt.textContent = formatAllSessionsOptionText(annState.filteredSessions);
+    sel.appendChild(allOpt);
+    if (showUnlabeledOpt) {
+      const unlOpt = document.createElement("option");
+      unlOpt.value = UNLABELED_TRIALS_SCOPE;
+      unlOpt.textContent = formatUnlabeledScopeOptionText(annState.filteredSessions);
+      sel.appendChild(unlOpt);
+    }
+  }
   for (const s of annState.filteredSessions) {
     const opt = document.createElement("option");
     opt.value = s.session_id;
     opt.textContent = formatSessionOptionText(s);
     sel.appendChild(opt);
   }
+  if (annState.filteredSessions.length === 1 && showUnlabeledOpt) {
+    const unlOpt = document.createElement("option");
+    unlOpt.value = UNLABELED_TRIALS_SCOPE;
+    unlOpt.textContent = formatUnlabeledScopeOptionText(annState.filteredSessions);
+    sel.appendChild(unlOpt);
+  }
 }
 
-async function applySessionFilter(frameIndex = 0) {
-  const mode = document.getElementById("ann-session-filter").value;
-  annState.filteredSessions = annState.sessions.filter((s) => (mode === "outliers" ? Boolean(s.is_outlier) : true));
+function updateActiveTrialBadge() {
+  const badge = document.getElementById("ann-active-trial-badge");
+  if (!badge) return;
+  const item = getCurrentQueueItem();
+  const isCombined =
+    annState.sessionScope === ALL_TRIALS_SCOPE ||
+    (annState.sessionScope === UNLABELED_TRIALS_SCOPE && annState.filteredSessions.length > 1);
+  if (isCombined && item) {
+    badge.classList.remove("hidden");
+    badge.textContent = item.isOutlier ? `Outliers: ${item.sessionId}` : `Trial: ${item.sessionId}`;
+  } else {
+    badge.classList.add("hidden");
+    badge.textContent = "";
+  }
+}
+
+function snapshotUnlabeledKeys(sessions) {
+  const next = new Set();
+  for (const s of sessions) {
+    for (const fname of s.frames || []) {
+      if (!isFrameFullyLabeledInSession(s, fname)) {
+        next.add(`${s.session_id}::${fname}`);
+      }
+    }
+  }
+  annState.retainedUnlabeledKeys = next;
+}
+
+function frameIncludedInQueue(sess, fname, unlabeledOnly) {
+  if (!unlabeledOnly) return true;
+  if (!isFrameFullyLabeledInSession(sess, fname)) return true;
+  return annState.retainedUnlabeledKeys.has(`${sess.session_id}::${fname}`);
+}
+
+async function applySessionFilter(
+  frameIndex = 0,
+  preferredSessionId = "",
+  preferredFrameName = "",
+  { refreshUnlabeledSnapshot = true } = {}
+) {
+  const filterEl = document.getElementById("ann-session-filter");
+  const mode = filterEl ? filterEl.value : "all";
+  const selectedMatchSessions = annState.sessions.filter((s) => sessionMatchesSelectedTrials(s));
+  if (refreshUnlabeledSnapshot) {
+    snapshotUnlabeledKeys(selectedMatchSessions);
+  }
+
+  annState.filteredSessions = selectedMatchSessions.filter((s) => {
+    if (mode === "outliers") return Boolean(s.is_outlier);
+    if (mode === "unlabeled") {
+      return (s.frames || []).some((fn) => frameIncludedInQueue(s, fn, true));
+    }
+    return true;
+  });
 
   const sel = document.getElementById("ann-session-select");
   sel.innerHTML = "";
   if (annState.filteredSessions.length === 0) {
     const opt = document.createElement("option");
     opt.value = "";
-    opt.textContent = "No matching sessions";
+    opt.textContent = mode === "unlabeled" ? "All frames labeled" : "No matching sessions";
     sel.appendChild(opt);
+    annState.sessionScope = "";
     annState.activeSessionId = "";
+    annState.queue = [];
     annState.frames = [];
     annState.camerasData = {};
     annState.mountedCamNames = [];
     annState.renderedFrameOptionsKey = "";
     updateFrameNavButtons();
+    updateActiveTrialBadge();
+    syncAnnotatorPrerequisiteGates();
+    document.getElementById("ann-frame-counter").textContent = "0 / 0";
+    let emptyHint =
+      "No extracted frames exist yet for the checked training trials. Open Training Trials and click Apply Trial Subset to sample frames.";
+    if (mode === "outliers") {
+      emptyHint = "No outlier sessions match the selected filter.";
+    } else if (mode === "unlabeled") {
+      emptyHint = "All extracted frames across the selected training trials are labeled. Switch Session Filter to All Selected Frames or click Prepare Training Dataset.";
+    }
     document.getElementById("ann-multicam-grid").innerHTML = `
-      <div class="hig-card compact-card"><p class="subtle-caption">No sessions match the selected filter.</p></div>
+      <div class="hig-card compact-card"><p class="subtle-caption">${escapeHtml(emptyHint)}</p></div>
     `;
     renderBodypartPalette();
-    return;
+    return true;
   }
 
   rebuildSessionSelectOptions();
 
-  const active = annState.filteredSessions.find((session) => session.session_id === annState.activeSessionId);
-  const sessionId = active?.session_id || annState.filteredSessions[0].session_id;
-  sel.value = sessionId;
-  return selectSession(sessionId, active ? frameIndex : 0);
+  let targetScope = "";
+  if (annState.sessionScope === UNLABELED_TRIALS_SCOPE && Array.from(sel.options).some((o) => o.value === UNLABELED_TRIALS_SCOPE)) {
+    targetScope = UNLABELED_TRIALS_SCOPE;
+  } else if (annState.filteredSessions.length === 1) {
+    targetScope = annState.filteredSessions[0].session_id;
+  } else if (annState.preferCombinedScope) {
+    targetScope = ALL_TRIALS_SCOPE;
+  } else if (annState.filteredSessions.some((s) => s.session_id === annState.sessionScope)) {
+    targetScope = annState.sessionScope;
+  } else {
+    annState.preferCombinedScope = true;
+    targetScope = ALL_TRIALS_SCOPE;
+  }
+  sel.value = targetScope;
+  return selectSession(targetScope, frameIndex, preferredFrameName, preferredSessionId);
 }
 
-async function selectSession(sessionId, frameIdx = 0, targetFrameName = "") {
-  let sess = annState.filteredSessions.find((s) => s.session_id === sessionId);
-  if (!sess) {
-    const unfiltered = annState.sessions.find((s) => s.session_id === sessionId);
-    if (!unfiltered) {
-      const selEl = document.getElementById("ann-session-select");
-      const frameEl = document.getElementById("ann-frame-select");
-      if (selEl) selEl.value = annState.activeSessionId;
-      if (frameEl) frameEl.value = String(annState.frameIndex);
-      return false;
-    }
-    const filterEl = document.getElementById("ann-session-filter");
-    if (filterEl) {
-      filterEl.value = "all";
-      filterEl.dataset.applied = "all";
-    }
-    annState.filteredSessions = [...annState.sessions];
-    rebuildSessionSelectOptions();
-    sess = unfiltered;
+async function selectSession(scopeOrSessionId, frameIdx = 0, targetFrameName = "", targetSessionId = "") {
+  const filterEl = document.getElementById("ann-session-filter");
+  const filterMode = filterEl ? filterEl.value : "all";
+  let scopeId = scopeOrSessionId;
+  if (scopeId === ALL_TRIALS_SCOPE && annState.filteredSessions.length === 1) {
+    scopeId = annState.filteredSessions[0].session_id;
   }
-  const frames = sess?.frames || [];
+  const unlabeledOnly = filterMode === "unlabeled" || scopeId === UNLABELED_TRIALS_SCOPE;
+
+  let targetQueue = [];
+  let scopeSessions = [];
+
+  if (scopeId === ALL_TRIALS_SCOPE || scopeId === UNLABELED_TRIALS_SCOPE) {
+    if (annState.filteredSessions.length === 0) return false;
+    scopeSessions = [...annState.filteredSessions];
+    const prefixWithSession = scopeSessions.length > 1 || scopeId === ALL_TRIALS_SCOPE;
+    for (const s of scopeSessions) {
+      for (const fname of s.frames || []) {
+        if (!frameIncludedInQueue(s, fname, unlabeledOnly)) continue;
+        targetQueue.push({
+          sessionId: s.session_id,
+          frameName: fname,
+          isOutlier: Boolean(s.is_outlier),
+          displayLabel: prefixWithSession ? `${s.session_id} / ${fname}` : fname,
+        });
+      }
+    }
+  } else {
+    let sess = annState.filteredSessions.find((s) => s.session_id === scopeId);
+    if (!sess) {
+      const unfiltered = annState.sessions.find((s) => s.session_id === scopeId);
+      if (!unfiltered) {
+        const selEl = document.getElementById("ann-session-select");
+        const frameEl = document.getElementById("ann-frame-select");
+        if (selEl) selEl.value = annState.sessionScope || annState.activeSessionId;
+        if (frameEl) frameEl.value = String(annState.frameIndex);
+        return false;
+      }
+      if (filterEl) {
+        filterEl.value = "all";
+        filterEl.dataset.applied = "all";
+      }
+      if (unfiltered.trial_rel_path && annState.availableTrials.length > 0) {
+        annState.selectedLabelingTrials.add(unfiltered.trial_rel_path);
+        syncTrialCheckboxesFromState();
+      }
+      annState.filteredSessions = annState.sessions.filter((s) => sessionMatchesSelectedTrials(s));
+      if (!annState.filteredSessions.some((s) => s.session_id === scopeId)) {
+        annState.filteredSessions = [...annState.sessions];
+      }
+      rebuildSessionSelectOptions();
+      sess = unfiltered;
+    }
+    scopeSessions = [sess];
+    targetQueue = (sess.frames || [])
+      .filter((fname) => frameIncludedInQueue(sess, fname, unlabeledOnly))
+      .map((fname) => ({
+        sessionId: sess.session_id,
+        frameName: fname,
+        isOutlier: Boolean(sess.is_outlier),
+        displayLabel: fname,
+      }));
+  }
+
   let resolvedIdx = frameIdx;
   if (targetFrameName) {
-    const namedIdx = frames.indexOf(targetFrameName);
+    const namedIdx = targetQueue.findIndex(
+      (item) => (!targetSessionId || item.sessionId === targetSessionId) && item.frameName === targetFrameName
+    );
     if (namedIdx >= 0) resolvedIdx = namedIdx;
   }
-  const index = frames.length > 0 ? Math.max(0, Math.min(resolvedIdx, frames.length - 1)) : 0;
-  if (frames.length && !await loadSynchronizedFrame(sessionId, frames[index])) {
-    document.getElementById("ann-session-select").value = annState.activeSessionId;
-    document.getElementById("ann-frame-select").value = String(annState.frameIndex);
-    return false;
+  const index = targetQueue.length > 0 ? Math.max(0, Math.min(resolvedIdx, targetQueue.length - 1)) : 0;
+  if (targetQueue.length > 0) {
+    const targetItem = targetQueue[index];
+    if (!await loadSynchronizedFrame(targetItem.sessionId, targetItem.frameName)) {
+      const sessSel = document.getElementById("ann-session-select");
+      const frameSel = document.getElementById("ann-frame-select");
+      if (sessSel) sessSel.value = annState.sessionScope || annState.activeSessionId;
+      if (frameSel) frameSel.value = String(annState.frameIndex);
+      return false;
+    }
+    annState.activeSessionId = targetItem.sessionId;
+  } else {
+    annState.activeSessionId = "";
   }
-  annState.activeSessionId = sessionId;
-  annState.frames = frames;
+
+  annState.sessionScope = scopeId;
+  annState.queue = targetQueue;
+  annState.frames = targetQueue.map((item) => item.frameName);
   annState.frameIndex = index;
   const sessSel = document.getElementById("ann-session-select");
-  if (sessSel) sessSel.value = sessionId;
+  if (sessSel) sessSel.value = scopeId;
 
-  syncFrameSelectOptions(sessionId, annState.frames);
+  syncFrameSelectOptions(scopeId, annState.queue);
   updateFrameNavButtons();
+  updateActiveTrialBadge();
+  syncAnnotatorPrerequisiteGates();
   const frameSel = document.getElementById("ann-frame-select");
-  if (annState.frames.length > 0) {
+  if (annState.queue.length > 0) {
     if (frameSel) frameSel.value = String(annState.frameIndex);
-    document.getElementById("ann-frame-counter").textContent = `${index + 1} / ${frames.length}`;
-    prefetchNeighborFrames(state.activeConfigPath, sessionId, annState.frames, index);
+    document.getElementById("ann-frame-counter").textContent = `${index + 1} / ${annState.queue.length}`;
+    preloadScopeSessionsAndNeighbors(state.activeConfigPath, scopeSessions, annState.queue, index);
   } else {
     document.getElementById("ann-frame-counter").textContent = "0 / 0";
   }
@@ -430,32 +902,128 @@ function cloneKeypointsMap(kpObj) {
   return out;
 }
 
-function syncFrameSelectOptions(sessionId, frames) {
+function syncFrameSelectOptions(scopeId, queue) {
   const frameSel = document.getElementById("ann-frame-select");
   if (!frameSel) return;
-  const first = frames[0] || "";
-  const last = frames[frames.length - 1] || "";
-  const nextKey = `${sessionId}::${frames.length}::${first}::${last}`;
-  if (annState.renderedFrameOptionsKey === nextKey && frameSel.options.length === frames.length) {
+  const nextKey = `${scopeId}::${queue.map((q) => `${q.sessionId}/${q.frameName}`).join("|")}`;
+  if (annState.renderedFrameOptionsKey === nextKey && frameSel.options.length === queue.length) {
     return;
   }
   annState.renderedFrameOptionsKey = nextKey;
   const frag = document.createDocumentFragment();
-  frames.forEach((fname, idx) => {
+  queue.forEach((item, idx) => {
     const opt = document.createElement("option");
     opt.value = String(idx);
-    opt.textContent = fname;
+    opt.dataset.sessionId = item.sessionId;
+    opt.dataset.frameName = item.frameName;
+    opt.textContent = item.displayLabel;
     frag.appendChild(opt);
   });
   frameSel.replaceChildren(frag);
 }
 
 function updateFrameNavButtons() {
-  const disabled = annState.frames.length === 0;
+  const disabled = annState.queue.length === 0;
   for (const id of ["btn-ann-first", "btn-ann-prev", "btn-ann-next", "btn-ann-last"]) {
     const btn = document.getElementById(id);
     if (btn) btn.disabled = disabled;
   }
+}
+
+export function syncAnnotatorPrerequisiteGates() {
+  const mount = document.getElementById("step-label-mount");
+  if (!mount) return;
+  const busyJob = Boolean(activeWorkspaceJob());
+  const busyReason = "Wait for the active background process to finish.";
+  const hasConfig = Boolean(state.activeConfigPath);
+  const status = state.pipelineStatus || {};
+  const cfg = (state.configSnapshot && state.configSnapshot.config) || {};
+  const camsCount = status.cameras_count ?? (Array.isArray(cfg.cameras) ? cfg.cameras.length : 0);
+  const bpsCount =
+    status.bodyparts_count ?? (Array.isArray(cfg.bodyparts) ? cfg.bodyparts.length : annState.bodyparts.length);
+  const rigReady = hasConfig && camsCount >= 1 && bpsCount >= 1;
+  const rigReason = !hasConfig
+    ? "Create or open a workspace in Step 1 (Rig) first."
+    : "Save at least one camera and one keypoint in Step 1 (Rig) first.";
+
+  const eligible = getEligibleAvailableTrials();
+  const checkedTrials = getCheckedLabelingTrials();
+  const totalTrials = status.total_trials ?? annState.availableTrials.length;
+  const eligibleCount =
+    eligible.length > 0 ? eligible.length : (status.eligible_trials ?? status.configured_trials ?? 0);
+
+  const canSelectAll = !busyJob && eligible.length > 0 && checkedTrials.length < eligible.length;
+  const selectAllReason = busyJob
+    ? busyReason
+    : (eligible.length === 0
+      ? "Import and verify trial videos in Step 2 (Ingest) first."
+      : "All eligible training trials are already checked.");
+  setButtonGate("btn-ann-empty-trials-all", canSelectAll, selectAllReason);
+  setButtonGate("btn-ann-studio-trials-all", canSelectAll, selectAllReason);
+
+  const canClear = !busyJob && checkedTrials.length > 0;
+  const clearReason = busyJob ? busyReason : "No training trials are currently checked.";
+  setButtonGate("btn-ann-empty-trials-clear", canClear, clearReason);
+  setButtonGate("btn-ann-studio-trials-clear", canClear, clearReason);
+
+  let emptyExtractReason = "";
+  if (!rigReady) emptyExtractReason = rigReason;
+  else if (totalTrials === 0 || eligibleCount === 0) {
+    emptyExtractReason = "Import or adopt synchronized trial videos in Step 2 (Ingest) first.";
+  } else if (eligible.length > 0 && checkedTrials.length === 0) {
+    emptyExtractReason = "Check at least one verified trial in Training Trials above.";
+  } else if (busyJob) {
+    emptyExtractReason = busyReason;
+  }
+  setButtonGate("btn-ann-empty-extract", !emptyExtractReason, emptyExtractReason);
+
+  let subsetReason = "";
+  if (!rigReady) subsetReason = rigReason;
+  else if (eligible.length > 0 && checkedTrials.length === 0) {
+    subsetReason = "Check at least one trial in Training Trials first.";
+  } else if (busyJob) {
+    subsetReason = busyReason;
+  }
+  setButtonGate("btn-ann-apply-trials", !subsetReason, subsetReason);
+  setButtonGate("btn-ann-extract", !subsetReason, subsetReason);
+
+  let labeledInScope = 0;
+  if (annState.sessions.length > 0) {
+    for (const s of annState.sessions) {
+      if (sessionMatchesSelectedTrials(s)) {
+        labeledInScope += countSessionAnyLabeledFrames(s);
+      }
+    }
+  } else {
+    labeledInScope = Number(status.labeled_frames_count || 0);
+  }
+  const hasAnyLabel = labeledInScope >= 1 || Boolean(annState.dirty);
+  let buildLpReason = "";
+  if (!rigReady) buildLpReason = rigReason;
+  else if (eligible.length > 0 && checkedTrials.length === 0) {
+    buildLpReason = "Check at least one training trial in Training Trials first.";
+  } else if (!hasAnyLabel) {
+    buildLpReason = "Label at least one frame before preparing the Lightning Pose training dataset.";
+  } else if (busyJob) {
+    buildLpReason = busyReason;
+  }
+  setButtonGate("btn-ann-build-lp", !buildLpReason, buildLpReason);
+
+  const hasPredictions = (status.predictions_ready_trials || 0) > 0 || (status.eks_ready_trials || 0) > 0;
+  let outlierReason = "";
+  if (!rigReady) outlierReason = rigReason;
+  else if (!hasPredictions) {
+    outlierReason = "Run 2D prediction in Step 5 (Track) before scanning predictions for outlier frames.";
+  } else if (busyJob) {
+    outlierReason = busyReason;
+  }
+  setButtonGate("btn-ann-outliers", !outlierReason, outlierReason);
+
+  const hasOpenFrame = annState.queue.length > 0;
+  const noFrameReason = "Select or extract frames into the active labeling queue first.";
+  setButtonGate("btn-ann-save", hasOpenFrame, noFrameReason);
+  setButtonGate("btn-ann-occlude", hasOpenFrame && annState.bodyparts.length > 0, noFrameReason);
+  setButtonGate("btn-ann-reset-view", hasOpenFrame, noFrameReason);
 }
 
 function syncCameraViewSelectOptions(camNames) {
@@ -600,11 +1168,23 @@ async function getOrFetchFramePayload(configPath, sessionId, frameName) {
   return apiGet(`/api/annotator/frame?${params.toString()}`);
 }
 
-function prefetchNeighborFrames(configPath, sessionId, frames, centerIdx) {
-  const len = frames.length;
-  if (!configPath || !sessionId || len === 0) return;
-  const frameMap = annState.sessionFramesCache.get(`${configPath}::${sessionId}`);
-  if (!frameMap) return;
+function preloadScopeSessionsAndNeighbors(configPath, scopeSessions, queue, centerIdx) {
+  if (!configPath || !Array.isArray(queue) || queue.length === 0) return;
+  prefetchNeighborFrames(configPath, queue, centerIdx);
+  for (const sess of scopeSessions || []) {
+    const sid = sess && sess.session_id;
+    if (!sid || annState.sessionFramesCache.has(`${configPath}::${sid}`)) continue;
+    preloadSessionPayload(configPath, sid).then(() => {
+      if (annState.configPath === configPath && annState.queue === queue) {
+        prefetchNeighborFrames(configPath, queue, annState.frameIndex);
+      }
+    });
+  }
+}
+
+function prefetchNeighborFrames(configPath, queue, centerIdx) {
+  const len = Array.isArray(queue) ? queue.length : 0;
+  if (!configPath || len === 0) return;
 
   const rawOffsets = [1, -1, 2, -2, 3, -centerIdx, len - 1 - centerIdx];
   const candidateIndices = [];
@@ -619,7 +1199,11 @@ function prefetchNeighborFrames(configPath, sessionId, frames, centerIdx) {
 
   const singleCam = annState.cameraViewFilter !== "__all__" ? annState.cameraViewFilter : "";
   for (const idx of candidateIndices) {
-    const entry = frameMap.get(frames[idx]);
+    const qItem = queue[idx];
+    if (!qItem) continue;
+    const frameMap = annState.sessionFramesCache.get(`${configPath}::${qItem.sessionId}`);
+    if (!frameMap) continue;
+    const entry = frameMap.get(qItem.frameName);
     if (!entry || !entry.cameras) continue;
     const cams = Object.keys(entry.cameras);
     const orderedCams = singleCam && cams.includes(singleCam)
@@ -637,9 +1221,11 @@ function prefetchNeighborFrames(configPath, sessionId, frames, centerIdx) {
 function setDirty(flag) {
   annState.dirty = Boolean(flag);
   const badge = document.getElementById("ann-dirty-badge");
-  if (!badge) return;
-  badge.className = `hig-pill ${annState.dirty ? "pill-pending" : "pill-done"}`;
-  badge.textContent = annState.dirty ? "Unsaved" : "Saved";
+  if (badge) {
+    badge.className = `hig-pill ${annState.dirty ? "pill-pending" : "pill-done"}`;
+    badge.textContent = annState.dirty ? "Unsaved" : "Saved";
+  }
+  syncAnnotatorPrerequisiteGates();
 }
 
 async function loadSynchronizedFrame(sessionId, frameName) {
@@ -915,10 +1501,11 @@ function updateUndoUI() {
 
 function recordKeypointMutation(changes, prevBpIndex, prevCamera) {
   if (!changes || changes.length === 0) return;
+  const currentItem = getCurrentQueueItem();
   annState.undoStack.push({
-    sessionId: annState.activeSessionId,
+    sessionId: currentItem ? currentItem.sessionId : annState.activeSessionId,
     frameIndex: annState.frameIndex,
-    frameName: annState.frames[annState.frameIndex] || "",
+    frameName: currentItem ? currentItem.frameName : (annState.frames[annState.frameIndex] || ""),
     prevBpIndex,
     nextBpIndex: annState.activeBpIndex,
     prevCamera,
@@ -965,17 +1552,34 @@ function handlePostPlacementAdvance(cameraName) {
   renderBodypartPalette();
 }
 
+async function navigateToHistoryEntry(entry) {
+  const existingIdx = annState.queue.findIndex(
+    (item) => item.sessionId === entry.sessionId && (!entry.frameName || item.frameName === entry.frameName)
+  );
+  if (existingIdx >= 0) {
+    return selectSession(
+      annState.sessionScope || entry.sessionId,
+      existingIdx,
+      entry.frameName,
+      entry.sessionId
+    );
+  }
+  return selectSession(entry.sessionId, entry.frameIndex, entry.frameName, entry.sessionId);
+}
+
 export async function undoLastAnnotation() {
   if (annState.navigating || annState.saving || annState.undoStack.length === 0) return false;
   const entry = annState.undoStack.pop();
   updateUndoUI();
 
-  const currentFrameName = annState.frames[annState.frameIndex] || "";
+  const currentItem = getCurrentQueueItem();
+  const currentSessionId = currentItem ? currentItem.sessionId : annState.activeSessionId;
+  const currentFrameName = currentItem ? currentItem.frameName : (annState.frames[annState.frameIndex] || "");
   const onTargetFrame =
-    entry.sessionId === annState.activeSessionId &&
+    entry.sessionId === currentSessionId &&
     (entry.frameName ? entry.frameName === currentFrameName : entry.frameIndex === annState.frameIndex);
   if (!onTargetFrame) {
-    const ok = await navigateAnnotation(() => selectSession(entry.sessionId, entry.frameIndex, entry.frameName));
+    const ok = await navigateAnnotation(() => navigateToHistoryEntry(entry));
     if (!ok) {
       annState.undoStack.push(entry);
       updateUndoUI();
@@ -1009,12 +1613,14 @@ export async function redoLastAnnotation() {
   if (annState.navigating || annState.saving || annState.redoStack.length === 0) return false;
   const entry = annState.redoStack.pop();
 
-  const currentFrameName = annState.frames[annState.frameIndex] || "";
+  const currentItem = getCurrentQueueItem();
+  const currentSessionId = currentItem ? currentItem.sessionId : annState.activeSessionId;
+  const currentFrameName = currentItem ? currentItem.frameName : (annState.frames[annState.frameIndex] || "");
   const onTargetFrame =
-    entry.sessionId === annState.activeSessionId &&
+    entry.sessionId === currentSessionId &&
     (entry.frameName ? entry.frameName === currentFrameName : entry.frameIndex === annState.frameIndex);
   if (!onTargetFrame) {
-    const ok = await navigateAnnotation(() => selectSession(entry.sessionId, entry.frameIndex, entry.frameName));
+    const ok = await navigateAnnotation(() => navigateToHistoryEntry(entry));
     if (!ok) {
       annState.redoStack.push(entry);
       return false;
@@ -1209,26 +1815,34 @@ function renderBodypartPalette() {
       redrawAllCanvases();
     });
     pal.appendChild(row);
+    if (idx === annState.activeBpIndex) {
+      requestAnimationFrame(() => {
+        if (pal.scrollHeight > pal.clientHeight + 2) {
+          row.scrollIntoView({ block: "nearest" });
+        }
+      });
+    }
   });
 }
 
 export async function saveCurrentFrameAnnotations(silent = false) {
   if (annState.saving) return annState.saving;
   if (!annState.dirty) {
-    if (!silent && annState.frames.length > 0) {
+    if (!silent && annState.queue.length > 0) {
       setInlineSaveBadge("ann-dirty-badge", "saved", "Saved");
       showToast("All frame annotations saved.");
     }
     return true;
   }
-  if (!annState.configPath || !annState.activeSessionId || annState.frames.length === 0) return false;
-  const frameName = annState.frames[annState.frameIndex];
+  const currentItem = getCurrentQueueItem();
+  const targetSessionId = currentItem ? currentItem.sessionId : annState.activeSessionId;
+  const frameName = currentItem ? currentItem.frameName : annState.frames[annState.frameIndex];
+  if (!annState.configPath || !targetSessionId || !frameName) return false;
   const annotationsByCam = {};
   for (const [cam, v] of Object.entries(annState.camerasData)) {
     annotationsByCam[cam] = v.keypoints;
   }
   const targetConfigPath = annState.configPath;
-  const targetSessionId = annState.activeSessionId;
   const snapshotByCam = {};
   for (const [cam, kp] of Object.entries(annotationsByCam)) {
     snapshotByCam[cam] = cloneKeypointsMap(kp);
@@ -1258,6 +1872,16 @@ export async function saveCurrentFrameAnnotations(silent = false) {
       }
     }
     if (res && res.labeled_frames_by_camera) {
+      const camEntries = Object.entries(snapshotByCam);
+      const anyCamHasFinite = camEntries.some(([, kpSnap]) =>
+        Object.values(kpSnap || {}).some((pt) => pt && Number.isFinite(pt.x) && Number.isFinite(pt.y))
+      );
+      const allCamsHaveFinite =
+        camEntries.length > 0 &&
+        camEntries.every(([, kpSnap]) =>
+          Object.values(kpSnap || {}).some((pt) => pt && Number.isFinite(pt.x) && Number.isFinite(pt.y))
+        );
+
       for (const list of [annState.sessions, annState.filteredSessions]) {
         const match = list.find((s) => s.session_id === targetSessionId);
         if (match) {
@@ -1265,14 +1889,25 @@ export async function saveCurrentFrameAnnotations(silent = false) {
             ...(match.labeled_frames_by_camera || {}),
             ...res.labeled_frames_by_camera,
           };
+          const anySet = new Set(Array.isArray(match.any_labeled_frames) ? match.any_labeled_frames : []);
+          if (anyCamHasFinite) anySet.add(frameName);
+          else anySet.delete(frameName);
+          match.any_labeled_frames = (match.frames || []).filter((fn) => anySet.has(fn));
+
+          const fullSet = new Set(Array.isArray(match.fully_labeled_frames) ? match.fully_labeled_frames : []);
+          if (allCamsHaveFinite) fullSet.add(frameName);
+          else fullSet.delete(frameName);
+          match.fully_labeled_frames = (match.frames || []).filter((fn) => fullSet.has(fn));
         }
       }
       const sessSel = document.getElementById("ann-session-select");
-      const updatedSess = annState.sessions.find((s) => s.session_id === targetSessionId);
-      if (sessSel && updatedSess) {
-        const opt = Array.from(sessSel.options).find((o) => o.value === targetSessionId);
-        if (opt) opt.textContent = formatSessionOptionText(updatedSess);
+      const currentScope = annState.sessionScope || (sessSel && sessSel.value) || "";
+      rebuildSessionSelectOptions();
+      if (sessSel && currentScope && Array.from(sessSel.options).some((o) => o.value === currentScope)) {
+        sessSel.value = currentScope;
       }
+      refreshTrialRowCountsFromSessions();
+      syncAnnotatorPrerequisiteGates();
     }
     if (!silent) {
       if (saveBtn) {
@@ -1284,7 +1919,7 @@ export async function saveCurrentFrameAnnotations(silent = false) {
           if (saveBtn.textContent === "Saved") saveBtn.textContent = "Save";
         }, 1400);
       }
-      showToast(`Saved annotations for ${frameName}.`);
+      showToast(`Saved annotations for ${targetSessionId} / ${frameName}.`);
     }
     return true;
   }).catch((err) => {
@@ -1317,18 +1952,18 @@ async function navigateAnnotation(action) {
 }
 
 async function jumpToFrame(targetIndex) {
-  const len = annState.frames.length;
+  const len = annState.queue.length;
   if (len === 0) return;
   const clamped = Math.max(0, Math.min(len - 1, targetIndex));
   if (clamped !== annState.frameIndex) {
-    await navigateAnnotation(() => selectSession(annState.activeSessionId, clamped));
+    await navigateAnnotation(() => selectSession(annState.sessionScope || annState.activeSessionId, clamped));
   } else if (annState.dirty) {
     await saveCurrentFrameAnnotations(true);
   }
 }
 
 async function stepFrame(delta) {
-  const len = annState.frames.length;
+  const len = annState.queue.length;
   if (len === 0) return;
   if (len === 1) {
     if (annState.dirty) {
@@ -1338,7 +1973,7 @@ async function stepFrame(delta) {
   }
   const next = ((annState.frameIndex + delta) % len + len) % len;
   if (next !== annState.frameIndex) {
-    await navigateAnnotation(() => selectSession(annState.activeSessionId, next));
+    await navigateAnnotation(() => selectSession(annState.sessionScope || annState.activeSessionId, next));
   } else if (annState.dirty) {
     await saveCurrentFrameAnnotations(true);
   }
@@ -1378,10 +2013,119 @@ function occludeActiveKeypoint(allCameras = false) {
 }
 
 function bindAnnotatorEvents() {
+  const selectAllTrainingTrials = () => {
+    annState.selectedLabelingTrials = new Set(getEligibleAvailableTrials().map((t) => t.relative_path));
+    annState.trialSelectionDirty = true;
+    syncTrialCheckboxesFromState();
+  };
+  const clearAllTrainingTrials = () => {
+    annState.selectedLabelingTrials = new Set();
+    annState.trialSelectionDirty = true;
+    syncTrialCheckboxesFromState();
+  };
+
+  document.getElementById("btn-ann-empty-trials-all").addEventListener("click", (ev) => {
+    ev.currentTarget.blur();
+    selectAllTrainingTrials();
+  });
+  document.getElementById("btn-ann-empty-trials-clear").addEventListener("click", (ev) => {
+    ev.currentTarget.blur();
+    clearAllTrainingTrials();
+  });
+  document.getElementById("btn-ann-studio-trials-all").addEventListener("click", (ev) => {
+    ev.currentTarget.blur();
+    selectAllTrainingTrials();
+  });
+  document.getElementById("btn-ann-studio-trials-clear").addEventListener("click", (ev) => {
+    ev.currentTarget.blur();
+    clearAllTrainingTrials();
+  });
+
+  document.getElementById("btn-ann-apply-trials").addEventListener("click", async (ev) => {
+    ev.currentTarget.blur();
+    if (!state.activeConfigPath) return;
+    const eligible = getEligibleAvailableTrials();
+    const checkedTrials = getCheckedLabelingTrials();
+    if (eligible.length > 0 && checkedTrials.length === 0) {
+      showToast("Select at least one verified trial for training and labeling.", true);
+      return;
+    }
+    if (!await saveCurrentFrameAnnotations(true)) return;
+    const unextractedChecked = eligible
+      .filter((t) => annState.selectedLabelingTrials.has(t.relative_path) && Number(t.extracted_frames || 0) === 0)
+      .map((t) => t.relative_path);
+
+    await runButtonAction(
+      "btn-ann-apply-trials",
+      async () => {
+        try {
+          const payloadTrials = eligible.length > 0 ? checkedTrials : null;
+          let res;
+          if (unextractedChecked.length > 0) {
+            const extractedCounts = annState.availableTrials
+              .map((t) => Number(t.extracted_frames) || 0)
+              .filter((n) => n > 0);
+            const perTrialFrames =
+              extractedCounts.length > 0
+                ? Math.max(2, Math.round(extractedCounts.reduce((a, b) => a + b, 0) / extractedCounts.length))
+                : Math.max(
+                  2,
+                  Math.ceil(
+                    (Number(document.getElementById("ann-empty-num-frames")?.value) || 40) /
+                      Math.max(1, checkedTrials.length)
+                  )
+                );
+            showToast(`Extracting synchronized frames for ${unextractedChecked.length} added trial(s)...`);
+            res = await apiPost("/api/annotator/extract", {
+              config_path: state.activeConfigPath,
+              frame_selection: document.getElementById("ann-extract-mode")?.value || "mixed",
+              num_frames: perTrialFrames * unextractedChecked.length,
+              add_frames: 0,
+              force: false,
+              trials: payloadTrials,
+              extract_only_trials: unextractedChecked,
+            });
+            clearSessionCaches({ clearImages: false });
+          } else {
+            res = await apiPost("/api/annotator/trials", {
+              config_path: state.activeConfigPath,
+              trials: payloadTrials,
+            });
+          }
+          ingestAnnotatorCatalog(res);
+          annState.preferCombinedScope = true;
+          if (annState.sessionScope !== UNLABELED_TRIALS_SCOPE) {
+            annState.sessionScope = ALL_TRIALS_SCOPE;
+          }
+          await navigateAnnotation(() => applySessionFilter(0, "", "", { refreshUnlabeledSnapshot: true }));
+          await refreshPipelineStatus();
+          if (unextractedChecked.length > 0) {
+            showToast(
+              `Extracted synchronized frames for ${unextractedChecked.length} added trial(s); ${annState.queue.length} concatenated frame(s) ready.`
+            );
+          } else {
+            showToast(`Updated training trial subset (${checkedTrials.length} trial(s), ${annState.queue.length} frame(s)).`);
+          }
+          return true;
+        } catch (err) {
+          showToast(`Could not update training trial subset: ${err.message}`, true);
+          return false;
+        }
+      },
+      { busyLabel: unextractedChecked.length > 0 ? "Extracting..." : "Applying...", doneLabel: "Applied", doneMs: 1200 }
+    );
+  });
+
   // Progressive Empty State extraction trigger
   document.getElementById("btn-ann-empty-extract").addEventListener("click", async () => {
     if (!state.activeConfigPath) {
       showToast("Open a workspace first.", true);
+      return;
+    }
+    const eligible = getEligibleAvailableTrials();
+    const checkedTrials = getCheckedLabelingTrials();
+    if (eligible.length > 0 && checkedTrials.length === 0) {
+      showToast("Select at least one verified trial to sample training frames from.", true);
       return;
     }
     await runButtonAction(
@@ -1390,19 +2134,24 @@ function bindAnnotatorEvents() {
         try {
           showToast("Extracting synchronized frames across cameras...");
           const forceExtract = document.getElementById("ann-empty-force").checked;
-          const res = await apiPost("/api/annotator/extract", {
+          const reqBody = {
             config_path: state.activeConfigPath,
             frame_selection: document.getElementById("ann-empty-mode").value,
             num_frames: Number(document.getElementById("ann-empty-num-frames").value) || 40,
             add_frames: 0,
             force: forceExtract,
-          });
+          };
+          if (eligible.length > 0) {
+            reqBody.trials = checkedTrials;
+          }
+          const res = await apiPost("/api/annotator/extract", reqBody);
           annState.configPath = state.activeConfigPath;
+          annState.preferCombinedScope = true;
           annState.undoStack = [];
           annState.redoStack = [];
           updateUndoUI();
           clearSessionCaches({ clearImages: forceExtract });
-          annState.sessions = res.sessions || [];
+          ingestAnnotatorCatalog(res);
           setStudioMode(annState.sessions.length > 0);
           if (annState.sessions.length > 0) {
             await navigateAnnotation(() => applySessionFilter());
@@ -1431,22 +2180,34 @@ function bindAnnotatorEvents() {
   document.getElementById("ann-session-filter").addEventListener("change", async (ev) => {
     const selEl = ev.target;
     const previous = selEl.dataset.applied || "all";
-    if (await navigateAnnotation(() => applySessionFilter())) selEl.dataset.applied = selEl.value;
-    else selEl.value = previous;
+    if (await navigateAnnotation(() => applySessionFilter(0, "", "", { refreshUnlabeledSnapshot: true }))) {
+      selEl.dataset.applied = selEl.value;
+    } else {
+      selEl.value = previous;
+    }
     selEl.blur();
   });
 
   document.getElementById("ann-session-select").addEventListener("change", async (ev) => {
     const selEl = ev.target;
-    const sessionId = selEl.value;
-    if (!await navigateAnnotation(() => selectSession(sessionId))) selEl.value = annState.activeSessionId;
+    const scopeId = selEl.value;
+    const prevScope = annState.sessionScope || annState.activeSessionId;
+    const prevPrefer = annState.preferCombinedScope;
+    annState.preferCombinedScope = scopeId === ALL_TRIALS_SCOPE || scopeId === UNLABELED_TRIALS_SCOPE;
+    if (scopeId === UNLABELED_TRIALS_SCOPE) {
+      snapshotUnlabeledKeys(annState.filteredSessions);
+    }
+    if (!await navigateAnnotation(() => selectSession(scopeId))) {
+      annState.preferCombinedScope = prevPrefer;
+      selEl.value = prevScope;
+    }
     selEl.blur();
   });
 
   document.getElementById("ann-frame-select").addEventListener("change", async (ev) => {
     const selEl = ev.target;
     const index = Number(selEl.value);
-    if (!await navigateAnnotation(() => selectSession(annState.activeSessionId, index))) {
+    if (!await navigateAnnotation(() => selectSession(annState.sessionScope || annState.activeSessionId, index))) {
       selEl.value = String(annState.frameIndex);
     }
     selEl.blur();
@@ -1466,13 +2227,13 @@ function bindAnnotatorEvents() {
   });
   document.getElementById("btn-ann-last").addEventListener("click", (ev) => {
     ev.currentTarget.blur();
-    jumpToFrame(annState.frames.length - 1);
+    jumpToFrame(annState.queue.length - 1);
   });
   document.getElementById("ann-camera-view-select").addEventListener("change", (ev) => {
     annState.cameraViewFilter = ev.target.value || "__all__";
     applyCameraViewFilter();
-    if (annState.frames.length > 0 && state.activeConfigPath && annState.activeSessionId) {
-      prefetchNeighborFrames(state.activeConfigPath, annState.activeSessionId, annState.frames, annState.frameIndex);
+    if (annState.queue.length > 0 && state.activeConfigPath) {
+      prefetchNeighborFrames(state.activeConfigPath, annState.queue, annState.frameIndex);
     }
     ev.target.blur();
   });
@@ -1523,24 +2284,35 @@ function bindAnnotatorEvents() {
 
   document.getElementById("btn-ann-extract").addEventListener("click", async () => {
     if (!state.activeConfigPath) return;
+    const eligible = getEligibleAvailableTrials();
+    const checkedTrials = getCheckedLabelingTrials();
+    if (eligible.length > 0 && checkedTrials.length === 0) {
+      showToast("Select at least one verified training trial before adding frames.", true);
+      return;
+    }
     if (!await saveCurrentFrameAnnotations(true)) return;
     await runButtonAction(
       "btn-ann-extract",
       async () => {
         try {
           showToast("Sampling additional synchronized frames...");
-          const res = await apiPost("/api/annotator/extract", {
+          const reqBody = {
             config_path: state.activeConfigPath,
             frame_selection: document.getElementById("ann-extract-mode").value,
             add_frames: Number(document.getElementById("ann-add-frames").value) || 10,
             force: false,
-          });
+          };
+          if (eligible.length > 0) {
+            reqBody.trials = checkedTrials;
+          }
+          const res = await apiPost("/api/annotator/extract", reqBody);
           annState.configPath = state.activeConfigPath;
+          annState.preferCombinedScope = true;
           annState.undoStack = [];
           annState.redoStack = [];
           updateUndoUI();
           clearSessionCaches({ clearImages: false });
-          annState.sessions = res.sessions || [];
+          ingestAnnotatorCatalog(res);
           await navigateAnnotation(() => applySessionFilter());
           await refreshPipelineStatus();
           showToast("Added synchronized frames.");
@@ -1580,11 +2352,24 @@ function bindAnnotatorEvents() {
 
   document.getElementById("btn-ann-build-lp").addEventListener("click", async () => {
     if (!state.activeConfigPath) return;
+    const eligible = getEligibleAvailableTrials();
+    const checkedTrials = getCheckedLabelingTrials();
+    if (eligible.length > 0 && checkedTrials.length === 0) {
+      showToast("Select at least one training trial before preparing the dataset.", true);
+      return;
+    }
     if (!await saveCurrentFrameAnnotations(true)) return;
     await runButtonAction(
       "btn-ann-build-lp",
       async () => {
         try {
+          if (annState.trialSelectionDirty && eligible.length > 0) {
+            const syncRes = await apiPost("/api/annotator/trials", {
+              config_path: state.activeConfigPath,
+              trials: checkedTrials,
+            });
+            ingestAnnotatorCatalog(syncRes);
+          }
           const res = await apiPost("/api/annotator/build-lp", {
             config_path: state.activeConfigPath,
             force: true,

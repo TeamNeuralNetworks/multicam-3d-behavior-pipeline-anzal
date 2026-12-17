@@ -1,4 +1,5 @@
 import {
+  activeWorkspaceJob,
   apiGet,
   apiPost,
   copyPath,
@@ -8,8 +9,10 @@ import {
   openComputeProfilesModal,
   openLightbox,
   refreshPipelineStatus,
+  registerGateSync,
   renderStepFooter,
   runButtonAction,
+  setButtonGate,
   showToast,
   state,
   updateStepperAndProgress,
@@ -29,6 +32,100 @@ export function initReportsAndEnvs() {
   mountStep8Export();
   mountEnvsSheet();
   bindReportsAndEnvsEvents();
+  registerGateSync(syncReportsAndEnvsGates);
+  syncReportsAndEnvsGates();
+}
+
+export function syncReportsAndEnvsGates() {
+  const busyJob = Boolean(activeWorkspaceJob());
+  const busyReason = "Wait for the active background process to finish.";
+  const hasConfig = Boolean(state.activeConfigPath);
+  const status = state.pipelineStatus || {};
+  const configuredTrials = status.configured_trials || 0;
+  const isCalib = Boolean(status.calibrated);
+  const trials = status.trials || [];
+  const pose2dReady =
+    status.pose2d_ready_trials ??
+    trials.filter((t) => t.selected && !t.preflight_failed && t.matrix?.pose_2d).length;
+  const pose3dReady = status.pose3d_ready_trials || 0;
+  const totalTrials = status.total_trials ?? trials.length;
+  const hasEvalInputs =
+    Boolean(status.has_any_evaluation_inputs) ||
+    (status.predictions_ready_trials || 0) > 0 ||
+    (status.eks_ready_trials || 0) > 0 ||
+    pose3dReady > 0;
+
+  // Step 7: Triangulate
+  let triReason = "";
+  if (!hasConfig) triReason = "Create or open a workspace in Step 1 (Rig) first.";
+  else if (!isCalib) {
+    triReason = "Calibrate your camera array in Step 6 (Calibrate) before reconstructing 3D coordinates.";
+  } else if (configuredTrials < 1) {
+    triReason = "Import and select at least one trial in Step 2 (Ingest) first.";
+  } else if (pose2dReady < 1) {
+    triReason = "Format 2D trajectories (eks2anipose) in Step 5 (Track) before reconstructing 3D coordinates.";
+  } else if (busyJob) {
+    triReason = busyReason;
+  }
+  setButtonGate("btn-run-triangulate", !triReason, triReason);
+
+  let plotsOnlyReason = "";
+  if (!hasConfig) plotsOnlyReason = "Create or open a workspace in Step 1 (Rig) first.";
+  else if (pose3dReady < 1) {
+    plotsOnlyReason = "Reconstruct 3D trajectories first before rendering static 3D orthographic plots.";
+  } else if (busyJob) {
+    plotsOnlyReason = busyReason;
+  }
+  setButtonGate("btn-run-static-plots-only", !plotsOnlyReason, plotsOnlyReason);
+
+  // Step 8: Export & Diagnostics
+  let exportReason = "";
+  if (!hasConfig) exportReason = "Create or open a workspace in Step 1 (Rig) first.";
+  else if (pose3dReady < 1) {
+    exportReason = "Reconstruct 3D trajectories in Step 7 (Triangulate) before exporting flat 3D CSVs.";
+  } else if (busyJob) {
+    exportReason = busyReason;
+  }
+  setButtonGate("btn-export-avialsync", !exportReason, exportReason);
+
+  let evalReason = "";
+  if (!hasConfig) evalReason = "Create or open a workspace in Step 1 (Rig) first.";
+  else if (!hasEvalInputs) {
+    evalReason = "Generate 2D predictions or 3D trajectories before plotting evaluation diagnostics.";
+  } else if (busyJob) {
+    evalReason = busyReason;
+  }
+  setButtonGate("btn-run-evaluate", !evalReason, evalReason);
+  setButtonGate("btn-run-evaluate-populated", !evalReason, evalReason);
+
+  let ssimReason = "";
+  if (!hasConfig) ssimReason = "Create or open a workspace in Step 1 (Rig) first.";
+  else if (totalTrials < 1) {
+    ssimReason = "Import trial videos in Step 2 (Ingest) before running an SSIM conversion quality audit.";
+  } else if (busyJob) {
+    ssimReason = busyReason;
+  }
+  setButtonGate("btn-run-ssim", !ssimReason, ssimReason);
+
+  // System & Environments Modal (WSL2 DALI)
+  if (cachedLocalEnvInfo) {
+    const dali = cachedLocalEnvInfo.wsl2_dali || {};
+    const hasDali = Boolean(dali.dali_path);
+    setButtonGate(
+      "btn-dali-apply",
+      hasDali && !dali.patched,
+      !hasDali
+        ? "NVIDIA DALI was not detected in the mapped Lightning Pose environment."
+        : "WSL2 CPU video reader patch is already active."
+    );
+    setButtonGate(
+      "btn-dali-revert",
+      hasDali && Boolean(dali.patched),
+      !hasDali
+        ? "NVIDIA DALI was not detected in the mapped Lightning Pose environment."
+        : "Native GPU video reader is already active."
+    );
+  }
 }
 
 function mountStep7Triangulate() {
@@ -1003,6 +1100,7 @@ export async function refreshEnvsView() {
     daliPill.textContent = dali.patched ? "WSL2 CPU Reader Active" : "Native GPU Reader";
     document.getElementById("dali-status-detail").textContent =
       `${dali.message || ""}${dali.dali_path ? " · " + dali.dali_path : ""}`;
+    syncReportsAndEnvsGates();
 
     const gpuWrap = document.getElementById("env-gpus-wrap");
     if (gpus.length === 0) {

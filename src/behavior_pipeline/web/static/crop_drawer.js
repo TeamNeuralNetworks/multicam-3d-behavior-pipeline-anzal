@@ -1,10 +1,13 @@
 import {
+  activeWorkspaceJob,
   apiGet,
   apiPost,
   escapeHtml,
   openFolderBrowser,
+  registerGateSync,
   reloadWorkspace,
   runButtonAction,
+  setButtonGate,
   setInlineSaveBadge,
   showToast,
   state,
@@ -143,6 +146,36 @@ export function mountCropDrawer(container) {
   `;
 
   bindCropDrawerEvents();
+  registerGateSync(syncCropDrawerGates);
+  syncCropDrawerGates();
+}
+
+export function syncCropDrawerGates() {
+  const busyJob = Boolean(activeWorkspaceJob());
+  const busyReason = "Wait for the active background process to finish.";
+  const hasConfig = Boolean(state.activeConfigPath);
+  const hasViews = Object.keys(drawerState.views || {}).length > 0;
+  const hasLoadedVideo = Boolean(drawerState.videoPath);
+
+  setButtonGate(
+    "btn-save-virtual-cams",
+    hasConfig && !busyJob,
+    !hasConfig
+      ? "Save your Step 1 (Rig) workspace folder before saving virtual camera views."
+      : busyReason
+  );
+  setButtonGate(
+    "btn-crop-delete-view",
+    hasViews && !busyJob,
+    !hasViews ? "No virtual camera views are configured to remove." : busyReason
+  );
+  setButtonGate(
+    "btn-crop-preview-split",
+    hasLoadedVideo && hasViews,
+    !hasLoadedVideo
+      ? "Load a sample frame first to preview the cropped region."
+      : "Add or select a virtual view to preview."
+  );
 }
 
 export function syncCropDrawerCameras(cameras, preferredRefCam = null) {
@@ -231,6 +264,7 @@ function renderViewSelector() {
   if (drawerState.activeViewName && drawerState.views[drawerState.activeViewName]) {
     sel.value = drawerState.activeViewName;
   }
+  syncCropDrawerGates();
 }
 
 function populateActiveViewInputs() {
@@ -367,6 +401,7 @@ async function loadBaseFrame() {
         `${info.width} x ${info.height} px · ${info.frame_count} frames at ${info.fps} fps`;
       redrawCropCanvas();
       refreshSplitPreview();
+      syncCropDrawerGates();
     };
     img.onerror = () => showToast("Could not decode frame preview from server.", true);
     img.src = `/api/video/frame?${params.toString()}&_t=${Date.now()}`;

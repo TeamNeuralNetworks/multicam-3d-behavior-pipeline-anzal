@@ -99,10 +99,50 @@ export function selectedTrials(status = state.pipelineStatus) {
   return (status?.trials || []).filter((trial) => trial.selected && !trial.preflight_failed);
 }
 
-function activeWorkspaceJob() {
+export function activeWorkspaceJob() {
   return state.jobs.find((job) =>
     (job.config_path || null) === state.activeConfigPath &&
     ["running", "queued", "cancelling"].includes(job.status));
+}
+
+const gateSyncHandlers = new Set();
+
+export function registerGateSync(handler) {
+  if (typeof handler === "function") {
+    gateSyncHandlers.add(handler);
+  }
+}
+
+export function syncAllPrerequisiteGates() {
+  for (const fn of gateSyncHandlers) {
+    try {
+      fn();
+    } catch (_err) {
+      // ignore transient DOM mount timing
+    }
+  }
+}
+
+export function setButtonGate(btnOrId, enabled, disabledReason = "") {
+  const btn = typeof btnOrId === "string" ? document.getElementById(btnOrId) : btnOrId;
+  if (!btn) return;
+  if (btn.dataset.defaultTitle === undefined) {
+    btn.dataset.defaultTitle = btn.getAttribute("title") || "";
+  }
+  const allow = Boolean(enabled);
+  const reason = allow ? "" : String(disabledReason || "");
+  btn.dataset.gateDisabled = allow ? "false" : "true";
+  btn.dataset.gateReason = reason;
+  if (btn.dataset.actionBusy !== "true") {
+    btn.disabled = !allow;
+  }
+  if (allow) {
+    btn.title = btn.dataset.defaultTitle || "";
+  } else if (reason) {
+    btn.title = reason.startsWith("Unavailable:") ? reason : `Unavailable: ${reason}`;
+  } else {
+    btn.title = btn.dataset.defaultTitle || "";
+  }
 }
 
 let toastTimer = null;
@@ -205,7 +245,8 @@ export async function runButtonAction(
   } finally {
     delete btn.dataset.actionBusy;
     btn.classList.remove("is-busy");
-    btn.disabled = false;
+    syncAllPrerequisiteGates();
+    btn.disabled = btn.dataset.gateDisabled === "true";
 
     if (succeeded) {
       if (badgeId) setInlineSaveBadge(badgeId, "saved", savedBadgeText);
@@ -420,6 +461,7 @@ export function updateStepperAndProgress() {
 
   updateWorkflowProgress(completionMap, runningStepId);
   updateRunContext();
+  syncAllPrerequisiteGates();
 }
 
 function updateWorkflowProgress(completed, runningStep) {
